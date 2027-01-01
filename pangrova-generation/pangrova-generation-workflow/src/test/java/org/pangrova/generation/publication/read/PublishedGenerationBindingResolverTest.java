@@ -485,9 +485,10 @@ class PublishedGenerationBindingResolverTest {
                 manifest.sourceId(), manifest.sourceSnapshot()).orElseThrow();
         var original = fixture.splits().get(0);
         var roster = Map.of("object-a", GenerationSplit.of("object-a", original.toByteArray()));
-        var window = new NativeIndexWindow(manifest, graph, roster, store.outputs);
         var selected = List.of(original.toBuilder().setCatalog(
                 org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder().setCatalogName("catalog")).build());
+        var indexed = Map.of("object-a", GenerationSplit.of("object-a", selected.get(0).toByteArray()));
+        var window = new NativeIndexWindow(manifest, graph, indexed, store.outputs);
         var anchor = new org.pangrova.execution.api.ownership.ExecutionAnchor(
                 "query-1", "coordinator", "incarnation", 7, PUBLISHED_AT, PUBLISHED_AT.plusSeconds(20));
         var owner = new PublishedGenerationBindingResolver.LiveRead(anchor, "owner");
@@ -515,6 +516,10 @@ class PublishedGenerationBindingResolverTest {
         var bindings = List.of(fixture.binding().toBuilder().clearArtifacts().addArtifacts(resolved.binding()).build());
         var result = resolver.materializeForTasks(TENANT, Optional.of(owner), bindings, List.of(selected));
         assertThat(result.get(0).get(0).getArtifacts(0).getSplitObjectsCount()).isEqualTo(3);
+        var foreign = selected.get(0).toBuilder().setCatalog(selected.get(0).getCatalog().toBuilder()
+                .setCatalogName("replacement")).build();
+        assertThatThrownBy(() -> resolver.resolveGeneratedAnn(intent(), List.of(foreign), owner, identity.source(),
+                "embedding")).isInstanceOf(IllegalStateException.class);
         revoked.set(true);
         assertThatThrownBy(() -> resolver.materializeForTasks(TENANT, Optional.of(owner), bindings, List.of(selected)))
                 .isInstanceOf(SecurityException.class).hasMessage("model revoked");

@@ -2,10 +2,15 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import com.google.protobuf.ByteString;
 
+import org.pangrova.generation.api.dependency.GenerationDependencySet;
+import org.pangrova.generation.codec.format.GeneratedAnnReportEvidence;
 import org.pangrova.metastore.client.GenerationClient;
 import org.pangrova.metastore.client.IndexAuthorityClient;
 import org.pangrova.metastore.client.NativeIndexReader;
 import org.pangrova.protocol.catalog.NativeAnnTaskEvidence;
+import org.pangrova.protocol.v2.ArtifactBinding;
+import org.pangrova.protocol.v2.ArtifactDependency;
+import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.query.api.journal.QueryStateEvent;
@@ -83,6 +88,8 @@ final class MetaNativeAnnApproval {
                     .equals(HexFormat.of().formatHex(actual.manifest().toByteArray())))
                 throw denied();
             var original = MetaGenerationJobs.restore(held.original());
+            requireOriginalDependencies(original.job().dependencySet(), task.getOperatorBindings(0).getArtifacts(0),
+                    r.column());
             var source = split.getDataObjectId();
             var matches =
                     original.pages().stream()
@@ -107,6 +114,10 @@ final class MetaNativeAnnApproval {
             var completion = jobs.nativeIndexReceipt(held, rank, end, wf);
             var report = TaskReport.parseFrom(completion.report());
             var work = report.getArtifactWork();
+            var generated = original.job().dependencySet().nativeGeneratedVectorIdentity(
+                    split.getSourceId(), split.getSourceSnapshot());
+            if (generated.isPresent() != work.hasGeneratedAnnConsumption()) throw denied();
+            generated.ifPresent(heldInput -> GeneratedAnnReportEvidence.require(work, heldInput.publication(), source));
             if (!work.getJobId().equals(held.original().job())
                     || !work.getPageId().equals(page.pageId())
                     || !work.getSourceId().equals(split.getSourceId())
@@ -126,6 +137,22 @@ final class MetaNativeAnnApproval {
             return NativeAnnTaskEvidence.select(task, held.originalHolding(), rank);
         } catch (IOException failure) {
             throw new UncheckedIOException(failure);
+        }
+    }
+
+    /** A physical task and a generated task cannot exchange index identities or model evidence. */
+    static void requireOriginalDependencies(GenerationDependencySet original, ArtifactBinding artifact, String column) {
+        var expected = original.dependencies().stream().map(d -> ArtifactDependency.newBuilder()
+                .setKind(d.kind()).setId(d.id()).setVersion(d.version()).build()).toList();
+        var generated = original.nativeGeneratedVectorIdentity(artifact.getSourceId(), artifact.getSourceSnapshot());
+        var checksum = artifact.getDependencySetChecksum();
+        if (!expected.equals(artifact.getDependenciesList())
+                || checksum.getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
+                || !ByteString.copyFrom(HexFormat.of().parseHex(original.sha256())).equals(checksum.getDigest())
+                || generated.isPresent() && !generated.orElseThrow().publication().targetColumn().equals(column)
+                || generated.isEmpty() && original.nativeSourceIdentity(
+                        artifact.getSourceId(), artifact.getSourceSnapshot()).isEmpty()) {
+            throw denied();
         }
     }
 

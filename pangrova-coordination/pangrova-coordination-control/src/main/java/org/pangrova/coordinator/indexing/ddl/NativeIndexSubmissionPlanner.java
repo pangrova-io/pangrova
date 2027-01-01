@@ -51,7 +51,8 @@ public final class NativeIndexSubmissionPlanner {
             Optional<GeneratedAnnIndexInputResolver.Held> generated) {
         if (splits.isEmpty()
                 || !Long.toString(selected.snapshotId().orElseThrow()).equals(d.buildSnapshotId())
-                || !source.selectedIdentity().equals(selected.sourceIdentity())
+                || !source.selectedIdentity().equals(
+                        generated.isPresent() ? selected.generatedSourceIdentity() : selected.sourceIdentity())
                 || !source.ownerIdentity()
                         .equals(selected.physicalOwner().orElseThrow().identity())) {
             throw new IllegalArgumentException(

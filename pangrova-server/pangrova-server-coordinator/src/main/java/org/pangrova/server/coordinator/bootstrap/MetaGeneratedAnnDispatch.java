@@ -12,6 +12,7 @@ import org.pangrova.generation.api.graph.template.GenerationStageTemplate.Public
 import org.pangrova.generation.api.page.GenerationLease;
 import org.pangrova.generation.api.page.GenerationSplit;
 import org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec;
+import org.pangrova.generation.codec.format.GeneratedAnnReportEvidence;
 import org.pangrova.generation.execution.template.GenerationStageTemplateCodec;
 import org.pangrova.generation.publication.enums.GenerationSourceCoverage;
 import org.pangrova.generation.publication.read.PublishedGenerationBindingResolver;
@@ -82,7 +83,9 @@ record MetaGeneratedAnnDispatch(CatalogRegistry catalogs, Supplier<MetaSourceObj
                     || splits.stream().anyMatch(s -> !s.hasCatalog() || !s.getCatalog().equals(deployment))) throw denied();
             var current = org.pangrova.coordinator.metadata.RetainedCatalogDeployment.open(
                     catalogs, table.catalog(), job.tenantId());
-            if (!CatalogExecutionBindingFactory.from(current.descriptor()).equals(deployment)) throw denied();
+            var issued = CatalogExecutionBindingFactory.from(current.descriptor());
+            if (!issued.equals(deployment)) throw denied();
+            var deploymentSha256 = Sha256Digests.sha256Hex(issued.toByteArray());
             var read = MetaGeneratedBuilds.validatePhysical(catalogs, producer, index.dispatch().principal(),
                     held.table(), publication.owner(), Optional.of(deployment.getCatalogIncarnationId()),
                     deployment.getCatalogRevision(), Optional.empty());
@@ -98,6 +101,13 @@ record MetaGeneratedAnnDispatch(CatalogRegistry catalogs, Supplier<MetaSourceObj
             var frozen = new HashMap<String, GenerationSplit>();
             for (var page : producer.pages()) {
                 for (var split : page.splits()) if (frozen.put(split.dataObjectId(), split) != null) throw denied();
+            }
+            for (var split : splits) {
+                var source = frozen.get(split.getDataObjectId());
+                if (source == null) throw denied();
+                GeneratedAnnReportEvidence.requireQuerySplit(split.toByteArray(), source.canonicalSplitBytes(),
+                        deploymentSha256, Sha256Digests.sha256Hex(split.getCatalog().toByteArray()),
+                        org.pangrova.protocol.source.DataSplitProtoCodec.requireStableSplitId(split));
             }
             var overlay = new PublishedGenerationBindingResolver.Overlay(
                     actual.manifest(), producer.dispatch(), frozen, actual.outputs());
@@ -115,7 +125,7 @@ record MetaGeneratedAnnDispatch(CatalogRegistry catalogs, Supplier<MetaSourceObj
                     job.sourceId(), job.sourceSnapshot(), expected);
             var measured = measurements.get().orElseThrow(MetaGeneratedAnnDispatch::denied).require(
                     new GeneratedAnnIndexInputResolver.Measurement(job.tenantId(), table.catalog(),
-                            Sha256Digests.sha256Hex(deployment.toByteArray()), job.sourceId(), job.sourceSnapshot(),
+                            deploymentSha256, job.sourceId(), job.sourceSnapshot(),
                             expected.targetColumn(), pointer.artifactId(), pointer.generation(), pointer.manifestSha256(),
                             models.get(0), remote), writers.get(0).getCapability());
             if (!Sha256Digests.equalSha256(measured, expected.modelArtifactSha256())) throw denied();

@@ -80,6 +80,26 @@ restricts coverage details.
 - Native build scratch is task-local. Index payloads never become JVM heap
   objects, and the Worker cache is never a metadata authority.
 
+### Generated vector indexes
+
+When the indexed column is an asynchronous embedding, the accepted DDL must
+hold the original generated values before submitting a Native build. Iceberg
+derives the producer snapshot and the authorized read identity from the same
+metadata object. The latter also binds the exact object version and digest.
+Swapping the metadata receipt invalidates the selected read even when the
+physical snapshot has the same identifier.
+
+The index records the source snapshot, selection and owner alongside the
+generated column, artifact and generation, manifest, schema, declaration,
+model artifact and model signature. At dispatch the Coordinator reopens the
+held publication under the page lease and compares the original source
+splits and catalog deployment. A query requires the original index and
+generated publication for the same reader. Before issuing the task, the
+Coordinator verifies the model, dependencies and Native consumption receipt.
+The Worker verifies its task seal with MetaServer before opening storage.
+
+### Remote scalar objects
+
 Remote scalar publication requires a reservation bound to the tenant,
 catalog revision, destination, byte length and SHA-256 digest. For S3 and
 OSS, the publisher must record the exact version returned by storage and

@@ -116,7 +116,7 @@ final class MetaGeneratedOverlayReads implements GeneratedValueReadResolver.Fore
                 return split.toBuilder().setCatalog(binding).build();
             }).toList();
             if (splits.size() != overlay.splits().size()) throw denied();
-            var physical = new GenerationDependencySet.NativeSourceIdentity(selected.sourceIdentity(),
+            var physical = new GenerationDependencySet.NativeSourceIdentity(selected.generatedSourceIdentity(),
                     selected.physicalOwner().orElseThrow().identity());
             var dependency = GenerationDependencySet.nativeSourceSnapshot(table.toString(), Long.toString(snapshot), physical);
             var manifest = overlay.manifest();

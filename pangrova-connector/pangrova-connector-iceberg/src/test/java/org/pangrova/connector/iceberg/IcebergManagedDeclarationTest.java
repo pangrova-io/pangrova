@@ -48,6 +48,25 @@ class IcebergManagedDeclarationTest {
             .findFirst().orElseThrow();
 
     @Test
+    void generatedSnapshotUsesProducerIdentityButRejectsASubstitutedMetadataReceipt() throws Exception {
+        var data = original();
+        var source = decoder.bind(TABLE, data.uuid(), data.root(), data.snapshot(), FIELDS, data.metadata());
+        var original = IcebergOriginalMetadata.read(data.uuid(), data.root(), data.metadata());
+        var producer = IcebergReadBinder.identity(original, original.currentSnapshot());
+        assertThat(source.generatedSourceIdentity()).isEqualTo(producer).isNotEqualTo(source.sourceIdentity());
+        var nextVersion = object(data.root(), data.metadata().receipt().uri(), "version-2", data.metadata().bytes());
+        var next = decoder.bind(TABLE, data.uuid(), data.root(), data.snapshot(), FIELDS, nextVersion);
+        assertThat(next.sourceIdentity()).isNotEqualTo(source.sourceIdentity());
+        assertThat(next.generatedSourceIdentity()).isEqualTo(producer);
+        assertThatThrownBy(() -> source.withHandle(next.handle()).generatedSourceIdentity())
+                .isInstanceOf(IllegalStateException.class);
+        var other = original();
+        var replacement = decoder.bind(TABLE, other.uuid(), other.root(), other.snapshot(), FIELDS, other.metadata());
+        assertThatThrownBy(() -> source.withHandle(replacement.handle()).generatedSourceIdentity())
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
     void exactSnapshotFieldsRejectsEmptySiblingAndForeignTable() throws Exception {
         var data = original(new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
                 Types.NestedField.optional(2, "payload", Types.StringType.get())));

@@ -1,5 +1,6 @@
 package org.pangrova.generation.publication.read;
 
+import org.pangrova.generation.codec.format.GeneratedAnnReportEvidence;
 import org.pangrova.generation.codec.source.GenerationSourceSplitValidator;
 
 import org.pangrova.generation.publication.enums.GenerationSourceCoverage;
@@ -721,6 +722,9 @@ public final class PublishedGenerationBindingResolver {
         var deployments = sources.values().stream().map(GenerationJobStore.GeneratedAnnQuerySource::catalogDeploymentSha256)
                 .distinct().toList();
         if (generatedAnnModels == null || deployments.size() != 1) throw Overlay.invalidOverlay();
+        sources.forEach((id, source) -> GeneratedAnnReportEvidence.requireQuerySplit(
+                index.splits().get(id).canonicalSplitBytes(), overlay.splits().get(id).canonicalSplitBytes(),
+                deployments.get(0), source.catalogDeploymentSha256(), source.splitId()));
         generatedAnnModels.require(reader.principal(), manifest, index.dispatch(), overlay.dispatch(), deployments.get(0));
         forEachWindow(sources, window -> {
             var outputs = index.outputs().stream().filter(output -> output.scope() == GenerationOutputScope.GENERATION

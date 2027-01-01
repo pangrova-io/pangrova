@@ -92,6 +92,11 @@ public record ConnectorReadSelection(ConnectorTableHandle handle,
         }
     }
 
+    /** Match generated output to the captured physical snapshot without changing the read authority. */
+    public String generatedSourceIdentity() {
+        return handle.generatedSnapshotIdentity(this).orElse(sourceIdentity);
+    }
+
     /** Preserve the complete selected source evidence when the connector wraps its execution handle. */
     public ConnectorReadSelection withHandle(ConnectorTableHandle selected) {
         return new ConnectorReadSelection(selected, declaration, statistics, state, snapshotId, sourceIdentity,

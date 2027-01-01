@@ -299,7 +299,8 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
                 FieldIdStability.NON_REUSABLE_NAMESPACE);
         var owner = new PhysicalSourceOwner(IcebergReadBinder.identity(original, null));
         return new ConnectorReadSelection(new Declaration(identity, receipt, original.currentSchemaId(),
-                original.currentSnapshot().sequenceNumber()),
+                original.currentSnapshot().sequenceNumber(), Optional.of(new GeneratedSnapshot(snapshotId,
+                        IcebergReadBinder.identity(original, original.currentSnapshot()), owner, schema))),
                 new ConnectorTableReadMetadata(declaration, TableDeclarationEvidence.EXACT),
                 IcebergStatisticsCollector.summaryEstimates(original.currentSnapshot()),
                 ReadSnapshotState.SNAPSHOT, OptionalLong.of(snapshotId), sourceIdentity(original, receipt),
@@ -325,7 +326,7 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
                 Optional.of(identity));
         var schema=new ConnectorReadSchemaIdentity(identity,"iceberg.table-fields.v1",declaration.typedColumns(),
                 FieldIdStability.NON_REUSABLE_NAMESPACE);
-        return new ConnectorReadSelection(new Declaration(identity,metadata.receipt(),retained.currentSchemaId(),0),
+        return new ConnectorReadSelection(new Declaration(identity,metadata.receipt(),retained.currentSchemaId(),0,Optional.empty()),
                 new ConnectorTableReadMetadata(declaration,TableDeclarationEvidence.EXACT),
                 new org.pangrova.connector.api.metadata.table.TableStatistics(0,0,0,Map.of()),
                 ReadSnapshotState.EMPTY,OptionalLong.empty(),sourceIdentity(retained,metadata.receipt()),
@@ -692,9 +693,13 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
     }
 
     private static String sourceIdentity(TableMetadata original, MetadataReceipt receipt) {
+        return sourceIdentity(IcebergReadBinder.identity(original, original.currentSnapshot()), receipt);
+    }
+
+    private static String sourceIdentity(String snapshot, MetadataReceipt receipt) {
         var digest = Sha256Digests.sha256();
         Sha256Digests.updateUtf8Frame(digest, "pangrova.iceberg.managed-declaration.v1");
-        Sha256Digests.updateUtf8Frame(digest, IcebergReadBinder.identity(original, original.currentSnapshot()));
+        Sha256Digests.updateUtf8Frame(digest, snapshot);
         Sha256Digests.updateUtf8Frame(digest, receipt.uri());
         Sha256Digests.updateUtf8Frame(digest, receipt.revision().scopeSha256());
         Sha256Digests.updateUtf8Frame(digest, receipt.revision().versionId());
@@ -702,9 +707,25 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
         return HexFormat.of().formatHex(digest.digest());
     }
 
+    private record GeneratedSnapshot(long id, String identity, PhysicalSourceOwner owner,
+            ConnectorReadSchemaIdentity schema) {}
+
     /** Deliberately not a split selector. A declaration cannot fall through to a live Iceberg scan. */
-    private record Declaration(TableIdentity identity, MetadataReceipt receipt, int schema, long sequence)
-            implements ConnectorTableHandle {
+    private record Declaration(TableIdentity identity, MetadataReceipt receipt, int schema, long sequence,
+            Optional<GeneratedSnapshot> physical) implements ConnectorTableHandle {
+        @Override
+        public Optional<String> generatedSnapshotIdentity(ConnectorReadSelection selected) {
+            var proof = physical.orElseThrow(() -> new IllegalStateException("Empty declaration has no generated snapshot"));
+            if (selected.handle() != this || selected.snapshotId().orElseThrow() != proof.id()
+                    || !selected.physicalOwner().orElseThrow().equals(proof.owner())
+                    || !selected.schemaIdentity().orElseThrow().equals(proof.schema())
+                    || !selected.sourceIdentity().equals(sourceIdentity(proof.identity(), receipt))) {
+                throw new IllegalStateException("Generated snapshot differs from its authorized Iceberg selection");
+            }
+            return Optional.of(proof.identity());
+        }
+
+
         @Override public Optional<TableIdentity> tableIdentity() { return Optional.of(identity); }
         @Override public OptionalInt declaredFormatVersion() { return OptionalInt.of(2); }
         @Override public OptionalInt declaredSchemaId() { return OptionalInt.of(schema); }

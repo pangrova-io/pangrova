@@ -52,7 +52,7 @@ final class MetaNativeIndexDdl {
         var selected = original.selection();
         var proof =
                 new NativeSourceIdentity(
-                        selected.sourceIdentity(),
+                        generated.isPresent() ? selected.generatedSourceIdentity() : selected.sourceIdentity(),
                         selected.physicalOwner().orElseThrow().identity());
         var ids = new HashSet<String>();
         var splits =

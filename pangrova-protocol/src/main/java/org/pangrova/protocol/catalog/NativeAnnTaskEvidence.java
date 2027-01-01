@@ -21,7 +21,7 @@ import java.util.List;
 import java.util.UUID;
 
 /**
- * Task-local evidence for the first physical, non-generated, unfiltered ANN read. This is not a
+ * Task-local evidence for a single unfiltered physical or generated ANN read. This is not a
  * grant. The original SQL owner and original Native completion are checked independently by Meta
  * before the separately enrolled Worker opens storage.
  */
@@ -48,16 +48,7 @@ public final class NativeAnnTaskEvidence {
                                                 BuiltInCapabilityCatalog.ivfPqRetrievalPlanRef())
                                         .contains(b.getCapability()))
                 .flatMap(b -> b.getArtifactsList().stream())
-                .anyMatch(
-                        a ->
-                                a.hasOriginalIndexStorage()
-                                        && a.getArtifactType().equals("VECTOR_INDEX")
-                                        && a.getDependenciesList().stream()
-                                                .noneMatch(
-                                                        d ->
-                                                                d.getKind()
-                                                                        .startsWith(
-                                                                                "GENERATED_VECTOR_")));
+                .anyMatch(a -> a.hasOriginalIndexStorage() && a.getArtifactType().equals("VECTOR_INDEX"));
     }
 
     public static Selected inspect(TaskRequest task) {
@@ -92,6 +83,8 @@ public final class NativeAnnTaskEvidence {
         if (!a.getArtifactType().equals("VECTOR_INDEX")
                 || !a.hasOriginalIndexStorage()
                 || a.hasOriginalGeneratedValuesStorage()
+                || !source.hasCatalog() && a.getDependenciesList().stream()
+                        .anyMatch(d -> d.getKind().startsWith("GENERATED_VECTOR_"))
                 || !source.getSourceId().equals(a.getSourceId())
                 || !source.getSourceSnapshot().equals(a.getSourceSnapshot())
                 || a.getManifestChecksum().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256

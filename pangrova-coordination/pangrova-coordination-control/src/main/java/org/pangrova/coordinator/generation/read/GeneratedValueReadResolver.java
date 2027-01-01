@@ -177,14 +177,26 @@ public final class GeneratedValueReadResolver {
                 }
             }
             var metadata = owned.metadata();
-            metadata.validateReadBinding(session, selected);
+            var producer = selected.generatedSourceIdentity();
+            if (producer.equals(selected.sourceIdentity())) {
+                metadata.validateReadBinding(session, selected);
+            } else {
+                // A managed declaration is bound to a metadata receipt. Reopen only its exact
+                // physical snapshot under this query and require both authorities to agree.
+                var original = GeneratedValueSourceEvidence.select(source.table, source.snapshot(), session, metadata);
+                if (!producer.equals(original.read().sourceIdentity())
+                        || !selected.physicalOwner().orElseThrow().equals(original.evidence().owner())
+                        || !selected.schemaIdentity().orElseThrow().equals(original.evidence().schema())) {
+                    throw new IllegalStateException("Generated source differs from the authorized declaration");
+                }
+            }
             var selection = selected.physicalOwner().isPresent() && selected.schemaIdentity().isPresent()
                     ? new org.pangrova.connector.api.metadata.table.GeneratedValueReadEvidence(
                             selected.schemaIdentity().orElseThrow(),selected.physicalOwner().orElseThrow()).requireSelection(selected)
                     : GeneratedValueSourceEvidence.observe(session,metadata,selected).evidence();
             deployment.verifyCurrent();
             return new FixedSource(new GeneratedValueGenerationBindingResolver.SourceProof(
-                    new NativeSourceIdentity(selected.sourceIdentity(),selection.owner().identity()),deployment.fingerprint()),
+                    new NativeSourceIdentity(producer, selection.owner().identity()),deployment.fingerprint()),
                     descriptor.incarnationId(),descriptor.revision(),descriptor.provider(),selection.schema().tableIdentity().formatTableUuid());
         }
     }
