@@ -687,6 +687,14 @@ mod tests {
             };
             old.require_successor(&next, 9).unwrap();
             assert!(old.require_successor(&next, 10).is_err());
+            // The second INSERT must retain the original head's exact proof.
+            // Its writer may never substitute the new signed policy in that head.
+            let parent = old.policy.body.namespace(old.policy.original.clone()).unwrap();
+            old.policy.verify_historical(&crypto, op_pin, release_pin, &parent).unwrap();
+            assert!(next.verify_historical(&crypto, op_pin, release_pin, &parent).is_err());
+            let mut substituted = parent.clone();
+            substituted.original_signed_policy.version_id.push_str("-different");
+            assert!(old.policy.verify_historical(&crypto, op_pin, release_pin, &substituted).is_err());
             let cell = SourceCell::NativePriorPolicy(Box::new(old));
             assert_eq!(SourceCell::decode(&cell.encode(9).unwrap()).unwrap(), (9, cell));
             let mut moved = custody.clone();
