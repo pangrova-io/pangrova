@@ -5,7 +5,11 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.coordinator.indexing.PhysicalIndexColumnAuthority;
+import org.pangrova.coordinator.indexing.ddl.GeneratedAnnIndexInputResolver;
 import org.pangrova.coordinator.indexing.ddl.ManagedIndexDeclarations;
+import org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement.Enrollment;
+import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
 import org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory;
 import org.pangrova.coordinator.query.execution.dispatch.task.ShowIndexesTask;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
@@ -45,10 +49,15 @@ import java.util.stream.Stream;
 /** SQL access to the directory of declarations for one managed table incarnation. */
 record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection,
         SecretResolver secrets, java.util.function.Supplier<Optional<MetaScalarBuildService>> builders,
-        Optional<CoordinatorNativeIndexOutputDeployment> nativeOutput, Optional<MetaIcebergNativeMembership> nativeProofReader) {
+        Optional<CoordinatorNativeIndexOutputDeployment> nativeOutput, Optional<MetaIcebergNativeMembership> nativeProofReader,
+        Optional<GeneratedInput> generatedInput) {
+    record GeneratedInput(MetaGeneratedOverlayReads overlay,
+            GeneratedAnnIndexInputResolver.MeasurementAuthority measurements,
+            Optional<Enrollment> readers, Optional<IcebergOssGeneratedSourceQualification> oss) {}
+
     MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection, SecretResolver secrets,
             java.util.function.Supplier<Optional<MetaScalarBuildService>> builders) {
-        this(catalogs,projection,secrets,builders,Optional.empty(),Optional.empty());
+        this(catalogs,projection,secrets,builders,Optional.empty(),Optional.empty(),Optional.empty());
     }
     void register(MetadataExecutionFactory factory) {
         factory.registerTask(CreateIndexStatement.class, this::create);
@@ -112,8 +121,16 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
         var original=MetaScalarOriginal.select(selected.access(),selected.directory(),catalog,selected.table(),secrets,source.selection(),source.input())
                 .orElseThrow(MetaIndexDeclarations::denied);
         var at=Instant.now();var descriptor=selected.descriptor(new Row(id,generation,definition,at,at,Optional.empty()));
-        var owner=CoordinatorMetaSqlSessionAdmission.requireDdl(context).owner();
-        return Optional.of(MetaNativeIndexDdl.plan(installed,owner,selected.table(),selected.directory().scope().principal(),descriptor,original,at));
+        var binding = CoordinatorMetaSqlSessionAdmission.requireDdl(context);
+        var generated = Optional.<GeneratedAnnIndexInputResolver.Held>empty();
+        if (descriptor.indexType() == IndexType.VECTOR
+                && !PhysicalIndexColumnAuthority.supports(source.selection(), descriptor.columnNames())) {
+            var input = generatedInput.orElseThrow(MetaIndexDeclarations::denied);
+            generated = Optional.of(input.overlay().retainIndexInput(selected.access(), binding.owner(),
+                    binding.acceptanceSha256(), selected.table(), catalog, original, descriptor.columnNames().get(0), input));
+        }
+        return Optional.of(MetaNativeIndexDdl.plan(installed, binding.owner(), selected.table(),
+                selected.directory().scope().principal(), descriptor, original, at, generated));
     }
 
     private record PreparedScalar(

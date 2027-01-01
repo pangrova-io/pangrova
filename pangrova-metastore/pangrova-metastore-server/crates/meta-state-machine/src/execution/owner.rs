@@ -838,6 +838,20 @@ pub(crate) fn stage(
             return Ok(reject(reason));
         }
     };
+    let sealing = matches!(intent.action, ExecutionAction::SealShuffle { .. });
+    let shuffle_phase = if sealing || matches!(intent.action, ExecutionAction::Retire { .. }) {
+        let phase = crate::shuffle::Selection {
+            view, g, before, at: cmd.observed_at, batch,
+        }.cleanup_phase(&intent.execution_id)?;
+        // The caller cannot turn a failed inventory read into an empty scope.
+        if !sealing && phase.is_some_and(|value| value != meta_protocol::shuffle::ledger::CLEANED) {
+            advance(batch)?;
+            return Ok(reject(Reject::Protected));
+        }
+        phase
+    } else {
+        None
+    };
     let slots = super::tenant::SelectedSlots {
         view,
         generation: g,
@@ -993,15 +1007,19 @@ pub(crate) fn stage(
         absolute_deadline: intent.absolute_deadline,
         applied_revision: revision,
         owner: intent.owner.clone(),
-        outcome: ExecutionOwnerOutcome::Anchor {
-            anchor: plan.anchor.anchor.clone(),
-            anchor_version: plan.anchor.version,
-            recovery_drain_state: plan.anchor.recovery_drain_state,
-            retired: plan.anchor.retired,
-            coordinator_work: plan.anchor.coordinator_work.clone(),
-            query_tenant: plan.anchor.query_tenant.clone(),
-            publication_revision,
-            quality_parent: plan.anchor.quality_parent.clone(),
+        outcome: if sealing {
+            ExecutionOwnerOutcome::ShuffleSealed { has_scope: shuffle_phase.is_some() }
+        } else {
+            ExecutionOwnerOutcome::Anchor {
+                anchor: plan.anchor.anchor.clone(),
+                anchor_version: plan.anchor.version,
+                recovery_drain_state: plan.anchor.recovery_drain_state,
+                retired: plan.anchor.retired,
+                coordinator_work: plan.anchor.coordinator_work.clone(),
+                query_tenant: plan.anchor.query_tenant.clone(),
+                publication_revision,
+                quality_parent: plan.anchor.quality_parent.clone(),
+            }
         },
     };
     let receipt_value = OperationReceipt::ExecutionOwner(receipt.clone());

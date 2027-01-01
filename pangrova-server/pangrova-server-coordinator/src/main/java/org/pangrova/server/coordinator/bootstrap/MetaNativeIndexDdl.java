@@ -16,6 +16,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.Optional;
+import org.pangrova.coordinator.indexing.ddl.GeneratedAnnIndexInputResolver;
 
 /**
  * Plan from the same decoded SDK split/physical table, original DDL and independently admitted
@@ -31,11 +33,17 @@ final class MetaNativeIndexDdl {
             String principal,
             IndexDescriptor index,
             MetaScalarOriginal original,
-            Instant created) {
-        return forAttempt(writer,IndexAuthorityClient.nativeAttempt(owner),table,principal,index,original,created);
+            Instant created, Optional<GeneratedAnnIndexInputResolver.Held> generated) {
+        return forAttempt(writer, IndexAuthorityClient.nativeAttempt(owner), table, principal, index, original, created, generated);
     }
     static IndexAuthorityClient.NativeLaunch forAttempt(CoordinatorNativeIndexOutputDeployment writer,String authorizedAttempt,
             QualifiedTableName table,String principal,IndexDescriptor index,MetaScalarOriginal original,Instant created){
+        return forAttempt(writer, authorizedAttempt, table, principal, index, original, created, Optional.empty());
+    }
+
+    private static IndexAuthorityClient.NativeLaunch forAttempt(CoordinatorNativeIndexOutputDeployment writer,
+            String authorizedAttempt, QualifiedTableName table, String principal, IndexDescriptor index,
+            MetaScalarOriginal original, Instant created, Optional<GeneratedAnnIndexInputResolver.Held> generated) {
         if(authorizedAttempt==null||!authorizedAttempt.matches("[a-f0-9]{64}"))throw denied();
         var geometry = writer.geometry();
         writer.proof().requireNativeIndexOutput(geometry.sha256());
@@ -83,7 +91,7 @@ final class MetaNativeIndexDdl {
                                     geometry.readBytes(),
                                     geometry.writeBytes());
                         },
-                        created);
+                        created, generated);
         // Provider compliance is checked read-only for every frozen metadata/member version.
         // This does not create a second Iceberg pointer, pin tag, or storage authorization.
         var through =

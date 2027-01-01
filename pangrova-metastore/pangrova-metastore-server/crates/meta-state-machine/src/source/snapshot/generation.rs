@@ -252,6 +252,24 @@ impl SourceSnapshotContext<'_, '_> {
                 || !index.declaration.definition.as_ref().is_some_and(|d|d.kind==(if r.text_reader {2}else{11}) && input.artifact_type==(if r.text_reader {"TEXT_INDEX"}else{"VECTOR_INDEX"}) && d.snapshot==r.snapshot && d.columns.as_slice()==[r.column.as_str()]) {
                 return Err(err("foreign Native index source/publication pair"));
             }
+            if !r.text_reader {
+                use meta_protocol::source::generation::native_reader::generated;
+                if !generated::physical(&input) {
+                    let (request, manifest) = generated::retained(r, &input)
+                        .ok_or_else(|| err("invalid generated index dependencies"))?;
+                    let peer = self.optional_record(request.key(g).map_err(err)?)?
+                        .ok_or_else(|| err("generated index lacks its input reader"))?;
+                    if peer.revision > revision
+                        || !matches!(&peer.value, SourceRelativeValue::Source(SourceCell::Generation(c))
+                            if matches!(&c.record, Record::Reader(false, held)
+                                if held.request == request && held.native_manifest == manifest
+                                && held.work.head_revision == r.snapshot.head_revision
+                                && held.source_publication_revision < h.issued))
+                    {
+                        return Err(err("generated index reader and input are not one publication cut"));
+                    }
+                }
+            }
             let (ar,a)=AnchorState::decode(&self.raw(&authoritative_anchor_key(g,&o.execution_id).map_err(err)?)?).map_err(err)?;
             let (_,accepted)=QueryJournalRecord::decode(&self.raw(&query_acceptance_key(g,&o.execution_id).map_err(err)?)?,MAX_JOURNAL_EVENT_BYTES).map_err(err)?;
             accepted.require_at(self.applied_log).map_err(err)?;

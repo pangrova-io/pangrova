@@ -8,6 +8,10 @@ fn command() -> Intent {
 }
 
 fn command_for(exact: bool) -> Intent {
+    command_for_table(exact, [4; 16])
+}
+
+fn command_for_table(exact: bool, table_id: [u8; 16]) -> Intent {
     let mut p = vec![1];
     p.extend([1; 16]);
     fn text(p: &mut Vec<u8>, s: &str) {
@@ -23,7 +27,7 @@ fn command_for(exact: bool) -> Intent {
     text(&mut p, "profile");
     p.extend([3; 16]);
     p.extend(7u64.to_be_bytes());
-    p.extend([4; 16]);
+    p.extend(table_id);
     text(&mut p, "catalog-instance");
     p.extend(8u64.to_be_bytes());
     p.extend(0u64.to_be_bytes());
@@ -1006,4 +1010,115 @@ fn displaced_stage_retirement_and_foreign_media_claim_one_version() {
     drop(view);
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn retained_file_requires_a_published_exact_member_of_the_original_version() {
+    use import::{
+        exact::{Frozen, Target, Winner},
+        retained::Selection,
+        Accepted, Binding, Head,
+    };
+    use meta_common::hex::encode_lower;
+    use meta_protocol::source::publication::{DdlExecutionOwner, SourceIdentity};
+    use sha2::{Digest, Sha256};
+    let initial = command_for(true).original;
+    let source = SourceIdentity {
+        table: initial.table,
+        table_id: initial.physical_table_id,
+        dataset_uri: "s3://bucket/t".into(),
+        generation: 1,
+        deployment_incarnation: initial.catalog_incarnation,
+        deployment_revision: initial.catalog_revision,
+        exact_storage_scope_sha256: [6; 32],
+    };
+    let table = source.table_uuid().unwrap();
+    let command = command_for_table(true, table);
+    let Ok(mut job) = step(None, &command, source.stable_scope(&[7; 32]).unwrap(), 0) else {
+        panic!("initial")
+    };
+    let mut q = Selection {
+        source,
+        owner: DdlExecutionOwner {
+            execution_id: "foreground".into(),
+            owner_id: "coord".into(),
+            owner_incarnation: "inc".into(),
+            fence: 7,
+            coordinator_certificate_sha256: [6; 32],
+            coordinator_enrollment_revision: 3,
+        },
+        version: 1,
+        fingerprint: [8; 32],
+        manifest: [9; 32],
+        schema: [7; 32],
+        manifest_bytes: 10,
+        field: "blob".into(),
+        publication: [0x11; 16],
+        expected: None,
+    };
+    let tenant = encode_lower(&Sha256::digest(b"tenant"));
+    let id = "11111111-1111-1111-1111-111111111111";
+    let winner = Winner {
+        target: Target {
+            id: q.publication,
+            content: [10; 32],
+            provider: 1,
+            key: format!("publications/{tenant}/{id}"),
+        },
+        version: "joined-original".into(),
+        scope: [11; 32],
+    };
+    let locator = format!(
+        "pangrova-blob://exact/{tenant}/{id}/22222222-2222-2222-2222-222222222222/{}/{}",
+        "bb".repeat(32),
+        "0a".repeat(32)
+    );
+    let frozen = Frozen {
+        job: job.original.import_id,
+        binding: Binding {
+            child: "33333333-3333-3333-3333-333333333333".into(),
+            base: 0,
+            rows: [1; 32],
+            sql: [2; 32],
+        },
+        generation: [0x22; 16],
+        locators: vec![locator],
+    };
+    // Exercise the bounded member projection in isolation. SQL, ACL and task proofs are verified by its caller.
+    job.progress.discovered.push(Head {
+        version: Some("v1".into()),
+        etag: "etag".into(),
+        size: 9,
+    });
+    job.progress.sealed = Some(InstantValue {
+        epoch_second: 10,
+        nano: 0,
+    });
+    job.progress.mark_joined(0).unwrap();
+    job.progress.lifecycle.binding = Some(frozen.binding.clone());
+    job.progress.lifecycle.started = true;
+    assert!(q.resolve(&job, &frozen, 0, winner.clone()).is_none());
+    job.progress.lifecycle.published = Some(Accepted {
+        fingerprint: q.fingerprint,
+        snapshot: q.manifest,
+    });
+    let held = q.resolve(&job, &frozen, 0, winner.clone()).unwrap();
+    assert_eq!(held.bytes, 9);
+    assert_eq!(held.winner.version, "joined-original");
+    q.expected = Some(held.digest().unwrap());
+    assert_eq!(q.resolve(&job, &frozen, 0, winner.clone()), Some(held));
+    let mut stale = q.clone();
+    stale.source.generation += 1;
+    assert!(stale.member(&job, &frozen).is_none());
+    stale = q.clone();
+    stale.publication = [42; 16];
+    assert!(stale.member(&job, &frozen).is_none());
+    stale = q.clone();
+    stale.version += 1;
+    assert!(stale.member(&job, &frozen).is_none());
+    stale = q.clone();
+    stale.field = "other".into();
+    assert!(stale.member(&job, &frozen).is_none());
+    q.expected = Some([99; 32]);
+    assert!(q.resolve(&job, &frozen, 0, winner).is_none());
 }

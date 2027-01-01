@@ -161,7 +161,8 @@ final class MetaShuffleStore extends MetaShuffleCleanup implements ShuffleLifecy
         long proofRevision = 0;
         if (!retiring) {
             if (cut.scope.getPhase() != Phase.ACTIVE) {
-                throw new SecurityException("shuffle is retiring");
+                throw new SecurityException(producer == null
+                        ? "shuffle allocation is not active" : "shuffle allocation is not writable");
             }
             if (observer != null) requireRetention(cut.expires, cut.now);
             if (observer != null && observer.getFencingToken() <= cut.owner.getFencingToken()) {
@@ -249,23 +250,30 @@ final class MetaShuffleStore extends MetaShuffleCleanup implements ShuffleLifecy
     }
 
     @Override
+    void requireCleanupOwner(ShuffleCustodyState cut, ExecutionOwnerIdentity owner) {
+        if (!cut.owner.equals(owner) && owner.getFencingToken() <= cut.owner.getFencingToken()) {
+            throw new SecurityException("cleanup requires the original owner or a fenced successor");
+        }
+        requireLiveOwner(cut.query, owner);
+    }
+
+    @Override
     public void recoverCleanupAccess(String query, ExecutionOwnerIdentity owner, long expiry) {
         var cut = scope(query);
-        if (cut.scope.getPhase() == Phase.CLEANING && expiry > cut.now && owner.getFencingToken() >= cut.owner.getFencingToken()) {
-            live(query, owner);
-            return;
-        }
-        if (cut.scope.getPhase() != Phase.ACTIVE || expiry <= cut.now) {
-            throw new SecurityException("shuffle cleanup access expired");
-        }
-        if (cut.owner.equals(owner)) {
-            cut.expires = Math.max(cut.expires, expiry);
-            cut.publish(client, 1, owner, expiry);
-        } else {
-            if (owner.getFencingToken() <= cut.owner.getFencingToken()) {
-                throw new SecurityException("cleanup requires a live successor");
+        if (expiry <= cut.now) throw new SecurityException("shuffle cleanup access expired");
+        switch (cut.scope.getPhase()) {
+            case ACTIVE -> {
+                if (cut.owner.equals(owner)) {
+                    cut.expires = Math.max(cut.expires, expiry);
+                    cut.publish(client, 1, owner, expiry);
+                } else {
+                    requireCleanupOwner(cut, owner);
+                }
             }
-            live(query, owner);
+            // Renewal grants only cleanup access. It never reopens a retired scope,
+            // takes over an existing cleaner lease or changes the original receipt.
+            case CLEANING, CLEANED -> requireCleanupOwner(cut, owner);
+            default -> throw new SecurityException("unknown shuffle cleanup phase");
         }
     }
 
@@ -296,7 +304,8 @@ final class MetaShuffleStore extends MetaShuffleCleanup implements ShuffleLifecy
         }
         var cut = scope(query);
         var item = cut.items.get(id);
-        if (item == null || !cut.owner.equals(owner) || expiry <= cut.now || cut.scope.getPhase() != Phase.ACTIVE) {
+        if (cut.scope.getPhase() != Phase.ACTIVE) throw new SecurityException("shuffle allocation is not active");
+        if (item == null || !cut.owner.equals(owner) || expiry <= cut.now) {
             throw new SecurityException("shuffle allocation unavailable for renewal");
         }
         item.expires = Math.max(item.expires, expiry);

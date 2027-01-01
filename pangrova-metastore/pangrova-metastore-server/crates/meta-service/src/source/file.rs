@@ -140,6 +140,11 @@ fn decode_file_query(
                 schema: v.schema,
             }
         }
+        Q::RetainedStage(body) => {
+            use meta_protocol::source::file::import::{retained::Selection, Work};
+            let q = Selection::decode(&body).map_err(|_| invalid("retained Stage selection"))?;
+            FileRegistryQuery::StageWork(Box::new(Work::Retained(Box::new(q))))
+        }
         Q::StageDirectory(body) => {
             use meta_protocol::source::file::import::{directory::Query, Work};
             let q =
@@ -428,6 +433,20 @@ pub(super) async fn read(
                     cut: Some(cut),
                     target: Some(target),
                     current_version: Some(base),
+                })
+            }
+            FileRegistryObservation::RetainedStage(root, digest) => {
+                R::RetainedStage(wire::RetainedStageObservation {
+                    cut: Some(cut),
+                    request_sha256: digest.to_vec(),
+                    locator: root.locator,
+                    provider: u32::from(root.winner.target.provider),
+                    backend_sha256: root.backend.to_vec(),
+                    object_key: root.winner.target.key,
+                    version_id: root.winner.version,
+                    size_bytes: Some(root.bytes),
+                    content_sha256: root.winner.target.content.to_vec(),
+                    mime_type: root.mime,
                 })
             }
             FileRegistryObservation::StageWork(page) => R::StageQueue(wire::StageImportQueue {

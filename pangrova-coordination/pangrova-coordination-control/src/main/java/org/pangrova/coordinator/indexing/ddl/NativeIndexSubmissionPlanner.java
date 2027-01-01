@@ -14,6 +14,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
+import org.pangrova.common.crypto.Sha256Digests;
 
 /**
  * Original Native graph construction without a store, ID allocator, queue, or publication writer.
@@ -39,6 +41,14 @@ public final class NativeIndexSubmissionPlanner {
             NativeIndexArtifactLayout layout,
             DurableIndexBuildService.VersionedIndexOutputAdmission writer,
             Instant at) {
+        return prepare(d, table, selected, source, splits, attempt, principal, layout, writer, at, Optional.empty());
+    }
+
+    public static Prepared prepare(
+            IndexDescriptor d, QualifiedTableName table, ConnectorReadSelection selected, NativeSourceIdentity source,
+            List<GenerationSplit> splits, String attempt, String principal, NativeIndexArtifactLayout layout,
+            DurableIndexBuildService.VersionedIndexOutputAdmission writer, Instant at,
+            Optional<GeneratedAnnIndexInputResolver.Held> generated) {
         if (splits.isEmpty()
                 || !Long.toString(selected.snapshotId().orElseThrow()).equals(d.buildSnapshotId())
                 || !source.selectedIdentity().equals(selected.sourceIdentity())
@@ -53,7 +63,13 @@ public final class NativeIndexSubmissionPlanner {
         var uri = layout.stagingUri(identity);
         if (!uri.equals(admitted.authority().getRootUri()))
             throw new IllegalArgumentException("Native output root differs from the original DDL");
-        var plan = DurableIndexBuildService.prepareBuild(d, table, selected, false);
+        var plan = DurableIndexBuildService.prepareBuild(d, table, selected, generated.isPresent());
+        var input = generated.map(held -> GeneratedAnnIndexInputResolver.qualify(tenant, table, d.buildSnapshotId(),
+                d.columnNames().get(0), selected, source, Sha256Digests.sha256Hex(held.catalog().toByteArray()),
+                plan.plan().capability(), held.publication(), held.manifest(), held.dispatch(), held.measurements()));
+        if (generated.isPresent()) {
+            splits = GeneratedAnnIndexInputResolver.bindCatalog(splits, generated.orElseThrow().catalog());
+        }
         var p = d.properties();
         int attempts = DurableIndexBuildService.boundedInt(p, "max_attempts", 5, 1, 100);
         var pages =
@@ -99,7 +115,7 @@ public final class NativeIndexSubmissionPlanner {
                                 budget,
                                 at),
                         new DurableIndexBuildSubmission.VersionedOutput(
-                                admitted.authority(), admitted.readBytes(), admitted.writeBytes()));
+                                admitted.authority(), admitted.readBytes(), admitted.writeBytes()), input.orElse(null));
         return new Prepared(result.job(), result.dispatch(), pages);
     }
 }

@@ -101,13 +101,12 @@ final class MetaNativeDatasetAuthorities {
                     authority.orElseThrow(() -> new CatalogBackendException("Missing Iceberg catalog authority")),
                     iceberg);
         }
-        return new MetaNativeSourceCatalog(descriptor, eligible, new MetaStageFileAuthority(),
+        return new MetaNativeSourceCatalog(descriptor, eligible, new MetaStageFileAuthority(runtime, descriptor),
                 runtime, projection, authority.orElse(null));
     }
 
     StageFileSnapshotAuthority stageFiles(SourceCatalogDeployment deployment) {
-        requireDeployment(deployment);
-        return new MetaStageFileAuthority();
+        return new MetaStageFileAuthority(runtime, requireDeployment(deployment));
     }
 
     LanceOrdinaryFileAuthority ordinaryFiles(SourceCatalogDeployment deployment) {

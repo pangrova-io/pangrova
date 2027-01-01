@@ -140,6 +140,9 @@ impl Hold {
             return Err(CodecError::Inconsistent);
         }
         self.request.append(p)?;
+        self.append_publication(p)
+    }
+    fn append_publication(&self, p: &mut Vec<u8>) -> Result<()> {
         self.work.append(p)?;
         p.extend(self.source_metadata);
         p.extend(self.generation_owner);
@@ -179,9 +182,58 @@ impl Hold {
     }
 }
 
-/// Only an exact reader can request one bounded Native receipt; no unauthenticated rank lookup.
+/// The active index page, never the caller, selects the one published generated input.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IndexInput {
+    pub owner: DdlExecutionOwner,
+    pub tenant: String,
+    pub job: String,
+    pub original: Hash,
+    pub grant: Hash,
+    pub position: u16,
+    pub fence: u64,
+    pub rank: Option<u16>,
+}
+impl IndexInput {
+    pub fn canonical(&self) -> Result<Vec<u8>> {
+        if execution_selector(&self.owner.execution_id)
+            != Some(execution_digest(&self.tenant, &self.job))
+            || self.original == [0; 32]
+            || self.grant == [0; 32]
+            || self.fence == 0
+            || self.fence > i64::MAX as u64
+            || usize::from(self.position) >= MAX_PAGES
+            || self.rank.is_some_and(|n| usize::from(n) >= MAX_PAGES)
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        let mut out = vec![5];
+        self.owner.append(&mut out)?;
+        text(&mut out, &self.tenant)?;
+        text(&mut out, &self.job)?;
+        out.extend(self.original);
+        out.extend(self.grant);
+        out.extend(self.position.to_be_bytes());
+        out.extend(self.fence.to_be_bytes());
+        out.push(u8::from(self.rank.is_some()));
+        if let Some(rank) = self.rank {
+            out.extend(rank.to_be_bytes());
+        }
+        Ok(out)
+    }
+    pub fn publication(&self, held: &Hold) -> Result<Vec<u8>> {
+        let mut out = self.canonical()?;
+        out.extend(held.request.uuid);
+        text(&mut out, &held.request.target)?;
+        held.append_publication(&mut out)?;
+        Ok(out)
+    }
+}
+
+/// Only an exact reader or leased job can request a bounded Native receipt.
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub enum Selection {
+    IndexInput(IndexInput),
     Availability {
         request: Request,
         definitions: Vec<u8>,
@@ -203,6 +255,9 @@ pub enum Selection {
 impl Selection {
     pub fn validate(&self) -> Result<()> {
         match self {
+            Self::IndexInput(input) => {
+                input.canonical()?;
+            }
             Self::Availability {
                 request,
                 definitions,
@@ -260,6 +315,24 @@ impl Selection {
                 };
                 Self::Exact { request, rank }
             }
+            5 => Self::IndexInput(IndexInput {
+                owner: DdlExecutionOwner::read(&mut r)?,
+                tenant: string(&mut r)?,
+                job: string(&mut r)?,
+                original: digest(&mut r)?,
+                grant: digest(&mut r)?,
+                position: u16::from_be_bytes(
+                    r.take(2)?.try_into().map_err(|_| CodecError::Truncated)?,
+                ),
+                fence: r.u64()?,
+                rank: match r.u8()? {
+                    0 => None,
+                    1 => Some(u16::from_be_bytes(
+                        r.take(2)?.try_into().map_err(|_| CodecError::Truncated)?,
+                    )),
+                    _ => return Err(CodecError::Kind),
+                },
+            }),
             4 => Self::Availability {
                 request: Request::read(&mut r)?,
                 definitions: data(&mut r)?,

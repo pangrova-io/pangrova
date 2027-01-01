@@ -658,7 +658,7 @@ pub fn qualify_source_transport(
             }
         }
         SourceIntent::StageImport(i) => {
-            let Some(expires) = apply::stage_import::authorize(&mut selected, i, target, now)?
+            let Some(expires) = apply::stage_import::authorize(&mut selected, i, target, now, provider)?
             else {
                 no!()
             };

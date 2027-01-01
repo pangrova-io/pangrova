@@ -370,9 +370,28 @@ pub fn read_stage_work(
     now: InstantValue,
     membership: PersistedStoredMembership,
     limits: crate::ApplyLimits,
+    provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<FileRegistryObservation>> {
     let mut selected = Selected::at_prior(view, generation, applied, membership, limits);
     match query {
+        Work::Retained(q) => {
+            if actor.certificate_sha256 != q.owner.coordinator_certificate_sha256
+                || actor.enrollment_revision != q.owner.coordinator_enrollment_revision
+            {
+                return Ok(None);
+            }
+            let Some(held) = retained::select(&mut selected, q, target, now, provider)? else {
+                return Ok(None);
+            };
+            if held.changed {
+                return Ok(None);
+            }
+            let digest = import::Request::Retain(q.clone()).digest().map_err(err)?;
+            Ok(Some(FileRegistryObservation::RetainedStage(
+                Box::new(held.root),
+                digest,
+            )))
+        }
         Work::Directory(q) => directory::read(&mut selected, q),
         Work::CopyRecovery(q) => {
             if actor.certificate_sha256 != q.owner.coordinator_certificate_sha256

@@ -14,6 +14,7 @@ import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import java.net.InetSocketAddress;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -47,6 +48,18 @@ class MetaGenerationReaderAuthorityTest {
             // Consumer SELECT is independent of producer INSERT. Model measurement is a separate admission.
             var observed = authority.requireReader("tenant-a", "alice", producer, read);
             assertThat(observed.revision()).isEqualTo(meta.authorizationRevision());
+            var managed = observedRead(source, Optional.empty(), Optional.empty());
+            var append = new DeferredAuthorizationScope(List.of(managed, producer.permissions().get(1)),
+                    producer.definitionSnapshot());
+            assertThat(authority.requireReader("tenant-a", "alice", append, managed).revision())
+                    .isEqualTo(meta.authorizationRevision());
+            for (var transformed : List.of(observedRead(source, Optional.of("active"), Optional.empty()),
+                    observedRead(source, Optional.empty(), Optional.of("redacted")))) {
+                var filtered = new DeferredAuthorizationScope(List.of(transformed, producer.permissions().get(1)),
+                        producer.definitionSnapshot());
+                assertThatThrownBy(() -> authority.requireReader("tenant-a", "alice", filtered, transformed))
+                        .isInstanceOf(AuthorizationDeniedException.class);
+            }
             assertThatThrownBy(() -> authority.requireReader("wrong-tenant", "alice", producer, read))
                     .isInstanceOf(AuthorizationDeniedException.class);
             assertThatThrownBy(() -> authority.requireReader("tenant-a", "bob", producer, read))
@@ -55,10 +68,19 @@ class MetaGenerationReaderAuthorityTest {
             assertThatThrownBy(() -> authority.requireReader("tenant-a", "alice", producer, foreign))
                     .isInstanceOf(SecurityException.class);
             meta.change(false, "TABLE", "source", "reader", "SELECT");
+            assertThatThrownBy(() -> authority.requireReader("tenant-a", "alice", append, managed))
+                    .isInstanceOf(AuthorizationDeniedException.class);
             assertThatThrownBy(() -> authority.requireReader("tenant-a", "alice", producer, read))
                     .isInstanceOf(AuthorizationDeniedException.class);
         } finally {
             endpoint.stop(0);
         }
+    }
+
+    private static DeferredAuthorizationScope.TablePermission observedRead(QualifiedTableName source,
+            Optional<String> filter, Optional<String> mask) {
+        return new DeferredAuthorizationScope.TablePermission(source, Set.of("value"), Privilege.SELECT,
+                AuthorizedReadMode.SECURITY_TRANSFORMED,
+                new DeferredAuthorizationScope.PolicySnapshot(filter, Map.of("value", mask)));
     }
 }

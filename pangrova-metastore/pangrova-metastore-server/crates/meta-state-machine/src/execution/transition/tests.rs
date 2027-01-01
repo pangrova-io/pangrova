@@ -106,6 +106,7 @@ fn authenticated_bulk_renewal_original_complete_roster_no_expired_revival() {
     let rb = receipt_budget();
     let anchor = |name: &str, token: i64, expiry: i64| AnchorState {
         publication_revision: None,
+        shuffle_sealed: false,
         anchor: AnchorReceipt {
             execution_id: name.into(),
             owner_id: "owner".into(),
@@ -512,6 +513,113 @@ fn change(
         budget(),
     )
     .unwrap()
+}
+
+fn seal_shuffle(current: &ExecutionPlan) -> ExecutionAction {
+    ExecutionAction::SealShuffle {
+        old: expected_owner(current),
+    }
+}
+
+#[test]
+fn shuffle_seal_preserves_the_original_tenant_publication_and_fence() {
+    let mut acquired = tenant_grant();
+    acquired.anchor.publication_revision = Some(7);
+    assert!(!acquired.anchor.shuffle_sealed);
+    let sealed = change(&acquired, seal_shuffle(&acquired), 11).unwrap();
+    let mut expected = acquired.anchor.clone();
+    expected.shuffle_sealed = true;
+    expected.version += 1;
+    assert_eq!(sealed.anchor, expected);
+    assert_eq!(sealed.token, acquired.token);
+    assert!(!sealed.allocated);
+    let bytes = sealed.anchor.encode(10).unwrap();
+    assert_eq!(AnchorState::decode(&bytes).unwrap(), (10, expected));
+    assert!(sealed.anchor.encode(7).is_err());
+    assert!(matches!(
+        change(&sealed, seal_shuffle(&acquired), 11),
+        Err(ExecutionOwnerRejection::Conflict)
+    ));
+}
+
+#[test]
+fn shuffle_seal_rejects_expiry_replacement_and_retirement() {
+    let mut acquired = tenant_grant();
+    acquired.anchor.publication_revision = Some(7);
+    for now in [9, 12, 13] {
+        assert!(matches!(
+            change(&acquired, seal_shuffle(&acquired), now),
+            Err(ExecutionOwnerRejection::Conflict)
+        ));
+    }
+    let mut wrong = expected_owner(&acquired);
+    wrong.token += 1;
+    assert!(matches!(
+        change(&acquired, ExecutionAction::SealShuffle { old: wrong }, 11),
+        Err(ExecutionOwnerRejection::Conflict)
+    ));
+    // An internally consistent request from the old process cannot seal its successor.
+    let previous = seal_shuffle(&acquired);
+    acquired.anchor.anchor.owner_incarnation = "replacement".into();
+    assert!(matches!(
+        change(&acquired, previous, 11),
+        Err(ExecutionOwnerRejection::Conflict)
+    ));
+    acquired.anchor.anchor.owner_incarnation = "inc".into();
+    let retired = change(
+        &acquired,
+        ExecutionAction::Retire { old: expected_owner(&acquired) },
+        11,
+    )
+    .unwrap();
+    assert!(matches!(
+        change(&retired, seal_shuffle(&retired), 11),
+        Err(ExecutionOwnerRejection::Conflict)
+    ));
+}
+
+#[test]
+fn shuffle_recovery_requires_positive_window_drain_even_after_window_expiry() {
+    let mut acquired = tenant_grant();
+    acquired.anchor.publication_revision = Some(7);
+    let successor = change(
+        &acquired,
+        ExecutionAction::ReplaceExpired { old: expected_owner(&acquired), lease_millis: 2000 },
+        12,
+    )
+    .unwrap();
+    assert_eq!(successor.anchor.recovery_drain_state, 1);
+    let window = ExecutionReadWindow {
+        execution_id: "execution".into(),
+        protected_until: t(13),
+        read_id: [1; 16],
+    };
+    let index = ExecutionReadWindowIndex::for_window(&window, 10).unwrap();
+    let mut held = ExecutionProtection::empty("execution".into()).unwrap();
+    held.windows = 1;
+    held.maximum = Some(t(13));
+    held.bytes = window_storage_bytes(1, &window, 10).unwrap();
+    let proof = WindowProof::verify("execution", Some(&held), &[(10, window, index)], 4).unwrap();
+    let blocked = plan(
+        &intent("a", seal_shuffle(&successor)),
+        t(13),
+        Some(&successor.anchor),
+        Some(OwnerIndex {
+            token: successor.anchor.anchor.fencing_token,
+            version: successor.anchor.version,
+        }),
+        &proof,
+        successor.token,
+        budget(),
+    )
+    .unwrap();
+    assert!(matches!(blocked, Err(ExecutionOwnerRejection::Protected)));
+    let sealed = change(&successor, seal_shuffle(&successor), 13).unwrap();
+    assert!(sealed.anchor.shuffle_sealed);
+    assert_eq!(sealed.anchor.publication_revision, Some(7));
+    assert_eq!(sealed.anchor.version, successor.anchor.version + 1);
+    assert_eq!(sealed.anchor.recovery_drain_state, 1);
+    assert_eq!(sealed.token, successor.token);
 }
 
 fn reserve_work(current: &ExecutionPlan) -> ExecutionAction {

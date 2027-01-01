@@ -118,6 +118,10 @@ record MetaNativeAnnStage(
                                 bound,
                                 input)
                         .orElseThrow();
+        boolean generated = rows.stream().anyMatch(r -> r.definition().type() == 11
+                && org.pangrova.coordinator.indexing.IndexAwareSplitFetcher.generatedVectorTarget(
+                        bound, r.definition().columns().get(0)));
+        var deployment = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(catalog);
         var splits =
                 actual.sources().entrySet().stream()
                         .sorted(java.util.Map.Entry.comparingByKey())
@@ -134,8 +138,11 @@ record MetaNativeAnnStage(
                                             || !split.getSourceSnapshot()
                                                     .equals(Long.toString(selected.snapshot())))
                                         throw new SecurityException("Foreign native ANN input");
+                                    if (generated && split.hasCatalog() && !deployment.equals(split.getCatalog())) {
+                                        throw new SecurityException("Generated ANN source deployment changed");
+                                    }
                                     return QuerySplit.fromScanMetadata(
-                                            split,
+                                            generated ? split.toBuilder().setCatalog(deployment).build() : split,
                                             List.of(data.uri()),
                                             original.estimatedScanBytes(),
                                             original.estimatedScanRows());

@@ -7,8 +7,7 @@ description: "Managed Lance Dataset connector: warehouse configuration, reads, w
 
 The Lance connector exposes managed [Lance](https://lance.org/) datasets as
 Pangrova tables. Lance files and manifests live in a connector-owned warehouse, while table
-identity, tenant scope, revisions, and publication evidence live in Pangrova's shared metadata
-authority. The connector never opens its own JDBC connection.
+identity, tenant scope, revisions, and publication evidence live in MetaServer. The connector never opens its own JDBC connection.
 
 > **Status.** The adapter supports catalog/schema/table creation, snapshot-pinned reads,
 > `INSERT`, `INSERT OVERWRITE`, distributed writes with abort, and time travel to a published
@@ -50,17 +49,17 @@ For a transaction sidecar on versioned S3, the Worker records the version ID ret
 successful PUT. Preparation reads that version and verifies the winning bytes. After the
 publication or abort barrier, cleanup can delete that exact version once all prepare calls
 have drained and the catalog releases the object. The Worker confirms the version is absent
-before PostgreSQL records deletion of that version. The receipt covers only the recorded
-version ID. If S3 accepted an earlier PUT whose reply was lost, a transport retry can create
-another version. Cleanup retains every unreported generation. Newer replacements and delete
+before recording a deletion receipt for that exact version ID. If an upload reply is lost,
+resolve it from the original operation and retained receipts. Never repeat an uncertain PUT.
+Cleanup retains every unreported generation. Newer replacements and delete
 markers remain in place.
 A denied or unconfirmed request leaves its batch in `DELETING` for replay.
 
-PostgreSQL retains cleanup candidates whose registration records only the path, byte length,
+Retain any cleanup candidate whose registration records only the path, byte length,
 and purpose. This includes unpublished objects after abort and transaction sidecars after
 publication. A replacement can have the same length, and an S3 delete marker can conceal a
-live version. Operators can query `managed_source_cleanup_holds` by execution or fingerprint
-for the retained paths and the reason `MISSING_STORAGE_GENERATION`. Published snapshots,
+live version. If MetaServer cannot verify the original storage generation, leave the object
+in place and keep its execution ID and fingerprint for reconciliation. Published snapshots,
 including inherited files, remain readable under their original membership.
 
 ## Prerequisites
@@ -196,6 +195,13 @@ of the source. Source retention and snapshot availability still apply while the
 copy is running. CTAS from an unregistered external Lance URI is not supported.
 
 ## Reading data
+
+For managed scalar reads on versioned S3, MetaServer binds the selected version
+to the query owner and authorization revision. A table with a row filter or
+column mask requires the protected read path. An ordinary task cannot reuse
+that approval. Before attaching storage credentials, the Worker checks the
+original task seal, approval, projection, manifest and exact data objects.
+A change of principal, Worker incarnation or object namespace stops the read.
 
 ```sql
 SELECT region, COUNT(*) AS orders
@@ -337,7 +343,7 @@ SELECT * FROM lake_iceberg.sales.orders;
 | Maintenance | Conditional | `COMPACT` requires an independently qualified Worker deployment. `OPTIMIZE`, `VACUUM`, and local connector procedures are unavailable |
 | System tables | No | `$snapshots`, `$files`, and similar suffixes are not served |
 
-If PostgreSQL loses the commit reply for a maintenance object receipt,
+If the host loses the MetaServer commit reply for a maintenance object receipt,
 the host reopens that reservation under the current authorization. It
 accepts only the exact version returned by the original upload. The
 Worker must still verify the stored bytes. A missing or different receipt
@@ -560,48 +566,14 @@ it. To prepare a direct typed first INSERT:
    deployment, use only the corresponding independently admitted managed
    definition route; a typed source implementation is not public OSS
    CREATE qualification.
-2. An authorized metastore operator can inspect the exact version-zero
-   definition with a read-only, consistent metadata snapshot. The following
-   example uses psql variables already set to the intended catalog, tenant,
-   schema and table. It neither reserves a publication nor modifies metadata.
-
-   ```sql
-   BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
-
-   SELECT h.catalog_name, h.catalog_incarnation,
-          d.revision AS catalog_revision, h.tenant_id,
-          h.schema_name, h.table_name, h.table_id,
-          h.dataset_uri, h.generation, h.visible_version, h.row_count,
-          encode(h.schema_sha256, 'hex') AS physical_schema_sha256,
-          d.provider, d.properties ->> 'warehouse' AS managed_warehouse,
-          d.properties ->> 'native.storage.s3.endpoint' AS s3_endpoint,
-          d.properties ->> 'native.storage.s3.region' AS s3_region,
-          d.properties ->> 'native.storage.s3.tls-enabled' AS s3_tls,
-          d.properties ->> 'native.storage.s3.path-style-access' AS s3_path_style,
-          d.properties ->> 'native.storage.oss.endpoint' AS oss_endpoint,
-          d.properties ->> 'native.storage.oss.region' AS oss_region,
-          d.properties ->> 'native.storage.oss.tls-enabled' AS oss_tls,
-          d.properties ->> 'native.storage.oss.path-style-access' AS oss_path_style,
-          d.properties ->> 'native.storage.oss.addressing-mode' AS oss_addressing,
-          d.properties ->> 'native.storage.oss.sse-type' AS oss_sse,
-          d.properties ->> 'native.storage.oss.sse-kms-key-id' AS oss_kms_key_id,
-          (SELECT count(*) FROM managed_source_publications p
-           WHERE p.catalog_name = h.catalog_name
-             AND p.catalog_incarnation = h.catalog_incarnation
-             AND p.tenant_id = h.tenant_id AND p.table_id = h.table_id
-             AND p.generation = h.generation) AS publications
-   FROM managed_source_heads h
-   JOIN catalog_definitions d
-     ON d.name = h.catalog_name
-    AND d.incarnation_id = h.catalog_incarnation AND d.state = 'ACTIVE'
-   WHERE h.catalog_name = :'catalog' AND h.tenant_id = :'tenant'
-     AND h.schema_name = :'schema' AND h.table_name = :'table';
-
-   COMMIT;
-   ```
-
-   Require exactly one Lance definition with visible version, row count and
-   publication count all zero. Observe the original managed warehouse and
+2. Have the authorized Coordinator inspect the version-zero definition
+   through `LanceDeclarationClient.read`. Supply the original tenant, principal,
+   authorization revision, catalog incarnation and revision, schema and table.
+   MetaServer returns the declaration and head in the same read view.
+   Match the table UUID, physical ID, generation, dataset URI and schema digest
+   against the original creation. Require version zero, zero rows and no
+   published parent. Confirm that the original catalog deployment is still
+   current. Observe the original managed warehouse and the
    current catalog revision's nonsecret endpoint, region, TLS and addressing
    settings. For OSS, also observe its original encryption policy and KMS
    key identifier when applicable. Do not export credentials or table payloads.
@@ -1052,27 +1024,12 @@ The new Lance transaction records the original name, field and version in
 `pangrova.invalidated_index`. A single segment uses `uuid`. A three-segment
 index records every physical UUID and fragment ID in `segments` and retires
 all three together, even if the statement changes only one fragment.
-Operators with access to the
-metadata database can inspect the corresponding publication transitions.
-For example, in PostgreSQL, bind the tenant, catalog, schema and table
-to a prepared query.
-
-```sql
-SELECT indexed_version, invalidated_version, index_name, index_uuid, physical_segments,
-       status, covered_rows
-FROM managed_lance_btree_invalidations
-WHERE tenant_id = $1 AND catalog_name = $2
-  AND schema_name = $3 AND table_name = $4
-ORDER BY invalidated_version;
-```
-
-Each transition reports `INVALIDATED` and zero covered rows for that
-successor version. `index_uuid` identifies the logical reservation.
-Use `physical_segments` to identify the SDK directories retired by the
-mutation. After a remap this is the single successor directory, while
-`index_uuid` still identifies the original build reservation.
-Rebuilding the same name publishes a new snapshot
-and leaves earlier transitions intact.
+For recovery, match the original build reservation and the invalidating
+version against the retained Lance transaction. After a remap, the retired
+directory may identify a successor segment while the logical reservation
+still identifies the original build. A rebuild under the same name cannot
+supply evidence for an earlier transition. If the retained evidence is
+incomplete, leave the index unavailable for that snapshot.
 
 An S3 release with the three-fragment SDK B-tree build and independent
 observation roles can use an independently enrolled three-contributor equality

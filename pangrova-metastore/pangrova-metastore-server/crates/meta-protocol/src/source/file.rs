@@ -1133,6 +1133,7 @@ pub enum FileRegistryQuery {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FileRegistryObservation {
+    RetainedStage(Box<import::retained::Root>, [u8; 32]),
     FileSpace(Option<FileSpaceState>),
     FileSpaces(Vec<FileSpaceState>),
     StorageProfile(Option<StorageProfileState>),

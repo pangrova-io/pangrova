@@ -3,6 +3,14 @@ package org.pangrova.generation.publication.read;
 import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
+import org.pangrova.generation.api.page.GenerationSplit;
+import org.pangrova.generation.publication.read.PublishedGenerationBindingResolver.NativeIndexWindow;
+import org.pangrova.generation.publication.read.PublishedGenerationBindingResolver.Overlay;
+import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
+import org.pangrova.security.api.enums.AuthorizedReadMode;
+import org.pangrova.security.api.enums.Privilege;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -465,6 +473,95 @@ class PublishedGenerationBindingResolverTest {
                 org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder().setCatalogName("different")).build());
         assertThatThrownBy(() -> PublishedGenerationBindingResolver.materializePrepared(List.of(fixture.binding()),
                 changed, prepared, Optional.of(anchor))).hasMessageContaining("fenced query window");
+    }
+
+    @Test
+    void foregroundAnnRequiresTheOriginalReaderAndRechecksModelBeforeDispatch() {
+        var fixture = frozenGeneratedVectorIndex();
+        var store = fixture.store();
+        var manifest = store.findPublishedGeneration(TENANT, "index-1", "7", "snapshot-1").orElseThrow();
+        var graph = store.findDispatchSpec(TENANT, manifest.jobId()).orElseThrow();
+        var identity = manifest.dependencySet().nativeGeneratedVectorIdentity(
+                manifest.sourceId(), manifest.sourceSnapshot()).orElseThrow();
+        var original = fixture.splits().get(0);
+        var roster = Map.of("object-a", GenerationSplit.of("object-a", original.toByteArray()));
+        var window = new NativeIndexWindow(manifest, graph, roster, store.outputs);
+        var selected = List.of(original.toBuilder().setCatalog(
+                org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder().setCatalogName("catalog")).build());
+        var anchor = new org.pangrova.execution.api.ownership.ExecutionAnchor(
+                "query-1", "coordinator", "incarnation", 7, PUBLISHED_AT, PUBLISHED_AT.plusSeconds(20));
+        var owner = new PublishedGenerationBindingResolver.LiveRead(anchor, "owner");
+        var held = generatedOverlay(identity, roster);
+        var resolver = PublishedGenerationBindingResolver.foreground((tenant, reader, target) -> {
+            assertThat(reader).isEqualTo(owner);
+            assertThat(target.manifestSha256()).isEqualTo(identity.publication().manifestSha256());
+            return held;
+        });
+        resolver.installNativeIndexReader((tenant, reader, source, snapshot, artifact, generation) -> {
+            assertThat(reader).isEqualTo(owner);
+            return Optional.of(window);
+        });
+        var revoked = new java.util.concurrent.atomic.AtomicBoolean();
+        resolver.installGeneratedAnnRead((principal, index, consumer, publisher, deployment) -> {
+            assertThat(consumer).isSameAs(graph);
+            assertThat(publisher).isSameAs(held.dispatch());
+            assertThat(principal).isEqualTo("owner");
+            if (revoked.get()) throw new SecurityException("model revoked");
+        });
+        assertThat(resolver.resolvePhysicalIndex(intent(), selected, Optional.of(owner))).isEmpty();
+        assertThat(resolver.resolveGeneratedAnn(intent(), selected, owner, identity.source(), "other")).isEmpty();
+        var resolved = resolver.resolveGeneratedAnn(intent(), selected, owner, identity.source(), "embedding")
+                .orElseThrow();
+        var bindings = List.of(fixture.binding().toBuilder().clearArtifacts().addArtifacts(resolved.binding()).build());
+        var result = resolver.materializeForTasks(TENANT, Optional.of(owner), bindings, List.of(selected));
+        assertThat(result.get(0).get(0).getArtifacts(0).getSplitObjectsCount()).isEqualTo(3);
+        revoked.set(true);
+        assertThatThrownBy(() -> resolver.materializeForTasks(TENANT, Optional.of(owner), bindings, List.of(selected)))
+                .isInstanceOf(SecurityException.class).hasMessage("model revoked");
+    }
+
+    private static Overlay generatedOverlay(GenerationDependencySet.NativeGeneratedVectorIdentity identity,
+            Map<String, GenerationSplit> splits) {
+        var original = identity.publication();
+        var table = new QualifiedTableName("catalog", "schema", "table");
+        var declaration = new WriteDeclarationSnapshot(table, original.schemaSha256(),
+                original.generatedColumnsSha256(), true);
+        var model = new DeferredAuthorizationScope.ModelSnapshot("encoder", "instance", 1, "one",
+                original.modelSignatureSha256());
+        var permissions = List.of(
+                new DeferredAuthorizationScope.TablePermission(table, Set.of("text"), Privilege.SELECT,
+                        AuthorizedReadMode.RAW_READ, DeferredAuthorizationScope.PolicySnapshot.empty()),
+                new DeferredAuthorizationScope.TablePermission(table, Set.of(), Privilege.INSERT,
+                        AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty()));
+        var scope = new DeferredAuthorizationScope(permissions,
+                Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, List.of(model))));
+        var deps = GenerationDependencySet.nativeSourceSnapshot(table.toString(), "snapshot-1", identity.source());
+        var format = BuiltInCapabilityCatalog.generatedValuesArtifactFormat();
+        var write = ArtifactWriteBinding.newBuilder().setArtifactId(original.artifactId())
+                .setArtifactType("GENERATED_COLUMN_VALUES").setSourceId(table.toString())
+                .setSourceSnapshot("snapshot-1").setGeneration(original.generation()).setStagingUri("file:///generated/")
+                .setFormat(format).setRowLocator(BuiltInCapabilityCatalog.physicalRowLocatorContract())
+                .setExecutionKindValue(org.pangrova.protocol.v2.ArtifactExecutionKind.ARTIFACT_EXECUTION_KIND_BUILD_VALUE)
+                .setEmptyPartitionPolicyValue(org.pangrova.protocol.v2.ArtifactEmptyPartitionPolicy
+                        .ARTIFACT_EMPTY_PARTITION_POLICY_FORBID_VALUE)
+                .addAllDependencies(deps.dependencies().stream().map(d -> org.pangrova.protocol.v2.ArtifactDependency
+                        .newBuilder().setKind(d.kind()).setId(d.id()).setVersion(d.version()).build()).toList())
+                .setDependencySetChecksum(PublishedGenerationBindingValidator.sha256(deps.sha256())).build();
+        var manifest = new GenerationManifest(TENANT, "original", original.artifactId(), write.getArtifactType(),
+                original.generation(), table.toString(), "snapshot-1", org.pangrova.generation.api.enums.GenerationExecutionKind.BUILD,
+                deps, org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy.FORBID,
+                format.getFormatId(), format.getMajorVersion(), format.getMinorVersion(),
+                java.util.HexFormat.of().formatHex(format.getSchemaSha256().toByteArray()), format.getWriterBuildId(),
+                "metadata://artifact-generation/" + original.manifestSha256(), original.manifestSha256(),
+                2, 10, 200, PUBLISHED_AT);
+        var sink = OperatorBinding.newBuilder().setPlanNodeId("producer")
+                .setCapability(BuiltInCapabilityCatalog.generatedValuesArtifactBuildPlanRef()).setOutputArtifact(write);
+        var dispatch = GenerationDispatchSpecFactory.create(manifest.jobId(),
+                org.pangrova.generation.submission.GenerationStageGraphFactory.forArtifactPages(new byte[]{1},
+                        OperatorBindingSet.newBuilder().addBindings(sink).build().toByteArray(), List.of(), List.of()),
+                TENANT, "principal", scope, new GenerationDispatchSpec.ResourceGrant(1, 1, 1, 1));
+        return new Overlay(manifest, dispatch, splits, List.of(output("object-a", "GENERATED_VALUES", 0),
+                output("object-a", "ROW_LOCATORS", 1)));
     }
 
     private record FrozenGeneratedVectorFixture(StoreStub store, OperatorBinding binding, List<DataSplit> splits) {}

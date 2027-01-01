@@ -6,6 +6,7 @@ mod directory;
 mod exact;
 mod intake;
 mod publication;
+pub(super) mod retained;
 pub(super) use publication::{require_ordinary_parent, require_parent};
 pub mod work;
 use meta_protocol::{
@@ -281,8 +282,10 @@ pub(in crate::source) fn authorize(
     request: &import::Request,
     target: &MetaScopeRoute,
     now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<InstantValue>> {
     match request {
+        import::Request::Retain(q) => Ok(retained::select(selected, q, target, now, provider)?.map(|v| v.expiry)),
         import::Request::Directory(q) => directory::authorize(selected, q, target, now),
         import::Request::Copy(q) => Ok(copy::select(selected, q, target, now)?.map(|v| v.expiry)),
         import::Request::Mutation(intent) => {
@@ -403,6 +406,7 @@ impl Transition<'_> {
     ) -> Result<Mutation, PlanError> {
         let cmd = self.cmd;
         let change = match request {
+            import::Request::Retain(q) => return self.retain_stage(selected, q, request),
             import::Request::Directory(q) => return self.directory(selected, q, request),
             import::Request::Copy(q) => return self.copy_source(selected, q, request),
             import::Request::Mutation(i) => {
@@ -414,7 +418,7 @@ impl Transition<'_> {
                 Some((i, scope, version))
             }
             import::Request::Expire { .. } => {
-                authorize(selected, request, &cmd.route, cmd.observed_at)?
+                authorize(selected, request, &cmd.route, cmd.observed_at, self.provider)?
                     .ok_or(PlanError::Denied)?;
                 None
             }

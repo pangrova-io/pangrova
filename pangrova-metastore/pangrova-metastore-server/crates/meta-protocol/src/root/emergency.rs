@@ -349,6 +349,7 @@ impl RootEmergencyIntent {
             _ => return Err(CodecError::Inconsistent),
         };
         let a = AnchorState {
+            shuffle_sealed: false,
             publication_revision: None,
             anchor: crate::command::AnchorReceipt {
                 execution_id: ROOT_RECOVERY_EXECUTION_ID.into(),

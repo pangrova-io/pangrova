@@ -36,9 +36,11 @@ import java.util.UUID;
 
 import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
 import static org.pangrova.metastore.client.SourceCatalogIntentCodec.ascii;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.digestBytes;
 import static org.pangrova.metastore.client.SourceCatalogIntentCodec.encode;
 import static org.pangrova.metastore.client.SourceCatalogIntentCodec.frame;
 import static org.pangrova.metastore.client.SourceCatalogIntentCodec.hash;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.text;
 
 /** Request journal on the FILE route. Provider work requires separate execution ownership. */
 @Internal
@@ -387,6 +389,75 @@ public final class StageImportAuthorityClient {
             }
             return new Applied<>(receipt.getAppliedRevision(), true);
         });
+    }
+
+    /** Row witness is optional only when SQL names the original publication without a physical route. */
+    public record Member(String locatorSha256, String contentSha256, long bytes, String mimeType) {
+        private byte[] digest() {
+            if (bytes < 0) throw invalid("Negative Stage member size");
+            return hash(ascii("PANGROVA-STAGE-FILE-MEMBER-V17\0"), encode(out -> {
+                out.write(digestBytes(locatorSha256));
+                out.write(digestBytes(contentSha256));
+                out.writeLong(bytes);
+                text(out, mimeType, 255);
+            }));
+        }
+    }
+
+    public record Retained(String execution, Owner owner, SourcePublicationIntentCodec.SourceIdentity source,
+            long version, String fingerprint, String manifest, String schema, long manifestBytes,
+            String field, UUID publication, Optional<Member> expected) {
+        byte[] command(SourceCoordinatorActor actor) {
+            owner.requireCurrent(actor);
+            if (version <= 0 || manifestBytes <= 0 || manifestBytes > 256L * 1024 * 1024) {
+                throw invalid("Invalid retained Stage version");
+            }
+            return encode(out -> {
+                actor.write(out);
+                out.writeLong(-1L);
+                out.writeShort(3);
+                text(out, execution, 1024);
+                out.writeLong(owner.fence());
+                SourcePublicationIntentCodec.writeSourceIdentity(out, source);
+                out.writeLong(version);
+                out.write(digestBytes(fingerprint));
+                out.write(digestBytes(manifest));
+                out.write(digestBytes(schema));
+                out.writeLong(manifestBytes);
+                text(out, field, 1024);
+                out.writeLong(publication.getMostSignificantBits());
+                out.writeLong(publication.getLeastSignificantBits());
+                out.writeBoolean(expected.isPresent());
+                if (expected.isPresent()) out.write(expected.orElseThrow().digest());
+            });
+        }
+    }
+
+    /** A read must still prove the original live hold. Only the pin operation may create one. */
+    public ReadResult<org.pangrova.protocol.meta.v1.RetainedStageObservation> retained(SourceCoordinatorActor actor,
+            Retained selected, boolean pin, Instant deadline, MetaCallDeadline workflow) {
+        var body = selected.command(actor);
+        if (pin && commit(body, 0, deadline, workflow) instanceof FileRegistryAuthorityClient.Refused<Long> refused) {
+            return new Rejected<>(refused.reason());
+        }
+        var request = ReadFileRegistryRequest.newBuilder().setRoute(route)
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline))
+                .setRetainedStage(ByteString.copyFrom(body)).build();
+        var response = authority.read(request, deadline, workflow);
+        if (response.hasUnavailable()) {
+            return new Rejected<>(SourceAuthorityChecks.requireReason(response.getUnavailable()));
+        }
+        if (!response.hasRetainedStage()) throw invalid("Missing retained Stage hold");
+        var root = response.getRetainedStage();
+        authority.requireCut(root.getCut(), deadline);
+        if (!root.getRequestSha256().equals(ByteString.copyFrom(hash(DOMAIN, body)))
+                || !root.hasSizeBytes() || root.getSizeBytes() < 0 || root.getBackendSha256().size() != HASH_SIZE
+                || root.getContentSha256().size() != HASH_SIZE || root.getLocator().isBlank()
+                || root.getLocator().length() > 512 || root.getMimeType().isBlank() || root.getMimeType().length() > 255
+                || root.getObjectKey().isBlank() || root.getVersionId().isBlank()) {
+            throw invalid("Changed retained Stage hold");
+        }
+        return new Found<>(root);
     }
 
     /** Read the original under current tenant, FILE, profile, table and ACL authority. */

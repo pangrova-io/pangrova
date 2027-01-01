@@ -681,6 +681,7 @@ mod tests {
             nano: 0,
         };
         let anchor = AnchorState {
+            shuffle_sealed: false,
             publication_revision: None,
             anchor: AnchorReceipt {
                 execution_id: "x".into(),

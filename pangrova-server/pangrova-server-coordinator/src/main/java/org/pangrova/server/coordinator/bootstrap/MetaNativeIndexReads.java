@@ -118,7 +118,16 @@ final class MetaNativeIndexReads implements QueryDispatcher.PhysicalIndexLookup,
             for(var row:selected.directory().rows()){
                 if(!row.definition().columns().equals(List.of(column))||!fits(row.definition().type(),sql,table,column))continue;
                 var planned=descriptor(selected,row,false);
-                if(IndexAwareSplitFetcher.originalPhysicalIndex(planned,sources,snapshots)&&verify(selected,row,true).isPresent())entries.add(descriptor(selected,row,true));
+                boolean generated = IndexAwareSplitFetcher.originalGeneratedVector(planned, sources, snapshots);
+                if (!generated && !IndexAwareSplitFetcher.originalPhysicalIndex(planned, sources, snapshots)) continue;
+                var window = verify(selected, row, true);
+                if (window.isEmpty()) continue;
+                var manifest = window.orElseThrow().manifest();
+                var dependency = manifest.dependencySet().nativeGeneratedVectorIdentity(
+                        manifest.sourceId(), manifest.sourceSnapshot());
+                if (generated != dependency.isPresent()
+                        || generated && !dependency.orElseThrow().publication().targetColumn().equals(column)) throw denied();
+                entries.add(descriptor(selected,row,true));
             }
             return List.copyOf(entries);
         }catch(IOException e){throw new UncheckedIOException(e);}

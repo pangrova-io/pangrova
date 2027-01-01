@@ -72,6 +72,7 @@ pub(super) fn plan_action(
     if !super::quality::settling(&intent.action)
         && (anchor.recovery_drain_state != 0
             || anchor.retired
+            || anchor.shuffle_sealed
             || !super::quality::permitted(view, g, anchor, intent, capacity)?)
     {
         return Ok(Err(TaskWindowRejection::PermissionDenied));

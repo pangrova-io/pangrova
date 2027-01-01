@@ -19,6 +19,7 @@ fn t(epoch_second: i64) -> InstantValue {
 }
 pub(super) fn execution_anchor(expires_at: InstantValue) -> AnchorState {
     AnchorState {
+        shuffle_sealed: false,
         publication_revision: None,
         anchor: meta_protocol::command::AnchorReceipt {
             execution_id: "query".into(),

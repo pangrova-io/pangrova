@@ -31,6 +31,11 @@ public final class ExecutionOwnerOperation {
         return original.hasReserveCoordinatorWork() || original.hasExitCoordinatorWork();
     }
 
+    /** A seal records a cleanup decision without granting or retiring the execution. */
+    public boolean isShuffleSeal() { return original.hasSealShuffle(); }
+
+    boolean allowsRenewal() { return isCoordinatorWork() || isShuffleSeal(); }
+
     boolean isQualityRecovery() { return original.hasCloseExpiredScheduledQuality(); }
 
     boolean isLeadership() { return ExecutionOwnerIntentCodec.leadership(original); }

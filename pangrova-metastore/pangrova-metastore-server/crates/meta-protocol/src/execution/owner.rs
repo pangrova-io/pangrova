@@ -1245,6 +1245,9 @@ pub enum ExecutionAction {
         domain_id: String,
         reservation_operation_id: String,
     },
+    SealShuffle {
+        old: ExpectedExecution,
+    },
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExecutionOwnerIntent {
@@ -1410,6 +1413,15 @@ impl ExecutionOwnerIntent {
                 p.push(8);
                 old.append(p, &self.execution_id)?;
             }
+            ExecutionAction::SealShuffle { old } => {
+                if old.owner_id != self.owner.identity.coordinator_id
+                    || old.owner_incarnation != self.owner.identity.incarnation
+                {
+                    return Err(bad());
+                }
+                p.push(23);
+                old.append(p, &self.execution_id)?;
+            }
             ExecutionAction::ReserveCoordinatorWork { old, domain_id }
             | ExecutionAction::ExitCoordinatorWork { old, domain_id } => {
                 CoordinatorWork::require_domain(domain_id)?;
@@ -1536,6 +1548,9 @@ impl ExecutionOwnerIntent {
                 max_concurrent_queries: c.u32()?,
             },
             8 => ExecutionAction::Retire {
+                old: ExpectedExecution::read(c, &execution_id)?,
+            },
+            23 => ExecutionAction::SealShuffle {
                 old: ExpectedExecution::read(c, &execution_id)?,
             },
             9 => ExecutionAction::ReserveCoordinatorWork {
@@ -1723,6 +1738,9 @@ pub enum ExecutionOwnerOutcome {
     ClaimedExpired {
         anchors: Vec<AnchorReceipt>,
     },
+    ShuffleSealed {
+        has_scope: bool,
+    },
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ExecutionOwnerReceipt {
@@ -1778,6 +1796,7 @@ impl ExecutionOwnerReceipt {
                 p.extend(
                     AnchorState {
                         publication_revision: None,
+                        shuffle_sealed: false,
                         anchor: anchor.clone(),
                         version: *anchor_version,
                         recovery_drain_state: *recovery_drain_state,
@@ -1854,6 +1873,10 @@ impl ExecutionOwnerReceipt {
                 term.append_fields(&mut p, self.applied_revision)?;
             }
             ExecutionOwnerOutcome::OwnedLeaseCapacity => p.push(3),
+            ExecutionOwnerOutcome::ShuffleSealed { has_scope } => {
+                p.push(8);
+                p.push(u8::from(*has_scope));
+            }
             ExecutionOwnerOutcome::YieldedOwned { count } => {
                 p.push(4);
                 p.extend(count.to_be_bytes())
@@ -1924,6 +1947,13 @@ impl ExecutionOwnerReceipt {
                 term: LeadershipTerm::read_fields(&mut c, owner.clone())?,
             },
             3 => ExecutionOwnerOutcome::OwnedLeaseCapacity,
+            8 => ExecutionOwnerOutcome::ShuffleSealed {
+                has_scope: match c.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(CodecError::NonCanonical),
+                },
+            },
             4 => {
                 let count = c.u32()?;
                 if count as usize > max_anchors {
@@ -1956,6 +1986,9 @@ impl ExecutionOwnerReceipt {
             return Err(bad());
         }
         match (&self.outcome, &intent.action) {
+            (ExecutionOwnerOutcome::ShuffleSealed { .. }, ExecutionAction::SealShuffle { .. }) => {
+                Ok(())
+            }
             (
                 ExecutionOwnerOutcome::ScheduledQuality { next, .. },
                 ExecutionAction::CloseExpiredScheduledQuality {
@@ -2133,6 +2166,7 @@ impl ExecutionOwnerReceipt {
             }
             ExecutionOwnerOutcome::Leadership { term } => term.validate(self.applied_revision),
             ExecutionOwnerOutcome::ScheduledQuality { .. }
+            | ExecutionOwnerOutcome::ShuffleSealed { .. }
             | ExecutionOwnerOutcome::OwnedLeaseCapacity
             | ExecutionOwnerOutcome::YieldedOwned { .. } => Ok(()),
         }
@@ -2355,6 +2389,10 @@ mod tests {
             ),
             ("retire", ExecutionAction::Retire { old: own.clone() }),
             (
+                "seal-shuffle",
+                ExecutionAction::SealShuffle { old: own.clone() },
+            ),
+            (
                 "reserve-work",
                 ExecutionAction::ReserveCoordinatorWork {
                     old: own.clone(),
@@ -2389,6 +2427,7 @@ mod tests {
                 "replace" => "43bae4939ca6ece15148c08ad7967f7e6b8f8ccdce094d32a52c98019c59b888",
                 "limited" => "8dda656223336918e837868c5c33120f81046eb513ee9052acc697b92e7b87d6",
                 "retire" => "d83a6aab4cde8b703e52d0c7e337efbf9e2bb8770868063b9b7313f7251d02fe",
+                "seal-shuffle" => "c825f5eeca2b9c3469d8ba4b162808d6558b23f0a126a8bb35bf0c6bd2ae76be",
                 "reserve-work" => {
                     "6a36448d91a1af25a37084b0b0478e94de138ec6824ef13ace621208091a8c4f"
                 }
@@ -2426,6 +2465,51 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn shuffle_seal_preserves_scope_presence_and_only_replays_the_original_fence() {
+        let old = ExpectedExecution {
+            owner_id: "owner".into(),
+            owner_incarnation: "inc".into(),
+            token: 7,
+            version: 3,
+        };
+        let original = intent("owner", ExecutionAction::SealShuffle { old: old.clone() });
+        let body = original.encode_body().unwrap();
+        assert_eq!(ExecutionOwnerIntent::decode_body(&body).unwrap(), original);
+        let mut stale = original.clone();
+        stale.owner.identity.incarnation = "other".into();
+        assert!(stale.validate().is_err());
+        let mut changed = original.clone();
+        changed.action = ExecutionAction::SealShuffle {
+            old: ExpectedExecution { version: 4, ..old.clone() },
+        };
+        let retire = intent("owner", ExecutionAction::Retire { old });
+        for has_scope in [false, true] {
+            let mut receipt = ExecutionOwnerReceipt {
+                operation_id: original.operation_id.clone(),
+                intent_sha256: original.digest().unwrap(),
+                absolute_deadline: original.absolute_deadline,
+                applied_revision: 12,
+                owner: original.owner.clone(),
+                outcome: ExecutionOwnerOutcome::ShuffleSealed { has_scope },
+            };
+            let raw = receipt.encode(4096).unwrap();
+            let restored = ExecutionOwnerReceipt::decode(&raw, 4096, 0).unwrap();
+            assert_eq!(restored, receipt);
+            restored.require_replay(&original).unwrap();
+            assert!(restored.require_replay(&changed).is_err());
+            receipt.intent_sha256 = retire.digest().unwrap();
+            assert!(receipt.require_replay(&retire).is_err());
+
+            let (rev, features, payload) =
+                decode(Kind::ExecutionOwnerReceipt, &raw, EXECUTION_OWNER_FEATURE, 4096).unwrap();
+            let mut invalid = payload.to_vec();
+            *invalid.last_mut().unwrap() = 2;
+            let malformed = encode(Kind::ExecutionOwnerReceipt, rev, features, &invalid, 4096).unwrap();
+            assert!(ExecutionOwnerReceipt::decode(&malformed, 4096, 0).is_err());
+        }
+    }
+
     #[test]
     fn quality_receipt_binds_its_parent_tenant_token_and_granted_duration() {
         let i = intent(

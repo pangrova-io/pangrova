@@ -580,6 +580,7 @@ impl Capture {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Work {
+    Retained(Box<retained::Selection>),
     Directory(Box<directory::Query>),
     Copy(Box<CopyRequest>),
     CopyRecovery(Box<CopyOwner>),

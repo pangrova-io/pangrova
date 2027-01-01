@@ -250,16 +250,17 @@ public final class ExecutionOwnerClient {
         pending.put(execution, operation);
     }
 
-    // A single renewal can coexist with up to maxAnchors work markers in either arrival order.
+    // Work markers and Shuffle seals do not transfer ownership. Keep renewals live
+    // while awaiting an exact receipt. The server checks the original owner version at apply.
     // Inspect immutable action tags only, without acquiring another operation's lock.
     private boolean canClaim(ExecutionOwnerOperation operation, String execution) {
         if (execution.isEmpty()) {
             return pending.isEmpty() || operation.isRenewal()
-                    && pending.values().stream().allMatch(ExecutionOwnerOperation::isCoordinatorWork);
+                    && pending.values().stream().allMatch(ExecutionOwnerOperation::allowsRenewal);
         }
         var bulk = pending.get("");
         if (bulk == null) return pending.size() < maxAnchors;
-        return bulk.isRenewal() && operation.isCoordinatorWork() && pending.size() - 1 < maxAnchors;
+        return bulk.isRenewal() && operation.allowsRenewal() && pending.size() - 1 < maxAnchors;
     }
 
     synchronized void releaseClaim(ExecutionOwnerOperation operation, String execution) {
@@ -349,6 +350,13 @@ public final class ExecutionOwnerClient {
                 && (!tenantGrant || (receipt.getPublicationRevision() >= 0
                         && Long.compareUnsigned(receipt.getPublicationRevision(), receipt.getAppliedRevision()) < 0)),
                 "Invalid original query publication revision");
+        if (original.hasSealShuffle()) {
+            // The checked intent commits to the execution and the complete predecessor.
+            // Explicit false proves no scope. Absence never authorizes cleanup.
+            require(receipt.hasShuffleSealed() && receipt.getShuffleSealed().hasHasScope(),
+                    "Missing exact Shuffle seal result");
+            return;
+        }
         if (original.hasCloseExpiredScheduledQuality()) {
             ScheduledQualityRecoveryCodec.requirePage(original, receipt);
             return;

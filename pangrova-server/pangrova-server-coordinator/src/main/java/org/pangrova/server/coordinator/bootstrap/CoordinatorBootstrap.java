@@ -606,7 +606,9 @@ public final class CoordinatorBootstrap {
         query.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (nativeIndexOutput != null) query.configureNativeIndexOutput(nativeIndexOutput);
         if (generatedAnnIndexReader != null) query.configureNativeIndexReader(generatedAnnIndexReader);
-        if (generatedAnnModel != null) query.configureGeneratedAnnRead(this::requireGeneratedAnnQueryModel);
+        if (generatedAnnModel != null) {
+            query.configureGeneratedAnn(this::requireGeneratedAnnQueryModel, this::measureGeneratedAnnModel);
+        }
         var generatedOutput = snapshotGeneratedValuesOutput();
         if (generatedOutput != null) query.configureGeneratedValuesOutput(generatedOutput);
         var generatedRead = snapshotGeneratedValuesRead();
@@ -715,6 +717,8 @@ public final class CoordinatorBootstrap {
                 security.accessControl(),
                 metadataBootstrap, moduleBootstrap,
                 java.util.Optional.ofNullable(publicationServices),
+                config.shuffleMode() == org.pangrova.config.enums.ShuffleMode.REMOTE
+                        ? java.util.Optional.of(originalAnchors()) : java.util.Optional.empty(),
                 ha.haService(),
                 secretResolver, dataCatalog.stores(), paimonSourceAuthority,
                 releasePolicies, metaRuntime);

@@ -135,6 +135,31 @@ final class FileRegistryAuthorityClientTlsTest {
     }
 
     @Test
+    void retainedStageRecheckUsesThePinnedOriginalAndCannotIssueAnotherHold() throws Exception {
+        var source = new SourcePublicationIntentCodec.SourceIdentity("tenant", "lake", "sales", "orders",
+                "physical", "s3://bucket/t", "catalog", 1, 2, "03".repeat(32));
+        var member = new StageImportAuthorityClient.Member("09".repeat(32), "0a".repeat(32), 11, "image/png");
+        var selection = new StageImportAuthorityClient.Retained("foreground",
+                new StageImportAuthorityClient.Owner("coord", "inc", 7), source, 4, "05".repeat(32),
+                "06".repeat(32), "07".repeat(32), 8, "media", PROFILE_INCARNATION, java.util.Optional.of(member));
+        try (var fixture = new Fixture()) {
+            var client = fixture.client.fileRegistryAuthority(ROUTE).stageImports();
+            var end = Instant.now().plusSeconds(20);
+            fixture.service.transportFailure = Status.UNAVAILABLE;
+            var acquired = client.retained(ACTOR, selection, true, end, workflow(end));
+            assertInstanceOf(Found.class, acquired);
+            assertEquals("4752fd675300faaaddb178df47d185ae92ed75ef2eb318434d6311d774e0ed19",
+                    HexFormat.of().formatHex(fixture.service.recorded.getStageImportSha256().toByteArray()));
+            assertEquals(1, fixture.service.resolutions.get());
+            assertInstanceOf(Found.class, client.retained(ACTOR, selection, false, end, workflow(end)));
+            fixture.service.readMode = 9;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.retained(ACTOR, selection, false, end, workflow(end))).getStatus().getCode());
+            assertEquals(1, fixture.service.mutations.get());
+        }
+    }
+
+    @Test
     void expiredMutationCannotBorrowALaterTransportDeadline() throws Exception {
         try (var f = new Fixture()) {
             var client = f.client.fileRegistryAuthority(ROUTE);
@@ -743,7 +768,14 @@ final class FileRegistryAuthorityClientTlsTest {
                             .setIndex(readMode == 4 ? 0 : 2))
                     .setObservedAt(at(readMode == 5 ? Instant.now().plusSeconds(20)
                             : Instant.now().minusSeconds(1)));
-            if (readMode == 2 || request.hasFileSpaceById()
+            if (request.hasRetainedStage()) {
+                var sha = readMode == 9 ? ByteString.EMPTY : recorded.getStageImportSha256();
+                response.setRetainedStage(org.pangrova.protocol.meta.v1.RetainedStageObservation.newBuilder()
+                        .setCut(cut).setRequestSha256(sha).setLocator("locator").setProvider(1)
+                        .setBackendSha256(sha).setObjectKey("managed/key").setVersionId("immutable")
+                        .setSizeBytes(11).setContentSha256(ByteString.copyFrom(HexFormat.of().parseHex("0a".repeat(32))))
+                        .setMimeType("image/png"));
+            } else if (readMode == 2 || request.hasFileSpaceById()
                     && request.getFileSpaceById().getFileSpaceId().equals(
                     ByteString.copyFrom(uuidBytes(UUID.fromString("99999999-9999-4999-8999-999999999999"))))
                     || request.hasStorageProfileCurrent()

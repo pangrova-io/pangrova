@@ -3326,7 +3326,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                 defaults.transport(), defaults.workerHealth(),
                 CoordinatorBootstrapConfig.SecurityConfig.internalRequestsOnly("training-read-internal-secret"), null);
         return new QueryBootstrap(config, new NoOpTracingProvider(), null, access, null, null,
-                Optional.empty(), null, null, null,
+                Optional.empty(), Optional.empty(), null, null, null,
                 Optional.empty(),
                 CoordinatorQueryReleasePolicies.unavailable(), fixture.runtime);
     }

@@ -44,6 +44,9 @@ import org.pangrova.protocol.v2.BatchChunk;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.shuffle.CleanupRequest;
+import org.pangrova.protocol.v2.shuffle.CleanupResponse;
+import org.pangrova.protocol.v2.shuffle.RenewAccessRequest;
+import org.pangrova.protocol.v2.shuffle.ShuffleAccessOperation;
 import org.pangrova.protocol.v2.shuffle.CommitProducerAttemptRequest;
 import org.pangrova.protocol.v2.shuffle.CompressionCodec;
 import org.pangrova.protocol.v2.shuffle.FinalizeShuffleRequest;
@@ -307,11 +310,48 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         var receipt = restarted.engine.cleanup(cleanupRequest);
         assertThat(receipt.getQueryId()).isEqualTo("query-1");
         assertThat(receipt.getExecutionOwner()).isEqualTo(successor);
-        assertThat(receipt.getRevocationGeneration()).isEqualTo(scope("query-1").generation);
+        assertThat(receipt.getRevocationGeneration()).isEqualTo(scope("query-1").generation)
+                .isEqualTo(owner().getFencingToken());
         assertThat(receipt.getScopeConvergedAtEpochMillis()).isPositive();
         assertThat(receipt.getUncertainWriteHandoff()).isFalse();
         assertThat(restarted.engine.cleanup(cleanupRequest)).isEqualTo(receipt);
         restarted.engine.close();
+    }
+
+    @Test
+    void completedCleanupCanOnlyBeRecoveredByTheLiveExecutionOwner() throws Exception {
+        String query = "completed-cleanup-handoff";
+        seedAnchor(query);
+        var renewal = RenewAccessRequest.newBuilder()
+                .setOperation(ShuffleAccessOperation.SHUFFLE_ACCESS_OPERATION_CLEANUP)
+                .setQueryId(query).setExecutionOwner(owner()).build();
+        CleanupRequest first;
+        CleanupResponse receipt;
+        try (var engine = openHarness().engine) {
+            // The no-scope decision belongs to the terminal seal, never to a missing service row.
+            assertThatThrownBy(() -> engine.renewAccess(renewal, true)).isInstanceOf(SecurityException.class);
+            var registration = engine.register(registrationFor(query));
+            first = CleanupRequest.newBuilder().setQueryId(query).setExecutionOwner(owner())
+                    .setAccessCapability(registration.getCleanupCapability()).build();
+            receipt = engine.cleanup(first);
+            assertThat(receipt.getRevocationGeneration()).isEqualTo(owner().getFencingToken());
+            assertThatThrownBy(() -> engine.renewAccess(renewal.toBuilder().setExecutionOwner(owner()
+                    .toBuilder().setOwnerIncarnation("other-process")).build(), true))
+                    .isInstanceOf(SecurityException.class);
+        }
+        long originalRevision = revision(query);
+        var successor = takeOver(query);
+        try (var engine = openHarness().engine) {
+            assertThatThrownBy(() -> engine.cleanup(first)).isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> engine.renewAccess(renewal, true)).isInstanceOf(SecurityException.class);
+            var renew = renewal.toBuilder().setExecutionOwner(successor).build();
+            var access = engine.renewAccess(renew, true).getAccessCapability();
+            var recover = first.toBuilder().setExecutionOwner(successor).setAccessCapability(access).build();
+            var expected = receipt.toBuilder().setExecutionOwner(successor).build();
+            assertThat(engine.cleanup(recover)).isEqualTo(expected);
+            assertThat(engine.cleanup(recover)).isEqualTo(expected);
+            assertThat(revision(query)).isEqualTo(originalRevision);
+        }
     }
 
     @Test
@@ -1579,7 +1619,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         String shuffle = "shuffle-" + query;
         seedAnchor(query);
         try (var store = MetaShuffleStore.create(config())) {
-            store.register(registerCommand(query, shuffle, 1, 60_000));
+            store.register(registerCommand(query, shuffle, 1, System.currentTimeMillis() + 60_000));
             var producer = attempt(0, 1).toBuilder().setQueryOrJobId(query).build();
             permit(store, shuffle, producer);
             var expired = store.batchStore().openWriteWindow(shuffle, producer, 50);

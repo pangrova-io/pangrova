@@ -687,3 +687,126 @@ fn failed_unissued_page_is_not_a_legacy_cancel_or_a_native_receipt() {
     bytes.pop();
     assert!(Cell::read(&mut Cursor::new(&bytes)).is_err());
 }
+
+#[test]
+fn generated_vector_needs_both_originals_same_source_and_current_model_signature() {
+    use crate::source::{acl::TableIdentity, session::SqlOwner};
+    use native_reader::generated;
+    use serde_json::json;
+
+    fn document(job: &mut Submission, rows: &[(&str, &str, &str)]) {
+        let mut frame = Vec::new();
+        let mut entries = Vec::new();
+        for (kind, id, version) in rows {
+            for s in [kind, id, version] {
+                frame.extend((s.len() as u32).to_be_bytes());
+                frame.extend(s.as_bytes());
+            }
+            entries.push(json!({"kind":kind,"id":id,"version":version}));
+        }
+        job.dependency = sha256(&frame);
+        job.document = json!({
+            "sourceId":"lake.db.t", "sourceSnapshot":"10",
+            "dependencySet":{"dependencies":entries,"sha256":hex(&job.dependency)}
+        })
+        .to_string()
+        .into_bytes();
+    }
+    let mut request = reader::Request {
+        owner: DdlExecutionOwner {
+            execution_id: "public".into(),
+            owner_id: "coordinator".into(),
+            owner_incarnation: "current".into(),
+            fence: 1,
+            coordinator_certificate_sha256: [2; 32],
+            coordinator_enrollment_revision: 3,
+        },
+        acceptance: [3; 32],
+        subject: SqlOwner { tenant: "tenant".into(), principal: "reader".into() },
+        authorization_revision: 42,
+        table: TableIdentity {
+            tenant: "tenant".into(), catalog: "lake".into(), schema: "db".into(), table: "t".into(),
+        },
+        incarnation: "inc".into(),
+        catalog_revision: 1,
+        uuid: [4; 16],
+        snapshot: 10,
+        declaration: [5; 32],
+        target: "vec".into(),
+    };
+    let mut producer = input();
+    producer.execution_kind = "BUILD".into();
+    producer.artifact_type = "GENERATED_COLUMN_VALUES".into();
+    producer.generation = hex(&[1; 32]);
+    let mut build = input();
+    build.artifact_type = "VECTOR_INDEX".into();
+    build.execution_kind = "BUILD".into();
+    let source = "lake.db.t";
+    let mut roles: [(&str, &str, &str); 10] = [
+        ("GENERATED_VECTOR_ARTIFACT", "artifact", producer.generation.as_str()),
+        ("GENERATED_VECTOR_DECLARATION", source, &hex(&[5; 32])),
+        ("GENERATED_VECTOR_MANIFEST", "artifact", &hex(&[7; 32])),
+        ("GENERATED_VECTOR_MODEL_ARTIFACT", "artifact", &hex(&[8; 32])),
+        ("GENERATED_VECTOR_MODEL_SIGNATURE", "artifact", &hex(&[9; 32])),
+        ("GENERATED_VECTOR_SCHEMA", source, &hex(&[3; 32])),
+        ("GENERATED_VECTOR_TARGET", source, "vec"),
+        ("SOURCE_OWNER", source, &hex(&[4; 32])),
+        ("SOURCE_SELECTION", source, "source-1"),
+        ("SOURCE_SNAPSHOT", source, "10"),
+    ];
+    let mut values = producer.clone();
+    document(&mut values, &roles[7..]);
+    document(&mut build, &roles);
+    assert!(generated::physical(&values));
+    assert!(!generated::physical(&build));
+    assert!(generated::matches(&build, &values, &request, &[7; 32], &[[9; 32]]));
+    assert!(!generated::matches(&build, &values, &request, &[7; 32], &[[2; 32]]));
+    assert!(!generated::matches(&build, &values, &request, &[6; 32], &[[9; 32]]));
+    request.target = "other".into();
+    assert!(!generated::matches(&build, &values, &request, &[7; 32], &[[9; 32]]));
+    request.target = "vec".into();
+    roles[8].2 = "same-name-recreated";
+    document(&mut build, &roles);
+    assert!(!generated::matches(&build, &values, &request, &[7; 32], &[[9; 32]]));
+}
+
+#[test]
+fn generated_input_lookup_binds_the_original_index_execution_and_page() {
+    let mut request = reader::IndexInput {
+        owner: DdlExecutionOwner {
+            execution_id: format!("artifact:{}", hex(&execution_digest("tenant", "index"))),
+            owner_id: "coordinator".into(),
+            owner_incarnation: "current".into(),
+            fence: 1,
+            coordinator_certificate_sha256: [2; 32],
+            coordinator_enrollment_revision: 3,
+        },
+        tenant: "tenant".into(),
+        job: "index".into(),
+        original: [1; 32],
+        grant: [2; 32],
+        position: 2,
+        fence: 10,
+        rank: None,
+    };
+    for rank in [None, Some(0), Some(4095)] {
+        request.rank = rank;
+        let bytes = request.canonical().unwrap();
+        assert_eq!(reader::Selection::decode(&bytes).unwrap(), reader::Selection::IndexInput(request.clone()));
+        assert!(reader::Selection::decode(&bytes[..bytes.len()-1]).is_err());
+        let mut extra = bytes;
+        extra.push(0);
+        assert!(reader::Selection::decode(&extra).is_err());
+    }
+    request.rank = Some(4096);
+    assert!(request.canonical().is_err());
+    request.rank = None;
+    request.fence = 0;
+    assert!(request.canonical().is_err());
+    request.fence = 10;
+    request.job = "replacement".into();
+    assert!(request.canonical().is_err());
+    request.job = "index".into();
+    request.tenant = "other".into();
+    assert!(request.canonical().is_err());
+}

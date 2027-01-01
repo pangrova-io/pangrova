@@ -55,6 +55,7 @@ fn execution() -> (TaskWindowIdentity, AnchorState) {
         attempt_number: 1,
     };
     let anchor = AnchorState {
+        shuffle_sealed: false,
         publication_revision: None,
         anchor: AnchorReceipt {
             execution_id: id.execution_id.clone(),

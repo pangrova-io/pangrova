@@ -31,6 +31,7 @@ final class ExecutionOwnerIntentCodec {
     private static final int MAINTENANCE_RELEASE = 13;
     private static final int ACQUIRE_QUALITY_READ = 15;
     private static final int RECOVER_WORK = 22;
+    private static final int SEAL_SHUFFLE = 23;
 
     private ExecutionOwnerIntentCodec() {}
 
@@ -94,6 +95,13 @@ final class ExecutionOwnerIntentCodec {
                     out.writeByte(8);
                     require(request.getRetireOwner().hasExpected(), "Missing exact owner to retire");
                     expected(out, request.getRetireOwner().getExpected());
+                }
+                case SEAL_SHUFFLE -> {
+                    var seal = request.getSealShuffle();
+                    require(seal.hasExpected(), "Missing exact owner for Shuffle cleanup");
+                    requireSameProcess(request, seal.getExpected());
+                    out.writeByte(SEAL_SHUFFLE);
+                    expected(out, seal.getExpected());
                 }
                 case RECOVER_COORDINATOR_WORK -> recover(out, request);
                 case RESERVE_COORDINATOR_WORK, EXIT_COORDINATOR_WORK -> coordinatorWork(out, request);
@@ -240,14 +248,19 @@ final class ExecutionOwnerIntentCodec {
             throws IOException {
         boolean exit = request.hasExitCoordinatorWork();
         var action = exit ? request.getExitCoordinatorWork() : request.getReserveCoordinatorWork();
-        var owner = request.getOwner().getIdentity();
         var old = action.getExpected();
-        require(action.hasExpected() && old.getOwnerId().equals(owner.getCoordinatorId())
-                && old.getOwnerIncarnation().equals(owner.getIncarnation()), "Missing exact Coordinator predecessor");
+        require(action.hasExpected(), "Missing exact Coordinator predecessor");
+        requireSameProcess(request, old);
         requireWorkDomain(action.getDomainId());
         out.writeByte(exit ? 10 : 9);
         expected(out, old);
         frame(out, action.getDomainId().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static void requireSameProcess(ExecutionOwnerMutationRequest request, ExecutionExpectedOwner expected) {
+        var owner = request.getOwner().getIdentity();
+        require(expected.getOwnerId().equals(owner.getCoordinatorId())
+                && expected.getOwnerIncarnation().equals(owner.getIncarnation()), "Missing exact Coordinator predecessor");
     }
 
     static void requireWorkDomain(String domain) {

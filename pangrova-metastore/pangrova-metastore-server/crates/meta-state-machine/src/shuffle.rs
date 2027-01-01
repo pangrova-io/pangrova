@@ -86,15 +86,26 @@ impl Selection<'_, '_, '_> {
         Ok(self.expiry(owner)?.is_some())
     }
     fn expiry(&mut self, owner: &Owner) -> io::Result<Option<(InstantValue, u8)>> {
+        Ok(self.live_anchor(owner)?.map(|row| (row.anchor.expires_at, row.recovery_drain_state)))
+    }
+
+    fn live_anchor(&mut self, owner: &Owner) -> io::Result<Option<AnchorState>> {
         let Some(raw) = self.get(state::authoritative_anchor_key(self.g, &owner.query))? else {
             return Ok(None);
         };
         let (cut, row) = AnchorState::decode(&raw).map_err(err)?;
         prior(cut, self.before.index)?;
-        Ok(owner
-            .live(&row, self.at)
-            .then_some((row.anchor.expires_at, row.recovery_drain_state)))
+        Ok(owner.live(&row, self.at).then_some(row))
     }
+    /// Select the allocation inventory in the same batch as the execution fence.
+    pub(crate) fn cleanup_phase(&mut self, query: &str) -> io::Result<Option<u8>> {
+        match self.scope(query)? {
+            Some(scope) => Ok(Some(scope.book.phase)),
+            None if self.row(Key::Scope(query))?.is_none() => Ok(None),
+            None => Err(err("shuffle owner has no allocation inventory")),
+        }
+    }
+
     fn namespace(&mut self, auth: &Authority) -> io::Result<bool> {
         let Some(Row::Namespace(ns)) = self.row(Key::Namespace)? else {
             return Ok(false);
@@ -213,7 +224,10 @@ impl Selection<'_, '_, '_> {
     }
 
     fn register(&mut self, request: &Registration, writes: &mut Vec<Row>) -> Plan<Allocation> {
-        if !self.live(&request.owner)? {
+        // Cleanup still needs a live owner after the terminal admission seal.
+        if !self.live_anchor(&request.owner)?.is_some_and(|row| {
+            !row.shuffle_sealed && row.recovery_drain_state == 0
+        }) {
             return Ok(Err(Refusal::Permission));
         }
         let now = i128::from(self.at.epoch_second) * 1000 + i128::from(self.at.nano / 1_000_000);

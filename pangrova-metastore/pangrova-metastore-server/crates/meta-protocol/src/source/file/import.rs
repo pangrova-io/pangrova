@@ -5,6 +5,7 @@ mod copies;
 mod copy;
 pub mod directory;
 pub mod exact;
+pub mod retained;
 pub use copy::*;
 mod intake;
 pub use intake::*;
@@ -12,8 +13,8 @@ mod discovery;
 mod native_claim;
 pub use native_claim::{native_projection, native_row_digest, NativeClaim};
 mod frozen_read;
-pub use frozen_read::{FrozenChange, FrozenIssue, FrozenRead};
 pub use copies::*;
+pub use frozen_read::{FrozenChange, FrozenIssue, FrozenRead};
 mod preparation;
 mod publication;
 use crate::index::Hash;
@@ -109,6 +110,7 @@ pub struct Submission {
     pub profile_revision: u64,
     pub table_id: [u8; 16],
     pub physical_table_id: String,
+    pub managed_column: String,
     pub catalog_incarnation: String,
     pub catalog_revision: u64,
     pub base_version: u64,
@@ -147,7 +149,7 @@ impl Submission {
             return Err(CodecError::Bounds);
         }
         let physical_table_id = text(&mut r, 4096)?;
-        let _managed_column = text(&mut r, 1024)?;
+        let managed_column = text(&mut r, 1024)?;
         let backend = hash(&mut r)?;
         require_hash(&backend)?;
         let exact = flag(&mut r)?;
@@ -165,6 +167,7 @@ impl Submission {
             profile_revision,
             table_id,
             physical_table_id,
+            managed_column,
             catalog_incarnation,
             catalog_revision,
             base_version,

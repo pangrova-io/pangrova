@@ -4,6 +4,12 @@ import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver.ResolvedRead;
 import org.pangrova.coordinator.generation.read.GeneratedValueReadResolver;
+import org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver;
+import org.pangrova.coordinator.indexing.ddl.GeneratedAnnIndexInputResolver;
+import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
+import org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.protocol.source.CanonicalConnectorSplit;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.generation.api.dependency.GenerationDependencySet;
 import org.pangrova.generation.api.graph.template.GenerationStageTemplate.PublicationRead;
@@ -81,6 +87,60 @@ final class MetaGeneratedOverlayReads implements GeneratedValueReadResolver.Fore
             return Optional.of(new ResolvedRead(resolved.binding(),OperatorResourceRequirement.newBuilder()
                     .setFillKeys(resolved.rowCount()).setObjectStoreReadBytes(resolved.totalBytes()).build(),resolved.definitionSnapshot()));
         } catch(IOException failure) {throw new UncheckedIOException("Original generated overlay unavailable",failure);}
+    }
+
+    /** Acquire a generated publication using the accepted index DDL, never the producer's permissions. */
+    GeneratedAnnIndexInputResolver.Held retainIndexInput(CoordinatorMetaCatalogAuthority.Access access,
+            DdlOwner owner, String acceptance, QualifiedTableName table, CatalogDescriptor catalog,
+            MetaScalarOriginal original, String target, MetaIndexDeclarations.GeneratedInput admission) {
+        var selected = original.selection();
+        var metadata = selected.declaration().requireExactDeclaration();
+        var definitions = GeneratedColumnMetadataCodec.decode(metadata.properties());
+        var declaration = WriteDeclarationSnapshot.capture(table, metadata, definitions.toByteArray(),
+                definitions.getDefinitionsCount() != 0);
+        var binding = CatalogExecutionBindingFactory.from(catalog);
+        var snapshot = original.input().snapshot().snapshotId();
+        var request = new GeneratedOverlayReader.Request(owner, acceptance, access.tenant(), access.principal(),
+                access.revision(), table.catalog(), table.schema(), table.table(), catalog.incarnationId(),
+                catalog.revision(), original.input().uuid(), snapshot, declaration.generatedColumnsSha256(), target);
+        var jobs = access.runtime().generationJobs();
+        var end = access.deadline();
+        var workflow = access.workflow();
+        try {
+            if (!jobs.overlayPublished(request, definitions, end, workflow)) throw denied();
+            var held = jobs.retainOverlay(request, end, workflow);
+            var overlay = prove(held, new Read(access, owner, acceptance), Optional.of(definitions));
+            var splits = original.sources().values().stream().map(file -> {
+                var split = CanonicalConnectorSplit.from(file.split());
+                if (split.hasCatalog() && !split.getCatalog().equals(binding)) throw denied();
+                return split.toBuilder().setCatalog(binding).build();
+            }).toList();
+            if (splits.size() != overlay.splits().size()) throw denied();
+            var physical = new GenerationDependencySet.NativeSourceIdentity(selected.sourceIdentity(),
+                    selected.physicalOwner().orElseThrow().identity());
+            var dependency = GenerationDependencySet.nativeSourceSnapshot(table.toString(), Long.toString(snapshot), physical);
+            var manifest = overlay.manifest();
+            var template = overlay.template(new PublishedGenerationBindingResolver.GenerationResolutionIntent(
+                    access.tenant(), manifest.artifactId(), manifest.artifactType(), manifest.generation(),
+                    table.toString(), Long.toString(snapshot), GenerationSourceCoverage.COMPLETE_GENERATION,
+                    Optional.of(dependency)), splits);
+            if (template.definitionSnapshot().filter(v -> v.declaration().equals(declaration)).isEmpty()
+                    || template.rowCount() <= 0 || template.totalBytes() <= 0) throw denied();
+            var publication = new ResolvedRead(template.binding(), OperatorResourceRequirement.newBuilder()
+                    .setFillKeys(template.rowCount()).setObjectStoreReadBytes(template.totalBytes()).build(),
+                    template.definitionSnapshot());
+            var sizes = new HashMap<String, Long>();
+            GeneratedValueGenerationBindingResolver.requireOriginalOutput(access.tenant(), publication, splits,
+                    sizes::put, manifest, MetaGenerationJobs.restore(held.original()).job(),
+                    ids -> overlay.outputs().stream().filter(o -> ids.contains(o.sourceObjectId())).toList(),
+                    admission.readers(), admission.oss());
+            if (!sizes.keySet().equals(overlay.splits().keySet())) throw denied();
+            access.requireLive();
+            return new GeneratedAnnIndexInputResolver.Held(publication, manifest, overlay.dispatch(),
+                    binding, admission.measurements());
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Generated ANN original input unavailable", failure);
+        }
     }
 
     @Override public Overlay held(String tenant,PublishedGenerationBindingResolver.LiveRead owner,PublicationRead target) {

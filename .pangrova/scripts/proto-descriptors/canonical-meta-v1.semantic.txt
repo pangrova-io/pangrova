@@ -1884,6 +1884,15 @@ file {
     oneof_decl { name: "_lease_millis" }
   }
   message_type {
+    name: "ExecutionSealShuffle"
+    field { name: "expected" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionExpectedOwner" json_name: "expected" }
+  }
+  message_type {
+    name: "ExecutionShuffleSealed"
+    field { name: "has_scope" number: 1 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 0 json_name: "hasScope" proto3_optional: true }
+    oneof_decl { name: "_has_scope" }
+  }
+  message_type {
     name: "ExecutionRetireOwner"
     field { name: "expected" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionExpectedOwner" json_name: "expected" }
   }
@@ -2008,6 +2017,7 @@ file {
     field { name: "close_expired_scheduled_quality" number: 19 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionCloseExpiredScheduledQuality" oneof_index: 0 json_name: "closeExpiredScheduledQuality" }
     field { name: "recover_coordinator_work" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionRecoverCoordinatorWork" oneof_index: 0 json_name: "recoverCoordinatorWork" }
     field { name: "acquire_quality_read" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionAcquireQualityRead" oneof_index: 0 json_name: "acquireQualityRead" }
+    field { name: "seal_shuffle" number: 22 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionSealShuffle" oneof_index: 0 json_name: "sealShuffle" }
     oneof_decl { name: "action" }
   }
   message_type {
@@ -2024,6 +2034,7 @@ file {
     field { name: "claimed_expired" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionClaimedExpired" oneof_index: 0 json_name: "claimedExpired" }
     field { name: "leadership" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LeadershipTerm" oneof_index: 0 json_name: "leadership" }
     field { name: "scheduled_quality" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ScheduledQualityPage" oneof_index: 0 json_name: "scheduledQuality" }
+    field { name: "shuffle_sealed" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionShuffleSealed" oneof_index: 0 json_name: "shuffleSealed" }
     field { name: "publication_revision" number: 13 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 2 json_name: "publicationRevision" proto3_optional: true }
     oneof_decl { name: "outcome" }
     oneof_decl { name: "_applied_revision" }
@@ -4307,6 +4318,7 @@ file {
     field { name: "stage_work" number: 19 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.StageImportWork" oneof_index: 0 json_name: "stageWork" }
     field { name: "copy_source" number: 20 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "copySource" }
     field { name: "stage_directory" number: 21 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "stageDirectory" }
+    field { name: "retained_stage" number: 22 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "retainedStage" }
     oneof_decl { name: "query" }
     reserved_range { start: 3 end: 10 }
   }
@@ -4592,6 +4604,20 @@ file {
     field { name: "observed_at" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
   }
   message_type {
+    name: "RetainedStageObservation"
+    field { name: "cut" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.FileRegistryCut" json_name: "cut" }
+    field { name: "request_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "requestSha256" }
+    field { name: "locator" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "locator" }
+    field { name: "provider" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "provider" }
+    field { name: "backend_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "backendSha256" }
+    field { name: "object_key" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "objectKey" }
+    field { name: "version_id" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "versionId" }
+    field { name: "size_bytes" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "sizeBytes" proto3_optional: true }
+    field { name: "content_sha256" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "contentSha256" }
+    field { name: "mime_type" number: 10 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "mimeType" }
+    oneof_decl { name: "_size_bytes" }
+  }
+  message_type {
     name: "ReadFileRegistryResponse"
     field { name: "file_space" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.FileRegistryFileSpaceObservation" oneof_index: 0 json_name: "fileSpace" }
     field { name: "file_spaces" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.FileRegistryFileSpaceListObservation" oneof_index: 0 json_name: "fileSpaces" }
@@ -4604,6 +4630,7 @@ file {
     field { name: "stage_base" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.StageImportBase" oneof_index: 0 json_name: "stageBase" }
     field { name: "copy_source" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CopySourceObservation" oneof_index: 0 json_name: "copySource" }
     field { name: "stage_directory" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.StageDirectoryObservation" oneof_index: 0 json_name: "stageDirectory" }
+    field { name: "retained_stage" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RetainedStageObservation" oneof_index: 0 json_name: "retainedStage" }
     field { name: "missing" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.FileRegistryMissing" oneof_index: 0 json_name: "missing" }
     field { name: "unavailable" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityUnavailable" oneof_index: 0 json_name: "unavailable" }
     field { name: "route" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }

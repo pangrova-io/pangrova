@@ -266,6 +266,7 @@ mod tests {
             fencing_token: 9,
         };
         let anchor = AnchorState {
+            shuffle_sealed: false,
             publication_revision: None,
             anchor: AnchorReceipt {
                 execution_id: actor.execution_id.clone(),

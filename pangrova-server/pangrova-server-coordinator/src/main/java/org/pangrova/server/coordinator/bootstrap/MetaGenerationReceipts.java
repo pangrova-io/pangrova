@@ -13,7 +13,9 @@ import org.pangrova.generation.api.page.GenerationPageCompletion;
 import org.pangrova.generation.codec.format.GenerationArtifactReportEvidence;
 import org.pangrova.generation.codec.format.TabularExportManifestCodec;
 import org.pangrova.generation.codec.format.TabularOutputCohortContract;
+import org.pangrova.metastore.client.GeneratedNativePublication;
 import org.pangrova.metastore.client.GenerationClient;
+import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.protocol.v2.TaskReport;
 
@@ -51,6 +53,12 @@ final class MetaGenerationReceipts {
             Instant end, MetaCallDeadline wf) {
         return generated(held.original(),held.publication(),rank->Optional.of(client.overlayReceipt(held,rank,end,wf)));
     }
+    static Cohort indexInput(GenerationClient client, GenerationClient.Work index, DdlOwner owner,
+            int position, long fence, GeneratedNativePublication input, Instant end, MetaCallDeadline workflow) {
+        return generated(input.original(), input.publication(), rank -> Optional.of(
+                client.indexInputReceipt(index, owner, position, fence, input, rank, end, workflow)));
+    }
+
     static Cohort dataset(GenerationClient client,org.pangrova.metastore.client.GeneratedDatasetReader.Held held,
             Instant end,MetaCallDeadline wf) {
         return generated(held.publication().original(),held.publication().publication(),rank->Optional.of(client.datasetReceipt(held,rank,end,wf)));

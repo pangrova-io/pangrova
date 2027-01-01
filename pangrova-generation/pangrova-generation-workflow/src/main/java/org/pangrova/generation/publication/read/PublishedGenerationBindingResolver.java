@@ -68,8 +68,9 @@ public final class PublishedGenerationBindingResolver {
         public NativeIndexWindow {
             splits=Map.copyOf(splits);outputs=List.copyOf(outputs);
             if (!isIndex(manifest.artifactType()) || splits.isEmpty()
-                    || manifest.dependencySet().nativeSourceIdentity(manifest.sourceId(),manifest.sourceSnapshot()).isEmpty()
-                    || manifest.dependencySet().nativeGeneratedVectorIdentity(manifest.sourceId(),manifest.sourceSnapshot()).isPresent()
+                    || (manifest.dependencySet().nativeSourceIdentity(manifest.sourceId(),manifest.sourceSnapshot()).isEmpty()
+                            && (!GenerationOutputTypeIds.VECTOR_INDEX.equals(manifest.artifactType())
+                                    || !requiresQualifiedGeneratedVectorInput(manifest)))
                     || !manifest.jobId().equals(dispatch.jobId()) || !manifest.tenantId().equals(dispatch.tenantId())
                     || outputs.size()!=manifest.objectCount()) throw new IllegalArgumentException("Invalid physical Native index original");
         }
@@ -94,7 +95,8 @@ public final class PublishedGenerationBindingResolver {
         var original=nativeIndexes.open(intent.tenantId(),reader.orElseThrow(),intent.sourceId(),intent.sourceSnapshot(),intent.artifactId(),intent.generation());
         if(original.isEmpty())return Optional.empty();
         var v=original.orElseThrow();PublishedGenerationBindingValidator.validateManifest(intent,v.manifest());
-        if(!intent.expectedDependencies().filter(v.manifest().dependencySet()::equals).isPresent()||!v.covers(splits)
+        if(requiresQualifiedGeneratedVectorInput(v.manifest())
+                || !intent.expectedDependencies().filter(v.manifest().dependencySet()::equals).isPresent()||!v.covers(splits)
                 || intent.coverage()==GenerationSourceCoverage.COMPLETE_GENERATION && v.splits().size()!=splits.size())return Optional.empty();
         return Optional.of(v.template());
     }
@@ -178,7 +180,23 @@ public final class PublishedGenerationBindingResolver {
             LiveRead reader, org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity source,
             String column) {
         if (generatedAnnModels == null || !"VECTOR_INDEX".equals(intent.artifactType())) return Optional.empty();
-        return resolveTemplate(intent, splits, Optional.of(reader), source, column);
+        if (foreground == null) return resolveTemplate(intent, splits, Optional.of(reader), source, column);
+        if (nativeIndexes == null || splits.isEmpty()) return Optional.empty();
+        var selected = nativeIndexes.open(intent.tenantId(), reader, intent.sourceId(), intent.sourceSnapshot(),
+                intent.artifactId(), intent.generation());
+        if (selected.isEmpty()) return Optional.empty();
+        var index = selected.orElseThrow();
+        var manifest = index.manifest();
+        PublishedGenerationBindingValidator.validateManifest(intent, manifest);
+        var identity = manifest.dependencySet().nativeGeneratedVectorIdentity(intent.sourceId(), intent.sourceSnapshot());
+        if (identity.isEmpty() || !identity.orElseThrow().source().equals(source)
+                || !identity.orElseThrow().publication().targetColumn().equals(column)
+                || intent.expectedDependencies().filter(d -> !d.equals(manifest.dependencySet())).isPresent()
+                || !index.covers(splits)
+                || intent.coverage() == GenerationSourceCoverage.COMPLETE_GENERATION
+                        && index.splits().size() != splits.size()) return Optional.empty();
+        forEachGeneratedAnnWindow(index, reader, List.of(splits), ignored -> {});
+        return Optional.of(index.template());
     }
 
     /**
@@ -509,12 +527,17 @@ public final class PublishedGenerationBindingResolver {
             var n=nativeIndexes.open(tenantId,liveAnchor.orElseThrow(),read.sourceId(),read.sourceSnapshot(),read.artifactId(),read.generation()).orElseThrow();
             var expected=n.template().binding();
             if(!publicationRead(expected).equals(read)|| !expected.equals(template))throw Overlay.invalidOverlay();
+            var receipts = new ArrayList<GenerationJobStore.GeneratedAnnRead>();
+            if (requiresQualifiedGeneratedVectorInput(n.manifest())) {
+                forEachGeneratedAnnWindow(n, liveAnchor.orElseThrow(), taskSplits, receipts::add);
+            }
             for(int i=0;i<taskSplits.size();i++){
                 var assigned=taskSplits.get(i).stream().filter(d->d.getSourceId().equals(n.manifest().sourceId())).toList();
                 if(!assigned.isEmpty()&&!n.covers(assigned))throw Overlay.invalidOverlay();
                 var ids=taskSources.get(i);
                 var outputs=n.outputs().stream().filter(o->o.scope()==GenerationOutputScope.GENERATION||ids.contains(o.sourceObjectId())).toList();
-                prepared.get(i).put(read,new PublishedInput(n.manifest(),outputs,ids,Optional.of(n.dispatch())));
+                prepared.get(i).put(read, new PublishedInput(n.manifest(), outputs, ids, Optional.of(n.dispatch()),
+                        receiptsFor(receipts, ids)));
             }
             return;
         }
@@ -575,15 +598,18 @@ public final class PublishedGenerationBindingResolver {
             for (String sourceId : sourceIds) {
                 outputs.addAll(sourceOutputs.getOrDefault(sourceId, List.of()));
             }
-            var partitionReceipts = generatedAnn.stream().filter(receipt ->
-                    !java.util.Collections.disjoint(receipt.sourceObjects(), sourceIds)).toList();
-            if (partitionReceipts.isEmpty() && !generatedAnn.isEmpty()) {
-                // A task without this source may still need the shared generation outputs.
-                partitionReceipts = List.of(generatedAnn.get(0));
-            }
             prepared.get(partition).put(read,
-                    new PublishedInput(manifest, outputs, sourceIds, originalDispatch, partitionReceipts));
+                    new PublishedInput(manifest, outputs, sourceIds, originalDispatch, receiptsFor(generatedAnn, sourceIds)));
         }
+    }
+
+    private static List<GenerationJobStore.GeneratedAnnRead> receiptsFor(
+            List<GenerationJobStore.GeneratedAnnRead> receipts, Set<String> ids) {
+        if (receipts.isEmpty()) return List.of();
+        var selected = receipts.stream().filter(receipt ->
+                !java.util.Collections.disjoint(receipt.sourceObjects(), ids)).toList();
+        // A task without this source may still need the shared generation outputs.
+        return selected.isEmpty() ? List.of(receipts.get(0)) : selected;
     }
 
     /** Pure task-local materialization from immutable evidence read on the claim transaction's connection. */
@@ -662,6 +688,47 @@ public final class PublishedGenerationBindingResolver {
         return Map.copyOf(selected);
     }
 
+    /** Both holds were admitted in the same Meta operation. Reopen the exact overlay for this reader. */
+    private void forEachGeneratedAnnWindow(NativeIndexWindow index, LiveRead reader, List<List<DataSplit>> tasks,
+            Consumer<GenerationJobStore.GeneratedAnnRead> completed) {
+        var manifest = index.manifest();
+        var identity = manifest.dependencySet().nativeGeneratedVectorIdentity(
+                manifest.sourceId(), manifest.sourceSnapshot()).orElseThrow();
+        var selected = identity.publication();
+        var read = new PublicationRead(selected.artifactId(), selected.generation(), manifest.sourceId(),
+                manifest.sourceSnapshot(), selected.manifestSha256());
+        var overlay = foreground.held(manifest.tenantId(), reader, read);
+        var original = overlay.manifest();
+        var physical = GenerationDependencySet.nativeSourceSnapshot(read.sourceId(), read.sourceSnapshot(),
+                identity.source());
+        if (!read.manifestSha256().equals(original.manifestSha256())
+                || !index.splits().keySet().equals(overlay.splits().keySet())) throw Overlay.invalidOverlay();
+        var intent = new GenerationResolutionIntent(manifest.tenantId(), read.artifactId(),
+                GenerationOutputTypeIds.GENERATED_COLUMN_VALUES, read.generation(), read.sourceId(),
+                read.sourceSnapshot(), GenerationSourceCoverage.QUERY_SOURCE_SUBSET, Optional.of(physical));
+        for (var task : tasks) {
+            var assigned = task.stream().filter(d -> d.getSourceId().equals(read.sourceId())).toList();
+            if (!assigned.isEmpty()) {
+                var definition = overlay.template(intent, assigned).definitionSnapshot()
+                        .orElseThrow(Overlay::invalidOverlay).declaration();
+                if (!definition.schemaSha256().equals(selected.schemaSha256())
+                        || !definition.generatedColumnsSha256().equals(selected.generatedColumnsSha256())) {
+                    throw Overlay.invalidOverlay();
+                }
+            }
+        }
+        var sources = queryWindowSplits(read.sourceId(), tasks);
+        var deployments = sources.values().stream().map(GenerationJobStore.GeneratedAnnQuerySource::catalogDeploymentSha256)
+                .distinct().toList();
+        if (generatedAnnModels == null || deployments.size() != 1) throw Overlay.invalidOverlay();
+        generatedAnnModels.require(reader.principal(), manifest, index.dispatch(), overlay.dispatch(), deployments.get(0));
+        forEachWindow(sources, window -> {
+            var outputs = index.outputs().stream().filter(output -> output.scope() == GenerationOutputScope.GENERATION
+                    || window.containsKey(output.sourceObjectId())).toList();
+            completed.accept(new GenerationJobStore.GeneratedAnnRead(manifest, reader.anchor(), window, outputs));
+        });
+    }
+
     private void forEachGeneratedAnnWindow(GenerationManifest manifest, LiveRead reader,
             Map<String, GenerationJobStore.GeneratedAnnQuerySource> sources,
             Consumer<GenerationJobStore.GeneratedAnnRead> completed) {
@@ -669,6 +736,21 @@ public final class PublishedGenerationBindingResolver {
         if (check == null) {
             throw new IllegalStateException("Published index lacks its independently qualified generated VECTOR input");
         }
+        forEachWindow(sources, selected -> {
+            var receipt = store.retainGeneratedAnnRead(manifest, reader.anchor(), reader.principal(),
+                    Map.copyOf(selected), (index, build, input, deployment) ->
+                            check.require(reader.principal(), index, build, input, deployment));
+            if (!manifest.equals(receipt.manifest()) || !reader.anchor().equals(receipt.anchor())
+                    || !selected.equals(receipt.sources())) {
+                throw new IllegalStateException(
+                        "Generated ANN transaction differs from its exact fenced source window");
+            }
+            completed.accept(receipt);
+        });
+    }
+
+    private static void forEachWindow(Map<String, GenerationJobStore.GeneratedAnnQuerySource> sources,
+            Consumer<Map<String, GenerationJobStore.GeneratedAnnQuerySource>> read) {
         if (sources.isEmpty()) {
             throw new IllegalStateException("Generated ANN has no exact selected source window");
         }
@@ -680,15 +762,7 @@ public final class PublishedGenerationBindingResolver {
                 var key = ordered.get(i);
                 selected.put(key, sources.get(key));
             }
-            var receipt = store.retainGeneratedAnnRead(manifest, reader.anchor(), reader.principal(),
-                    Map.copyOf(selected), (index, build, input, deployment) ->
-                            check.require(reader.principal(), index, build, input, deployment));
-            if (!manifest.equals(receipt.manifest()) || !reader.anchor().equals(receipt.anchor())
-                    || !selected.equals(receipt.sources())) {
-                throw new IllegalStateException(
-                        "Generated ANN transaction differs from its exact fenced source window");
-            }
-            completed.accept(receipt);
+            read.accept(Map.copyOf(selected));
             first = last;
         }
     }

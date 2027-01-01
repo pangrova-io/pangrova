@@ -286,14 +286,20 @@ final class QueryBootstrap {
         }
         nativeIndexReader = java.util.Objects.requireNonNull(installed);
     }
-    private org.pangrova.generation.publication.read.PublishedGenerationBindingResolver.GeneratedAnnReadCheck generatedAnnRead;
 
-    void configureGeneratedAnnRead(
-            org.pangrova.generation.publication.read.PublishedGenerationBindingResolver.GeneratedAnnReadCheck check) {
-        if (generatedAnnRead != null || artifactBuildDispatcher != null) {
-            throw new IllegalStateException("Generated ANN read must be configured by its original Coordinator");
+    private record AnnModel(
+            org.pangrova.generation.publication.read.PublishedGenerationBindingResolver.GeneratedAnnReadCheck read,
+            org.pangrova.coordinator.indexing.ddl.GeneratedAnnIndexInputResolver.MeasurementAuthority measurement) {}
+
+    private AnnModel annModel;
+
+    void configureGeneratedAnn(
+            org.pangrova.generation.publication.read.PublishedGenerationBindingResolver.GeneratedAnnReadCheck read,
+            org.pangrova.coordinator.indexing.ddl.GeneratedAnnIndexInputResolver.MeasurementAuthority measurement) {
+        if (annModel != null || queryExecutionBootstrap != null || artifactBuildDispatcher != null) {
+            throw new IllegalStateException("Generated ANN evidence must be configured once before dispatch");
         }
-        generatedAnnRead = java.util.Objects.requireNonNull(check);
+        annModel = new AnnModel(java.util.Objects.requireNonNull(read), java.util.Objects.requireNonNull(measurement));
     }
 
     private org.pangrova.coordinator.scheduler.placement.GeneratedValuesReadWorkerPlacement.Enrollment
@@ -693,11 +699,9 @@ final class QueryBootstrap {
     /** Explicit domain capabilities. The SQL host cannot manufacture a second store for these roles. */
     record PublicationServices(
             java.util.Optional<org.pangrova.persistence.query.api.commit.WriteCommitJournal> commits,
-            java.util.Optional<org.pangrova.persistence.query.api.lifecycle.ShuffleCleanupIntentStore> shuffle,
             java.util.Optional<GenerationServices> generation) {
         PublicationServices {
             java.util.Objects.requireNonNull(commits, "publication journal");
-            java.util.Objects.requireNonNull(shuffle, "shuffle");
             java.util.Objects.requireNonNull(generation, "generation");
             if (generation.isPresent() && commits.isEmpty()) {
                 throw new IllegalStateException("This publication role requires an explicit commit journal");
@@ -722,7 +726,7 @@ final class QueryBootstrap {
                    MetricsProvider metricsProvider, AccessControl accessControl,
                    MetadataBootstrap metadataBootstrap, ModuleIntegrationBootstrap moduleBootstrap) {
         this(config, tracingProvider, metricsProvider, accessControl,
-                metadataBootstrap, moduleBootstrap, java.util.Optional.empty(), null, null, null,
+                metadataBootstrap, moduleBootstrap, java.util.Optional.empty(), java.util.Optional.empty(), null, null, null,
                 java.util.Optional.empty(), CoordinatorQueryReleasePolicies.unavailable(), null);
     }
 
@@ -732,6 +736,7 @@ final class QueryBootstrap {
                    MetricsProvider metricsProvider, AccessControl accessControl,
                    MetadataBootstrap metadataBootstrap, ModuleIntegrationBootstrap moduleBootstrap,
                    java.util.Optional<PublicationServices> publications,
+                   java.util.Optional<org.pangrova.persistence.query.api.lifecycle.ShuffleCleanupIntentStore> cleanup,
                    HighAvailabilityCoordinationService coordinationService,
                    org.pangrova.security.api.secret.SecretResolver secretResolver,
                    CoordinatorDataCatalog.Stores dataCatalogStores,
@@ -752,10 +757,12 @@ final class QueryBootstrap {
         this.generation = publications.flatMap(PublicationServices::generation).orElse(null);
         this.generationJobs = new MetaGenerationJobs(() -> metaRuntime, metadataBootstrap == null ? null
                 : new MetaDatasetExportDispatch(metadataBootstrap.catalogRegistry(),
-                        () -> sourceObjects == null ? null : sourceObjects.orElse(null)));
+                        () -> sourceObjects == null ? null : sourceObjects.orElse(null)),
+                metadataBootstrap == null ? null : new MetaGeneratedAnnDispatch(metadataBootstrap.catalogRegistry(),
+                        () -> sourceObjects == null ? null : sourceObjects.orElse(null),
+                        () -> java.util.Optional.ofNullable(annModel).map(AnnModel::measurement)));
         this.coordinationService = coordinationService;
-        durableRecovery = new QueryDurableRecovery(config.shuffleMode(),
-                publications.flatMap(PublicationServices::shuffle), coordinationService);
+        durableRecovery = new QueryDurableRecovery(config.shuffleMode(), cleanup, coordinationService);
         this.secretResolver = secretResolver;
         this.dataCatalogStores = dataCatalogStores;
         this.paimonSourceAuthority = java.util.Objects.requireNonNull(paimonSourceAuthority, "paimonSourceAuthority");
@@ -994,6 +1001,7 @@ final class QueryBootstrap {
                 : new org.pangrova.generation.publication.read.PublishedGenerationBindingResolver(
                         generation.jobs());
         MetaNativeIndexReads nativeIndexReads = null;
+        var generatedInput = java.util.Optional.<MetaIndexDeclarations.GeneratedInput>empty();
         if (generation == null && metaRuntime != null && catalog != null
                 && metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority
                 && sourceObjects != null && sourceObjects.isPresent()) {
@@ -1002,6 +1010,11 @@ final class QueryBootstrap {
             generatedValueReads = new org.pangrova.coordinator.generation.read.GeneratedValueReadResolver(overlay, catalog);
             publishedReads = org.pangrova.generation.publication.read.PublishedGenerationBindingResolver
                     .foreground(overlay);
+            if (nativeIndexOutput != null && annModel != null) {
+                generatedInput = java.util.Optional.of(new MetaIndexDeclarations.GeneratedInput(
+                        overlay, annModel.measurement(), java.util.Optional.ofNullable(generatedValuesRead),
+                        java.util.Optional.ofNullable(icebergOssGeneratedSource)));
+            }
             if (nativeIndexReader != null) {
                 nativeIndexReads = new MetaNativeIndexReads(authority, this::originalPublisher, id -> {
                     var original = queryManager == null ? null : queryManager.getStateMachine(id);
@@ -1010,8 +1023,8 @@ final class QueryBootstrap {
                 publishedReads.installNativeIndexReader(nativeIndexReads);
             }
         }
-        if (generation != null && publishedReads != null && generatedAnnRead != null) {
-            publishedReads.installGeneratedAnnRead(generatedAnnRead);
+        if (publishedReads != null && annModel != null) {
+            publishedReads.installGeneratedAnnRead(annModel.read());
         }
         var featureViewService =
                 materializationFactory.createFeatureView(catalog, this::validateArtifactSnapshot);
@@ -1031,7 +1044,7 @@ final class QueryBootstrap {
         queryExecutionBootstrap.configureMaterializationOrdinaryWriterRegistrar(materializationReaderOwners::registerOrdinaryWriter);
         queryExecutionBootstrap.configureNativeProofReader(nativeProofReader);
         if (nativeIndexOutput != null) {
-            queryExecutionBootstrap.configureNativeIndexOutput(nativeIndexOutput);
+            queryExecutionBootstrap.configureNativeIndexOutput(nativeIndexOutput, generatedInput);
         }
         if (metaCatalogAuthority != null) {
             if (externalRegistrations != null) {

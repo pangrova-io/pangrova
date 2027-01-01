@@ -170,7 +170,7 @@ pub(super) fn plan(
         return Ok(Err(Conflict));
     }
     if let Some(old) = current {
-        old.encode(1)?;
+        old.validate_transition()?;
         if old.retired {
             return Ok(Err(Conflict));
         }
@@ -214,6 +214,7 @@ pub(super) fn plan(
             };
             (
                 AnchorState {
+                    shuffle_sealed: false,
                     publication_revision: None,
                     anchor: AnchorReceipt {
                         execution_id: intent.execution_id.clone(),
@@ -239,6 +240,27 @@ pub(super) fn plan(
                 token,
                 true,
             )
+        }
+        (ExecutionAction::SealShuffle { old }, Some(current), Some(index)) => {
+            if old.require(current, index).is_err()
+                || old.owner_id != owner.coordinator_id
+                || old.owner_incarnation != owner.incarnation
+                || current.anchor.acquired_at > now
+                || current.anchor.expires_at <= now
+            {
+                return Ok(Err(Conflict));
+            }
+            if current.recovery_drain_state != 0
+                && (current.recovery_drain_state != 1
+                    || current.coordinator_work_pending()
+                    || !window_proof.positively_drained())
+            {
+                return Ok(Err(Protected));
+            }
+            let mut out = current.clone();
+            out.shuffle_sealed = true;
+            out.version = out.version.checked_add(1).ok_or(CodecError::Bounds)?;
+            (out, highwater, false)
         }
         (
             ExecutionAction::ReserveCoordinatorWork { old, domain_id }
@@ -380,7 +402,7 @@ pub(super) fn plan(
         }
         _ => return Ok(Err(Conflict)),
     };
-    anchor.encode(1)?;
+    anchor.validate_transition()?;
     Ok(Ok(ExecutionPlan {
         anchor,
         token,

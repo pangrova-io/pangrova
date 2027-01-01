@@ -50,6 +50,89 @@ impl SourceSnapshotContext<'_, '_> {
     pub(super) fn require_exact(&mut self, row: &Cell) -> io::Result<()> {
         let g = self.generation;
         match row {
+            Cell::Pin(pin) => {
+                use meta_protocol::{
+                    journal::{
+                        acceptance::{query_acceptance_key, QueryJournalRecord},
+                        provider::MAX_JOURNAL_EVENT_BYTES,
+                    },
+                    state::{authoritative_anchor_key, AnchorState},
+                };
+                let owner = &pin.selection.owner;
+                let (ar, live) = AnchorState::decode(
+                    &self.raw(&authoritative_anchor_key(g, &owner.execution_id).map_err(err)?)?,
+                )
+                .map_err(err)?;
+                let (_, journal) = QueryJournalRecord::decode(
+                    &self.raw(&query_acceptance_key(g, &owner.execution_id).map_err(err)?)?,
+                    MAX_JOURNAL_EVENT_BYTES,
+                )
+                .map_err(err)?;
+                journal.require_at(self.applied_log).map_err(err)?;
+                let accepted = journal
+                    .accepted()
+                    .ok_or_else(|| err("Stage FILE hold without original SQL"))?;
+                if ar > self.applied
+                    || live.retired
+                    || live.query_tenant.as_deref()
+                        != Some(pin.selection.source.table.tenant.as_str())
+                    || live.anchor.execution_id != owner.execution_id
+                    || live.anchor.owner_id != owner.owner_id
+                    || live.anchor.owner_incarnation != owner.owner_incarnation
+                    || live.anchor.fencing_token != owner.fence
+                    || accepted.original_owner != *owner
+                    || accepted.accepted.acceptance_sha256 != pin.acceptance
+                    || accepted.subject.tenant != pin.selection.source.table.tenant
+                {
+                    return Err(err("Stage FILE hold belongs to another execution"));
+                }
+                let job = self.exact_job(pin.job)?;
+                let q = &pin.selection;
+                let SourceCell::StageExact(f) = self.source(x::frozen(g, pin.job).map_err(err)?)?
+                else {
+                    return Err(err("missing pinned freeze"));
+                };
+                let Cell::Frozen(f) = *f else {
+                    return Err(err("foreign pinned freeze"));
+                };
+                let slot = self.exact_slot(pin.job, pin.ordinal)?;
+                let candidate = Winner::from_slot(&job, &slot).map_err(err)?;
+                let SourceCell::StageExact(c) =
+                    self.source(x::winner(g, candidate.scope).map_err(err)?)?
+                else {
+                    return Err(err("missing pinned winner"));
+                };
+                let Cell::Winner(w) = *c else {
+                    return Err(err("foreign pinned winner"));
+                };
+                let k = meta_protocol::source::ordinary::version_key(
+                    g,
+                    job.original.table_id,
+                    q.version,
+                )
+                .map_err(err)?;
+                let SourceCell::LanceVersion(version) = self.source(k)? else {
+                    return Err(err("missing pinned version"));
+                };
+                let key = meta_protocol::source::ordinary::publication_key(g, &version.execution)
+                    .map_err(err)?;
+                let SourceCell::LancePublication(published) = self.source(key)? else {
+                    return Err(err("missing pinned publication"));
+                };
+                if published.source != q.source
+                    || meta_protocol::source::ordinary::Version::accepted(&published)
+                        .map_err(err)?
+                        != version
+                    || published.original.manifest_bytes != q.manifest_bytes
+                    || published.original.stage_projection.is_none()
+                    || version.execution != f.binding.child
+                    || w.physical(job.original.backend).map_err(err)? != pin.physical
+                    || !w.matches(&candidate)
+                    || q.resolve(&job, &f, pin.ordinal, w).is_none()
+                {
+                    return Err(err("changed retained Stage member"));
+                }
+            }
             Cell::Retirement(id, digest) => {
                 let slot = self.exact_owner(*id)?;
                 let job = self.exact_job(slot.job)?;

@@ -127,7 +127,7 @@ impl Selection<'_, '_, '_> {
         let (cut, journal) = QueryJournalRecord::decode(&raw, max).map_err(err)?;
         prior(cut, self.before.index)?;
         journal.require_at(self.before).map_err(err)?;
-        let terminal = journal.terminal();
+        let terminal = journal.terminal() || anchor.shuffle_sealed;
         if journal.active_accepted().is_none()
             && !(terminal && coordinator.is_some() && anchor.recovery_drain_state == 1)
         {

@@ -510,6 +510,9 @@ pub(crate) fn plan_reader_retirement(
             break;
         }
     }
+    let stage_pin = super::stage_import::retained::retire(
+        view, generation, applied.index, original, &mut rows,
+    )?;
     let (blob_rows,blob_intents)=super::lance_blob_reader::retire(view,generation,applied,original)?;
     rows.extend(blob_rows);
     let controls=super::lance_read_control::retire(view,generation,applied.index,original)?;
@@ -524,7 +527,7 @@ pub(crate) fn plan_reader_retirement(
     rows.extend(generated_rows);
     let (index_rows,index_intents)=super::generation::native_reader::retire(view,generation,applied,original)?;
     rows.extend(index_rows);
-    let terminal_preimage = if !had_controls && intents.is_empty() && blob_intents.is_empty() && paimon_intents.is_empty() && paimon_quality_intents.is_empty() && lance_quality_intents.is_empty() && generated_intents.is_empty() && index_intents.is_empty() {
+    let terminal_preimage = if stage_pin.is_none() && !had_controls && intents.is_empty() && blob_intents.is_empty() && paimon_intents.is_empty() && paimon_quality_intents.is_empty() && lance_quality_intents.is_empty() && generated_intents.is_empty() && index_intents.is_empty() {
         None
     } else {
         let Some((_, journal)) = journal::execution_journal(
@@ -542,6 +545,9 @@ pub(crate) fn plan_reader_retirement(
             return Err(err("materialization reader journal is not accepted"));
         };
         if accepted.terminal.is_none()
+            || stage_pin.is_some_and(|pin| pin.selection.owner != accepted.original_owner
+                || pin.selection.source.table.tenant != accepted.subject.tenant
+                || pin.acceptance != accepted.accepted.acceptance_sha256)
             || index_intents.iter().any(|r| r.owner!=accepted.original_owner || r.subject!=accepted.subject
                 || r.acceptance!=accepted.accepted.acceptance_sha256)
             || generated_intents.iter().any(|r| r.owner != accepted.original_owner

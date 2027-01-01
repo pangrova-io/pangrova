@@ -922,6 +922,20 @@ domain and never carries a provider URI, key, version or credentials. It is
 not the governed-content URI, nor is a valid signature sufficient authority
 to read it.
 
+For a published FILE, Meta resolves the stable Lance table ID and accepted
+version to the original child execution. Its Stage job must already contain
+the same published fingerprint, manifest digest and frozen field. Meta locates
+the publication ID within that bounded frozen manifest, then verifies the
+winning immutable version for the selected ordinal. A reservation by itself
+cannot prove membership, since several imports can reuse the same winner.
+
+The foreground query acquires one hold under its exact execution owner and
+original query acceptance. Admission and recheck both require current raw
+SELECT access and the same policy revision. A recheck cannot acquire a new
+hold. Only fenced retirement compares the terminal journal and removes the
+hold in the execution batch. Snapshot recovery checks the owner, journal,
+accepted version, physical winner and frozen locator together.
+
 The Stage authority resolves the selected revision from the actual successful
 joined task, exact retained winner and current owner/target identity. A single
 source lookup retains the same transaction/manifest validation and restricts

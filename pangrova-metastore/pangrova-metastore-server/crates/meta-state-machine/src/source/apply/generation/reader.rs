@@ -418,23 +418,81 @@ fn cells(b: &Binding, h: &Hold) -> Vec<Cell> {
         })
         .collect()
 }
-pub(super) fn acquire(
+/// Reopen the producer in the same view as its index. The build principal's old grants
+/// cannot substitute for the current caller's exact source and deployed model.
+pub(in crate::source) fn index_input(
     selected: &mut Selected<'_, '_>,
-    r: &Request,
-    at: u64,
-) -> Result<Vec<Change>, PlanError> {
-    let (b, h) = observed(selected, r, None)?.ok_or(PlanError::Denied)?;
-    let entries = cells(&b, &h);
-    for cell in &entries {
-        if selected
-            .source(cell.key(selected.generation).map_err(err)?)?
-            .is_some()
-        {
-            return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));
-        }
+    request: &Request,
+    head: &meta_protocol::managed::iceberg::GeneratedColumns,
+    job: &Submission,
+    source_head: u64,
+    issued: u64,
+) -> io::Result<Option<Vec<Cell>>> {
+    let Some((input, held)) = observed(selected, request, None)? else {
+        return Ok(None);
+    };
+    if held.source_publication_revision >= issued || held.work.head_revision != source_head {
+        return Ok(None);
     }
+    let Some(raw) = crate::source::generation::original(selected, &input.tenant, &input.job)? else {
+        return Ok(None);
+    };
+    let producer = input.decode(&raw).map_err(err)?;
+    let mut signatures = Vec::with_capacity(head.models.len());
+    for model in &head.models {
+        let key = meta_protocol::source::embedding::key(selected.generation, &input.tenant, &model.name).map_err(err)?;
+        let Some(SourceCell::Embedding(actual)) = selected.source(key)? else {
+            return Ok(None);
+        };
+        if !model.matches(&actual).map_err(err)? {
+            return Ok(None);
+        }
+        signatures.push(actual.deployment_signature);
+    }
+    if selected.exhausted || !gen::native_reader::generated::matches(
+        job, &producer, request, &held.native_manifest, &signatures,
+    ) {
+        return Ok(None);
+    }
+    Ok(Some(cells(&input, &held)))
+}
+
+/// A reader pair can only be borrowed by the identical request, including the
+/// original execution, authorization revision, publication and grant shape.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Pair {
+    Vacant,
+    Held(u64),
+    Conflict,
+}
+
+pub(super) fn pair(selected: &mut Selected<'_, '_>, rows: &[Cell]) -> io::Result<Pair> {
+    let mut state = None;
+    for row in rows {
+        let lower = match &row.record {
+            Record::Reader(_, h) => h.source_publication_revision,
+            Record::NativeIndexReader(_, h) => h.published,
+            _ => return Err(err("wrong reader pair")),
+        };
+        let next = match selected.table_cell::<SourceCell>(row.key(selected.generation).map_err(err)?)? {
+            None => Pair::Vacant,
+            Some((at, SourceCell::Generation(actual))) if *actual == *row && at > lower => Pair::Held(at),
+            _ => return Ok(Pair::Conflict),
+        };
+        if state.is_some_and(|prior| prior != next) {
+            return Ok(Pair::Conflict);
+        }
+        state = Some(next);
+    }
+    Ok(if selected.exhausted || rows.len() != 2 { Pair::Conflict } else { state.unwrap_or(Pair::Conflict) })
+}
+
+pub(super) fn require_capacity(
+    selected: &mut Selected<'_, '_>,
+    execution: &str,
+) -> Result<(), PlanError> {
     let prefix =
-        reader::prefix_by_execution(selected.generation, &r.owner.execution_id).map_err(err)?;
+        reader::prefix_by_execution(selected.generation, execution).map_err(err)?;
     let mut count = 0;
     if !selected.table_range::<SourceCell>(&prefix, reader::MAX_READS, |_, p| {
         count += p.rows.len();
@@ -443,6 +501,22 @@ pub(super) fn acquire(
     {
         return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
     }
+    Ok(())
+}
+
+pub(super) fn acquire(
+    selected: &mut Selected<'_, '_>,
+    r: &Request,
+    at: u64,
+) -> Result<Vec<Change>, PlanError> {
+    let (b, h) = observed(selected, r, None)?.ok_or(PlanError::Denied)?;
+    let entries = cells(&b, &h);
+    match pair(selected, &entries)? {
+        Pair::Held(_) => return Ok(Vec::new()),
+        Pair::Conflict => return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict)),
+        Pair::Vacant => {}
+    }
+    require_capacity(selected, &r.owner.execution_id)?;
     let changes = selected.plan_row(None, Some(&Original(entries)), at)?;
     if selected.exhausted {
         return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
@@ -617,6 +691,28 @@ pub(in crate::source) fn select(
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<gen::Observation>> {
     let (r, rank) = match s {
+        reader::Selection::IndexInput(input) => {
+            if input.owner.coordinator_certificate_sha256 != certificate {
+                return Ok(None);
+            }
+            let Some((binding, held)) = lease::index_input(selected, input, route, now)? else {
+                return Ok(None);
+            };
+            let Some(original) = crate::source::generation::original(selected, &binding.tenant, &binding.job)? else {
+                return Ok(None);
+            };
+            if selected.exhausted || meta_common::digest::sha256(&original) != binding.digest {
+                return Ok(None);
+            }
+            if let Some(rank) = input.rank {
+                return native_receipt(selected, &binding, &original, rank);
+            }
+            return Ok(Some(gen::Observation {
+                generated_publication: Some(input.publication(&held).map_err(err)?),
+                original: Some(original),
+                ..Default::default()
+            }));
+        }
         reader::Selection::Availability {
             request,
             definitions,

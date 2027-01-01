@@ -57,7 +57,7 @@ interface ShuffleLifecycleStore extends ShuffleCleanupStore, AutoCloseable {
     /** Requires the exact owner to still hold the authoritative execution anchor. */
     void requireLiveOwner(String queryId, ExecutionOwnerIdentity owner);
 
-    /** Fenced Coordinator recovery of an ACTIVE query cleanup scope. */
+    /** Fenced Coordinator recovery of cleanup access, including the original terminal receipt. */
     void recoverCleanupAccess(
             String queryId, ExecutionOwnerIdentity owner, long expiresAtMs);
 

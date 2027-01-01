@@ -167,6 +167,9 @@ pub(super) fn mutation(
         A::RetireOwner(v) => ExecutionAction::Retire {
             old: old(v.expected)?,
         },
+        A::SealShuffle(v) => ExecutionAction::SealShuffle {
+            old: old(v.expected)?,
+        },
         A::ReplaceExpired(v) => ExecutionAction::ReplaceExpired {
             old: old(v.expected)?,
             lease_millis: required(v.lease_millis, "execution lease")?,
@@ -264,6 +267,11 @@ pub(super) fn receipt(
     };
     use wire::execution_owner_mutation_receipt::Outcome;
     let outcome = match v.outcome {
+        ExecutionOwnerOutcome::ShuffleSealed { has_scope } => {
+            Outcome::ShuffleSealed(wire::ExecutionShuffleSealed {
+                has_scope: Some(has_scope),
+            })
+        }
         ExecutionOwnerOutcome::ScheduledQuality { closed, next } => {
             Outcome::ScheduledQuality(wire::ScheduledQualityPage {
                 closed: closed.map(|event| wire::ClosedScheduledQuality {
@@ -288,6 +296,7 @@ pub(super) fn receipt(
         } => Outcome::Anchor(ownership(AnchorState {
             anchor,
             version: anchor_version,
+            shuffle_sealed: false,
             recovery_drain_state,
             retired,
             coordinator_work,
@@ -361,6 +370,92 @@ pub(super) fn unavailable(v: ReadFailure) -> wire::CurrentAnchorUnavailable {
 
 #[cfg(test)]
 mod quality;
+
+#[cfg(test)]
+#[test]
+fn shuffle_seal_requires_the_original_execution_and_publishes_explicit_scope_presence() {
+    use crate::codec::wire_route;
+    use meta_protocol::{
+        command::InstantValue,
+        coordinator::{CoordinatorFence, CoordinatorIdentity},
+        root::directory::EXECUTION_OWNER_SCOPE,
+    };
+    use wire::{execution_owner_mutation_receipt::Outcome, execution_owner_mutation_request::Action};
+
+    let owner = CoordinatorFence {
+        identity: CoordinatorIdentity {
+            coordinator_id: "owner".into(),
+            incarnation: "inc".into(),
+        },
+        generation: 2,
+        token: 5,
+    };
+    let intent = ExecutionOwnerIntent {
+        operation_id: b"shuffle-seal".to_vec(),
+        execution_id: "execution".into(),
+        owner: owner.clone(),
+        absolute_deadline: InstantValue {
+            epoch_second: 1_800_000_000,
+            nano: 0,
+        },
+        action: ExecutionAction::SealShuffle {
+            old: ExpectedExecution {
+                owner_id: owner.identity.coordinator_id.clone(),
+                owner_incarnation: owner.identity.incarnation.clone(),
+                token: 7,
+                version: 3,
+            },
+        },
+    };
+    let request = |expected| wire::ExecutionOwnerMutationRequest {
+        route: Some(wire_route(MetaScopeRoute {
+            cluster_incarnation: b"cluster".to_vec(),
+            group_id: b"root".to_vec(),
+            scope_id: EXECUTION_OWNER_SCOPE.to_vec(),
+            owner_epoch: 1,
+            directory_revision: 23,
+            authority_epoch: 11,
+        })),
+        operation_id: intent.operation_id.clone(),
+        execution_id: intent.execution_id.clone(),
+        owner: Some(wire_coordinator_fence(owner.clone())),
+        absolute_deadline: Some(wire_time(intent.absolute_deadline)),
+        intent_sha256: intent.digest().unwrap().to_vec(),
+        action: Some(Action::SealShuffle(wire::ExecutionSealShuffle { expected })),
+    };
+    let mut expected = wire::ExecutionExpectedOwner {
+        owner_id: owner.identity.coordinator_id.clone(),
+        owner_incarnation: owner.identity.incarnation.clone(),
+        fencing_token: Some(7),
+        version: Some(3),
+    };
+    let raw = request(Some(expected.clone())).encode_to_vec();
+    let (_, decoded, digest) =
+        mutation(wire::ExecutionOwnerMutationRequest::decode(raw.as_slice()).unwrap()).unwrap();
+    assert_eq!(decoded, intent);
+    assert!(mutation(request(None)).is_err());
+    expected.fencing_token = Some(8);
+    assert!(mutation(request(Some(expected))).is_err());
+    for has_scope in [false, true] {
+        let original = ExecutionOwnerReceipt {
+            operation_id: intent.operation_id.clone(),
+            intent_sha256: digest,
+            absolute_deadline: intent.absolute_deadline,
+            applied_revision: 12,
+            owner: owner.clone(),
+            outcome: ExecutionOwnerOutcome::ShuffleSealed { has_scope },
+        };
+        let reply = receipt(original, || Ok(())).unwrap().encode_to_vec();
+        let reply = wire::ExecutionOwnerMutationReceipt::decode(reply.as_slice()).unwrap();
+        assert_eq!(reply.publication_revision, None);
+        assert_eq!(
+            reply.outcome,
+            Some(Outcome::ShuffleSealed(wire::ExecutionShuffleSealed {
+                has_scope: Some(has_scope),
+            }))
+        );
+    }
+}
 
 #[cfg(test)]
 mod bulk_wire_tests {

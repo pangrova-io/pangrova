@@ -2,6 +2,7 @@ package org.pangrova.shuffle.server;
 
 import org.pangrova.protocol.meta.v1.ReadShuffleCustodyRequest;
 import org.pangrova.protocol.meta.v1.ShuffleCustodyScope.Phase;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.shuffle.server.ShuffleServiceModel.CleanupCommand;
 import org.pangrova.shuffle.server.ShuffleServiceModel.CleanupLease;
 import org.pangrova.shuffle.server.ShuffleServiceModel.CleanupPlan;
@@ -42,7 +43,12 @@ abstract class MetaShuffleCleanup implements ShuffleCleanupStore {
         return scope(query).scope.getAllocationIdList();
     }
 
+    abstract void requireCleanupOwner(ShuffleCustodyState cut, ExecutionOwnerIdentity owner);
+
     private static CleanupReceipt receipt(ShuffleCustodyState cut) {
+        if (cut.generation > cut.owner.getFencingToken()) {
+            throw new IllegalStateException("shuffle revocation is newer than its custody owner");
+        }
         return new CleanupReceipt(cut.query, cut.generation, cut.retiredAt, cut.uncertain);
     }
 
@@ -55,7 +61,9 @@ abstract class MetaShuffleCleanup implements ShuffleCleanupStore {
     public CleanupStart beginCleanup(CleanupCommand command, CleanupLease lease) {
         var cut = scope(command.queryId());
         if (cut.scope.getPhase() == Phase.CLEANED) {
-            if (!cut.owner.equals(command.owner())) throw new SecurityException("shuffle receipt owner changed");
+            // A lost reply may outlive both the server and the issuing Coordinator.
+            // Only a currently live owner may read this immutable receipt.
+            requireCleanupOwner(cut, command.owner());
             return receipt(cut);
         }
         return claim(cut, command, lease);
@@ -81,7 +89,7 @@ abstract class MetaShuffleCleanup implements ShuffleCleanupStore {
         long blocked = blockedUntil(cut);
         if (!cut.pins.isEmpty() || blocked > cut.now) {
             if (command != null && cut.scope.getPhase() == Phase.ACTIVE) {
-                cut.generation = Math.addExact(cut.scope.getRevision(), 1);
+                cut.generation = command.owner().getFencingToken();
                 cut.publish(client, 2, command.owner(), lease.expiresAtMs());
             }
             throw new IllegalStateException("shuffle custody is still protected");
@@ -99,7 +107,9 @@ abstract class MetaShuffleCleanup implements ShuffleCleanupStore {
                 if (!item.terminalSweep) item.sweepDue = cut.now;
             }
         }
-        if (active) cut.generation = Math.addExact(cut.scope.getRevision(), 1);
+        // The revocation generation belongs to the execution fence. A custody
+        // revision orders Raft writes and is unrelated to a Coordinator takeover.
+        if (active) cut.generation = (command == null ? cut.owner : command.owner()).getFencingToken();
         if (command != null) {
             cut.publish(client, active ? 2 : 9, command.owner(), cut.leaseUntil);
         } else {

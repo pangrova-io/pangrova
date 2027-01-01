@@ -1606,6 +1606,8 @@ message ReadFileRegistryRequest {
     // The second form returns an existing proof only and cannot issue a ticket.
     bytes copy_source = 20;
     bytes stage_directory = 21;
+    // Original Stage retention command. A read only revalidates its existing hold.
+    bytes retained_stage = 22;
   }
 }
 
@@ -1879,6 +1881,19 @@ message FileRegistryCut {
   AnchorInstant observed_at = 2;
 }
 
+message RetainedStageObservation {
+  FileRegistryCut cut = 1;
+  bytes request_sha256 = 2;
+  string locator = 3;
+  uint32 provider = 4;
+  bytes backend_sha256 = 5;
+  string object_key = 6;
+  string version_id = 7;
+  optional uint64 size_bytes = 8;
+  bytes content_sha256 = 9;
+  string mime_type = 10;
+}
+
 message ReadFileRegistryResponse {
   oneof result {
     FileRegistryFileSpaceObservation file_space = 1;
@@ -1892,6 +1907,7 @@ message ReadFileRegistryResponse {
     StageImportBase stage_base = 12;
     CopySourceObservation copy_source = 13;
     StageDirectoryObservation stage_directory = 14;
+    RetainedStageObservation retained_stage = 15;
     FileRegistryMissing missing = 5;
     SourceAuthorityUnavailable unavailable = 6;
   }

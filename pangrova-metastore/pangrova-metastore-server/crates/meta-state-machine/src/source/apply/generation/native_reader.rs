@@ -51,11 +51,37 @@ pub(in crate::source) fn access(
         }),
     )
 }
+struct Observation {
+    binding: gen::Binding,
+    index: Hold,
+    original: Vec<u8>,
+    overlay: Vec<Cell>,
+}
+
+impl Observation {
+    /// A foreground projection may already own this overlay when ANN planning begins.
+    /// Revalidate it in the same view without renewing it or replacing an earlier pair.
+    fn held(&self, s: &mut Selected<'_, '_>) -> io::Result<(reader::Pair, Option<reader::Pair>)> {
+        let index = reader::pair(s, &cells(&self.binding, &self.index))?;
+        let input = if self.overlay.is_empty() { None } else { Some(reader::pair(s, &self.overlay)?) };
+        Ok((index, input))
+    }
+}
+
+fn retained(index: reader::Pair, input: Option<reader::Pair>) -> bool {
+    use reader::Pair::Held;
+    match (index, input) {
+        (Held(_), None) => true,
+        (Held(at), Some(Held(source))) => source <= at,
+        _ => false,
+    }
+}
+
 fn observed(
     s: &mut Selected<'_, '_>,
     r: &Request,
     now: InstantValue,
-) -> io::Result<Option<(gen::Binding, Hold, Vec<u8>)>> {
+) -> io::Result<Option<Observation>> {
     let t = &r.table;
     let g = s.generation;
     let p = &r.subject.principal;
@@ -92,8 +118,8 @@ fn observed(
     let Some(policy) = s.table_read_policy(&table, &acl, p, r.authorization)? else {
         return Ok(None);
     };
-    // Generated ANN needs a separate current model/deployment grant; never borrow it here.
-    if table.generated.is_some()
+    // Text and plain physical jobs cannot stand in for a generated VECTOR producer.
+    if table.generated.is_some() && r.text_reader
         || table.column_tags.requires_mask()
         || root.catalog_revision != r.catalog_revision
         || policy.row_filter.is_some()
@@ -185,6 +211,18 @@ fn observed(
     {
         return Ok(None);
     }
+    let overlay = if let Some(head) = table.generated.as_deref() {
+        let request = model::generated::projection(r, head.declaration);
+        let Some(rows) = reader::index_input(s, &request, head, &job, r.snapshot.head_revision, issued)? else {
+            return Ok(None);
+        };
+        rows
+    } else {
+        if !r.text_reader && !model::generated::physical(&job) {
+            return Ok(None);
+        }
+        Vec::new()
+    };
     let h = Hold {
         request: r.clone(),
         issued,
@@ -193,7 +231,12 @@ fn observed(
         reports: proof.reports,
         at: proof.at,
     };
-    Ok(Some((done.binding.clone(), h, bytes)))
+    Ok(Some(Observation {
+        binding: done.binding.clone(),
+        index: h,
+        original: bytes,
+        overlay,
+    }))
 }
 fn cells(b: &gen::Binding, h: &Hold) -> Vec<Cell> {
     [false, true]
@@ -210,29 +253,13 @@ pub(super) fn acquire(
     revision: u64,
     now: InstantValue,
 ) -> Result<Vec<Change>, PlanError> {
-    let (b, h, _) = observed(s, r, now)?.ok_or(PlanError::Denied)?;
-    let rows = cells(&b, &h);
-    let mut previous = None;
-    let mut count_existing = 0;
-    for row in &rows {
-        if let Some((at, cell)) = s.table_cell::<SourceCell>(row.key(s.generation).map_err(err)?)? {
-            let SourceCell::Generation(actual) = cell else {
-                return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));
-            };
-            if *actual != *row || at <= h.published || previous.is_some_and(|p| p != at) {
-                return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));
-            }
-            previous = Some(at);
-            count_existing += 1;
-        }
-    }
-    if count_existing != 0 {
-        // A retry may rediscover the identical durable pair. Never repair a torn
-        // pair in-place, borrow another reader, or renew a lost grant.
-        if count_existing != rows.len() || s.exhausted {
-            return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));
-        }
+    let observation = observed(s, r, now)?.ok_or(PlanError::Denied)?;
+    let (index, input) = observation.held(s)?;
+    if retained(index, input) {
         return Ok(Vec::new());
+    }
+    if index != reader::Pair::Vacant || input == Some(reader::Pair::Conflict) {
+        return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));
     }
     let prefix = model::execution_prefix(s.generation,&r.owner.execution_id,r.text_reader).map_err(err)?;
     let mut count = 0;
@@ -242,6 +269,11 @@ pub(super) fn acquire(
     })? || count >= model::MAX_READS
     {
         return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
+    }
+    let mut rows = cells(&observation.binding, &observation.index);
+    if input == Some(reader::Pair::Vacant) {
+        reader::require_capacity(s, &r.owner.execution_id)?;
+        rows.extend(observation.overlay);
     }
     let changes = s.plan_row(None, Some(&Original(rows)), revision)?;
     if s.exhausted {
@@ -272,32 +304,22 @@ pub(in crate::source) fn select(
             ..Default::default()
         }));
     }
-    let Some((b, h, bytes)) = current else {
+    let Some(observation) = current else {
         return Ok(None);
     };
-    let mut cut = None;
-    for row in cells(&b, &h) {
-        let Some((at, SourceCell::Generation(actual))) =
-            s.table_cell::<SourceCell>(row.key(s.generation).map_err(err)?)?
-        else {
-            return Ok(None);
-        };
-        if *actual != row || at <= h.published || cut.is_some_and(|before| before != at) {
-            return Ok(None);
-        }
-        cut = Some(at);
-    }
-    if s.exhausted {
+    let h = &observation.index;
+    let (index, input) = observation.held(s)?;
+    if !retained(index, input) || s.exhausted {
         return Ok(None);
     }
     let mut result = if let Some(rank) = q.rank {
-        let Some(reply) = reader::native_receipt(s, &b, &bytes, rank)? else {
+        let Some(reply) = reader::native_receipt(s, &observation.binding, &observation.original, rank)? else {
             return Ok(None);
         };
         reply
     } else {
         gen::Observation {
-            original: Some(bytes),
+            original: Some(observation.original),
             ..Default::default()
         }
     };
@@ -382,4 +404,21 @@ fn retire_purpose(view:&ReadView<'_>,g:u64,applied:meta_protocol::storage::Persi
         }
     }
     Ok((rows, intents))
+}
+
+#[cfg(test)]
+mod generated_tests {
+    use super::{reader::Pair::*, retained};
+
+    #[test]
+    fn only_an_identical_earlier_or_atomic_overlay_can_back_an_index_reader() {
+        assert!(retained(Held(10), None));
+        assert!(retained(Held(10), Some(Held(10))));
+        assert!(retained(Held(10), Some(Held(9))));
+        assert!(!retained(Held(10), Some(Held(11))));
+        assert!(!retained(Held(10), Some(Vacant)));
+        assert!(!retained(Held(10), Some(Conflict)));
+        assert!(!retained(Conflict, Some(Held(10))));
+        assert!(!retained(Vacant, Some(Held(10))));
+    }
 }

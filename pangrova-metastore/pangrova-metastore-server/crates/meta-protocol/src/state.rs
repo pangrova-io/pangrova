@@ -200,6 +200,8 @@ pub(crate) fn read_anchor(c: &mut Cursor<'_>) -> Result<AnchorReceipt, CodecErro
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AnchorState {
+    /// Monotone admission fence. It survives renewal, takeover and retirement.
+    pub shuffle_sealed: bool,
     pub anchor: AnchorReceipt,
     pub version: i64,
     pub recovery_drain_state: u8,
@@ -264,6 +266,15 @@ impl AnchorState {
         }
         Ok(p)
     }
+    /// Transitions have no synthetic applied revision. The persisted record
+    /// separately checks its publication cut against the actual log index.
+    pub fn validate_transition(&self) -> Result<(), CodecError> {
+        self.payload()?;
+        if self.publication_revision.is_some_and(|r| self.query_tenant.is_none() || r > i64::MAX as u64) {
+            return Err(CodecError::Inconsistent);
+        }
+        Ok(())
+    }
     fn state_payload(&self, revision: u64) -> Result<Vec<u8>, CodecError> {
         let mut p = self.payload()?;
         if let Some(publication) = self.publication_revision {
@@ -272,8 +283,10 @@ impl AnchorState {
             }
             // Optional versioned suffix belongs to persisted state only. The
             // receipt retains its existing separately framed publication field.
-            p.push(1);
+            p.push(if self.shuffle_sealed { 3 } else { 1 });
             p.extend(publication.to_be_bytes());
+        } else if self.shuffle_sealed {
+            p.push(2);
         }
         Ok(p)
     }
@@ -294,10 +307,15 @@ impl AnchorState {
         let mut c = Cursor::new(p);
         let mut v = Self::read_payload(&mut c)?;
         if !c.rest.is_empty() {
-            if c.u8()? != 1 {
-                return Err(CodecError::NonCanonical);
+            match c.u8()? {
+                1 => v.publication_revision = Some(c.u64()?),
+                2 => v.shuffle_sealed = true,
+                3 => {
+                    v.shuffle_sealed = true;
+                    v.publication_revision = Some(c.u64()?);
+                }
+                _ => return Err(CodecError::NonCanonical),
             }
-            v.publication_revision = Some(c.u64()?);
         }
         c.finish()?;
         if v.state_payload(rev)? != p {
@@ -308,6 +326,7 @@ impl AnchorState {
     pub(crate) fn read_payload(c: &mut Cursor<'_>) -> Result<Self, CodecError> {
         Ok(Self {
             anchor: read_anchor(c)?,
+            shuffle_sealed: false,
             version: c.u64()? as i64,
             recovery_drain_state: c.u8()?,
             retired: flag(c)?,
@@ -2204,6 +2223,7 @@ mod tests {
 
     fn anchor(c: &RenewOwnedCommand, id: &str, expiry: i64) -> (AnchorState, OwnerIndex) {
         let a = AnchorState {
+            shuffle_sealed: false,
             publication_revision: None,
             anchor: AnchorReceipt {
                 execution_id: id.into(),

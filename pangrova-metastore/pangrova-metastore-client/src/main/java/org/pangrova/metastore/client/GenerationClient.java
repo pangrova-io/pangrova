@@ -216,6 +216,67 @@ public final class GenerationClient {
         return completion(page).orElseThrow();
     }
 
+    /** The producer comes from the signed index job and the current, unissued page lease. */
+    public record IndexInput(UUID table, GeneratedNativePublication publication) {}
+
+    public IndexInput heldIndexInput(Work index, DdlOwner owner, int position, long fence, Instant end,
+            MetaCallDeadline workflow) throws IOException {
+        var selector = indexInputSelector(index, owner, position, fence, -1);
+        var page = read(ReadGenerationRequest.newBuilder().setGeneratedReader(selector), end, workflow);
+        if (!page.hasOriginal() || !page.hasGeneratedPublication() || page.hasCompletion()
+                || page.hasGrant() || page.hasNext() || page.hasNextPage() || page.getCandidatesCount() != 0
+                || page.getApplied().getIndex() < fence || page.getGeneratedPublication().size() > 64 * 1024) {
+            throw invalid("Expected the generated input of the current index page");
+        }
+        var job = Submission.decode(page.getOriginal().toByteArray());
+        try (var in = new DataInputStream(page.getGeneratedPublication().newInput())) {
+            if (!Arrays.equals(in.readNBytes(selector.size()), selector.toByteArray())) {
+                throw invalid("Foreign generated index lease");
+            }
+            var table = new UUID(in.readLong(), in.readLong());
+            var column = field(in);
+            var result = GeneratedNativePublication.read(in, job, page.getApplied().getIndex(),
+                    index.original().tenant(), table, column);
+            if (result.sourcePublicationRevision() >= fence) throw invalid("Late generated index input");
+            return new IndexInput(table, result);
+        }
+    }
+
+    public Completion indexInputReceipt(Work index, DdlOwner owner, int position, long fence,
+            GeneratedNativePublication input, int rank, Instant end, MetaCallDeadline workflow) {
+        if (rank < 0 || rank >= Work.firstStage(input.original()).size()
+                || !input.original().tenant().equals(index.original().tenant())
+                || input.sourcePublicationRevision() >= fence) throw invalid("Foreign generated index input receipt");
+        var selector = indexInputSelector(index, owner, position, fence, rank);
+        var page = read(ReadGenerationRequest.newBuilder().setGeneratedReader(selector), end, workflow);
+        if (page.hasOriginal() || page.hasGeneratedPublication() || page.hasGrant() || !page.hasCompletion()
+                || page.hasNext() || page.hasNextPage() || page.getCandidatesCount() != 0
+                || page.getApplied().getIndex() < fence) throw invalid("Expected a generated index input receipt");
+        return completion(page).orElseThrow();
+    }
+
+    private ByteString indexInputSelector(Work work, DdlOwner owner, int position, long fence, int rank) {
+        var job = work.original();
+        if (!"VECTOR_INDEX".equals(job.artifactType()) || !"BUILD".equals(job.executionKind())
+                || !SourceAuthorityChecks.digestMatches(owner.coordinatorCertificate(), certificate)
+                || position < 0 || position >= work.initial().size() || fence <= 0 || rank < -1 || rank >= 4096
+                || work.publication().isPresent() || work.cancelled().isPresent() || work.failed().isPresent()) {
+            throw invalid("Expected a live vector index page lease");
+        }
+        return ByteString.copyFrom(encode(out -> {
+            out.writeByte(5);
+            SourceCatalogIntentCodec.writeOwner(out, owner);
+            field(out, job.tenant());
+            field(out, job.job());
+            out.write(hash(new byte[0], job.canonical()));
+            out.write(work.grant().orElseThrow(() -> invalid("Missing index read policy")).digest().toByteArray());
+            out.writeShort(position);
+            out.writeLong(fence);
+            out.writeBoolean(rank >= 0);
+            if (rank >= 0) out.writeShort(rank);
+        }));
+    }
+
     /** Dataset pinning happened atomically in TrainingDatasetClient; this operation cannot acquire an alternate holder. */
     public GeneratedDatasetReader.Held heldDataset(GeneratedDatasetReader.Request r, Instant end,MetaCallDeadline wf) throws IOException {
         if(!certificate.equals(ByteString.copyFrom(r.actor().certificateSha256())))throw invalid("Foreign Dataset actor");

@@ -11,8 +11,8 @@ import org.pangrova.metastore.client.ExecutionOwnerOperation;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore;
-import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.persistence.query.api.exception.TenantCapacityExceededException;
+import org.pangrova.persistence.query.api.lifecycle.ShuffleCleanupIntentStore;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
 import org.pangrova.protocol.meta.v1.ExecutionAcquireFresh;
 import org.pangrova.protocol.meta.v1.ExecutionAcquireQualityRead;
@@ -26,12 +26,14 @@ import org.pangrova.protocol.meta.v1.ExecutionRecoverCoordinatorWork;
 import org.pangrova.protocol.meta.v1.ExecutionRenewOwned;
 import org.pangrova.protocol.meta.v1.ExecutionReplaceExpired;
 import org.pangrova.protocol.meta.v1.ExecutionRetireOwner;
+import org.pangrova.protocol.meta.v1.ExecutionSealShuffle;
 import org.pangrova.protocol.meta.v1.ExecutionTenantPermit;
 import org.pangrova.protocol.meta.v1.ExecutionYieldOwner;
 import org.pangrova.protocol.meta.v1.ExecutionYieldOwned;
 import org.pangrova.protocol.meta.v1.PersistedExecutionOwnership;
 import org.pangrova.protocol.meta.v1.ReadExecutionOwnershipResponse;
 import org.pangrova.protocol.meta.v1.ResolveExecutionOwnerResponse;
+import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -63,7 +65,7 @@ import static org.pangrova.server.coordinator.bootstrap.MetaExecutionGrants.same
  * There is no PostgreSQL execution-anchor fallback.
  */
 @ThreadSafe
-final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
+final class MetaExecutionAnchorStore implements ExecutionAnchorStore, ShuffleCleanupIntentStore {
     private static final Logger LOG = LoggerFactory.getLogger(MetaExecutionAnchorStore.class);
     private final ExecutionRosterGate roster = new ExecutionRosterGate();
     private static final int MAX_RELEASE_CHECKS = 32;
@@ -90,6 +92,11 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
     private final Set<String> granting = new HashSet<>();
     private final Map<String, ExecutionOwnerOperation> unresolved = new LinkedHashMap<>();
     private final Map<String, Withheld> withheld = new LinkedHashMap<>();
+
+    // Only exact receipts are reusable. A seal is monotonic until retirement, but the right to
+    // act on it is not: every caller still needs a current read under the original process and token.
+    private record ShuffleSeal(long token, long priorVersion, long revision, boolean hasScope) {}
+    private final Map<String, ShuffleSeal> seals = new LinkedHashMap<>();
 
     private enum Release {
         YIELD, RETIRE, LOCALLY_DRAINED, RECOVERED_RETIRE;
@@ -395,6 +402,94 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
         return ExecutionOwnerMutationRequest.newBuilder().setExecutionId(before.getAnchor().getExecutionId())
                 .setOperationId(operationId()).setReserveCoordinatorWork(coordinatorWork.action(expected(before)))
                 .build();
+    }
+
+    @Override
+    public void markPending(ExecutionAnchor grant) {
+        sealShuffle(grant, false);
+    }
+
+    @Override
+    public boolean completeWithoutScope(ExecutionAnchor grant) {
+        return !sealShuffle(grant, false);
+    }
+
+    @Override
+    public boolean prepareProvenRecovery(ExecutionAnchor grant) {
+        return sealShuffle(grant, true);
+    }
+
+    private boolean sealShuffle(ExecutionAnchor grant, boolean recovery) {
+        return roster.changeLease((absolute, budget) -> {
+            String id = grant.executionId();
+            var current = authority(budget);
+            MetaExecutionGrants.requireOwnProcess(current.fence(), grant.ownerId(), grant.ownerIncarnation());
+            requireRegistered(current, budget);
+            requireSettled(id);
+            var observed = readOwnership(current, id, absolute, 0);
+            var owner = observed.getOwner();
+            if (!observed.hasOwner() || !live(owner) || owner.getRecoveryDrainState() != (recovery ? 1 : 0)
+                    || !MetaExecutionGrants.sameOrRenewed(grant, anchor(owner.getAnchor()))) {
+                throw new IllegalStateException("Shuffle seal requires the original live execution grant");
+            }
+            var work = owner.getCoordinatorWork();
+            if (recovery && owner.hasCoordinatorWork()
+                    && (!work.getExited() || work.getToken() >= grant.fencingToken())) {
+                throw new IllegalStateException("Shuffle recovery requires the predecessor's confirmed exit");
+            }
+            Instant expiry = MetaWireCodec.decodeInstant(owner.getAnchor().getExpiresAt());
+            Instant observedAt = MetaWireCodec.decodeInstant(observed.getObservedAt());
+            if (grant.acquiredAt().isAfter(observedAt) || !expiry.isAfter(observedAt)) {
+                throw new IllegalStateException("Shuffle grant is outside the observed lease interval");
+            }
+            budget.limit(expiry);
+            requireRegistered(current, budget);
+            budget.requireLive();
+            ExecutionOwnerMutationRequest request;
+            synchronized (this) {
+                requireSettled(id);
+                var sealed = seals.get(id);
+                if (sealed != null && sealed.token() == grant.fencingToken()) {
+                    if (owner.getVersion() <= sealed.priorVersion()
+                            || Long.compareUnsigned(observed.getApplied().getIndex(), sealed.revision()) < 0) {
+                        throw new IllegalStateException("Execution observation predates Shuffle seal");
+                    }
+                    return sealed.hasScope();
+                }
+                request = ExecutionOwnerMutationRequest.newBuilder().setExecutionId(id).setOperationId(operationId())
+                        .setSealShuffle(ExecutionSealShuffle.newBuilder().setExpected(expected(owner))).build();
+                reserve(request);
+            }
+            try {
+                var limit = expiry.isBefore(absolute) ? expiry : absolute;
+                var response = submit(current.client().begin(request, limit), limit);
+                if (!response.hasReceipt()) {
+                    throw new IllegalStateException("Shuffle seal rejected: " + response.getRejected().getReason());
+                }
+                var receipt = response.getReceipt();
+                if (Long.compareUnsigned(receipt.getAppliedRevision(), observed.getApplied().getIndex()) <= 0) {
+                    throw new IllegalStateException("Shuffle seal did not advance the execution read cut");
+                }
+                var seal = rememberSeal(request, receipt);
+                requireRegistered(current, budget);
+                budget.requireLive();
+                return seal.hasScope();
+            } finally {
+                synchronized (this) {
+                    granting.remove(id);
+                }
+            }
+        });
+    }
+
+    private synchronized ShuffleSeal rememberSeal(ExecutionOwnerMutationRequest original,
+            ExecutionOwnerMutationReceipt receipt) {
+        var expected = original.getSealShuffle().getExpected();
+        var seal = new ShuffleSeal(expected.getFencingToken(), expected.getVersion(),
+                receipt.getAppliedRevision(), receipt.getShuffleSealed().getHasScope());
+        seals.put(original.getExecutionId(), seal);
+        if (seals.size() > maxAnchors) seals.remove(seals.keySet().iterator().next());
+        return seal;
     }
 
     @Override
@@ -731,7 +826,8 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
         // A process-wide renewal owns no per-query slot. It can overlap a local work reservation.
         var bulk = unresolved.get("");
         int pending = unresolved.size();
-        if (original.hasReserveCoordinatorWork() && bulk != null && bulk.original().hasRenewOwned()) pending--;
+        if ((original.hasReserveCoordinatorWork() || original.hasSealShuffle())
+                && bulk != null && bulk.original().hasRenewOwned()) pending--;
         if ((executionId.isEmpty() && (!granting.isEmpty() || !unresolved.isEmpty()))
                 || count > maxAnchors - granting.size() - pending - withheld.size()) {
             throw new IllegalStateException("Meta execution grant conflicts with pending work or exceeds bound");
@@ -757,21 +853,25 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
         }
     }
 
-    // Unresolved grants and releases fence roster changes. A work marker fences only its own execution.
+    private static boolean fencesRoster(ExecutionOwnerOperation operation) {
+        return !operation.isCoordinatorWork() && !operation.isShuffleSeal();
+    }
+
+    // Unresolved grants and releases fence roster changes. Markers and seals fence only their execution.
     // Bound each tick to one status read, rotating markers so one missing receipt cannot starve the rest.
     private void resolveOutstanding(Authority current, List<ExecutionAnchor> retired) {
         ExecutionOwnerOperation operation;
         synchronized (this) {
             if (unresolved.isEmpty()) return;
-            operation = unresolved.values().stream().filter(value -> !value.isCoordinatorWork())
+            operation = unresolved.values().stream().filter(MetaExecutionAnchorStore::fencesRoster)
                     .findFirst().orElseGet(() -> unresolved.values().iterator().next());
-            if (operation.isCoordinatorWork()) {
+            if (!fencesRoster(operation)) {
                 String id = operation.original().getExecutionId();
                 unresolved.put(id, unresolved.remove(id));
             }
         }
-        if (operation.isCoordinatorWork()) {
-            resolveWorkMarker(current, operation);
+        if (!fencesRoster(operation)) {
+            resolveLocalEffect(current, operation);
             return;
         }
         var original = operation.original();
@@ -807,21 +907,27 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
         }
     }
 
-    private void resolveWorkMarker(Authority current, ExecutionOwnerOperation operation) {
+    private void resolveLocalEffect(Authority current, ExecutionOwnerOperation operation) {
         String id = operation.original().getExecutionId();
         try {
-            if (operation.reconcileCoordinatorWork(MetaCallDeadline.absoluteAfter(Duration.ofSeconds(1)),
-                    current.membership())) {
-                synchronized (this) {
-                    unresolved.remove(id, operation);
-                }
+            var deadline = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(1));
+            if (operation.isShuffleSeal()) {
+                var status = operation.reconcileOwnership(deadline, current.membership());
+                if (operation.unresolved()) return;
+                if (status.hasReceipt()) rememberSeal(operation.original(), status.getReceipt());
+            } else if (!operation.reconcileCoordinatorWork(deadline, current.membership())) {
+                return;
+            }
+            synchronized (this) {
+                unresolved.remove(id, operation);
             }
         } catch (StatusRuntimeException failure) {
             var code = failure.getStatus().getCode();
             if (code != io.grpc.Status.Code.UNAVAILABLE && code != io.grpc.Status.Code.DEADLINE_EXCEEDED) {
-                throw new IllegalStateException("Meta execution work status RPC failed: " + code, failure);
+                throw new IllegalStateException("Meta execution effect status RPC failed: " + code, failure);
             }
-            LOG.warn("event=meta_execution_work_pending queryId={} code={}", id, code, failure);
+            LOG.warn("event=meta_execution_effect_pending queryId={} action={} code={}",
+                    id, operation.original().getActionCase(), code, failure);
         }
     }
 

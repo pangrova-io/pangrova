@@ -22,7 +22,11 @@ fn read(s: &mut Selected<'_, '_>, key: Vec<u8>) -> io::Result<Option<Cell>> {
         _ => Err(err("foreign exact Stage row")),
     }
 }
-fn current_slot(s: &mut Selected<'_, '_>, job: &Job, n: u16) -> io::Result<Option<Slot>> {
+pub(super) fn current_slot(
+    s: &mut Selected<'_, '_>,
+    job: &Job,
+    n: u16,
+) -> io::Result<Option<Slot>> {
     let g = s.generation;
     let key = x::slot(g, job.original.import_id, n).map_err(err)?;
     let row = read(s, key)?;
@@ -41,7 +45,11 @@ fn current_slot(s: &mut Selected<'_, '_>, job: &Job, n: u16) -> io::Result<Optio
     }
     Ok(Some(slot))
 }
-fn selected(s: &mut Selected<'_, '_>, job: &Job, slot: &Slot) -> io::Result<Option<Winner>> {
+pub(super) fn selected(
+    s: &mut Selected<'_, '_>,
+    job: &Job,
+    slot: &Slot,
+) -> io::Result<Option<Winner>> {
     let expected = Winner::from_slot(job, slot).map_err(err)?;
     let row = read(s, x::winner(s.generation, expected.scope).map_err(err)?)?;
     if s.exhausted {

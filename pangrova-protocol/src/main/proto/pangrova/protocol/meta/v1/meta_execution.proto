@@ -193,6 +193,11 @@ message ExecutionAcquireFresh {
 }
 
 // Retirement requires the exact current grant and completed physical work.
+// Atomically stop new Shuffle registrations under the current execution grant.
+// Cleanup still needs the original scope, transfer proofs and physical drain.
+message ExecutionSealShuffle { ExecutionExpectedOwner expected = 1; }
+message ExecutionShuffleSealed { optional bool has_scope = 1; }
+
 message ExecutionRetireOwner { ExecutionExpectedOwner expected = 1; }
 
 message ExecutionReplaceExpired { ExecutionExpectedOwner expected = 1; optional int64 lease_millis = 2; }
@@ -310,6 +315,7 @@ message ExecutionOwnerMutationRequest {
     ExecutionCloseExpiredScheduledQuality close_expired_scheduled_quality = 19;
     ExecutionRecoverCoordinatorWork recover_coordinator_work = 21;
     ExecutionAcquireQualityRead acquire_quality_read = 20;
+    ExecutionSealShuffle seal_shuffle = 22;
   }
 }
 
@@ -327,6 +333,7 @@ message ExecutionOwnerMutationReceipt {
     ExecutionClaimedExpired claimed_expired = 10;
     LeadershipTerm leadership = 11;
     ScheduledQualityPage scheduled_quality = 12;
+    ExecutionShuffleSealed shuffle_sealed = 14;
   }
   // Original tenant publication clock sampled by a fresh query or a quality child.
   // Explicit zero is a qualified empty history. Omission never authorizes a read.

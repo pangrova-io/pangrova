@@ -31,6 +31,17 @@ final class MetaGenerationReaderAuthority {
             throw denied();
         }
         var read = select.get(0);
+        var models = build.stageGraph().modelSnapshots();
+        var dependency = index.dependencySet().nativeGeneratedVectorIdentity(index.sourceId(), index.sourceSnapshot())
+                .orElseThrow(MetaGenerationReaderAuthority::denied).publication();
+        MetaGenerationJobs.requireGeneratedModels(index.sourceId(), original, producer.stageGraph().modelSnapshots());
+        var definition = original.definitionSnapshot().orElseThrow(MetaGenerationReaderAuthority::denied);
+        if (!index.jobId().equals(build.jobId()) || models.size() != 1 || !definition.models().contains(models.get(0))
+                || !dependency.modelSignatureSha256().equals(models.get(0).signature())
+                || !dependency.schemaSha256().equals(definition.declaration().schemaSha256())
+                || !dependency.generatedColumnsSha256().equals(definition.declaration().generatedColumnsSha256())) {
+            throw denied();
+        }
         var access = requireReader(index.tenantId(), reader, original, read);
         var table = read.table();
         var catalog = access.catalog(table.catalog()).orElseThrow(MetaGenerationReaderAuthority::denied);
@@ -59,7 +70,7 @@ final class MetaGenerationReaderAuthority {
             throw new SecurityException("Generated ANN reader must use the exact original source permission");
         }
         if (!snapshot.declaration().hasGeneratedColumns() || read.privilege() != Privilege.SELECT
-                || read.readMode() != AuthorizedReadMode.RAW_READ || read.columns().isEmpty()) {
+                || read.columns().isEmpty() || !untransformed(read)) {
             throw denied();
         }
         final CoordinatorMetaCatalogAuthority.Access access;
@@ -73,6 +84,16 @@ final class MetaGenerationReaderAuthority {
         }
         access.requireLive();
         return access;
+    }
+
+    // The managed INSERT compiler records an explicit observation for each source column.
+    // Only a complete observation with no transformation is equivalent to an unfiltered source.
+    static boolean untransformed(TablePermission read) {
+        if (read.readMode() == AuthorizedReadMode.RAW_READ) return true;
+        var policy = read.observedPolicy();
+        return read.readMode() == AuthorizedReadMode.SECURITY_TRANSFORMED
+                && policy.rowFilter().isEmpty() && policy.columnMasks().keySet().equals(read.columns())
+                && policy.columnMasks().values().stream().noneMatch(Optional::isPresent);
     }
 
     private static AuthorizationDeniedException denied() {

@@ -361,6 +361,13 @@ public final class PangrovaShuffleCoordinator
             if (!state.owner.equals(owner)) {
                 throw new IllegalStateException("Cannot clean another Shuffle execution owner's scope: " + queryId);
             }
+            if (state.stages.isEmpty() && state.cleanupAccess == null) {
+                // Register installs a local owner before the RPC. Only Meta's terminal
+                // seal can tell a rejected first registration from a lost reply.
+                // Leave original journal evidence available for the recovery path.
+                queryStates.remove(queryId, state);
+                return false;
+            }
             cleanupShuffleOwned(queryId, state);
             return true;
         });
@@ -425,6 +432,10 @@ public final class PangrovaShuffleCoordinator
                 || receipt.getRevocationGeneration() > owner.getFencingToken()
                 || receipt.getScopeConvergedAtEpochMillis() <= 0) {
             throw new IllegalStateException("Shuffle cleanup receipt is not bound to the requested query and owner");
+        }
+        var current = ownerResolver.resolve(request.getQueryId());
+        if (current == null || !owner.equals(toProtocol(current))) {
+            throw new SecurityException("Shuffle cleanup receipt arrived after ownership changed");
         }
         removeQueryState(request.getQueryId());
         LOG.info("event={} queryId={} revocationGeneration={} scopeConvergedAt={} uncertainWriteHandoff={}",

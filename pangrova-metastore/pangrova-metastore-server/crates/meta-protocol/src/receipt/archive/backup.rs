@@ -1584,6 +1584,7 @@ mod tests {
     }
     fn anchor(holder: &ArchiveAuthority) -> AnchorState {
         AnchorState {
+            shuffle_sealed: false,
             publication_revision: None,
             anchor: AnchorReceipt {
                 execution_id: holder.actor.execution_id.clone(),

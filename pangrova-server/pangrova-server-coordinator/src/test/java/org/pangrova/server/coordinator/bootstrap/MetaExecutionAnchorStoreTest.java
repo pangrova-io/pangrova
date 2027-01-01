@@ -1622,6 +1622,79 @@ final class MetaExecutionAnchorStoreTest {
         assertEquals(1, service.yields.get());
     }
 
+    @Test
+    void explicitNoScopeSealSurvivesRenewalButNeverAuthorizesAnotherGrant() {
+        var grant = store.tryAcquire("query", "coord", "one", LEASE).orElseThrow();
+        service.ready = false; // Already accepted work can close during drain.
+        store.markPending(grant);
+        var expected = service.original.getSealShuffle().getExpected();
+        assertEquals(grant.fencingToken(), expected.getFencingToken());
+        assertEquals(service.persisted.getVersion() - 1, expected.getVersion());
+        service.changeAtRead = TakeoverChange.SAME_VERSION;
+        assertThrows(IllegalStateException.class, () -> store.completeWithoutScope(grant));
+        service.changeAtRead = null;
+        assertTrue(store.completeWithoutScope(grant));
+        store.renewOwned("coord", "one", LEASE);
+        assertTrue(store.completeWithoutScope(grant));
+        assertThrows(IllegalStateException.class, () -> store.prepareProvenRecovery(grant));
+        service.changeAtRead = TakeoverChange.TOKEN;
+        assertThrows(IllegalStateException.class, () -> store.completeWithoutScope(grant));
+        assertEquals(1, service.seals.get());
+        assertEquals(0, service.lookups.get());
+    }
+
+    @Test
+    void recoveryRequiresAnExitedPredecessorAndCannotUseTheFreshCleanupPath() {
+        service.inheritedWork = ExecutionCoordinatorWork.newBuilder().setToken(7)
+                .setDomainId("12345678-1234-4234-9234-123456789abc")
+                .setIncarnationId("previous").setExited(true).build();
+        var recovery = store.claimExpired("coord", "one", LEASE, 1).get(0);
+        var original = service.persisted;
+        assertThrows(IllegalStateException.class, () -> store.markPending(recovery));
+        assertThrows(IllegalStateException.class, () -> store.completeWithoutScope(recovery));
+        service.persisted = original.toBuilder().setCoordinatorWork(service.inheritedWork.toBuilder()
+                .setToken(recovery.fencingToken()).setIncarnationId(recovery.ownerIncarnation())).build();
+        assertThrows(IllegalStateException.class, () -> store.prepareProvenRecovery(recovery));
+        assertEquals(0, service.seals.get());
+        service.persisted = original;
+        service.hasScope = true;
+        assertTrue(store.prepareProvenRecovery(recovery));
+        assertTrue(store.prepareProvenRecovery(recovery));
+        assertEquals(1, service.seals.get());
+    }
+
+    @Test
+    void lostSealResolvesOnlyItsOwnReceiptWhileTheRosterKeepsRenewing() {
+        var grant = store.tryAcquire("query", "coord", "one", LEASE).orElseThrow();
+        service.hasScope = true;
+        service.hideSeal = true;
+        assertThrows(IllegalStateException.class, () -> store.markPending(grant));
+        var original = service.original;
+        assertTrue(original.hasSealShuffle());
+        assertEquals(original, service.resolved);
+        assertThrows(IllegalStateException.class, () -> store.completeWithoutScope(grant));
+        assertEquals(1, store.renewOwned("coord", "one", LEASE).size());
+        assertEquals(original, service.resolved);
+        service.hideSeal = false;
+        assertEquals(1, store.renewOwned("coord", "one", LEASE).size());
+        assertEquals(original, service.resolved);
+        assertFalse(store.completeWithoutScope(grant));
+        assertEquals(1, service.seals.get());
+        assertEquals(3, service.lookups.get());
+    }
+
+    @Test
+    void rejectedSealIsNeverCachedAsAnEmptyScope() {
+        var grant = store.tryAcquire("query", "coord", "one", LEASE).orElseThrow();
+        service.denial = ExecutionOwnerRejected.Reason.CONFLICT;
+        assertThrows(IllegalStateException.class, () -> store.completeWithoutScope(grant));
+        service.denial = null;
+        service.hasScope = true;
+        assertFalse(store.completeWithoutScope(grant));
+        assertEquals(1, service.seals.get());
+        assertEquals(3, service.mutations.get());
+    }
+
     private void assertResolvedOnce() {
         assertEquals(1, service.mutations.get());
         assertEquals(1, service.lookups.get());
@@ -1645,6 +1718,10 @@ final class MetaExecutionAnchorStoreTest {
         private final AtomicInteger yields = new AtomicInteger();
         private final AtomicInteger retirements = new AtomicInteger();
         private final AtomicInteger exits = new AtomicInteger();
+        private final AtomicInteger seals = new AtomicInteger();
+        private volatile boolean hasScope;
+        private volatile boolean hideSeal;
+        private volatile ExecutionOwnerMutationReceipt sealReceipt;
         private volatile ExecutionOwnerRejected.Reason denial;
         private final AtomicInteger lookups = new AtomicInteger();
         private volatile Reply reply = Reply.LIVE;
@@ -1806,6 +1883,15 @@ final class MetaExecutionAnchorStoreTest {
                             .setRecoveryDrainState(1).setRetired(false).setAnchor(grant).build();
                 }
                 result.setClaimedExpired(ExecutionClaimedExpired.newBuilder().addAnchors(grant));
+            } else if (request.hasSealShuffle()) {
+                seals.incrementAndGet();
+                persisted = persisted.toBuilder().setVersion(persisted.getVersion() + 1).build();
+                result.getShuffleSealedBuilder().setHasScope(hasScope);
+                sealReceipt = result.build();
+                if (hideSeal) {
+                    out.onError(Status.UNAVAILABLE.asRuntimeException());
+                    return;
+                }
             } else if (request.hasRenewOwned()) {
                 result.setRenewedOwned(renew(grant.getExpiresAt()));
             } else if (request.hasReserveCoordinatorWork() || request.hasExitCoordinatorWork()) {
@@ -1924,13 +2010,14 @@ final class MetaExecutionAnchorStoreTest {
             resolved = target;
             var result = ResolveExecutionOwnerResponse.newBuilder();
             boolean marker = target.equals(pendingWork);
-            if (reply == Reply.MISSING || marker && (workReply != WorkReply.LIVE || workReceipt == null)) {
+            if (reply == Reply.MISSING || target.hasSealShuffle() && hideSeal
+                    || marker && (workReply != WorkReply.LIVE || workReceipt == null)) {
                 result.setMissing(ExecutionOwnerMissing.newBuilder().setOperationId(target.getOperationId())
                         .setIntentSha256(target.getIntentSha256()).setObservedAt(at(Instant.now()))
                         .setApplied(APPLIED.toBuilder().setNodeId(regressingLeader ? 2 : 1)
                                 .setIndex((regressingLeader ? 9 : 10) + mutations.get())));
             } else {
-                result.setReceipt(marker ? workReceipt : receipt);
+                result.setReceipt(target.hasSealShuffle() ? sealReceipt : marker ? workReceipt : receipt);
             }
             out.onNext(result.build());
             out.onCompleted();

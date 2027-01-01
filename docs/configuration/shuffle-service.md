@@ -243,8 +243,14 @@ serializes its batch sequence and producer-winner updates.
 
 When terminal cleanup closes the scope, the current execution owner can renew
 cleanup access while in-flight I/O drains. A successor can recover cleanup
-access after acquiring the durable anchor. The scope and its allocations stay
-closed to new data access during recovery.
+access after acquiring the durable anchor. If cleanup already finished, the
+service returns the original revocation token, convergence time and handoff
+flag to the live owner without deleting anything again. The token identifies
+the execution that first closed admission. A delayed reply cannot retire a
+successor's state. The scope and its allocations stay closed to new data
+access during recovery. After a first registration loses its reply, only the
+terminal MetaServer seal can confirm that no scope exists. A service lookup
+that fails or finds no row cannot confirm cleanup.
 The gRPC cleanup endpoint runs on a separate bounded executor with at most
 two workers, capped by `limits.io-threads`. Its admission queue uses
 `limits.max-queued-operations`. Object listing and deletion can occupy those

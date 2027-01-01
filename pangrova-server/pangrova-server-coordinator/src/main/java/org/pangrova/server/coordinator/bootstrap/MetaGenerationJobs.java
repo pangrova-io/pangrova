@@ -43,14 +43,17 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
     private final Supplier<CoordinatorMetaRuntime> runtime;
 
     private final MetaDatasetExportDispatch datasetDispatch;
+    private final MetaGeneratedAnnDispatch annDispatch;
 
     MetaGenerationJobs(Supplier<CoordinatorMetaRuntime> runtime) {
-        this(runtime, null);
+        this(runtime, null, null);
     }
 
-    MetaGenerationJobs(Supplier<CoordinatorMetaRuntime> runtime, MetaDatasetExportDispatch datasetDispatch) {
+    MetaGenerationJobs(Supplier<CoordinatorMetaRuntime> runtime, MetaDatasetExportDispatch datasetDispatch,
+            MetaGeneratedAnnDispatch annDispatch) {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
         this.datasetDispatch = datasetDispatch;
+        this.annDispatch = annDispatch;
     }
 
     void requireSubmitted(GenerationClient.Submission expected) {
@@ -369,11 +372,16 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
             throw new IllegalStateException("Generation execution is fenced");
         }
         var stage = dispatch.stageGraph().requireStage(lease.stageId());
-        var publications = stage.template().publicationReads().isEmpty()
-                ? java.util.Map.<org.pangrova.generation.api.graph.template.GenerationStageTemplate.PublicationRead,
-                        org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore.PublishedInput>of()
-                : Objects.requireNonNull(datasetDispatch, "No original Dataset publication authority configured")
-                        .prepare(active, original, lease, deadline, workflow);
+        boolean generatedIndex = original.job().dependencySet()
+                .nativeGeneratedVectorIdentity(original.job().sourceId(), original.job().sourceSnapshot()).isPresent();
+        var publications = generatedIndex
+                ? Objects.requireNonNull(annDispatch, "No generated index publication authority configured")
+                        .prepare(active, work, original, lease, deadline, workflow)
+                : stage.template().publicationReads().isEmpty()
+                        ? java.util.Map.<org.pangrova.generation.api.graph.template.GenerationStageTemplate.PublicationRead,
+                                org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore.PublishedInput>of()
+                        : Objects.requireNonNull(datasetDispatch, "No original Dataset publication authority configured")
+                                .prepare(active, original, lease, deadline, workflow);
         var dependencies=page.dependencyPageIds().isEmpty()?List.<GenerationOutput>of():MetaGenerationReceipts.textDependencies(active.generationJobs(),work,original,page,deadline,workflow)
                 .orElseThrow(()->new IllegalStateException("Text index predecessor no longer selects its exact output"));
         var authority = new Current(dispatch, lease.executionAnchor(), grant.roles());

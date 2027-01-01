@@ -191,6 +191,52 @@ class PangrovaShuffleCoordinatorTest {
     }
 
     @Test
+    void firstRegistrationWithoutReplyLeavesScopeSelectionToTheTerminalSeal() throws Exception {
+        var owner = new ShuffleExecutionOwner("owner", "incarnation", 9L);
+        for (boolean accepted : List.of(false, true)) {
+            var service = new RecordingShuffleService();
+            service.failRegistration = !accepted;
+            service.loseRegistrationResponse = accepted;
+            try (var running = RunningService.start(service); var coordinator = manager(running.port())) {
+                String query = "registration-without-reply";
+                assertThatThrownBy(() -> coordinator.registerShuffle(registration(query, 1, 2, 2, 1L)))
+                        .isInstanceOf(io.grpc.StatusRuntimeException.class);
+                assertThat(coordinator.cleanupTrackedShuffle(query, owner)).isFalse();
+                assertThat(service.renewals).isEmpty();
+                assertThat(service.cleanups).isEmpty();
+                if (accepted) {
+                    coordinator.recoverCleanupShuffle(query, owner);
+                    assertThat(service.cleanups).hasSize(1);
+                }
+                assertThat(service.registrations).hasSize(1);
+            }
+        }
+    }
+
+    @Test
+    void delayedCleanupReceiptCannotConsumeTheSuccessorsEvidence() throws Exception {
+        var service = new RecordingShuffleService();
+        var previous = new ShuffleExecutionOwner("coordinator", "boot-1", 1);
+        var successor = new ShuffleExecutionOwner("coordinator", "boot-2", 2);
+        var current = new java.util.concurrent.atomic.AtomicReference<>(previous);
+        service.beforeCleanupReply = () -> current.set(successor);
+        try (var running = RunningService.start(service);
+                var coordinator = new PangrovaShuffleCoordinator(List.of(
+                        new org.pangrova.shuffle.api.ShuffleServiceAddress("127.0.0.1", running.port(), "")),
+                        ignored -> current.get(), null)) {
+            String query = "delayed-cleanup";
+            coordinator.registerShuffle(registration(query, 1, 2, 2, 1L));
+            assertThatThrownBy(() -> coordinator.cleanupTrackedShuffle(query, previous))
+                    .isInstanceOf(SecurityException.class).hasMessageContaining("ownership changed");
+            assertThatThrownBy(() -> coordinator.cleanupTrackedShuffle(query, successor))
+                    .isInstanceOf(IllegalStateException.class);
+            coordinator.recoverCleanupShuffle(query, successor);
+            assertThat(coordinator.cleanupTrackedShuffle(query, successor)).isFalse();
+            assertThat(service.registrations).hasSize(1);
+        }
+    }
+
+    @Test
     void provenRecoveryUsesTheSuccessorEvenWithTheOldScopeStillCached() throws Exception {
         RecordingShuffleService service = new RecordingShuffleService();
         try (RunningService running = RunningService.start(service)) {
@@ -795,6 +841,7 @@ class PangrovaShuffleCoordinatorTest {
         private volatile boolean loseRegistrationResponse;
         private volatile boolean renewCleanupCapability;
         private volatile boolean mismatchCleanupReceipt;
+        private volatile Runnable beforeCleanupReply = () -> {};
         private volatile boolean rotateCleanupTokenWithoutRenewal;
         private volatile ShuffleAccessCapability latestCleanupCapability;
         private volatile CountDownLatch concurrentRegistrationArrivals;
@@ -907,6 +954,7 @@ class PangrovaShuffleCoordinatorTest {
                 CleanupRequest request,
                 StreamObserver<CleanupResponse> observer) {
             cleanups.add(request);
+            beforeCleanupReply.run();
             observer.onNext(CleanupResponse.newBuilder()
                     .setQueryId(mismatchCleanupReceipt ? "another-query" : request.getQueryId())
                     .setExecutionOwner(request.getExecutionOwner())

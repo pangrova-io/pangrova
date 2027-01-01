@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A physical ANN reader is not the generation writer, a generated-column reader or a retention job.
+pub mod generated;
 pub mod text;
 use super::*;
 use crate::managed::iceberg::{IcebergSnapshot, ManagedTableTarget};

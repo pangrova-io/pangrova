@@ -41,6 +41,7 @@ pub(crate) async fn read_file_registry(
                     observed,
                     crate::codec::stored_from_library(&selected.applied.1),
                     inner.apply_limits,
+                    inner.crypto_provider()?,
                 )
             } else {
                 meta_state_machine::source::read_file_registry(

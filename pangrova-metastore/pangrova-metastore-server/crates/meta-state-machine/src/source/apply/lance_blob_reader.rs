@@ -61,6 +61,63 @@ pub(in crate::source) fn authorize(
     )
 }
 
+/// Untransformed table reads must use the same live policy for FILE and blob receipts.
+pub(super) fn untransformed(
+    selected: &mut Selected<'_, '_>,
+    t: &meta_protocol::source::acl::TableIdentity,
+    principal: &str,
+    uuid: [u8; 16],
+    incarnation: &str,
+    need_insert: bool,
+) -> io::Result<bool> {
+    let Some(owned) = load_acl(selected, &t.tenant, principal)? else {
+        return Ok(false);
+    };
+    let refs = owned.refs();
+    let acl = owned.view(&refs);
+    if acl.require_active(principal, &t.tenant).is_err()
+        || !read::semantic::visible_catalog(selected, &t.tenant, &t.catalog)?
+        || acl
+            .require_scope_privilege(
+                principal,
+                &t.tenant,
+                &t.catalog,
+                Some(&t.schema),
+                Some(&t.table),
+                "SELECT",
+            )
+            .is_err()
+        || need_insert && acl.require_insert(principal, t).is_err()
+        || owned.grants.iter().flat_map(|r| &r.grants).any(|grant| {
+            grant.column.as_deref().is_some_and(|c| c != "*")
+                && [&grant.catalog, &grant.schema, &grant.table]
+                    .into_iter()
+                    .zip([&t.catalog, &t.schema, &t.table])
+                    .all(|(scope, expected)| {
+                        scope.as_ref().is_none_or(|v| v == "*" || v == expected)
+                    })
+        })
+        || selected
+            .acl(AclIdentity::PaimonRead(t.clone(), principal.to_owned()))?
+            .is_some()
+        || selected
+            .acl(AclIdentity::GeneratedWrite(t.clone(), principal.to_owned()))?
+            .is_some()
+        || selected
+            .acl(AclIdentity::IcebergRead(t.tenant.clone(),uuid,principal.to_owned()))?
+            .is_some()
+        || selected
+            .acl(AclIdentity::LanceProtectedRead(
+                t.clone(),
+                incarnation.to_owned(),
+            ))?
+            .is_some()
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 // Both current exact table grant and committed native version are selected in the same state cut.
 // The internal retained lookup has already verified UUID, incarnation, schema, source membership and pointer.
 pub(in crate::source) fn raw_source(
@@ -76,50 +133,8 @@ pub(in crate::source) fn raw_source(
 > {
     let t = &intent.table;
     let g = selected.generation;
-    let Some(owned) = load_acl(selected, &t.tenant, &intent.actor.principal)? else {
-        return Ok(None);
-    };
-    let refs = owned.refs();
-    let acl = owned.view(&refs);
-    let principal = &intent.actor.principal;
-    if acl.require_active(principal, &t.tenant).is_err()
-        || !read::semantic::visible_catalog(selected, &t.tenant, &t.catalog)?
-        || acl
-            .require_scope_privilege(
-                principal,
-                &t.tenant,
-                &t.catalog,
-                Some(&t.schema),
-                Some(&t.table),
-                "SELECT",
-            )
-            .is_err()
-        || intent.purpose == 2 && acl.require_insert(principal, t).is_err()
-        || owned.grants.iter().flat_map(|r| &r.grants).any(|grant| {
-            grant.column.as_deref().is_some_and(|c| c != "*")
-                && [&grant.catalog, &grant.schema, &grant.table]
-                    .into_iter()
-                    .zip([&t.catalog, &t.schema, &t.table])
-                    .all(|(scope, expected)| {
-                        scope.as_ref().is_none_or(|v| v == "*" || v == expected)
-                    })
-        })
-        || selected
-            .acl(AclIdentity::PaimonRead(t.clone(), principal.clone()))?
-            .is_some()
-        || selected
-            .acl(AclIdentity::GeneratedWrite(t.clone(), principal.clone()))?
-            .is_some()
-        || selected
-            .acl(AclIdentity::IcebergRead(t.tenant.clone(),intent.uuid,principal.clone()))?
-            .is_some()
-        || selected
-            .acl(AclIdentity::LanceProtectedRead(
-                t.clone(),
-                intent.incarnation.clone(),
-            ))?
-            .is_some()
-    {
+    if !untransformed(selected, t, &intent.actor.principal, intent.uuid,
+        &intent.incarnation, intent.purpose == 2)? {
         return Ok(None);
     }
     let Some(CatalogCell::Current(c)) =

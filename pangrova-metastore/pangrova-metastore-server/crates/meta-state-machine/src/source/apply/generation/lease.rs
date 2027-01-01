@@ -15,7 +15,21 @@ pub(super) fn authorize(
     route: &MetaScopeRoute,
     now: InstantValue,
 ) -> io::Result<Option<(SourceAuthorization, Submission, Binding, InstantValue)>> {
-    let lease = &request.lease;
+    Ok(check(selected, &request.tenant, &request.job, request.original, &request.lease, route, now)?
+        .map(|(auth, job, binding, at, _)| (auth, job, binding, at)))
+}
+
+type Checked = (SourceAuthorization, Submission, Binding, InstantValue, Vec<Cell>);
+
+fn check(
+    selected: &mut Selected<'_, '_>,
+    tenant: &str,
+    job: &str,
+    original: [u8; 32],
+    lease: &meta_protocol::source::generation::lease::Lease,
+    route: &MetaScopeRoute,
+    now: InstantValue,
+) -> io::Result<Option<Checked>> {
     if lease.until <= now || !selected.current_scope_clock(EXECUTION_OWNER_SCOPE, now)? {
         return Ok(None);
     }
@@ -30,14 +44,14 @@ pub(super) fn authorize(
     if lease.until > current.anchor.anchor.expires_at {
         return Ok(None);
     }
-    let Some(bytes) = crate::source::generation::original(selected, &request.tenant, &request.job)?
+    let Some(bytes) = crate::source::generation::original(selected, tenant, job)?
     else {
         return Ok(None);
     };
     let binding = Binding {
-        tenant: request.tenant.clone(),
-        job: request.job.clone(),
-        digest: request.original,
+        tenant: tenant.to_owned(),
+        job: job.to_owned(),
+        digest: original,
         total: bytes.len() as u32,
     };
     let Ok(input) = binding.decode(&bytes) else {
@@ -48,12 +62,23 @@ pub(super) fn authorize(
         .get(usize::from(lease.position))
         .is_none_or(|page| page.id != lease.id)
         || !super::super::training::generated::export_dispatch(selected, &input, now, lease.until)?
-        || !(if meta_protocol::source::indexing::native::is_index(&input){
-              super::super::indexing::native::current(selected,&input,Some(lease.until))? && permits(selected,&input)?
-           }else{authorized(selected,&input)?})
     {
         return Ok(None);
     }
+    let inputs = if meta_protocol::source::indexing::native::is_index(&input) {
+        let Some(rows) = super::super::indexing::native::current_inputs(selected, &input, Some(lease.until))? else {
+            return Ok(None);
+        };
+        if !permits(selected, &input)? {
+            return Ok(None);
+        }
+        rows
+    } else {
+        if !authorized(selected, &input)? {
+            return Ok(None);
+        }
+        Vec::new()
+    };
     if let Some(state) =
         crate::source::generation::control(selected, &binding.tenant, &binding.job, binding.digest)?
     {
@@ -78,7 +103,47 @@ pub(super) fn authorize(
         input,
         binding,
         current.anchor.anchor.acquired_at,
+        inputs,
     )))
+}
+
+/// Only the live, unissued page may hydrate its immutable producer. Never grant
+/// access from a submission id, a completed lease or a previous coordinator term.
+pub(super) fn index_input(
+    selected: &mut Selected<'_, '_>,
+    request: &meta_protocol::source::generation::reader::IndexInput,
+    route: &MetaScopeRoute,
+    now: InstantValue,
+) -> io::Result<Option<(Binding, Box<meta_protocol::source::generation::reader::Hold>)>> {
+    use meta_protocol::source::generation::evidence::evidence_key;
+    let g = selected.generation;
+    let key = lease_key(g, &request.tenant, &request.job, request.position).map_err(err)?;
+    let Some(SourceCell::Generation(row)) = selected.source(key)? else {
+        return Ok(None);
+    };
+    let Record::Leased(lease) = &row.record else {
+        return Ok(None);
+    };
+    if lease.owner != request.owner || lease.position != request.position
+        || lease.fence != request.fence || lease.grant != request.grant
+        || selected.source(evidence_key(g, &request.tenant, &request.job, request.position).map_err(err)?)?.is_some()
+    {
+        return Ok(None);
+    }
+    let Some((_, job, binding, _, rows)) = check(
+        selected, &request.tenant, &request.job, request.original, lease, route, now,
+    )? else {
+        return Ok(None);
+    };
+    if row.binding != binding || job.artifact_type != "VECTOR_INDEX" || selected.exhausted {
+        return Ok(None);
+    }
+    let [primary, secondary] = rows.as_slice() else {return Ok(None);};
+    let Record::Reader(false, held) = &primary.record else {return Ok(None);};
+    if primary.binding != secondary.binding || !matches!(&secondary.record, Record::Reader(true, peer) if peer == held) {
+        return Ok(None);
+    }
+    Ok(Some((primary.binding.clone(), held.clone())))
 }
 
 // Every downstream lease, issue and renewal re-selects the same committed

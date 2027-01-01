@@ -49,6 +49,8 @@ import org.pangrova.protocol.meta.v1.ExecutionRenewOwned;
 import org.pangrova.protocol.meta.v1.ExecutionRenewedOwned;
 import org.pangrova.protocol.meta.v1.ExecutionReplaceExpired;
 import org.pangrova.protocol.meta.v1.ExecutionRetireOwner;
+import org.pangrova.protocol.meta.v1.ExecutionSealShuffle;
+import org.pangrova.protocol.meta.v1.ExecutionShuffleSealed;
 import org.pangrova.protocol.meta.v1.ExecutionTenantPermit;
 import org.pangrova.protocol.meta.v1.ExecutionYieldOwned;
 import org.pangrova.protocol.meta.v1.ExecutionYieldOwner;
@@ -292,6 +294,30 @@ final class ExecutionOwnerClientTlsTest {
                 request.setAcquireFresh(acquire.setTenantPermit(permit)).build()).size());
     }
 
+    private static ExecutionOwnerMutationRequest shuffleSeal() {
+        return action("execution").toBuilder().setSealShuffle(ExecutionSealShuffle.newBuilder()
+                .setExpected(retire().getExpected())).build();
+    }
+
+    @Test
+    void shuffleSealIntentBindsTheExecutionAndExactPredecessor() {
+        var request = shuffleSeal().toBuilder().setOwner(OWNER)
+                .setAbsoluteDeadline(at(Instant.ofEpochSecond(30))).build();
+        assertDigest("c825f5eeca2b9c3469d8ba4b162808d6558b23f0a126a8bb35bf0c6bd2ae76be", request);
+        var expected = request.getSealShuffle().getExpected();
+        for (var invalid : List.of(expected.toBuilder().setOwnerId("another"),
+                expected.toBuilder().setOwnerIncarnation("old"),
+                expected.toBuilder().clearFencingToken(), expected.toBuilder().setVersion(0))) {
+            var action = request.toBuilder().setSealShuffle(ExecutionSealShuffle.newBuilder()
+                    .setExpected(invalid)).build();
+            assertThrows(IllegalArgumentException.class, () -> ExecutionOwnerIntentCodec.digest(action));
+        }
+        assertThrows(IllegalArgumentException.class, () -> ExecutionOwnerIntentCodec.digest(request.toBuilder()
+                .setSealShuffle(ExecutionSealShuffle.getDefaultInstance()).build()));
+        assertThrows(IllegalArgumentException.class, () -> ExecutionOwnerIntentCodec.digest(request.toBuilder()
+                .clearExecutionId().build()));
+    }
+
     @Test
     void coordinatorWorkIntentVectorsBindActionDomainAndPredecessor() {
         var request = action("execution").toBuilder().setOwner(OWNER)
@@ -462,6 +488,80 @@ final class ExecutionOwnerClientTlsTest {
             assertTrue(bad.unresolved());
             assertThrows(IllegalStateException.class, () -> fixture.client.executionOwner(
                     ROUTE, OWNER.toBuilder().setToken(2).build(), 8));
+        }
+    }
+
+    @Test
+    void lostShuffleSealResolvesOnlyTheOriginalReceiptWhileRenewalIsPending() throws Exception {
+        try (var fixture = new Fixture()) {
+            var client = fixture.client.executionOwner(ROUTE, OWNER, 1);
+            var service = fixture.service;
+            var renewal = client.begin(ExecutionOwnerMutationRequest.newBuilder().setOperationId(
+                    ByteString.copyFromUtf8("renew")).setRenewOwned(ExecutionRenewOwned.newBuilder()
+                    .setLeaseMillis(5000)).build(), deadline());
+            service.lose = true;
+            assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
+                    renewal::submit).getStatus().getCode());
+            var seal = client.begin(shuffleSeal(), deadline());
+            assertTrue(seal.isShuffleSeal());
+            assertFalse(seal.isCoordinatorWork());
+            service.lose = true;
+            assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
+                    seal::submit).getStatus().getCode());
+            assertThrows(IllegalStateException.class, seal::submit);
+            assertTrue(seal.reconcileOwnership(deadline(), java.util.Optional.empty()).hasMissing());
+            assertTrue(seal.unresolved());
+            assertThrows(IllegalStateException.class, () -> client.begin(shuffleSeal().toBuilder()
+                    .setOperationId(ByteString.copyFromUtf8("another")).build(), deadline()).submit());
+            service.delayed = true;
+            var committed = service.receipt;
+            var request = seal.original();
+            var wrongVersion = request.getSealShuffle().getExpected().toBuilder().setVersion(4);
+            for (var different : List.of(request.toBuilder().setExecutionId("different").build(),
+                    request.toBuilder().setSealShuffle(ExecutionSealShuffle.newBuilder()
+                            .setExpected(wrongVersion)).build())) {
+                service.receipt = committed.toBuilder().setIntentSha256(ExecutionOwnerIntentCodec.digest(different)).build();
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> seal.resolve(deadline())).getStatus().getCode());
+                assertTrue(seal.unresolved());
+            }
+            service.receipt = committed;
+            assertTrue(seal.reconcileOwnership(deadline(), java.util.Optional.empty())
+                    .getReceipt().getShuffleSealed().getHasScope());
+            assertFalse(seal.unresolved());
+            assertTrue(renewal.resolve(deadline()).getReceipt().hasRenewedOwned());
+            assertEquals(2, service.mutations);
+        }
+    }
+
+    @Test
+    void omittedScopeCannotAuthorizeCleanupAndExplicitFalseIsDefinitive() throws Exception {
+        try (var fixture = new Fixture()) {
+            var client = fixture.client.executionOwner(ROUTE, OWNER, 1);
+            var service = fixture.service;
+            var seal = client.begin(shuffleSeal(), deadline());
+            service.fault = Fault.OMIT_SCOPE;
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    seal::submit).getStatus().getCode());
+            assertTrue(seal.unresolved());
+            service.delayed = true;
+            var original = service.receipt;
+            var empty = original.toBuilder().setShuffleSealed(ExecutionShuffleSealed.newBuilder()
+                    .setHasScope(false)).build();
+            for (var wrong : List.of(empty.toBuilder().setOwner(OWNER.toBuilder().setToken(2)),
+                    empty.toBuilder().setPublicationRevision(1),
+                    empty.toBuilder().setYieldedOwned(ExecutionYieldedOwned.newBuilder().setCount(0)))) {
+                service.receipt = wrong.build();
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                        () -> seal.resolve(deadline())).getStatus().getCode());
+                assertTrue(seal.unresolved());
+            }
+            service.receipt = empty;
+            var scope = seal.resolve(deadline()).getReceipt().getShuffleSealed();
+            assertTrue(scope.hasHasScope());
+            assertFalse(scope.getHasScope());
+            assertFalse(seal.unresolved());
+            assertEquals(1, service.mutations);
         }
     }
 
@@ -1075,7 +1175,7 @@ final class ExecutionOwnerClientTlsTest {
         return RaftLogId.newBuilder().setTerm(1).setNodeId(1).setIndex(index).build();
     }
 
-    private enum Fault { NONE, OMIT_RETIRED, RETIRED_LIVE, INVERT_RETIRED, TENANT_DENIAL }
+    private enum Fault { NONE, OMIT_SCOPE, OMIT_RETIRED, RETIRED_LIVE, INVERT_RETIRED, TENANT_DENIAL }
 
     private static final class Service extends ExecutionOwnerServiceGrpc.ExecutionOwnerServiceImplBase {
         private ExecutionOwnerMutationRequest recovery;
@@ -1190,6 +1290,10 @@ final class ExecutionOwnerClientTlsTest {
                                 .setVerifiedRevision(9)));
                 recovery = request;
                 recovered = result.build();
+            } else if (request.hasSealShuffle()) {
+                var sealed = ExecutionShuffleSealed.newBuilder();
+                if (fault != Fault.OMIT_SCOPE) sealed.setHasScope(true);
+                result.setShuffleSealed(sealed);
             } else if (ExecutionOwnerIntentCodec.leadership(request)) {
                 result.setAppliedRevision(request.hasAcquireLeadership() ? 11 : 13);
                 result.setLeadership(LeadershipTerm.newBuilder()
