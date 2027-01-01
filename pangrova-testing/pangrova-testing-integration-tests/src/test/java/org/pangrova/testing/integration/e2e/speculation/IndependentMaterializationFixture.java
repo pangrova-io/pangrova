@@ -9,6 +9,7 @@ final class IndependentMaterializationFixture {
     static void start(IndependentLocalProcesses processes,IndependentStageStorage storage)throws Exception{
         processes.enableOrdinaryWriteReceipts();
         processes.configureStageStorage(storage);
+        processes.enableMaterializationDefinitions();
         processes.startCoordinatorAndFirstWorker();
         ManagedDatasetCatalogFixture.declare(processes,storage,"spec_catalog",storage.sourceBucket(),"warehouse");
         // Existing release inclusion grants only the original deployed SDK

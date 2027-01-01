@@ -1,5 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.common.enums.CdcTargetKind;
+import org.pangrova.connector.api.metadata.RealtimeCdcEventSchema;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -69,7 +71,9 @@ record MetaCreateTableTask(CoordinatorMetaCatalogAuthority authority, MetaCatalo
             var definition = TableDeclarationCompiler.compile(
                     new SchemaTableName(target.schema(), target.table()), statement);
             if ("lance".equals(selected.provider())) {
-                if (!statement.primaryKeyColumns().isEmpty() || !statement.sortColumns().isEmpty()
+                if (CdcTargetKind.fromProperties(definition.properties()) == CdcTargetKind.EVENT_TABLE) {
+                    requireRealtimeEvent(statement, definition);
+                } else if (!statement.primaryKeyColumns().isEmpty() || !statement.sortColumns().isEmpty()
                         || statement.comment().isPresent() || statement.columns().stream()
                         .anyMatch(column -> !column.nullable() || column.embeddingSpec().isPresent())) {
                     throw new IllegalArgumentException("Unsupported Lance declaration constraints");
@@ -84,6 +88,28 @@ record MetaCreateTableTask(CoordinatorMetaCatalogAuthority authority, MetaCatalo
                             selected.properties(), secrets, access, root, uri, bytes, authorize, deadline, requireCurrent));
             publish(definition, creation, selected);
             return StatementResult.fromRows(List.of(), target.toString(), StatementCategory.DDL);
+        }
+    }
+
+    /** Nullability and key syntax are lost by the connector column projection. Check the admitted AST first. */
+    static void requireRealtimeEvent(CreateTableStatement statement, ConnectorTableMetadata definition) {
+        var columns = RealtimeCdcEventSchema.columns();
+        if (!statement.primaryKeyColumns().equals(List.of("event_id"))
+                || !statement.partitionColumns().isEmpty() || !statement.sortColumns().isEmpty()
+                || statement.comment().isPresent()
+                || !definition.properties().equals(java.util.Map.of(
+                        CdcTargetKind.PROPERTY, CdcTargetKind.EVENT_TABLE.name(), "primary-key", "event_id"))
+                || !definition.columns().equals(RealtimeCdcEventSchema.names())
+                || statement.columns().size() != columns.size()) {
+            throw new IllegalArgumentException("Expected the ordered realtime event schema and PRIMARY KEY (event_id)");
+        }
+        for (int index = 0; index < columns.size(); index++) {
+            var expected = columns.get(index);
+            var actual = statement.columns().get(index);
+            if (actual.nullable() != expected.nullable() || actual.embeddingSpec().isPresent()
+                    || definition.typedColumns().get(index).type() != expected.type()) {
+                throw new IllegalArgumentException("Invalid realtime event column " + expected.name());
+            }
         }
     }
 

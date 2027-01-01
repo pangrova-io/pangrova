@@ -184,14 +184,12 @@ final class NativeIndexFixture {
         var keys = storage.credentials().resolveCredentials();
         var endpoint = URI.create(storage.sourceProfile().endpoint());
         if (!"https".equalsIgnoreCase(endpoint.getScheme())) throw new IllegalStateException("Expected original TLS object store");
-        try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
-            sql.execute("CREATE CATALOG " + catalog + " WITH ('connector'='iceberg','type'='meta',"
-                    + "'warehouse'=" + literal("s3://" + ("spec_catalog".equals(catalog)?storage.managedBucket():storage.sourceBucket()) + "/" + root)
-                    + ",'native.storage.s3.endpoint'=" + literal(endpoint.toString())
-                    + ",'native.storage.s3.region'='us-east-1','native.storage.s3.path-style-access'='true',"
-                    + "'native.storage.s3.tls-enabled'='true','native.storage.s3.access-key'=" + literal(keys.accessKeyId())
-                    + ",'native.storage.s3.secret-key'=" + literal(keys.secretAccessKey()) + ")");
-        }
+        processes.createCatalogViaJdbc(catalog, "CREATE CATALOG " + catalog + " WITH ('connector'='iceberg','type'='meta',"
+                + "'warehouse'=" + literal("s3://" + ("spec_catalog".equals(catalog)?storage.managedBucket():storage.sourceBucket()) + "/" + root)
+                + ",'native.storage.s3.endpoint'=" + literal(endpoint.toString())
+                + ",'native.storage.s3.region'='us-east-1','native.storage.s3.path-style-access'='true',"
+                + "'native.storage.s3.tls-enabled'='true','native.storage.s3.access-key'=" + literal(keys.accessKeyId())
+                + ",'native.storage.s3.secret-key'=" + literal(keys.secretAccessKey()) + ")");
     }
 
     private static String literal(String value) {

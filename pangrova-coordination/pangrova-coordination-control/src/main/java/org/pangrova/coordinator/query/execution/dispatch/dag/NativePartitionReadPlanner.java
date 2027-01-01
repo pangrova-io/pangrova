@@ -155,8 +155,9 @@ final class NativePartitionReadPlanner {
         } catch (NoAvailableWorkerException unavailable) {
             return Optional.empty(); // No scalar I/O began.
         }
-        var authority = ports.forCatalog(catalogs.apply(source.name().get(0)));
-        if (authority.isEmpty()) return Optional.empty();
+        var planner = proof.planner().or(() -> ports.forCatalog(catalogs.apply(source.name().get(0)))
+                .map(port -> port::planScalarRead));
+        if (planner.isEmpty()) return Optional.empty();
         var connectorSession = SessionContextConverter.toConnectorSession(
                 session, source.name().get(0), source.name().get(1));
         var request = new NativeDatasetReadReceiptPort.ScalarReadRequest(
@@ -164,7 +165,7 @@ final class NativePartitionReadPlanner {
                 proof.fieldId(), equality.orElseThrow(), NativeDatasetReadReceiptPort.ReadPlanningLimits.standard(),
                 proof.worker());
         // A failure after the actual qualified call cannot be hidden by issuing a second ordinary read.
-        return authority.orElseThrow().planScalarRead(connectorSession, request)
+        return planner.orElseThrow().plan(connectorSession, request)
                 .map(split -> scalarPlan(source, original, proof, split));
     }
 

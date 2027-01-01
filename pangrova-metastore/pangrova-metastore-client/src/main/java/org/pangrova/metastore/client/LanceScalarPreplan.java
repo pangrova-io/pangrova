@@ -38,7 +38,7 @@ public final class LanceScalarPreplan {
     public static ByteString verify(MetaClient client,MetaRoute root,WorkerProcessFence actual,DatasetScanPartitionsRequest q,MetaCallDeadline workflow) {
         var pin=LanceScalarManifestContract.require(q,true);var original=q.getOrdinaryScalarManifest();var raw=original.getCoordinatorApproval();
         try(var in=new DataInputStream(raw.newInput())){
-            if(in.readInt()!=0x53505731)throw denied();
+            if(in.readInt()!=(pin.ossBtree() ? 0x4c424d31 : 0x53505731))throw denied();
             var orig=read(in,4096);var request=ReadLanceDeclarationRequest.parseFrom(orig);
             var wireFence=read(in,1024);var fence=WorkerProcessFence.parseFrom(wireFence);
             var hash=LanceScalarManifestContract.commandDigest(q);

@@ -303,7 +303,8 @@ public final class WorkerHttpBootstrap {
                 var actual = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
                         refs.nativeCapabilityInventory());
                 scalarRead = new org.pangrova.worker.dataset.NativeScalarIndexReadControl(config.workerId(),
-                        refs.taskManager(), catalogs, memory, refs.scalarReadQualification().orElseThrow(), actual);
+                        refs.taskManager(), catalogs, memory, refs.scalarIndexProof(),
+                        refs.scalarReadQualification().orElseThrow(), actual);
             }
             var build = refs.officialIndexQualification(
                     LanceIndexQualificationRole.BUILD);

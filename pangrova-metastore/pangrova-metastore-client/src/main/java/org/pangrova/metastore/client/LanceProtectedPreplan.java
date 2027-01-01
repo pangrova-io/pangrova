@@ -37,11 +37,12 @@ public final class LanceProtectedPreplan {
     static ByteString signBound(boolean scalar,ReadLanceDeclarationRequest source,WorkerProcessFence worker,ByteString compact,ByteString command,
             long enrollment,X509Certificate leaf,PrivateKey key) {
         try{
-            var out=new ByteArrayOutputStream();var data=new DataOutputStream(out);data.writeInt(scalar?0x53505731:0x50505731);
+            var out=new ByteArrayOutputStream();var data=new DataOutputStream(out);boolean btree=scalar && org.pangrova.protocol.catalog.OrdinaryLanceScalarPin.decode(compact).ossBtree();
+            data.writeInt(btree ? 0x4c424d31 : scalar ? 0x53505731 : 0x50505731);
             frame(data,source.toByteString());frame(data,worker.toByteString());frame(data,compact);
             command.writeTo(out);data.writeLong(enrollment);
             frame(data,ByteString.copyFrom(leaf.getEncoded()));
-            var message=new ByteArrayOutputStream();message.write((scalar?"pangrova.lance-ordinary-scalar-manifest.v1\0":"pangrova.lance-protected-manifest-preplan.v1\0").getBytes(StandardCharsets.US_ASCII));
+            var message=new ByteArrayOutputStream();message.write((btree ? "pangrova.lance-oss-btree-manifest.v1\0" : scalar?"pangrova.lance-ordinary-scalar-manifest.v1\0":"pangrova.lance-protected-manifest-preplan.v1\0").getBytes(StandardCharsets.US_ASCII));
             out.writeTo(message);ReadTaskApproval.appendSignature(data,message.toByteArray(),key);
             if(out.size()>3072)throw denied();return ByteString.copyFrom(out.toByteArray());
         }catch(IOException|java.security.GeneralSecurityException e){throw new IllegalStateException("Cannot sign protected metadata observation",e);}

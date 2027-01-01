@@ -12,7 +12,10 @@ public final class LanceScalarManifestContract {
     public static OrdinaryLanceScalarPin require(DatasetScanPartitionsRequest q,boolean signed){
         if(q.hasProtectedManifestInput() || !q.hasOrdinaryScalarManifest())throw new IllegalArgumentException("Missing exact ordinary SQL manifestation");
         var s=q.getOrdinaryScalarManifest();var pin=OrdinaryLanceScalarPin.decode(s.getOriginalScalarPin());
-        LancePrivateManifestPage.request(q,signed,true,pin.version(),pin.fingerprint(),pin.manifest(),s.getUnknownFields(),
+        if (pin.ossBtree() && !q.getDatasetUri().startsWith("oss://")) {
+            throw new IllegalArgumentException("B-tree preplanning requires the original OSS provider");
+        }
+        LancePrivateManifestPage.request(q,signed,!pin.ossBtree(),pin.version(),pin.fingerprint(),pin.manifest(),s.getUnknownFields(),
                 s.getOriginalQueryId(),s.getOriginalAcceptanceSha256(),s.getCoordinatorApproval(),s.getManifestDocument());
         return pin;
     }

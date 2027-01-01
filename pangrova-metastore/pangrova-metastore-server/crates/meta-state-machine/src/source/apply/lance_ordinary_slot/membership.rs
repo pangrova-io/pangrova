@@ -5,6 +5,19 @@ use super::super::lance_declaration::version::{self, Record};
 use super::*;
 use meta_protocol::object::ImmutableObjectRef;
 use meta_protocol::source::lance::official_btree::claim::SourceCut;
+use meta_protocol::source::lance::scalar_read::Index;
+
+struct Chain {
+    files: Vec<ImmutableObjectRef>,
+    index: Option<Index>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    Data,
+    Exact,
+    PublishedIndex,
+}
 
 pub(in crate::source::apply) fn accepted_members(
     selected: &mut Selected<'_, '_>,
@@ -14,7 +27,8 @@ pub(in crate::source::apply) fn accepted_members(
     if !(1..=256).contains(&head.version) || !selected.lance_rules_absent(&head.source)? {
         return Ok(None);
     }
-    accepted_chain(selected, head, writer, writer.is_some())
+    let purpose = if writer.is_some() { Selection::Exact } else { Selection::Data };
+    Ok(accepted_chain(selected, head, writer, purpose)?.map(|v| v.files))
 }
 
 pub(in crate::source::apply) fn accepted_scalar_members(
@@ -23,19 +37,34 @@ pub(in crate::source::apply) fn accepted_scalar_members(
 ) -> io::Result<Option<Vec<ImmutableObjectRef>>> {
     // Quality publication rules govern WRITE. They do not erase an earlier accepted DATA roster.
     // This opaque token can only be made by the same-cut current ACL and original SQL/task verifier.
-    accepted_chain(selected, proof.head(), None, true)
+    Ok(accepted_chain(selected, proof.head(), None, Selection::Exact)?.map(|v| v.files))
+}
+
+/// Require the original publisher throughout the append chain and the joined index build.
+/// An ordinary OSS append without this exact published index never becomes a scalar reader.
+pub(in crate::source::apply) fn accepted_btree_members(
+    selected: &mut Selected<'_, '_>,
+    proof: &super::super::lance_declaration::scalar_read::ScalarCut<'_>,
+    principal: &str,
+    revision: u64,
+) -> io::Result<Option<(Index, Vec<ImmutableObjectRef>)>> {
+    let head = proof.head();
+    if !selected.lance_rules_absent(&head.source)? { return Ok(None); }
+    Ok(accepted_chain(selected, head, Some((principal, revision)), Selection::PublishedIndex)?
+        .and_then(|chain| Some((chain.index?, chain.files))))
 }
 
 fn accepted_chain(
     selected: &mut Selected<'_, '_>,
     head: &published::SourceHead,
     writer: Option<(&str, u64)>,
-    exact_empty: bool,
-) -> io::Result<Option<Vec<ImmutableObjectRef>>> {
+    purpose: Selection,
+) -> io::Result<Option<Chain>> {
     if !(1..=256).contains(&head.version) {
         return Ok(None);
     }
     let mut members = Vec::new();
+    let mut index = None;
     let mut previous = None;
     let mut rows = 0_u64;
     for version in 1..=head.version {
@@ -85,7 +114,13 @@ fn accepted_chain(
                 if !(1..=8).contains(&indexes.len()) {
                     return Ok(None);
                 }
+                let data_count = members.len();
                 members.extend(indexes);
+                if purpose == Selection::PublishedIndex {
+                    let Some(field) = ledger.published_field() else { return Ok(None); };
+                    index = Index::new(&head.source, &members, field, data_count);
+                    if index.is_none() { return Ok(None); }
+                }
                 previous = head.ordinary.as_deref().cloned();
                 break;
             }
@@ -123,9 +158,9 @@ fn accepted_chain(
         // Only the exact writer's pinned original may attest a real empty publication.
         // The loop above proved every elected zero-row sidecar, the SQL journal, and the positive manifest.
         // Compaction (no original writer) must still have material to compact.
-        && (!members.is_empty() || (rows == 0 && exact_empty))
+        && (!members.is_empty() || (rows == 0 && purpose == Selection::Exact))
         && rows == head.rows
         && previous.as_ref() == head.ordinary.as_deref()
         && members.iter().all(|file| seen.insert(file.object_key.clone())))
-    .then_some(members))
+    .then_some(Chain { files: members, index }))
 }

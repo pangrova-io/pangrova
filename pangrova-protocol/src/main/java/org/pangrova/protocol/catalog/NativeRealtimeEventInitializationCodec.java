@@ -25,8 +25,32 @@ public final class NativeRealtimeEventInitializationCodec {
             CatalogExecutionBinding catalog, SecurityContext security, SourceExactClosureAuthority sources,
             ExactReceipt transaction, LanceMutationIntent intent, String executionId, ExecutionOwnerIdentity owner,
             long epoch, long deadline, String workerId, WorkerExecutionIdentity worker) {
+        return prepare(snapshot, catalog, security, NativeDatasetMutationCodec.bind(snapshot, catalog, sources, intent),
+                transaction, executionId, owner, epoch, deadline, workerId, worker);
+    }
+
+    /** The original empty CREATE has no data members. The two confirmed metadata objects remain mandatory. */
+    public static PrepareRealtimeEventInitializationRequest prepareEmpty(AcceptedSourceSnapshot snapshot,
+            CatalogExecutionBinding catalog, SecurityContext security, RealtimeEventInitializationEvidence.Verified pair,
+            LanceMutationIntent intent, String executionId, ExecutionOwnerIdentity owner,
+            long epoch, long deadline, String workerId, WorkerExecutionIdentity worker) {
+        var scope = new CatalogObjectMembership.Scope(snapshot.exactRevisionScopeSha256(), snapshot.datasetUri());
+        var members = CatalogObjectMembership.verifyExact(scope, java.util.Collections.emptyIterator(),
+                java.util.Collections.emptyIterator());
+        var closure = new AcceptedSourceClosure(
+                org.pangrova.connector.api.metadata.SourceRetentionIdentity.from(snapshot),
+                pair.manifest(), 0, members.digest(scope));
+        var source = NativeDatasetMutationCodec.bind(snapshot, catalog, closure, java.util.List.of(), intent);
+        return prepare(snapshot, catalog, security, source, pair.transaction(), executionId, owner,
+                epoch, deadline, workerId, worker);
+    }
+
+    private static PrepareRealtimeEventInitializationRequest prepare(AcceptedSourceSnapshot snapshot,
+            CatalogExecutionBinding catalog, SecurityContext security, org.pangrova.protocol.v2.LanceMutationSource source,
+            ExactReceipt transaction, String executionId, ExecutionOwnerIdentity owner,
+            long epoch, long deadline, String workerId, WorkerExecutionIdentity worker) {
         var request = PrepareRealtimeEventInitializationRequest.newBuilder().setCatalog(catalog).setSecurity(security)
-                .setSource(NativeDatasetMutationCodec.bind(snapshot, catalog, sources, intent))
+                .setSource(source)
                 .setBaseTransaction(NativeDatasetReadReceiptCodec.encodeObject(snapshot.datasetUri(), transaction))
                 .setExecutionId(executionId).setExecutionOwner(owner).setControlEpoch(epoch)
                 .setDeadlineEpochMs(deadline)

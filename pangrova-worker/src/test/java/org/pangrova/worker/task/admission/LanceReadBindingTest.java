@@ -30,8 +30,13 @@ class LanceReadBindingTest {
     private static final LanceReadObjectReceipt PART = receipt("data/v1.lance", "v1");
 
     @Test
+    void aWholeTableApprovalCannotEnterTheOssIndexReader() {
+        assertThrows(SecurityException.class, () -> new OrdinaryLanceOriginal.Btree(TASK, APPROVAL, () -> {}));
+    }
+
+    @Test
     void originalSealIncludesSubjectAndAttemptAndCannotBeReplacedWithAnotherApproval() {
-        var read = new OrdinaryLanceOriginal(binding(APPROVAL, List.of(PART)), () -> {});
+        var read = new OrdinaryLanceOriginal.Table(binding(APPROVAL, List.of(PART)), () -> {});
         var original = read.binding();
         var issued = CanonicalTaskAdmissionSeals.create(TASK);
         assertEquals(issued.getCanonicalRequestChecksum().getDigest(), original.requireIssued(issued, APPROVAL, DATASET));
@@ -51,7 +56,7 @@ class LanceReadBindingTest {
     void protectedProjectionCannotBeUsedAsAnOrdinaryReadOrExpandedBeyondItsPolicy() {
         var selected = binding(ProtectedLanceTaskContract.MARKER.concat(APPROVAL), List.of(PART));
         new ProtectedLanceOriginal(selected, Map.of("count", 0), () -> {});
-        assertThrows(SecurityException.class, () -> new OrdinaryLanceOriginal(selected, () -> {}));
+        assertThrows(SecurityException.class, () -> new OrdinaryLanceOriginal.Table(selected, () -> {}));
         assertThrows(SecurityException.class, () -> new ProtectedLanceOriginal(selected, Map.of("other", 0), () -> {}));
     }
 

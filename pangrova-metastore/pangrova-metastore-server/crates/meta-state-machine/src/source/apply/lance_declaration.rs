@@ -472,7 +472,7 @@ pub(in crate::source::apply) fn read_selected(
         return Err(err("invalid Lance declaration key"));
     };
     let claim = Slot::Physical(s.clone());
-    if declaration.source != *s
+    if declaration.event_table() || declaration.source != *s
         || declaration.schema_sha256 != head.schema_sha256
         || selected.source(claim.key(generation).map_err(err)?)?
             != Some(SourceCell::LanceDeclaration(Box::new(claim.clone())))

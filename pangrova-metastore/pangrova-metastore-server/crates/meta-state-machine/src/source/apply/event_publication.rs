@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The private initialization and each unique index share one conditional batch.
-//! A table head is never visible during preparation or independent observation.
+//! A private pair of CREATE_ONLY receipts is not a table head. The v2 head is
+//! published only after independent observation, under the original CREATE DDL.
 use super::*;
 use meta_protocol::{
     command::InstantValue,
-    source::event::publication::{Action, Intent, Row},
+    source::{
+        event::publication::{objects::{Pair,Genesis}, Action, Command, Intent, Row},
+        lance::{self, namespace::Name, retention::Coverage, Slot},
+        session::SqlOwner,
+    },
     worker::WorkerLifecycle,
 };
 
@@ -19,83 +23,91 @@ impl table::LogicalRow for Intent {
         ]
     }
 }
-pub(in crate::source) fn authorize(
+
+impl table::LogicalRow for Genesis {
+    type Cell = SourceCell;
+    fn records(&self) -> Vec<Self::Cell> {
+        vec![SourceCell::EventPublication(Row::Genesis(Box::new(self.clone())))]
+    }
+}
+impl table::LogicalRow for Pair {
+    type Cell = SourceCell;
+    fn records(&self) -> Vec<Self::Cell> {
+        vec![SourceCell::EventPublication(Row::Objects(Box::new(self.clone())))]
+    }
+}
+
+/// Reuse the signed CREATE subject. Worker-derived object versions are not a
+/// second DDL. A namespace created in the same apply originally had generation 0.
+pub(super) fn creator(
     selected: &mut Selected<'_, '_>,
-    intent: &Intent,
+    command: &Command,
     route: &MetaScopeRoute,
     now: InstantValue,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<SourceAuthorization>> {
-    let id = intent.owner.execution_id.as_bytes();
-    let source = &intent.original.source;
-    let t = &source.table;
-    let Some(subject) = selected.subject(id)? else {
-        return Ok(None);
-    };
-    if subject.query_operation_id != id
-        || subject.tenant != t.tenant
-        || subject.principal != intent.principal
-        || intent.statement_sha256().ok() != Some(subject.statement_sha256)
-    {
-        return Ok(None);
-    }
-    let Some(mut auth) = statement::authorize(
-        selected,
-        &intent.owner,
-        intent.acceptance,
-        subject,
-        intent.revision,
-        route,
-        now,
-        provider,
-    )?
-    else {
-        return Ok(None);
-    };
-    let Some(owned) = load_acl(selected, &t.tenant, &intent.principal)? else {
-        return Ok(None);
-    };
-    let refs = owned.refs();
-    let Ok(grants) = owned
-        .view(&refs)
-        .scope_privileges(&intent.principal, &t.tenant)
-    else {
-        return Ok(None);
-    };
-    if grants
-        .require(&t.catalog, Some(&t.schema), None, "CREATE_TABLE")
-        .is_err()
-        || !read::semantic::visible_catalog(selected, &t.tenant, &t.catalog)?
-    {
-        return Ok(None);
-    }
+    let scope = command.authority();
+    let source = scope.source;
     let g = selected.generation;
-    let Some(CatalogCell::Current(catalog)) =
-        selected.catalog(catalog::catalog_current_key(g, &t.catalog).map_err(err)?)?
-    else {
-        return Ok(None);
-    };
-    if catalog
-        .require_lance_source(
-            t,
-            &source.deployment_incarnation,
-            source.deployment_revision,
-            &source.dataset_uri,
-        )
-        .is_err()
+    let id = source.table_uuid().map_err(err)?;
+    let Some((created, SourceCell::LanceDeclaration(d))) =
+        selected.table_cell::<SourceCell>(lance::declaration_key(g,id).map_err(err)?)?
+    else {return Ok(None)};
+    let Slot::Document(declaration) = *d else {return Ok(None)};
+    let name = Name::for_source(source);
+    let Some(SourceCell::LanceNamespace(ns)) = selected.source(name.key(g).map_err(err)?)?
+    else {return Ok(None)};
+    let physical = Slot::Physical(source.clone());
+    let Some((revision, SourceCell::LanceDeclaration(root))) =
+        selected.table_cell::<SourceCell>(physical.key(g).map_err(err)?)?
+    else {return Ok(None)};
+    let Some(SourceCell::BlobRetentionCoverage(coverage)) =
+        selected.source(Coverage::key_for(g,id).map_err(err)?)?
+    else {return Ok(None)};
+    if declaration.source != *source || declaration.schema_sha256 != scope.schema
+        || !declaration.event_table() || ns.name != name || !ns.live
+        || ns.generation == 0 || ns.generation > created || revision != created || *root != physical
+        || coverage != Coverage::at_creation(&declaration,created).map_err(err)? || selected.exhausted
     {
         return Ok(None);
     }
+    let namespace_generation=if ns.generation == created {0} else {ns.generation};
+    if let Command::Genesis(genesis)=command {
+        let Ok(original)=genesis.declaration(&declaration,namespace_generation,1)
+        else {return Ok(None)};
+        return lance_declaration::authorize(selected,&original,route,now,provider)
+    }
+    if let Command::Objects(pair)=command {
+        let Ok(original)=pair.input.issuance().declaration(&declaration,namespace_generation,pair.input.version)
+        else {return Ok(None)};
+        return lance_declaration::authorize(selected, &original, route, now, provider)
+    }
+    let original = lance::Command {
+        owner: scope.owner.clone(),
+        acceptance_sha256: scope.acceptance,
+        actor: SqlOwner {tenant:source.table.tenant.clone(),principal:scope.principal.to_owned()},
+        authorization_revision: scope.revision,
+        namespace_generation,
+        declaration,
+    };
+    lance_declaration::authorize(selected, &original, route, now, provider)
+}
+
+pub(in crate::source) fn authorize(
+    selected: &mut Selected<'_, '_>,
+    command: &Command,
+    route: &MetaScopeRoute,
+    now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<SourceAuthorization>> {
+    let Some(mut auth) = creator(selected,command,route,now,provider)? else {return Ok(None)};
     let Some((workers, _)) = selected.active_route(WORKER_REGISTRY_SCOPE)? else {
         return Ok(None);
     };
     if workers.group_id != route.group_id {
         return Ok(None);
     }
-    let worker = match &intent.action {
-        Action::Prepare => &intent.original.preparer.worker,
-        Action::Observe(o) | Action::Adopt(o, _, _) => &o.observer.worker,
-    };
+    let worker = &command.authority().issuer.worker;
     let Some(member) = selected.registered_worker_by_id(&worker.worker_id, now)? else {
         return Ok(None);
     };
@@ -113,68 +125,112 @@ pub(in crate::source) fn authorize(
     );
     Ok(Some(auth))
 }
+
 fn conflict() -> PlanError {
     PlanError::Rejected(SourceAuthorityRejection::Conflict)
 }
+
+fn objects(
+    selected: &mut Selected<'_, '_>,
+    source:&published::SourceIdentity,
+    version:u8,
+) -> Result<Option<Box<Pair>>,PlanError> {
+    let key=Pair::key_for(selected.generation,source,version).map_err(err)?;
+    match selected.source(key)? {
+        Some(SourceCell::EventPublication(Row::Objects(p)))=>Ok(Some(p)),
+        None=>Ok(None),
+        _=>Err(err("invalid event object receipt").into()),
+    }
+}
+
 impl Transition<'_> {
     pub(super) fn event_publication(
         &mut self,
         selected: &mut Selected<'_, '_>,
-        intent: &Intent,
+        command: &Command,
     ) -> Result<Mutation, PlanError> {
         let cmd = self.cmd;
-        if authorize(selected, intent, &cmd.route, cmd.observed_at, self.provider)?.is_none() {
-            return Err(PlanError::Denied);
-        }
+        authorize(selected, command, &cmd.route, cmd.observed_at, self.provider)?
+            .ok_or(PlanError::Denied)?;
         if let Some(replay) = self.admit_ddl(selected)? {
             return Ok(replay);
         }
-        let key = intent.key(selected.generation).map_err(err)?;
+        let source = command.authority().source;
+        let g = selected.generation;
+        let key = meta_protocol::source::event::publication::creation_key(g,source).map_err(err)?;
         let prior = match selected.source(key)? {
             Some(SourceCell::EventPublication(Row::Creation(v))) => Some(v),
             None => None,
             _ => return Err(err("invalid event initialization record").into()),
         };
-        if !intent.advances(prior.as_deref())
-            || selected
-                .source(
-                    published::source_head_key(selected.generation, &intent.original.source)
-                        .map_err(err)?,
-                )?
-                .is_some()
-        {
+        let head_key=published::source_head_key(g, source).map_err(err)?;
+        let Some(SourceCell::Head(head)) = selected.source(head_key.clone())? else {return Err(conflict())};
+        if head.source != *source || head.schema_sha256 != command.authority().schema
+            || head.head_revision != 1 || head.version != 0 || head.rows != 0
+            || head.ordinary.is_some() || head.accepted.is_some() {
             return Err(conflict());
         }
-        let head = intent.head().map_err(err)?;
         let applied_revision = self.applied.index;
-        let mut changes = selected
-            .plan_row(prior.as_deref(), Some(intent), applied_revision)?
-            .ok_or_else(conflict)?;
-        if let Some(head) = head {
-            changes.push(Change::Put(
-                published::source_head_key(selected.generation, &head.source).map_err(err)?,
-                SourceCell::EventHead(Box::new(head))
-                    .encode(applied_revision)
-                    .map_err(err)?,
-            ));
-        }
+        let (changes,entered_now) = match command {
+            Command::Genesis(step)=>{
+                if prior.is_some(){return Err(conflict())}
+                let changes=selected.plan_row(None,Some(step.as_ref()),applied_revision)?.ok_or_else(conflict)?;
+                (changes,true)
+            }
+            Command::Objects(pair) => {
+                let input=&pair.input;
+                match (input.version,prior.as_deref()) {
+                    (1,None)=>{
+                        let reserved=input.issuance();
+                        if !matches!(selected.source(reserved.key(g).map_err(err)?)?,
+                            Some(SourceCell::EventPublication(Row::Genesis(original))) if *original==reserved){
+                            return Err(conflict())
+                        }
+                    },
+                    (2,Some(i)) if matches!(i.action,Action::Prepare)
+                        && pair.matches_creation(i) && input.producer == i.original.preparer
+                        && input.membership != i.original.membership => {},
+                    _=>return Err(conflict()),
+                }
+                let before=objects(selected,source,input.version)?;
+                if !pair.advances(before.as_deref()) { return Err(conflict()); }
+                let changes=selected.plan_row(before.as_deref(),Some(pair.as_ref()),applied_revision)?
+                    .ok_or_else(conflict)?;
+                (changes,pair.entered())
+            }
+            Command::Initialize(intent) => {
+                if !intent.advances(prior.as_deref()) {return Err(conflict());}
+                let first=objects(selected,source,1)?.ok_or_else(conflict)?;
+                let prepare=&intent.original.preparer.worker;
+                let producer=&first.input.producer.worker;
+                if !first.verified(intent).map_err(err)?
+                    || producer.worker_id == prepare.worker_id || producer.incarnation_id == prepare.incarnation_id
+                    || !matches!(intent.action,Action::Prepare)
+                        && !objects(selected,source,2)?.ok_or_else(conflict)?.verified(intent).map_err(err)? {
+                    return Err(conflict());
+                }
+                let mut changes = selected.plan_row(prior.as_deref(), Some(intent.as_ref()), applied_revision)?
+                    .ok_or_else(conflict)?;
+                if let Some(head) = intent.head().map_err(err)? {
+                    changes.push(Change::Put(head_key,
+                        SourceCell::EventHead(Box::new(head)).encode(applied_revision).map_err(err)?));
+                }
+                (changes,matches!(intent.action,Action::Prepare | Action::Observe(_)))
+            }
+        };
         if selected.exhausted {
             return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
         }
         Ok(Mutation {
             changes,
-            entered_now: matches!(intent.action, Action::Prepare | Action::Observe(_)),
+            entered_now,
             receipt: SourceAuthorityReceipt {
                 operation_id: cmd.operation_id.clone(),
                 intent_sha256: cmd.intent_sha256,
                 absolute_deadline: cmd.absolute_deadline,
                 applied_revision,
                 outcome: SourceOutcome::EventPublication(
-                    intent
-                        .operation_id()
-                        .map_err(err)?
-                        .as_slice()
-                        .try_into()
+                    command.operation_id().map_err(err)?.as_slice().try_into()
                         .map_err(|_| err("invalid event operation"))?,
                 ),
             },

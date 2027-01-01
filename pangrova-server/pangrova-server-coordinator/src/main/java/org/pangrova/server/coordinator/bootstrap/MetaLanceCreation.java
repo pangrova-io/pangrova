@@ -64,6 +64,9 @@ record MetaLanceCreation(MetaCatalogDeploymentProjection catalogs, Optional<Path
         if (!parent.live() && parent.generation() != 0) {
             throw new IllegalStateException("Dropped Lance schema requires explicit creation");
         }
+        var event = org.pangrova.common.enums.CdcTargetKind.fromProperties(definition.properties())
+                == org.pangrova.common.enums.CdcTargetKind.EVENT_TABLE;
+        if (event) runtime.realtimeCreation().requireQualified();
         var original = declare(context, descriptor, definition, source, deadline);
         var intent = new LanceDeclarationClient.Intent(binding.owner(), binding.acceptanceSha256(),
                 binding.subject().principal(), access.revision(), parent.generation(), source,
@@ -74,6 +77,10 @@ record MetaLanceCreation(MetaCatalogDeploymentProjection catalogs, Optional<Path
                 runtime.sourceIssuerAuthority(), intent, deadline, access.workflow());
         requireCurrent(context, binding, deployment, descriptor, access);
         runtime.sourcePublicationAuthority().lanceDeclarations().create(intent, deadline, access.workflow());
+        if (event) {
+            runtime.realtimeCreation().initialize(descriptor, original, definition, intent, plugins,
+                    deadline, access.workflow(), () -> requireCurrent(context, binding, deployment, descriptor, access));
+        }
     }
 
     private SourceTableState declare(StatementExecutionContext context, CatalogDescriptor descriptor,

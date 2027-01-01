@@ -257,7 +257,7 @@ public final class NativeScalarIndexControl implements AutoCloseable {
             throw new IllegalArgumentException("Scalar stage requires its exact qualified Worker and bounded cohort");
         }
         if (qualification.provider() == org.pangrova.common.enums.StorageType.OSS) {
-            taskAuthority.confirmScalarCommand(authority, command, deadline, epoch);
+            taskAuthority.confirmOriginalCommand(() -> authority.requireOriginal(command, deadline), deadline, epoch);
         } else {
             requireFence(original.getExecutionId(), owner, epoch, deadline);
             authority.requireOriginal(command, deadline);

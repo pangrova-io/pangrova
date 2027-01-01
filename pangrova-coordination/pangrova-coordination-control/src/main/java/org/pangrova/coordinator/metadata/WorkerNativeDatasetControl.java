@@ -3622,6 +3622,18 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
     @Override
     public Optional<DataSplit> planScalarRead(ConnectorSession session, ScalarReadRequest original) {
+        return planScalarRead(session, original, (worker, command, deadline) ->
+                client.call(workerEndpoint(worker), command, deadline));
+    }
+
+    /** The query authority can bind the exact outbound manifest request to its registered Worker callback. */
+    @FunctionalInterface
+    public interface ScalarPlanDispatch {
+        RuntimeCommandResponse call(WorkerInfo worker, RuntimeCommand command, long deadline);
+    }
+
+    public Optional<DataSplit> planScalarRead(ConnectorSession session, ScalarReadRequest original,
+            ScalarPlanDispatch transport) {
         var query = session.getQueryAuthority().orElseThrow();
         try (var ignored = query.enterOperation()) {
             var snapshot = original.snapshot();
@@ -3643,7 +3655,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             return Optional.of(planPrivateScalarRead(session, original.key(), original.pin(), snapshot,
                     new ScalarReadPlan(sourceId, original.fieldId(), original.equality().projection(),
                             original.equality().value(), original.originalPlan(), original.limits(), target.profile()),
-                    current));
+                    current, transport));
         }
     }
 
@@ -3749,7 +3761,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     /** Private scalar lookup; never infer the qualified target from Blob or write capability. */
     org.pangrova.protocol.v2.DataSplit planPrivateScalarRead(ConnectorSession session, SourceTableKey key,
             SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot, ScalarReadPlan original,
-            WorkerInfo qualifiedWorker) {
+            WorkerInfo qualifiedWorker, ScalarPlanDispatch transport) {
         var query = session.getQueryAuthority().orElseThrow();
         try (var ignored = query.enterOperation()) {
             original.limits().requireCurrent();
@@ -3777,7 +3789,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     .setTargetWorkerId(worker.workerId()).setTargetWorker(worker.workerExecutionIdentity().toProto())
                     .build();
             requireOwner(context.fencer(), context.anchor(), query.queryId());
-            var response = client.call(workerEndpoint(worker), command(
+            var response = transport.call(worker, command(
                     RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_SCALAR_INDEX_READ_PLAN, request), boundedDeadline);
             var planned = response.getPayload().unpack(org.pangrova.protocol.v2.LanceScalarIndexReadPlanResult.class);
             bounded.requireCurrent();
@@ -3802,14 +3814,11 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         var query = session.getQueryAuthority().orElseThrow();
         limits.requireCurrent();
         try (var ignored = query.enterOperation()) {
-            var context = retainedReadOwner(session, selection.key(), selection.owner(), selection.base());
+            var held = retainedHistoryPage(session, selection, afterStageSha256, limit, limits);
+            var context = readOwner(query.queryId(), security(session), selection.base(), held.source());
             var bounded = new ReadPlanningLimits(Math.min(context.deadline(), limits.deadlineEpochMs()),
                     limits.metadataBytes());
-            bounded.requireCurrent();
-            if (!(sourceCatalog instanceof RealtimeEventHistoryAuthority authority)) {
-                throw new UnsupportedOperationException("Original retained event history metadata is unavailable");
-            }
-            var page = authority.readRetainedEventStagePage(selection, afterStageSha256, limit);
+            var page = held.page();
             page.requireSelection(selection, afterStageSha256, limit, bounded);
             requireOwner(context.fencer(), context.anchor(), query.queryId());
             bounded.requireCurrent();
@@ -3831,22 +3840,21 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         limits.requireCurrent();
         var query = session.getQueryAuthority().orElseThrow();
         try (var ignored = query.enterOperation()) {
-            var context = retainedReadOwner(session, selection.key(), selection.owner(), selection.base());
+            var held = retainedHistoryPage(session, selection, afterStageSha256, 1, limits);
+            var context = readOwner(query.queryId(), security(session), selection.base(), held.source());
             var bounded = new ReadPlanningLimits(Math.min(context.deadline(), limits.deadlineEpochMs()),
                     limits.metadataBytes());
-            var authority = requireRealtimeHistoryAuthority();
-            var page = authority.readRetainedEventStagePage(selection, afterStageSha256, 1);
+            var page = held.page();
             page.requireSelection(selection, afterStageSha256, 1, bounded);
             if (page.stages().isEmpty()) return Optional.empty();
             var stage = page.stages().get(0);
-            var original = readReceiptAuthority.orElseThrow().selectAcceptedExactMembers(selection.base(), List.of());
             var worker = currentRealtimeHistoryWorker(target);
             var request = org.pangrova.protocol.v2.LanceRealtimeHistoryObserveRequest.newBuilder()
                     .setStage(NativeRealtimeHistoryReadCodec.stage(selection, stage, catalogBinding()))
                     .addAllObservedMembers(NativeRealtimeHistoryReadCodec.baseMembers(
                             selection.base(), page, bounded.metadataBytes()))
                     .setManifest(NativeRealtimeHistoryReadCodec.manifest(
-                            selection.base(), original.closure().manifest()))
+                            selection.base(), held.manifest()))
                     .setSecurity(context.security()).setExecutionId(query.queryId()).setExecutionOwner(context.owner())
                     .setControlEpoch(context.epoch()).setTargetWorkerId(worker.workerId())
                     .setTargetWorker(worker.workerExecutionIdentity().toProto())
@@ -3861,7 +3869,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     bounded.deadlineEpochMs());
             var result = response.getPayload().unpack(org.pangrova.protocol.v2.LanceRealtimeHistoryObserveResult.class);
             var frozen = NativeRealtimeHistoryReadCodec.freeze(request, result, physicalProjection);
-            requireRealtimeHistoryCurrent(session, selection, afterStageSha256, page, bounded, context, target, worker);
+            requireRealtimeHistoryCurrent(session, selection, afterStageSha256, held, bounded, context, target, worker);
             return Optional.of(new RealtimeEventHistoryAuthority.FrozenStage(stage, frozen, page.nextStageSha256()));
         } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
             throw new NativeDatasetControlRpcException("Original event history observation is unconfirmed", malformed);
@@ -3885,7 +3893,12 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             }
             var publisher = realtimeEvents.filter(WorkerRealtimeEventPublisher::qualified).orElseThrow(
                     () -> new IllegalStateException("Original realtime event publication is not qualified"));
-            var context = retainedReadOwner(session, original.key(), original.owner(), original.base());
+            var held = retainedHistoryPage(session, original, "", 1, limits);
+            if (original.dataset().orElseThrow().manifestSha256().isEmpty()
+                    || !held.page().stages().equals(List.of(frozen.original())) || !held.page().nextStageSha256().isEmpty()) {
+                throw new SecurityException("Realtime merge no longer owns the single frozen original stage");
+            }
+            var context = readOwner(query.queryId(), security(session), original.base(), held.source());
             var name = original.key().table();
             var table = new QualifiedTableName(catalog.name(), name.schema(), name.table());
             var columns = org.pangrova.connector.api.metadata.RealtimeCdcEventSchema.names();
@@ -3902,6 +3915,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     .setObservationBytes(grant.physicalReadBytes()).build();
             var generation = new RealtimeMergeAuthority.Generation(original, successor.source(), successor.target(),
                     plan, ByteString.copyFrom(DeferredAuthorizationScopeCodec.encode(scope)));
+            generation.requireInput(frozen.original(), held.page().transaction(), held.manifest());
             Runnable current = () -> {
                 limits.requireCurrent();
                 requireOwner(context.fencer(), context.anchor(), query.queryId());
@@ -3918,6 +3932,20 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         } catch (java.io.IOException failure) {
             throw new NativeDatasetControlRpcException("Realtime base publication is unconfirmed", failure);
         }
+    }
+
+    private RealtimeEventHistoryAuthority.HeldPage retainedHistoryPage(ConnectorSession session,
+            RealtimeEventHistoryAuthority.Selection selection, String after, int limit, ReadPlanningLimits limits) {
+        limits.requireCurrent();
+        var query = session.getQueryAuthority().orElseThrow();
+        if (query.isClosed() || !security(session).getTenantId().equals(selection.base().tenant())
+                || selection.dataset().isEmpty() || !sourceCatalog.deployment().equals(selection.base().deployment())) {
+            throw new SecurityException("Event history requires the original scoped Dataset session");
+        }
+        var held = requireRealtimeHistoryAuthority().readRetainedEventStagePage(session, selection, after, limit, limits);
+        held.page().requireSelection(selection, after, limit, limits);
+        if (query.isClosed()) throw new SecurityException("Event history lost its query owner");
+        return held;
     }
 
     private RealtimeEventHistoryAuthority requireRealtimeHistoryAuthority() {
@@ -3938,14 +3966,13 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
     private void requireRealtimeHistoryCurrent(ConnectorSession session,
             RealtimeEventHistoryAuthority.Selection selection, String after,
-            RealtimeEventHistoryAuthority.Page original, ReadPlanningLimits bounded, RetainedReadOwner context,
+            RealtimeEventHistoryAuthority.HeldPage original, ReadPlanningLimits bounded, RetainedReadOwner context,
             RealtimeEventHistoryAuthority.HistoryReadTarget target, WorkerInfo worker) {
         var query = session.getQueryAuthority().orElseThrow();
         requireOwner(context.fencer(), context.anchor(), query.queryId());
-        retainedReadOwner(session, selection.key(), selection.owner(), selection.base());
-        var current = requireRealtimeHistoryAuthority().readRetainedEventStagePage(selection, after, 1);
-        current.requireSelection(selection, after, 1, bounded);
-        if (!original.equals(current)
+        var current = retainedHistoryPage(session, selection, after, 1, bounded);
+        readOwner(query.queryId(), security(session), selection.base(), current.source());
+        if (!original.page().equals(current.page()) || !original.manifest().equals(current.manifest())
                 || !workerEndpoint(worker).equals(workerEndpoint(currentRealtimeHistoryWorker(target)))) {
             throw new IllegalStateException("Original retained history changed before its immutable freeze");
         }
@@ -3988,7 +4015,12 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
     private RetainedReadOwner readOwner(String queryId, SecurityContext security, AcceptedSourceSnapshot snapshot,
             org.pangrova.connector.api.metadata.SourceSnapshot held) {
-        if (!org.pangrova.protocol.source.SourceSnapshotCodec.encode(held.reference(), catalogBinding())
+        return readOwner(queryId, security, snapshot, held.reference());
+    }
+
+    private RetainedReadOwner readOwner(String queryId, SecurityContext security, AcceptedSourceSnapshot snapshot,
+            AcceptedSourceSnapshot held) {
+        if (!org.pangrova.protocol.source.SourceSnapshotCodec.encode(held, catalogBinding())
                 .equals(org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, catalogBinding()))) {
             throw new IllegalStateException("Snapshot differs from its actual durable hold");
         }

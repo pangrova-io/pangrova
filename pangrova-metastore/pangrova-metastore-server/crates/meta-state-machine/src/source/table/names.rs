@@ -69,6 +69,7 @@ pub(in crate::source) fn visible_names(
         selected.table_range::<SourceCell>(&prefix, MAX_LIST_RECORDS, |selected, page| {
             for (revision, cell) in page.rows {
                 let (name, uuid) = match (catalog.provider.as_str(), &cell) {
+                    ("lance", SourceCell::Head(head)) if selected.pending_event(head)? => continue,
                     ("lance", SourceCell::Head(_) | SourceCell::EventHead(_)) => {
                         let source = cell
                             .lance_identity()

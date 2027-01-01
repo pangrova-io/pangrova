@@ -43,6 +43,26 @@ public final class RealtimeEventPostingClient {
     public record Call(SourceCoordinatorActor actor, Instant deadline, MetaCallDeadline workflow) {}
 
     public RealtimeEventPublicationObservation read(Call call, ReadRealtimeEventPublicationRequest selection) {
+        if (!selection.getOriginalEventStep().isEmpty()) throw invalid(ERROR);
+        var row = selected(call, selection);
+        if (row.getSeal().isEmpty() == selection.hasClaim() || row.getStore().isBlank()
+                || !row.hasTransaction() || row.getTransaction().getObjectKey().isBlank()
+                || row.getTransaction().getVersionId().isBlank() || row.getTransaction().getSizeBytes() <= 0
+                || row.getTransaction().getSha256().size() != 32
+                || !selection.hasClaim() && row.getStagesCount() != 0 || !row.getCurrentEventStep().isEmpty()) {
+            throw invalid(ERROR);
+        }
+        return row;
+    }
+
+    void requireCurrentStep(Call call, ReadRealtimeEventPublicationRequest selection) {
+        if (selection.getOriginalEventStep().isEmpty() || selection.hasClaim()
+                || !selected(call, selection).getCurrentEventStep().equals(selection.getOriginalEventStep())) {
+            throw invalid("Realtime command does not identify the current admitted step");
+        }
+    }
+
+    private RealtimeEventPublicationObservation selected(Call call, ReadRealtimeEventPublicationRequest selection) {
         var request = selection.toBuilder().setRoute(route).setCoordinatorId(call.actor().coordinatorId())
                 .setIncarnation(call.actor().coordinatorIncarnation())
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(call.deadline())).build();
@@ -55,12 +75,7 @@ public final class RealtimeEventPostingClient {
                     + SourceAuthorityChecks.requireReason(response.getUnavailable()));
         }
         var row = response.getObservation();
-        if (!response.hasObservation() || !row.getSelection().equals(request)
-                || row.getSeal().isEmpty() == request.hasClaim() || row.getStore().isBlank()
-                || !row.hasTransaction() || row.getTransaction().getObjectKey().isBlank()
-                || row.getTransaction().getVersionId().isBlank() || row.getTransaction().getSizeBytes() <= 0
-                || row.getTransaction().getSha256().size() != 32
-                || !request.hasClaim() && row.getStagesCount() != 0) {
+        if (!response.hasObservation() || !row.getSelection().equals(request)) {
             throw invalid(ERROR);
         }
         var observed = ReadObservationChecks.requireReadCut(route, row.getSelection().getRoute(),

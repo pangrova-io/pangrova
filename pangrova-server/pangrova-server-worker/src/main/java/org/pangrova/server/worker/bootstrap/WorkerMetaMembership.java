@@ -21,6 +21,8 @@ import org.pangrova.worker.bootstrap.membership.WorkerMembership;
 import org.pangrova.worker.enums.TaskAdmissionAuthorityReason;
 import org.pangrova.worker.exception.TaskAdmissionAuthorityException;
 import org.pangrova.worker.task.admission.LanceReadBinding;
+import org.pangrova.worker.task.admission.OrdinaryLanceOriginal;
+import org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract;
 import org.pangrova.worker.task.admission.TaskAdmissionAuthority;
 import org.pangrova.worker.task.admission.TaskAdmissionProof;
 
@@ -230,22 +232,27 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
     }
 
     @Override
-    public org.pangrova.worker.task.admission.OrdinaryLanceOriginal originalOrdinaryLance(SubmitTaskRequest request){
+    public OrdinaryLanceOriginal originalOrdinaryLance(SubmitTaskRequest request) {
         var task=request.taskRequest();var approval=request.taskApproval();
         org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.require(task,approval);
         if(request.copySourceRead()!=null)throw new SecurityException("Different protected task purpose");
         var seal=org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(task);
-        var lease=membership.currentReadyLease();var selected=verifyOrdinaryLance(seal,approval);
+        var lease = membership.currentReadyLease();
+        var selected = verifyOrdinaryLance(request);
         var raw=selected.ordinaryScalar().orElseThrow();selected.requireFresh();
-        var original=org.pangrova.metastore.client.LanceScalarTask.evidence(task,approval,raw);
         Runnable live=()->{
             membership.requireSameMembership(lease);
             if(task.getDeadlineEpochMs()<=System.currentTimeMillis())throw new SecurityException("Protected SQL task expired");
-            var current=verifyOrdinaryLance(seal,approval);current.requireFresh();
+            var current = readSelection(seal, approval);
+            current.requireFresh();
             if(current.originalControlEpoch()!=selected.originalControlEpoch() || !current.ordinaryScalar().filter(raw::equals).isPresent())
                 throw new SecurityException("Original protected task, policy or source was replaced");
         };
         live.run();
+        if (OrdinaryLanceScalarTaskContract.ossBtree(task)) {
+            return new OrdinaryLanceOriginal.Btree(task, approval, live);
+        }
+        var original = org.pangrova.metastore.client.LanceScalarTask.evidence(task, approval, raw);
         String prefix = java.net.URI.create(task.getSplits(0).getOpaqueLocation()).getRawPath().substring(1) + "/";
         var binding = new LanceReadBinding(seal, approval, original.generation(),
                 ByteString.copyFrom(java.util.HexFormat.of().parseHex(original.scope())), original.projected(),
@@ -253,14 +260,32 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
                 lanceReceipt(prefix, original.manifest().revision(), original.manifest().contentSha256()),
                 original.data().stream().map(f -> lanceReceipt(prefix, f.revision(), f.contentSha256())).toList());
         live.run();
-        return new org.pangrova.worker.task.admission.OrdinaryLanceOriginal(binding, live);
+        return new OrdinaryLanceOriginal.Table(binding, live);
     }
 
     @Override
-    public TaskAdmissionProof verifyOrdinaryLance(TaskAdmissionSealRequest seal,ByteString approval) {
-        if(approval==null || !approval.startsWith(SubmitTaskRequest.ORDINARY_LANCE_SCALAR_PREFIX))
-            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Missing protected Lance task approval");
-        return readSelection(seal,approval);
+    public TaskAdmissionProof verifyOrdinaryLance(SubmitTaskRequest request) {
+        var task = request.taskRequest();
+        var approval = request.taskApproval();
+        if (request.copySourceRead() != null || !approval.startsWith(OrdinaryLanceScalarTaskContract.MARKER)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Missing protected Lance task approval");
+        }
+        OrdinaryLanceScalarTaskContract.require(task, approval);
+        var seal = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(task);
+        var proof = readSelection(seal, approval);
+        if (OrdinaryLanceScalarTaskContract.ossBtree(task)) {
+            var raw = proof.ordinaryScalar().orElseThrow(() -> new TaskAdmissionAuthorityException(
+                    TaskAdmissionAuthorityReason.DENIED, "Missing original OSS B-tree membership"));
+            try {
+                org.pangrova.metastore.client.LanceScalarTask.requireBtreeEvidence(task, approval, raw);
+            } catch (IllegalArgumentException | SecurityException invalid) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "OSS B-tree receipts differ from the admitted read", invalid);
+            }
+        }
+        proof.requireFresh();
+        return proof;
     }
 
     @Override

@@ -145,7 +145,118 @@ impl Observation {
         }))
     }
 }
+pub mod objects;
+use objects::{Pair,Genesis};
+
+/// An empty execution identifier is illegal in the original initialization
+/// grammar. Its reserved discriminator selects the exact object CAS instead.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Command {
+    Initialize(Box<Intent>),
+    Genesis(Box<Genesis>),
+    Objects(Box<Pair>),
+}
+
+pub struct Authority<'a> {
+    pub owner: &'a DdlExecutionOwner,
+    pub acceptance: Hash,
+    pub revision: u64,
+    pub principal: &'a str,
+    pub source: &'a SourceIdentity,
+    pub schema: Hash,
+    pub issuer: &'a Issuer,
+}
+
+impl Command {
+    /// The exact original operation can be looked up but never grants a second dispatch.
+    pub fn canonical(&self) -> Result<Vec<u8>, CodecError> {
+        let mut body = Vec::new();
+        self.append(&mut body)?;
+        Ok(body)
+    }
+
+    pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
+        if body.is_empty() || body.len() > 63 * 1024 {
+            return Err(CodecError::Bounds);
+        }
+        let mut cursor = Cursor::new(body);
+        let intent = Self::read(&mut cursor)?;
+        cursor.finish()?;
+        if intent.canonical()? != body {
+            return Err(CodecError::Inconsistent);
+        }
+        Ok(intent)
+    }
+
+
+    pub fn authority(&self) -> Authority<'_> {
+        match self {
+            Self::Genesis(i) => Authority {
+                owner:&i.owner,acceptance:i.acceptance,revision:i.revision,principal:&i.principal,
+                source:&i.source,schema:i.schema,issuer:&i.producer,
+            },
+            Self::Initialize(i) => Authority {
+                owner:&i.owner, acceptance:i.acceptance, revision:i.revision, principal:&i.principal,
+                source:&i.original.source,schema:i.original.schema,
+                issuer:match &i.action {
+                    Action::Prepare => &i.original.preparer,
+                    Action::Observe(o) | Action::Adopt(o,_,_) => &o.observer,
+                },
+            },
+            Self::Objects(pair) => {
+                let i=&pair.input;
+                Authority {owner:&i.owner,acceptance:i.acceptance,revision:i.revision,
+                    principal:&i.principal,source:&i.source,schema:i.schema,issuer:&i.producer}
+            }
+        }
+    }
+    pub fn key(&self, g:u64) -> Result<Vec<u8>,CodecError> {
+        match self {
+            Self::Genesis(i) => i.key(g),
+            Self::Initialize(i) => i.key(g),
+            Self::Objects(v) => v.key(g),
+        }
+    }
+    pub fn operation_id(&self) -> Result<Vec<u8>,CodecError> {
+        let mut p = b"PANGROVA-META-EVENT-STEP-V17\0".to_vec();
+        self.append(&mut p)?;
+        Ok(digest(&p).to_vec())
+    }
+    pub fn contains(&self, original: &Self) -> bool {
+        match (self,original) {
+            (Self::Genesis(a),Self::Genesis(b))=>a==b,
+            (Self::Initialize(a),Self::Initialize(b))=>a.contains(b),
+            (Self::Objects(a),Self::Objects(b))=>a.contains(b),
+            _=>false,
+        }
+    }
+    pub(crate) fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError> {
+        match self {
+            Self::Genesis(v)=>{p.extend([0,0,3]);v.append(p)}
+            Self::Initialize(i)=>i.append(p),
+            Self::Objects(v)=>{ p.extend([0,0,1]); v.append(p) }
+        }
+    }
+    pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
+        if r.rest.starts_with(&[0,0,3]) {
+            r.take(3)?;
+            return Ok(Self::Genesis(Box::new(Genesis::read(r)?)))
+        }
+        if r.rest.starts_with(&[0,0,1]) {
+            r.take(3)?;
+            return Ok(Self::Objects(Box::new(Pair::read(r)?)))
+        }
+        Ok(Self::Initialize(Box::new(Intent::read(r)?)))
+    }
+}
+
 impl Intent {
+    pub fn contains(&self, original: &Self) -> bool {
+        self == original || self.advances(Some(original))
+            || (matches!(self.action, Action::Adopt(..))
+                && matches!(original.action, Action::Prepare) && self.same(original))
+    }
+
     fn subject(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         self.owner.append(p)?;
         if self.acceptance == [0; 32] || !(1..=i64::MAX as u64).contains(&self.revision) {
@@ -312,14 +423,18 @@ fn require_original_pair(
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Row {
     Creation(Box<Intent>),
+    Genesis(Box<Genesis>),
     Root(Box<SourceIdentity>),
     Table(Box<SourceIdentity>),
+    Objects(Box<Pair>),
 }
 impl Row {
     pub fn key(&self, g: u64) -> Result<Vec<u8>, CodecError> {
         let mut p = generation_prefix(g)?;
         let (index, digest) = match self {
+            Self::Genesis(v) => return v.key(g),
             Self::Creation(intent) => return intent.key(g),
+            Self::Objects(pair) => return pair.key(g),
             Self::Root(source) => (2, source.table_root_sha256()?),
             Self::Table(source) => (3, digest(&source.table_uuid()?)),
         };
@@ -330,6 +445,8 @@ impl Row {
     }
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         match self {
+            Self::Genesis(v) => {p.push(5);v.append(p)}
+            Self::Objects(v) => {p.push(4);v.append(p)}
             Self::Creation(v) => {
                 p.push(1);
                 v.append(p)
@@ -349,6 +466,8 @@ impl Row {
             1 => Ok(Self::Creation(Box::new(Intent::read(r)?))),
             2 => Ok(Self::Root(Box::new(SourceIdentity::read(r)?))),
             3 => Ok(Self::Table(Box::new(SourceIdentity::read(r)?))),
+            4 => Ok(Self::Objects(Box::new(Pair::read(r)?))),
+            5 => Ok(Self::Genesis(Box::new(Genesis::read(r)?))),
             _ => Err(CodecError::Kind),
         }
     }

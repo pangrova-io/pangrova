@@ -3,7 +3,7 @@ package org.pangrova.metastore.client;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
-import org.pangrova.protocol.catalog.ProtectedLanceTaskContract;
+import org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract;
 import org.pangrova.protocol.v2.TaskRequest;
 import java.io.DataInputStream;
 import java.io.IOException;
@@ -17,15 +17,30 @@ public final class LanceScalarTask {
     private LanceScalarTask(){}
     public static ByteString approval(LanceScalarRead.Ordinary r,long auth,TaskRequest task){
         var splits=org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.requireRoster(task);var split=splits.get(0);var p=r.fragmentPin(auth);
-        if(!p.bytes().equals(split.getFileDetail().getScanPartition().getOrdinaryLanceScalarPin()))throw invalid();
+        if (p.ossBtree() != OrdinaryLanceScalarTaskContract.ossBtree(task)) throw invalid();
+        if (p.ossBtree()) {
+            LanceBtreeReadEvidence.require(r.btree().orElseThrow(), task);
+        } else if (!p.bytes().equals(split.getFileDetail().getScanPartition().getOrdinaryLanceScalarPin())) throw invalid();
         var canonical=encode(out->{
-            out.writeInt(0x4c535431);SourcePublicationIntentCodec.writeSourceIdentity(out,r.source());
+            out.writeInt(p.ossBtree() ? 0x4c425431 : 0x4c535431);SourcePublicationIntentCodec.writeSourceIdentity(out,r.source());
             out.writeLong(p.revision());out.writeLong(p.version());out.writeLong(p.headRevision());
             for(var h:new String[]{p.ownerSource(),p.fingerprint(),p.manifest(),Sha256Digests.sha256Hex(task.getSubstraitPlan().toByteArray()),
                     org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.rosterDigest(task)})out.write(digestBytes(h));});
         var prefix=org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.MARKER.concat(ByteString.copyFrom(encode(out->frame(out,canonical))));
         org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.require(task,prefix);return prefix;
     }
+    /** Worker-side check of the exact original OSS selection against its independently authorized task. */
+    public static void requireBtreeEvidence(TaskRequest task, ByteString signed, ByteString input) {
+        var canonical = OrdinaryLanceScalarTaskContract.require(task, signed);
+        if (!OrdinaryLanceScalarTaskContract.ossBtree(task) || input.size() > 96 * 1024) throw invalid();
+        try (var in = new DataInputStream(input.newInput())) {
+            if (in.readInt() != 0x4c425731 || !read(in, 1800).equals(canonical)) throw invalid();
+            LanceBtreeReadEvidence.require(task, in);
+        } catch (IOException malformed) {
+            throw new IllegalArgumentException("Invalid B-tree read evidence", malformed);
+        }
+    }
+
     public record Evidence(long generation,String scope,long rows,ObjectRef manifest,List<ObjectRef> data,List<String> projected){
         public Evidence{data=List.copyOf(data);projected=List.copyOf(projected);}
     }

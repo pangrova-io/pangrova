@@ -1031,6 +1031,7 @@ final class MetaExecutionAnchorStoreTest {
         service.resumableShuffle = false;
         assertTrue(store.claimOriginalRead(target, "coord", "one", LEASE).isEmpty());
         service.resumableShuffle = true;
+        assertTrue(store.tryAcquire("query", "coord", "one", LEASE).isEmpty());
         service.persisted = row.toBuilder().setQueryTenant("other").build();
         assertTrue(store.claimOriginalRead(target, "coord", "one", LEASE).isEmpty());
         service.persisted = row.toBuilder().setAnchor(previous.toBuilder().setOwnerIncarnation("new")).build();

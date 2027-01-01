@@ -24,19 +24,19 @@ final class NativeScalarEpochTest {
                     .setCommandType(RuntimeCommandType.RUNTIME_COMMAND_TYPE_PREPARE_LANCE_SCALAR_INDEX)
                     .setPayload(Any.pack(LanceScalarIndexPrepareRequest.newBuilder()
                             .setControlEpoch(7).setDeadlineEpochMs(deadline).build())).build();
-            assertThrows(SecurityException.class, () -> authority.confirmScalarCommand((sent, until) -> {
+            assertThrows(SecurityException.class, () -> authority.confirmOriginalCommand(() -> {
                 throw new SecurityException("Unconfirmed original");
-            }, command, deadline, 7));
+            }, deadline, 7));
             assertThrows(ControlEpochFenceException.class, () -> manager.verifyControlEpochForAdmission(7L));
             NativeScalarIndexControl.OriginalProof proof = (sent, until) -> {
                 assertEquals(command, sent);
                 assertEquals(deadline, until);
             };
-            authority.confirmScalarCommand(proof, command, deadline, 7);
+            authority.confirmOriginalCommand(() -> proof.requireOriginal(command, deadline), deadline, 7);
             manager.verifyControlEpochForAdmission(7L);
             manager.observeControlEpoch(8);
-            assertThrows(ControlEpochFenceException.class, () -> authority.confirmScalarCommand(
-                    proof, command, deadline, 7));
+            assertThrows(ControlEpochFenceException.class, () -> authority.confirmOriginalCommand(
+                    () -> proof.requireOriginal(command, deadline), deadline, 7));
             manager.verifyControlEpochForAdmission(8L);
         }
     }

@@ -520,13 +520,15 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             }
             // Process suites keep original terminal, lineage, audit and source records after client disconnect.
             if (fleet) sourceRowsLimit += 128 * 16;
-            var scopedRetirement=catalogSeed.filter(LiveProcessAuthority.class::isInstance).map(LiveProcessAuthority.class::cast).flatMap(LiveProcessAuthority::indexRetirement);
+            var fleetAuthority = catalogSeed.filter(LiveProcessAuthority.class::isInstance).map(LiveProcessAuthority.class::cast);
+            var scopedRetirement = fleetAuthority.flatMap(LiveProcessAuthority::indexRetirement);
             var sourcePolicy = new SourceBootstrapCodec.SourcePolicy(sourceRowsLimit, 1_048_576, 128, 64, 262_144,
                     new SourceBootstrapCodec.FramePolicy(1, frameScope, "private/source-frame",
                             15 | (materialization ? 256 : stream ? 128 : host.filter(LiveQueryHostScenario::semantic).isPresent() ? 16 : 0)
                                     | (workload == Scenario.READ_TASK
                                             || host.filter(LiveQueryHostScenario::taskWindows).isPresent() ? 32 : 0)
-                                    | (host.filter(LiveQueryHostScenario::qualityResults).isPresent() ? 64 : 0)),
+                                    | (host.filter(LiveQueryHostScenario::qualityResults).isPresent() ? 64 : 0)
+                                    | fleetAuthority.map(LiveProcessAuthority::definitionPurposes).orElse(0)),
                     new SourceBootstrapCodec.CatalogConfigPolicy(1, configScope, "private/catalog-config"),
                     scopedRetirement.map(LiveRetirementProvision::signerPin).orElseGet(()->Sha256Digests.sha256().digest(sourcePub)), Sha256Digests.sha256().digest(sourcePub),
                     Sha256Digests.sha256().digest(sourcePub), Sha256Digests.sha256().digest(catalogPub),
@@ -918,13 +920,13 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                         var signed=new LanceProtectedRead.Signed(policy,ByteString.copyFrom(sign(operatorKeys.getPrivate(),policy.signingBody())));
                         var until=deadline(10);return adminFinal.sourcePublicationAuthority(sourceRoute).lanceDeclarations().installProtected(signed,until,call(until));
                     });
-                    enrolledFleet.authority().serve((name, sequence, asWorker) -> {
+                    enrolledFleet.authority().serve((name, sequence, processRole) -> {
                         String suffix = "fleet-" + sequence;
                         var certificate = authority.issueForMappedEndpoint(suffix, "localhost", loopback);
                         var leaf = HexFormat.of().parseHex(leafSha256Hex(certificate.certificateChain()));
                         var clientConfig = new MetaClientConfig("localhost", userPort, "localhost", CLUSTER, GROUP,
                                 authority.root(), certificate.certificateChain(), certificate.privateKey(), userLeafHex);
-                        if (asWorker) {
+                        if (processRole == LiveProcessAuthority.Role.WORKER) {
                             enrolledFleet.authority().worker(name, new LiveQueryHostScenario.WorkerDeployment(
                                     work, rootRoute, workerRoute, clientConfig, HexFormat.of().formatHex(leaf),
                                     ByteString.copyFrom(inventory), id -> enroll(enrolled, actor(leaf,
@@ -936,8 +938,11 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                             var taskWindowLeaf = HexFormat.of().parseHex(
                                     leafSha256Hex(taskWindow.certificateChain()));
                             enrolledFleet.authority().coordinator(name, new LiveQueryHostScenario.Deployment(
-                                    work, rootRoute, clientConfig, issuerId, journalId, taskWindow, Optional.of(config),
-                                    Optional.empty(), Optional.empty(), id -> {
+                                    work, rootRoute, clientConfig, issuerId, journalId, taskWindow,
+                                    processRole == LiveProcessAuthority.Role.QUERY ? Optional.of(config) : Optional.empty(),
+                                    Optional.empty(), processRole == LiveProcessAuthority.Role.COMBINED
+                                            ? Optional.of(deployment.qualityProvider().orElseThrow()) : Optional.empty(),
+                                    id -> {
                                         enroll(enrolled, actor(leaf,
                                                 RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
                                                 name, id.getIncarnation(), null, coordScopes), suffix, deadline(10));

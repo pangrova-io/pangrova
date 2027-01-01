@@ -48,6 +48,9 @@ pub(crate) async fn page(mut q: Request) -> Result<Page, String> {
         .as_ref()
         .ok_or("Missing immutable source revision")?;
     let size = document.len();
+    // Only the scalar metadata envelope can carry the OSS single-segment pin.
+    // Physical B-tree reads use a different qualified task with exact receipts.
+    let indexed = mode == 1 && pin.starts_with(b"LBN1\x05");
     if !(1..=MAX_DOCUMENT).contains(&size)
         || q.metadata_budget_bytes != size as u64
         || q.version == 0
@@ -71,7 +74,7 @@ pub(crate) async fn page(mut q: Request) -> Result<Page, String> {
         || acceptance.iter().all(|x| *x == 0)
         || !(65..=3072).contains(&approval.len())
         || pin.len() != 125
-        || (mode==1 && (&pin[..4]!=b"LSN1" || pin[4]!=3))
+        || (mode == 1 && !indexed && !pin.starts_with(b"LSN1\x03"))
         || (mode==2 && (&pin[..4]!=b"LQN1" || pin[4]!=4))
         || (mode==0 && (&pin[..4]!=b"LPN1" || !matches!(pin[4],1|2)))
     {
@@ -92,7 +95,8 @@ pub(crate) async fn page(mut q: Request) -> Result<Page, String> {
         || pin[29..61].iter().all(|x| *x == 0)
         || pin[61..93].iter().all(|x| *x == 0)
         || pin[93..125] != digest[..]
-        || (mode!=0 || pin[4] == 1) && uri.scheme() != "s3"
+        || indexed && (uri.scheme() != "oss" || version.checked_add(1) != Some(head))
+        || !indexed && (mode != 0 || pin[4] == 1) && uri.scheme() != "s3"
         || r.provider != provider as i32
         || r.scope_sha256.len() != 32
         || r.scope_sha256.iter().all(|x| *x == 0)
@@ -331,6 +335,26 @@ mod tests {
             assert_eq!(plain.original_fields[0].field_id,Some(sdk.manifest().schema.fields[0].id));
             assert_eq!(plain.partitions[0].ordinary_lance_scalar_pin,scalar_pin);
             assert!(plain.partitions[0].protected_lance_sql_pin.is_empty() && plain.partitions[0].exact_read_receipts.is_none());
+            let mut indexed = ordinary.clone();
+            let mut marker = scalar_pin.clone();
+            marker[..5].copy_from_slice(b"LBN1\x05");
+            indexed.ordinary_scalar_manifest.as_mut().unwrap().original_scalar_pin = marker.clone();
+            assert!(page(indexed.clone()).await.is_err());
+            indexed.dataset_uri = "oss://bucket/x.lance".into();
+            assert!(page(indexed.clone()).await.is_err());
+            indexed.retained_manifest.as_mut().unwrap().revision.as_mut().unwrap().provider =
+                Provider::Oss as i32;
+            let observed = page(indexed.clone()).await.unwrap();
+            let partition = &observed.partitions[0];
+            assert_eq!(partition.ordinary_lance_scalar_pin, marker);
+            assert!(partition.exact_read_receipts.is_none());
+            assert!(partition.ordinary_lance_scalar_read.is_none());
+            assert!(partition.accepted_snapshot.is_none());
+            let mut changed = indexed.clone();
+            changed.ordinary_scalar_manifest.as_mut().unwrap().original_scalar_pin[28] ^= 1;
+            assert!(page(changed).await.is_err());
+            indexed.ordinary_scalar_manifest.as_mut().unwrap().original_scalar_pin = scalar_pin;
+            assert!(page(indexed).await.is_err());
             let mut quality=q.clone();
             let original=quality.protected_manifest_input.take().unwrap();
             let mut quality_pin=original.original_policy_pin;

@@ -184,7 +184,14 @@ impl SignedReadTaskApproval {
             // The receiving Worker compares this signed digest with the actual client mTLS leaf.
             digest(&mut input)?;
             let port = u16::from_be_bytes(input.split_off(..2)?.try_into().ok()?);
-            remote_shuffle = Some((partition, port));
+            // Signed independently of the coordinates. A recovery owner can
+            // consume approved exchange inputs, never open another scan.
+            let exchange = match input.split_off(..1)?[0] {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            remote_shuffle = Some((partition, port, exchange));
             (Some(Box::new(iceberg_selection(&mut input, false)?)), None)
         } else if self.is_lance_quality(){
             use meta_protocol::{source::lance::quality_read,task::window::QualityReadStage,managed::iceberg::QualityTaskApproval};

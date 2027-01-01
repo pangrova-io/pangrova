@@ -152,7 +152,7 @@ impl Transition<'_> {
                     return Err(conflict());
                 };
                 let Slot::Document(d) = row.as_ref() else { return Err(conflict()) };
-                if Name::for_source(&d.source) != *name || d.source.table.table != *table
+                if d.event_table() || Name::for_source(&d.source) != *name || d.source.table.table != *table
                     || d.source.deployment_revision != intent.catalog_revision
                     || d.declaration_sha256 != *declaration || d.source.table_uuid().map_err(err)? != *uuid
                 {

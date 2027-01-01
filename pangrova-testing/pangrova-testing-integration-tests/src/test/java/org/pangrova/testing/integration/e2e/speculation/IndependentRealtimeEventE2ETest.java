@@ -103,7 +103,8 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     processes.enableOrdinaryWriteReceipts();
                     processes.startCoordinatorAndFirstWorker();
                     processes.startSecondWorker();
-                    processes.enrollRealtimeEventWorkers();
+                    qualifyConditionalCreation(s3);
+                    processes.enrollRealtimeEventWorkers(endpoint);
                     String createId = createEvents(processes, endpoint);
                     ingest(processes, broker);
                     await("original Worker publication and the matching source offset")
@@ -641,6 +642,22 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     org.pangrova.common.crypto.Sha256Digests.sha256Hex(record.getBytes(StandardCharsets.UTF_8)));
             assertThat(reader.loadNextBatch()).isFalse();
         }
+    }
+
+    /** Qualify only this fixture endpoint before giving the private initializer its conditional client. */
+    private static void qualifyConditionalCreation(S3Client s3) {
+        var key = "qualification/" + UUID.randomUUID();
+        var request = software.amazon.awssdk.services.s3.model.PutObjectRequest.builder()
+                .bucket(BUCKET).key(key).ifNoneMatch("*").build();
+        String version = s3.putObject(request, software.amazon.awssdk.core.sync.RequestBody.fromString("first"))
+                .versionId();
+        assertThat(version).isNotBlank().isNotEqualTo("null");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> s3.putObject(
+                request, software.amazon.awssdk.core.sync.RequestBody.fromString("conflict")))
+                .isInstanceOfSatisfying(software.amazon.awssdk.services.s3.model.S3Exception.class,
+                        failure -> assertThat(failure.statusCode()).isEqualTo(412));
+        assertThat(s3.getObjectAsBytes(get -> get.bucket(BUCKET).key(key).versionId(version)).asUtf8String())
+                .isEqualTo("first");
     }
 
     private static String createEvents(IndependentLocalProcesses processes, URI endpoint) throws Exception {

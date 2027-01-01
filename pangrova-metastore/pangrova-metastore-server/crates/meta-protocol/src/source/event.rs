@@ -290,6 +290,50 @@ mod publication_tests {
     }
 
     #[test]
+    fn object_issuance_is_exclusive_and_preserves_both_exact_versions() {
+        use publication::{Command,objects::{Candidate,Pair,Phase}};
+        let (mut original, _, _) = phases();
+        let tx = "08080808-0808-8808-8808-080808080808";
+        let base=&mut original.original;
+        base.transaction.object_key=base.source.source_object_key(&format!("_transactions/0-{tx}.txn")).unwrap();
+        let pair=Pair{
+            input:Candidate{
+                owner:original.owner.clone(),acceptance:original.acceptance,revision:original.revision,
+                principal:original.principal.clone(),source:base.source.clone(),schema:base.schema,
+                release:base.release,version:1,membership:base.membership,producer:worker(3),prepared:[42;32],
+                transaction:tx.into(),transaction_size:base.transaction.size_bytes as u64,
+                transaction_sha256:base.transaction.content_sha256,manifest_size:base.manifest.size_bytes as u64,
+                manifest_sha256:base.manifest.content_sha256,
+            },
+            phase:Phase::IssueTransaction,
+        };
+        let confirm = Pair {phase:Phase::ConfirmTransaction("version_1".into()),..pair.clone()};
+        let manifest = Pair {phase:Phase::IssueManifest("version_1".into()),..pair.clone()};
+        let committed = Pair {phase:Phase::ConfirmManifest("version_1".into(),"version_1".into()),..pair.clone()};
+        assert!(pair.advances(None) && pair.entered() && !pair.advances(Some(&pair)));
+        assert!(confirm.advances(Some(&pair)) && !confirm.entered());
+        assert!(manifest.advances(Some(&confirm)) && manifest.entered() && !manifest.advances(Some(&pair)));
+        assert!(committed.advances(Some(&manifest)) && !committed.entered());
+        assert!(committed.verified(&original).unwrap());
+        assert!(!manifest.verified(&original).unwrap());
+        let changed = Pair {phase:Phase::IssueManifest("version_2".into()),..pair.clone()};
+        assert!(!changed.advances(Some(&confirm)));
+        let command = Command::Objects(Box::new(committed.clone()));
+        assert!(command.contains(&Command::Objects(Box::new(pair.clone()))));
+        assert!(!command.contains(&Command::Objects(Box::new(changed))));
+        let mut body=command.canonical().unwrap();
+        assert_eq!(Command::decode(&body).unwrap(),command);
+        body.push(0);
+        assert!(Command::decode(&body).is_err());
+        let mut foreign=committed.clone();
+        foreign.input.transaction="18080808-0808-8808-8808-080808080808".into();
+        assert!(Command::Objects(Box::new(foreign)).canonical().is_err());
+        let cell=SourceCell::EventPublication(Row::Objects(Box::new(committed)));
+        let bytes=cell.encode(8).unwrap();
+        assert_eq!(SourceCell::decode(&bytes).unwrap(),(8,cell));
+    }
+
+    #[test]
     fn publish_only_after_reopening_original_pair_on_another_worker() {
         let (first, observed, adopted) = phases();
         assert!(first.advances(None));

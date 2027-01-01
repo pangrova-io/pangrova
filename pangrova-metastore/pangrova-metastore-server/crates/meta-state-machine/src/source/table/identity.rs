@@ -115,7 +115,7 @@ fn lookup(
         "lance" => {
             let key = published::source_head_identity_key(g, name, incarnation).map_err(err)?;
             let source = match selected.source(key)? {
-                Some(SourceCell::Head(head)) => head.source,
+                Some(SourceCell::Head(head)) if !selected.pending_event(&head)? => head.source,
                 Some(SourceCell::EventHead(head)) => head.source,
                 _ => return Ok(None),
             };

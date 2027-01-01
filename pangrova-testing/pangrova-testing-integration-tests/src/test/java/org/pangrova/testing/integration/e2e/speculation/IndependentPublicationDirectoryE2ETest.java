@@ -30,6 +30,7 @@ class IndependentPublicationDirectoryE2ETest extends ContainerTestBase {
     @Test
     void observesPublishSuspendDropAndNameReuseWithoutLosingAnAdmittedRead() throws Exception {
         try (var writer = new IndependentLocalProcesses()) {
+            writer.enableMaterializationDefinitions();
             writer.startCoordinatorAndFirstWorker();
             writer.createSourceCatalog();
             writer.command("CREATE TABLE " + SOURCE + " (id BIGINT)", ResultProtocol.GRPC_TLS);
@@ -63,6 +64,7 @@ class IndependentPublicationDirectoryE2ETest extends ContainerTestBase {
 
     private static void verifyPublishedResultWorkerLoss(IndependentLocalProcesses processes) throws Exception {
         var flight = ResultProtocol.GRPC_TLS;
+        processes.enableMaterializationDefinitions();
         processes.startCoordinatorAndFirstWorker();
         processes.createSourceCatalog();
         processes.command("CREATE TABLE " + SOURCE + " (id BIGINT)", flight);

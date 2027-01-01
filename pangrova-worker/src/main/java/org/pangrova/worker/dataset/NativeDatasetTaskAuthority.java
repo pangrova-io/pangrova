@@ -29,12 +29,11 @@ final class NativeDatasetTaskAuthority {
     }
 
     /** A separately enrolled observer can receive a verified Meta command before its first ordinary task. */
-    void confirmScalarCommand(NativeScalarIndexControl.OriginalProof authority,
-            org.pangrova.protocol.v2.RuntimeCommand command, long deadline, long epoch) {
+    void confirmOriginalCommand(Runnable requireOriginal, long deadline, long epoch) {
         if (epoch <= 0 || System.currentTimeMillis() >= deadline) {
             throw new org.pangrova.worker.exception.ControlDeadlineExceededException();
         }
-        authority.requireOriginal(command, deadline);
+        requireOriginal.run();
         if (System.currentTimeMillis() >= deadline) {
             throw new org.pangrova.worker.exception.ControlDeadlineExceededException();
         }

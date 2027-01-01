@@ -73,6 +73,7 @@ pub struct Query {
     pub principal: String,
     pub table: crate::source::acl::TableIdentity,
     pub resolve_revision: Option<u64>,
+    pub original_step: Option<Box<publication::Command>>,
     pub table_id: String,
     pub catalog_incarnation: String,
     pub catalog_revision: u64,
@@ -84,9 +85,16 @@ pub struct Query {
 #[derive(Clone, Debug)]
 pub struct Observation {
     pub valid_through: crate::command::InstantValue,
-    pub head: Box<Head>,
+    pub state: Publication,
     pub assignment: Option<Box<dispatch::Dispatch>>,
     pub slots: Vec<slot::Slot>,
+}
+
+/// Private CREATE progress never discloses a readable head or a publication assignment.
+#[derive(Clone, Debug)]
+pub enum Publication {
+    Head(Box<Head>),
+    Step(Box<publication::Command>),
 }
 
 /// Publication binds the original accepted query to the stream transcript.

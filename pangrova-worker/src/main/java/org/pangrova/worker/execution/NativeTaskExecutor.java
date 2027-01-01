@@ -396,8 +396,8 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
             org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.require(request, approval);
             var selected=ordinaryLanceRead;
             if(selected==null)throw new SecurityException("Protected Lance SQL requires its original Worker-bound physical reader");
-            return org.pangrova.worker.catalog.WorkerOrdinaryLanceRead.prepare(admission.submission(),catalogRuntime,
-                    managedReadOwner,selected.apply(admission.submission()));
+            return org.pangrova.worker.catalog.WorkerOrdinaryLanceRead.prepare(admission.submission(), catalogRuntime,
+                    managedReadOwner, selected.apply(admission.submission()), scalarReadQualification);
         }
         if (org.pangrova.protocol.catalog.ProtectedLanceTaskContract.candidate(request)
                 || approval.startsWith(org.pangrova.protocol.catalog.ProtectedLanceTaskContract.MARKER)) {

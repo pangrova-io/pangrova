@@ -36,9 +36,20 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
     private final boolean provisionPaimon;
 
     private final Optional<LiveRetirementProvision> indexProvision;
-    private LiveProcessAuthority(boolean provisionPaimon,Optional<LiveRetirementProvision> provision) {
-        this.provisionPaimon=provisionPaimon;this.indexProvision=provision;
+    private final boolean combined;
+    private final int definitionPurposes;
+
+    private LiveProcessAuthority(boolean provisionPaimon, Optional<LiveRetirementProvision> provision) throws IOException {
+        this.provisionPaimon = provisionPaimon;
+        this.indexProvision = provision;
+        combined = requests.readBoolean();
+        boolean streams = requests.readBoolean();
+        boolean materializations = requests.readBoolean();
+        boolean generated = requests.readBoolean();
+        definitionPurposes = (streams ? 128 : 0) | (materializations ? 256 : 0) | (generated ? 512 : 0);
     }
+
+    int definitionPurposes() { return definitionPurposes; }
     Optional<LiveRetirementProvision> indexRetirement(){return indexProvision;}
 
     public static void main(String[] args) throws Exception {
@@ -50,7 +61,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
         var authority = new LiveProcessAuthority(paimon,index?Optional.of(new LiveRetirementProvision(args[6],args[7],args[8],args[9])):Optional.empty());
         System.setOut(System.err);
         var scenario = new LiveQueryHostScenario<>(args[1], args[2], args[3], args[4],
-                false, true, false, Optional.of(authority), new LiveQueryHostScenario.Fleet<Void>(authority));
+                false, true, authority.combined, Optional.of(authority), new LiveQueryHostScenario.Fleet<Void>(authority));
         RustMetaServerWorkerRegistryWatchInteropTest.qualify(Path.of(args[0]), Optional.of(scenario));
     }
 
@@ -133,9 +144,11 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
         lanceRules=java.util.Objects.requireNonNull(rules);
     }
 
+    enum Role { QUERY, COMBINED, MAINTENANCE, WORKER }
+
     @FunctionalInterface
     interface Enrollment {
-        void issue(String name, int sequence, boolean worker) throws Exception;
+        void issue(String name, int sequence, Role role) throws Exception;
     }
 
     void serve(Enrollment enrollment) throws Exception {
@@ -144,7 +157,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
             int command = requests.read();
             switch (command) {
                 case -1 -> { return; }
-                case 1, 2 -> enrollment.issue(requests.readUTF(), ++sequence, command == 2);
+                case 1 -> enrollment.issue(requests.readUTF(), ++sequence, Role.valueOf(requests.readUTF()));
                 case 3 -> usage();
                 case 4 -> worker();
                 case 69 -> {

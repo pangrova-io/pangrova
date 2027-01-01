@@ -18,6 +18,7 @@ import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.coordinator.metadata.OrdinaryPublicationStorage;
+import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot;
 import org.pangrova.metastore.client.LanceDeclarationClient;
@@ -44,11 +45,25 @@ final class MetaOrdinaryLanceRead {
     private final MetaProtectedLanceRead host;
     private final MetaCatalogDeploymentProjection projection;
     private final Optional<Path> plugins;
+    private volatile java.util.function.Supplier<Optional<WorkerInfo>> ossReader;
+
+    synchronized void bindOssReader(java.util.function.Supplier<Optional<WorkerInfo>> reader) {
+        if (ossReader != null) throw new IllegalStateException("OSS scalar reader already bound");
+        ossReader = java.util.Objects.requireNonNull(reader);
+    }
+
+    private WorkerInfo currentOssReader() {
+        var reader = ossReader;
+        if (reader == null) throw denied();
+        return reader.get().orElseThrow(MetaOrdinaryLanceRead::denied);
+    }
+
     MetaOrdinaryLanceRead(MetaProtectedLanceRead host,MetaCatalogDeploymentProjection projection,Optional<Path> plugins){
         this.host=host;this.projection=projection;this.plugins=plugins;
     }
     private record Handle(String query,String fingerprint,long version) implements ConnectorTableHandle {}
-    record Physical(java.util.Map<String,Integer> fields,List<org.pangrova.protocol.v2.DataSplit> splits) {
+    record Physical(java.util.Map<String,Integer> fields,List<org.pangrova.protocol.v2.DataSplit> splits,
+            Optional<MetaBtreeSelection> btree) {
         Physical { fields=java.util.Map.copyOf(fields);splits=List.copyOf(splits); }
     }
     private record Pin(ConnectorQueryAuthority owner,String acceptance,org.pangrova.metastore.client.LanceScalarRead.Ordinary original,
@@ -111,8 +126,13 @@ final class MetaOrdinaryLanceRead {
                 || !o.equals(decision(a,selected.name(),selected.snapshot(),catalog,pin.owner(),pin.acceptance())))throw denied();
         return pin.physical();
     }
-    com.google.protobuf.ByteString approve(Access a,SelectedTableRead selected,org.pangrova.protocol.v2.TaskRequest task){
-        var physical=require(a,selected);if(!physical.splits().equals(task.getSplitsList()))throw denied();
+    com.google.protobuf.ByteString approve(Access a,SelectedTableRead selected,org.pangrova.protocol.v2.TaskRequest task,
+            List<org.pangrova.protocol.v2.DataSplit> originalSplits){
+        var physical=require(a,selected);
+        if (!physical.splits().equals(originalSplits)) throw denied();
+        if (physical.btree().isPresent()) {
+            physical.btree().orElseThrow().requireIssued(task);
+        } else if (!physical.splits().equals(task.getSplitsList())) throw denied();
         var names=org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.requirePlan(task.getSubstraitPlan(),
                 selected.name().catalog()+"."+selected.name().schema()+"."+selected.name().table());
         if(!physical.fields().keySet().containsAll(names) || names.stream().anyMatch(n->n.startsWith("$")))throw denied();
@@ -123,7 +143,8 @@ final class MetaOrdinaryLanceRead {
         var role=host.control();var source=original.source();var runtime=a.runtime();
         var descriptor=projection.requireLancePublication(deployment,a.tenant());
         var catalog=org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(descriptor);
-        var workers=runtime.workerRegistry();var worker=workers.activeWorkerInfos().stream()
+        var workers=runtime.workerRegistry();
+        var worker=original.btree().isPresent() ? currentOssReader() : workers.activeWorkerInfos().stream()
                 .filter(w->w.workerExecutionIdentity()!=null).sorted(java.util.Comparator.comparing(w->w.workerId())).findFirst().orElseThrow(MetaOrdinaryLanceRead::denied);
         var fence=workers.protectedManifestFence(worker);
         var selectedPin=original.fragmentPin(a.revision());
@@ -160,8 +181,17 @@ final class MetaOrdinaryLanceRead {
             long rows=0;for(var part:result.getPartitionsList())rows=Math.addExact(rows,part.hasVisibleRows()?part.getVisibleRows():part.getPhysicalRows());
             if(rows!=original.rows())throw denied();
             current.run();
+            if (original.btree().isPresent()) {
+                var index = original.btree().orElseThrow();
+                var stillCurrent = currentOssReader();
+                if (!worker.workerId().equals(stillCurrent.workerId())
+                        || !worker.workerExecutionIdentity().equals(stillCurrent.workerExecutionIdentity())
+                        || !Integer.valueOf(index.fieldId()).equals(ids.get("id"))) throw denied();
+                var btree = new MetaBtreeSelection(issuer, descriptor, original, index, plugins, result);
+                return new Physical(ids, btree.partitions(), Optional.of(btree));
+            }
             return new Physical(ids,result.getPartitionsList().stream().map(f->org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.split(catalog,
-                    source.catalog()+"."+source.schema()+"."+source.table(),source.tableId(),source.datasetUri(),f)).toList());
+                    source.catalog()+"."+source.schema()+"."+source.table(),source.tableId(),source.datasetUri(),f)).toList(), Optional.empty());
         }catch(java.io.IOException|java.security.GeneralSecurityException e){throw new IllegalStateException("Cannot inspect original scalar manifest",e);}
     }
     private static AccessDeniedException denied(){return new AccessDeniedException("Missing verified ordinary scalar SQL selection");}

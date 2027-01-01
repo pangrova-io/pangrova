@@ -172,7 +172,9 @@ public final class NativeLanceOssSelectedPlanningControl {
                     || role.mode() != LanceScalarIndexIdentityMode.RESERVED) {
                 throw new IllegalStateException("Scalar schema observation differs from its signed role");
             }
-            tasks.confirmScalarCommand(scalarProof.orElseThrow(), scalarCommand(scan), deadline, owner.getControlEpoch());
+            var command = scalarCommand(scan);
+            tasks.confirmOriginalCommand(() -> scalarProof.orElseThrow().requireOriginal(command, deadline),
+                    deadline, owner.getControlEpoch());
         } else if (!allowsScalarManifest(request)
                 && qualification.filter(role -> role.supports(snapshot, accepted.getCatalog(),
                 tasks.workerExecutionIdentity(), inventory)).isEmpty()) {

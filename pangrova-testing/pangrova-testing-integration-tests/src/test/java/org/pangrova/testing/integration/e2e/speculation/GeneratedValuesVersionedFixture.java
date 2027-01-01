@@ -89,16 +89,14 @@ final class GeneratedValuesVersionedFixture {
             }
             // This isolated ephemeral credential is catalog-owned only for the original generated write.
             // The other two role credentials are separately named Worker-only secrets, never catalog storage.
-            try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
-                sql.execute("CREATE CATALOG " + CATALOG + " WITH ('connector'='iceberg','type'='jdbc',"
-                        + "'uri'='" + processes.hostJdbcUrl().replace("'", "''") + "','jdbc.user'='pangrova',"
-                        + "'jdbc.password'='pangrova_test','jdbc.schema-version'='V1',"
-                        + "'warehouse'='" + uri + "','native.storage.s3.endpoint'='" + endpoint + "',"
-                        + "'native.storage.s3.region'='us-east-1','native.storage.s3.path-style-access'='true',"
-                        + "'native.storage.s3.tls-enabled'='true','native.storage.s3.access-key'='"
-                        + writer.accessKeyId() + "','native.storage.s3.secret-key'='" + writer.secretAccessKey()
-                        + "','native.storage.s3.security-token'='" + writer.sessionToken() + "')");
-            }
+            processes.createCatalogViaJdbc(CATALOG, "CREATE CATALOG " + CATALOG + " WITH ('connector'='iceberg','type'='jdbc',"
+                    + "'uri'='" + processes.hostJdbcUrl().replace("'", "''") + "','jdbc.user'='pangrova',"
+                    + "'jdbc.password'='pangrova_test','jdbc.schema-version'='V1',"
+                    + "'warehouse'='" + uri + "','native.storage.s3.endpoint'='" + endpoint + "',"
+                    + "'native.storage.s3.region'='us-east-1','native.storage.s3.path-style-access'='true',"
+                    + "'native.storage.s3.tls-enabled'='true','native.storage.s3.access-key'='"
+                    + writer.accessKeyId() + "','native.storage.s3.secret-key'='" + writer.secretAccessKey()
+                    + "','native.storage.s3.security-token'='" + writer.sessionToken() + "')");
             return signRoles(processes, worker, root, artifacts, inventory, uri, StorageType.S3, endpoint,
                     "us-east-1", routing, Map.of(ORDINARY, jsonCredential(reader), PRIVATE, jsonCredential(witness)),
                     "actual scoped versioned overwrite and foreign write denied; original=" + version,

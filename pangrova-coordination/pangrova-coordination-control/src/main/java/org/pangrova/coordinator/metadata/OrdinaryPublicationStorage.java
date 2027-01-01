@@ -1,9 +1,12 @@
 package org.pangrova.coordinator.metadata;
 
+import com.google.protobuf.ByteString;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.protocol.rest.task.OrdinaryPublicationWire;
@@ -21,6 +24,7 @@ import org.pangrova.security.api.secret.SecretResolver;
 import org.pangrova.security.secret.resolution.SecretTemplates;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.HashMap;
 import java.util.ArrayList;
 import java.util.List;
@@ -48,6 +52,58 @@ public final class OrdinaryPublicationStorage {
             Function<StorageType, ObjectStoreAccessorProvider> providers) {
         this.secrets = Objects.requireNonNull(secrets);
         this.providers = Objects.requireNonNull(providers);
+    }
+
+    /**
+     * The event owner must durably start the exact slot in authorize, refusing a second start.
+     * Neither a conflict nor a missing acknowledgement permits adopting a current object.
+     */
+    public ExactReceipt transferEvent(CatalogDescriptor catalog, SourceTableState declaration,
+            String relativePath, ByteString data, Runnable authorize) {
+        String tenant = declaration.key().tenant();
+        String root = declaration.datasetUri();
+        if (!"lance".equals(catalog.provider()) || catalog.type() != org.pangrova.metadata.api.enums.CatalogType.CONNECTOR
+                || catalog.state() != org.pangrova.metadata.api.enums.CatalogState.ACTIVE
+                || !catalog.allowedTenants().isEmpty() && !catalog.allowedTenants().contains(tenant)
+                || !root.startsWith("s3://") || declaration.version() > 1 || data.isEmpty()
+                || data.size() >= LanceOrdinaryPublication.MAX_METADATA_BYTES
+                || !eventMetadataPath(relativePath, declaration.version())) {
+            throw new SecurityException("Event publication requires its original Lance metadata slot");
+        }
+        var location = exactManagedLocation(catalog, catalog.sourceDeclaration().deployment(), tenant, root,
+                declarationScope(catalog, root), secrets);
+        var target = location.exactTarget(relativePath, data.size());
+        String digest = Sha256Digests.sha256Hex(data.toByteArray());
+        try (var provider = Objects.requireNonNull(providers.apply(StorageType.S3))) {
+            if (provider.storageType() != target.provider()) {
+                throw new SecurityException("Event metadata provider differs from its original declaration");
+            }
+            var accessor = provider.accessor(location.profile());
+            if (accessor.storageType() != target.provider() || !accessor.supportsExactVersionReads()
+                    || !accessor.supportsExactConditionalCreate(location)) {
+                throw new UnsupportedOperationException("Event metadata requires qualified immutable conditional create");
+            }
+            try (var bytes = data.newInput()) {
+                authorize.run();
+                var ack = accessor.createIfAbsent(location, relativePath, bytes, data.size(), "application/octet-stream")
+                        .orElseThrow(() -> new IllegalStateException("Original event metadata key is already occupied"));
+                if (!relativePath.equals(ack.path()) || ack.size() != data.size() || ack.immutableVersionId() == null) {
+                    throw new IOException("Event metadata lacks its exact immutable creation receipt");
+                }
+                var original = target.acknowledged(ack.immutableVersionId());
+                ExactObjectRangeTransfer.readVerified(accessor, location, original, digest,
+                        LanceOrdinaryPublication.MAX_METADATA_BYTES, () -> {});
+                return new ExactReceipt(root + "/" + relativePath, original, digest);
+            }
+        } catch (IOException uncertain) {
+            throw new UncheckedIOException("Original event metadata creation remains unconfirmed", uncertain);
+        }
+    }
+
+    private static boolean eventMetadataPath(String path, long baseVersion) {
+        return path != null && (path.matches("_pangrova/prepared/[0-9a-f]{64}\\.manifest")
+                || path.matches("_transactions/" + baseVersion
+                        + "-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.txn"));
     }
 
     /** Transfer and independently verify the original bounded final owner metadata. */

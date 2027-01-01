@@ -499,6 +499,15 @@ impl Ledger {
             .map(|r| self.output_object(r))
             .collect()
     }
+    /// A field ID is meaningful only on a published observation validated against the
+    /// original SDK scan and prepare. Never derive it from an ordinal in the catalog.
+    pub fn published_field(&self) -> Option<u32> {
+        let original = self.published_observation()?.original?;
+        if original.kind != 1 || original.field_name != "id" {
+            return None;
+        }
+        original.stable_field_id.try_into().ok()
+    }
     pub fn version(&self) -> Option<crate::source::ordinary::Version> {
         let c = &self.original.intent.source;
         self.published_at()?;

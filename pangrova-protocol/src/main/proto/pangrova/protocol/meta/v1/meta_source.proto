@@ -3096,6 +3096,8 @@ message ReadRealtimeEventPublicationRequest {
   Claim claim = 15;
   // Positive only for an INSERT-authorized name lookup. No assignment or stages are returned.
   uint64 resolve_authorization_revision = 16;
+  // Canonical event step for exact recovery, exclusive of claim, name and retained-head selectors.
+  bytes original_event_step = 17;
 }
 message RealtimePublicationStage {
   bytes template_sha256 = 1;
@@ -3135,6 +3137,8 @@ message RealtimeEventPublicationObservation {
   bytes membership = 19;
   uint64 rows = 20;
   LanceClosedDataFile transaction = 21;
+  // Latest committed step for this workflow. No table head is implied before adoption.
+  bytes current_event_step = 22;
 }
 message ReadRealtimeEventPublicationResponse {
   oneof result {

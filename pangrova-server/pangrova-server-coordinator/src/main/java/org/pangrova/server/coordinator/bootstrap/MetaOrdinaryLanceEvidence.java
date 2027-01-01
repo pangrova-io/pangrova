@@ -16,11 +16,12 @@ record MetaOrdinaryLanceEvidence(CoordinatorMetaCatalogAuthority catalogs,Select
         String planSha256,Optional<SqlSessionState.Selection> session) implements QueryStateMachine.SelectedReadPlan {
     MetaOrdinaryLanceEvidence { splits=java.util.List.copyOf(splits); }
     ByteString approve(TaskRequest task,TaskAdmissionSealRequest seal){
-        if(!CanonicalTaskAdmissionSeals.create(task).equals(seal) || !task.getSplitsList().equals(splits)
+        if(!CanonicalTaskAdmissionSeals.create(task).equals(seal)
                 || !task.getAttempt().getQueryOrJobId().equals(selection.queryPin().orElseThrow().queryId())
                 || !task.getSecurity().getTenantId().equals(selection.tenant()) || !task.getSecurity().getPrincipal().equals(selection.principal())
                 || !Sha256Digests.matchesSha256(task.getSubstraitPlan().toByteArray(),planSha256))throw new SecurityException("Ordinary scalar task changed");
         var a=catalogs.read(selection.tenant(),selection.principal());
-        return catalogs.protectedLance().orElseThrow().ordinary.approve(a,selection,task);
+        var ordinary = catalogs.protectedLance().orElseThrow().ordinary;
+        return ordinary.approve(a, selection, task, splits);
     }
 }

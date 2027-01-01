@@ -120,6 +120,14 @@ metadata identity. Pangrova's exact conditional-create candidate checks bucket
 versioning, disables write replay after an uncertain response, and verifies the
 acknowledged version rather than a later current HEAD.
 
+Lance realtime initialization requires independently qualified S3 conditional
+creation for each original transaction and manifest. The Coordinator accepts a
+custom endpoint only from the trusted initializer's storage provider. A catalog
+endpoint alone grants no write capability. MetaServer records the original slot
+before submission. The Coordinator verifies the exact version, length and digest
+before returning its receipt. A conflicting key or lost acknowledgement never
+authorizes a replacement write or adoption of a later version.
+
 OSS versioning is equally important for historical reads and retention, but its
 native PUT does not support standard conditional request headers; the OSS
 forbid-overwrite option is ineffective when versioning is enabled or suspended.

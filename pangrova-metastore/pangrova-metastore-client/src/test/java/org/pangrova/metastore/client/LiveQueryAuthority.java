@@ -85,6 +85,10 @@ public final class LiveQueryAuthority {
             settings.put("meta.client.catalog-config-provider.certificate-chain", provider.certificateChain().toString());
             settings.put("meta.client.catalog-config-provider.private-key", provider.privateKey().toString());
         });
+        deployment.qualityProvider().ifPresent(provider -> {
+            settings.put("meta.client.quality-result-provider.certificate-chain", provider.certificateChain().toString());
+            settings.put("meta.client.quality-result-provider.private-key", provider.privateKey().toString());
+        });
         return settings;
     }
 }

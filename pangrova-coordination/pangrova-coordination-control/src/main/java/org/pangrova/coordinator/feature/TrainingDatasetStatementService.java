@@ -2725,7 +2725,7 @@ public final class TrainingDatasetStatementService {
                 if (owner.isClosed()) throw invalid("Retained history publication lost its original query");
                 retention.pin(member, compiled.context().context());
             }, clock.instant());
-            var selection = compiled.context().restore(compiled.selector());
+            var selection = compiled.context().restore(compiled.selector()).bind(historyDataset(key, Optional.empty()));
             var page = historyPlanner.planRetainedRealtimeEventPage(compiled.context().context().connector(), selection,
                     "", 1, limits);
             page.requireSelection(selection, "", 1, limits);
@@ -3809,7 +3809,8 @@ public final class TrainingDatasetStatementService {
                 compiled.definition().query(), compiled.intent(), compiled.relation(), compiled.members(),
                 ownerValidator, logical);
         var descriptor = compiled.context().context().deployment().descriptor();
-        var history = new RetainedHistoryRead(read, compiled.context().restore(compiled.selector()),
+        var history = new RetainedHistoryRead(read, compiled.context().restore(compiled.selector())
+                .bind(historyDataset(key, Optional.of(manifestSha256))),
                 compiled.selector(), compiled.context().context().connector(), descriptor,
                 org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(descriptor));
         return new AuthorizedHistoryRead(history, compiled.context().context());
@@ -4099,6 +4100,12 @@ public final class TrainingDatasetStatementService {
             default -> throw invalid("Training Dataset name must have one to three parts");
         };
         return new Key(id, version);
+    }
+
+    private static RealtimeEventHistoryAuthority.Dataset historyDataset(Key key, Optional<String> manifest) {
+        var id = key.id();
+        return new RealtimeEventHistoryAuthority.Dataset(id.tenantId(), id.catalogName(), id.schemaName(),
+                id.datasetName(), key.version(), manifest);
     }
 
     private static String keyDigest(Key key) {

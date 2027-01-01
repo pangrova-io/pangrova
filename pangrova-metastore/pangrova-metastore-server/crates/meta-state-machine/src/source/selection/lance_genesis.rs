@@ -3,6 +3,21 @@
 use super::*;
 use meta_protocol::source::lance::{self, namespace::Name, retention::Coverage, Slot};
 impl Selected<'_, '_> {
+    /// The signed event CREATE reserves its name at version zero. It becomes
+    /// discoverable only with the independently observed MemWAL event head.
+    pub(in crate::source) fn pending_event(
+        &mut self, head: &published::SourceHead,
+    ) -> io::Result<bool> {
+        if head.version != 0 {return Ok(false)}
+        let key=lance::declaration_key(self.generation,head.source.table_uuid().map_err(err)?).map_err(err)?;
+        let Some(SourceCell::LanceDeclaration(row))=self.source(key)? else {
+            return Err(err("unverified zero-version Lance declaration"));
+        };
+        let Slot::Document(d)=*row else {return Err(err("invalid Lance declaration"))};
+        if d.initial()!=*head {return Err(err("foreign zero-version Lance head"))}
+        Ok(d.event_table())
+    }
+
     pub(in crate::source) fn original_lance_genesis(
         &mut self,
         head: &published::SourceHead,
@@ -39,7 +54,7 @@ impl Selected<'_, '_> {
             return Ok(None);
         };
         if self.exhausted
-            || d.initial() != *head
+            || d.event_table() || d.initial() != *head
             || p.as_ref() != &physical
             || declared != created
             || coverage.table != id

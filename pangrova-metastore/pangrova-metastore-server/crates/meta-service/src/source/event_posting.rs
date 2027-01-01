@@ -5,7 +5,7 @@ use super::{codec::failure, SourceAuthorityService};
 use crate::codec::{invalid, required, route, time, wire_log, wire_time};
 use meta_protocol::{
     rpc as wire,
-    source::{acl::TableIdentity, event::{posting::Query, slot::{Phase,Slot}}},
+    source::{acl::TableIdentity, event::{posting::{Publication,Query}, slot::{Phase,Slot}}},
 };
 use meta_raft::replica::{ReadDeadline,ReadFailure};
 use tonic::{Response,Status};
@@ -71,12 +71,19 @@ pub(super) async fn read(
         return Err(invalid("event authority"));
     }
     let resolve = request.resolve_authorization_revision != 0;
-    if resolve && (!request.table_id.is_empty() || !request.membership.is_empty()
+    let step = !request.original_event_step.is_empty();
+    if resolve && (!request.table_id.is_empty() || step)
+        || (resolve || step) && (!request.membership.is_empty()
         || !request.manifest_sha256.is_empty() || request.claim.is_some()) {
         return Err(invalid("event lookup cannot select a publication claim"));
     }
     let query = Query {
         resolve_revision:resolve.then_some(request.resolve_authorization_revision),
+        original_step: if step {
+            Some(Box::new(meta_protocol::source::event::publication::Command::decode(
+                &request.original_event_step,
+            ).map_err(|_|invalid("original event step"))?))
+        } else { None },
         actor:name(&request.coordinator_id)?,
         incarnation:name(&request.incarnation)?,
         principal:name(&request.principal)?,
@@ -85,8 +92,8 @@ pub(super) async fn read(
         table_id:if resolve {String::new()} else {name(&request.table_id)?},
         catalog_revision:request.catalog_revision,
         catalog_incarnation:name(&request.catalog_incarnation)?,
-        membership:if resolve {[0;32]} else {digest(&request.membership)?},
-        manifest:if resolve {[0;32]} else {digest(&request.manifest_sha256)?},
+        membership:if resolve || step {[0;32]} else {digest(&request.membership)?},
+        manifest:if resolve || step {[0;32]} else {digest(&request.manifest_sha256)?},
         commit:match &request.claim {
             Some(c)=>Some((name(&c.execution_id)?,digest(&c.commit_fingerprint)?)),
             None=>None,
@@ -95,7 +102,21 @@ pub(super) async fn read(
     let result = async {
         let d = ReadDeadline::for_request(service.clock.as_ref(),absolute)?;
         let v = service.root.read_realtime_event_publication(target,query,certificate,d,service.clock.clone()).await?;
-        let head = v.value.head;
+        let head = match v.value.state {
+            Publication::Head(head) => head,
+            Publication::Step(current) => {
+                let observation = wire::RealtimeEventPublicationObservation {
+                    selection: Some(request),
+                    applied: Some(wire_log(v.applied)),
+                    observed_at: Some(wire_time(v.observed)),
+                    observation_expires_at: Some(wire_time(v.expires_at)),
+                    current_event_step: current.canonical().map_err(|_|ReadFailure::Unavailable)?,
+                    ..Default::default()
+                };
+                v.publication.check(service.clock.as_ref())?;
+                return Ok(R::Observation(observation));
+            }
+        };
         let (seal,maximum_bytes,allocation,term) = match v.value.assignment {
             Some(plan)=>(plan.seal,plan.maximum,plan.allocation,plan.term as u64),
             None=>Default::default(),
@@ -105,6 +126,7 @@ pub(super) async fn read(
             applied:Some(wire_log(v.applied)),
             observed_at:Some(wire_time(v.observed)),
             observation_expires_at:Some(wire_time(v.expires_at)),
+            current_event_step: Vec::new(),
             table_uuid:head.source.table_uuid().map_err(|_|ReadFailure::Unavailable)?.to_vec(),
             table_id:head.source.table_id,
             rows:head.rows,

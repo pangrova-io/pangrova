@@ -39,6 +39,21 @@ final class MetaBtreeWorkerCommands {
         return new Worker(worker.workerId(), process.admissionDomainId(), process.incarnationId());
     }
 
+    RuntimeCommandResponse dispatch(NativeDatasetControlClient client, WorkerInfo target, RuntimeCommand command,
+            long deadline, Runnable requireOriginal) {
+        var entry = new Pending(identity(target), requireOriginal, new AtomicBoolean(), new AtomicBoolean());
+        if (outstanding.putIfAbsent(command, entry) != null) {
+            throw new IllegalStateException("Already issued B-tree command");
+        }
+        try {
+            var result = LanceScalarIndexTransfer.dispatch(client, target, command, deadline);
+            if (!entry.verified().get()) throw new SecurityException("Worker omitted B-tree issuance proof");
+            return result;
+        } finally {
+            outstanding.remove(command, entry);
+        }
+    }
+
     record Pair(MetaBtreeWorkerCommands commands, NativeDatasetControlClient client,
             TrustedScalarIndexCoordinatorRelease release, long epoch, Runnable requireCurrent) {
         ScalarPublication roles() {
@@ -62,22 +77,13 @@ final class MetaBtreeWorkerCommands {
             requireCurrent.run();
             var command = RuntimeCommand.newBuilder().setProtocol(CanonicalProtocolIdentity.current())
                     .setCommandType(type).setPayload(Any.pack(payload)).build();
-            var entry = new Pending(identity(target), () -> {
+            var result = commands.dispatch(client, target, command, deadline.toEpochMilli(), () -> {
                 requireCurrent.run();
                 issuance.requireOriginal(workflow);
                 requireCurrent.run();
-            }, new AtomicBoolean(), new AtomicBoolean());
-            if (commands.outstanding.putIfAbsent(command, entry) != null) {
-                throw new IllegalStateException("Already issued B-tree command");
-            }
-            try {
-                var result = LanceScalarIndexTransfer.dispatch(client, target, command, deadline.toEpochMilli());
-                if (!entry.verified().get()) throw new SecurityException("Worker omitted B-tree issuance proof");
-                requireCurrent.run();
-                return result;
-            } finally {
-                commands.outstanding.remove(command, entry);
-            }
+            });
+            requireCurrent.run();
+            return result;
         }
     }
 }

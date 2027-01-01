@@ -1357,9 +1357,83 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 use meta_protocol::source::event::publication::{creation_key, Row};
                 let g = self.generation;
                 match row {
+                    Row::Genesis(input) => {
+                        use meta_protocol::source::lance::{declaration_key,Slot};
+                        let id=input.source.table_uuid().map_err(err)?;
+                        let Some(d)=self.optional_record(declaration_key(g,id).map_err(err)?)? else {
+                            return Err(err("missing declaration for event genesis"));
+                        };
+                        let SourceRelativeValue::Source(SourceCell::LanceDeclaration(slot)) = d.value else {
+                            return Err(err("invalid event genesis declaration"));
+                        };
+                        let Slot::Document(declaration)=slot.as_ref() else {
+                            return Err(err("foreign event genesis declaration"));
+                        };
+                        let name=meta_protocol::source::lance::namespace::Name::for_source(&input.source);
+                        let SourceCell::LanceNamespace(ns)=self.source(name.key(g).map_err(err)?)?
+                            else {return Err(err("event genesis lost its namespace"));};
+                        if d.revision >= record.revision || !ns.live || ns.name!=name || ns.generation>d.revision
+                            || input.declaration(declaration,if ns.generation==d.revision {0} else {ns.generation},1).is_err()
+                        {return Err(err("event genesis changed its signed declaration"));}
+                    }
+                    Row::Objects(pair) => {
+                        use meta_protocol::source::lance::{declaration_key,Slot};
+                        let input = &pair.input;
+                        let id=input.source.table_uuid().map_err(err)?;
+                        let Some(d)=self.optional_record(declaration_key(g,id).map_err(err)?)? else {
+                            return Err(err("event object without its original declaration"));
+                        };
+                        let SourceRelativeValue::Source(SourceCell::LanceDeclaration(slot)) = d.value else {
+                            return Err(err("event object has a foreign declaration"));
+                        };
+                        let Slot::Document(declaration)=slot.as_ref() else {
+                            return Err(err("event object has no declaration document"));
+                        };
+                        let name=meta_protocol::source::lance::namespace::Name::for_source(&input.source);
+                        let SourceCell::LanceNamespace(ns)=self.source(name.key(g).map_err(err)?)?
+                            else {return Err(err("event object lost its original namespace"));};
+                        if d.revision >= record.revision || !ns.live || ns.name!=name || ns.generation>d.revision
+                            || input.issuance().declaration(declaration,if ns.generation==d.revision {0} else {ns.generation},input.version).is_err()
+                        {
+                            return Err(err("event object changed deployment, namespace, or signed declaration"));
+                        }
+                        if input.version==1 {
+                            let issued=input.issuance();
+                            let Some(origin)=self.optional_record(issued.key(g).map_err(err)?)? else {
+                                return Err(err("event object lost its genesis"));
+                            };
+                            if origin.revision>=record.revision || !matches!(origin.value,
+                                SourceRelativeValue::Source(SourceCell::EventPublication(Row::Genesis(original))) if *original==issued)
+                            {return Err(err("event object changed its original issuer"));}
+                        }
+                        if input.version==2 {
+                            let SourceCell::EventPublication(Row::Creation(i)) =
+                                self.source(creation_key(g,&input.source).map_err(err)?)? else {
+                                return Err(err("v2 event object without an original prepare"));
+                            };
+                            if !pair.matches_creation(&i) || input.producer!=i.original.preparer
+                                || input.membership==i.original.membership {
+                                return Err(err("v2 event object differs from its preparation"));
+                            }
+                        }
+                    }
                     Row::Creation(i) => {
+                        use meta_protocol::source::event::publication::{Action,objects::Pair};
                         let identity = &i.original.source;
                         self.catalog_revision(identity)?;
+                        let last = if matches!(i.action,Action::Prepare) {1} else {2};
+                        for version in 1..=last {
+                            let Some(committed)=self.optional_record(Pair::key_for(g,identity,version).map_err(err)?)?
+                            else {return Err(err("missing original event object receipt"));};
+                            let SourceRelativeValue::Source(SourceCell::EventPublication(Row::Objects(pair)))=committed.value
+                            else {return Err(err("foreign event object receipt"));};
+                            if committed.revision>=record.revision || !pair.verified(i).map_err(err)?
+                                || version==1 && (pair.input.producer.worker.worker_id==i.original.preparer.worker.worker_id
+                                    || pair.input.producer.worker.incarnation_id==i.original.preparer.worker.incarnation_id)
+                            {
+                                return Err(err("event initialization lost a committed object or independent Worker"));
+                            }
+                        }
                         for index in [
                             Row::Root(Box::new(identity.clone())),
                             Row::Table(Box::new(identity.clone())),
@@ -1435,11 +1509,13 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     Slot::Document(d) => &d.source,
                     Slot::Physical(s) => s,
                 };
-                let SourceCell::Head(head) = self.source(source::source_head_key(self.generation,s).map_err(err)?)? else {
-                    return Err(err("orphan Lance declaration"));
+                let (schema,event) = match self.source(source::source_head_key(self.generation,s).map_err(err)?)? {
+                    SourceCell::Head(head) if head.source==*s => (head.schema_sha256,false),
+                    SourceCell::EventHead(head) if head.source==*s => (head.schema,true),
+                    _=>return Err(err("orphan Lance declaration")),
                 };
                 let ns = meta_protocol::source::lance::namespace::Name::for_source(s);
-                if head.source != *s || !matches!(self.source(ns.key(self.generation).map_err(err)?)?,
+                if !matches!(self.source(ns.key(self.generation).map_err(err)?)?,
                     SourceCell::LanceNamespace(row) if row.live && row.name == ns)
                 {
                     return Err(err("foreign Lance source or missing live namespace"));
@@ -1447,7 +1523,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 match slot.as_ref(){
                     Slot::Document(d)=>{
                         let root=Slot::Physical(s.clone());
-                        if head.schema_sha256!=d.schema_sha256 || self.source(root.key(self.generation).map_err(err)?)?!=SourceCell::LanceDeclaration(Box::new(root)){
+                        if schema!=d.schema_sha256 || event && !d.event_table() || self.source(root.key(self.generation).map_err(err)?)?!=SourceCell::LanceDeclaration(Box::new(root)){
                             return Err(err("Lance declaration lost its original schema or root"));
                         }
                     }
@@ -1467,12 +1543,16 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     return Err(err("invalid original Blob coverage declaration"));
                 };
                 let Slot::Document(v) = slot.as_ref() else { return Err(err("foreign original Blob coverage declaration")); };
-                let SourceCell::Head(head) = self.source(source::source_head_key(self.generation, &v.source).map_err(err)?)?
-                    else { return Err(err("missing coverage source head")); };
+                let matches_source = match self.source(source::source_head_key(self.generation, &v.source).map_err(err)?)? {
+                    SourceCell::Head(h) => h.source==v.source && (h.accepted.is_none() || c.accepted==h.version)
+                        && (h.version!=0 || c.accepted==0)
+                        && (!v.event_table() || h==v.initial() && c.allocated==0),
+                    SourceCell::EventHead(h) => h.source==v.source && h.schema==v.schema_sha256
+                        && v.event_table() && c.allocated==0 && c.accepted==0,
+                    _=>false,
+                };
                 if d.revision != c.declared_revision || v.declaration_sha256 != c.declaration
-                    || v.source.table_uuid() != Ok(c.table) || v.source != head.source
-                    || head.accepted.is_some() && c.accepted != head.version
-                    || head.version == 0 && c.accepted != 0 {
+                    || v.source.table_uuid() != Ok(c.table) || !matches_source {
                     return Err(err("Blob coverage differs from the original declaration or accepted head"));
                 }
             }

@@ -20,7 +20,16 @@ fn signer(p: &Worker, provider: &CryptoProvider) -> Option<([u8; 32], u64)> {
     if !p.valid() {
         return None;
     }
-    let mut raw = p.approval.strip_prefix(if p.quality(){b"LQW1"}else if p.scalar(){b"SPW1"}else{b"PPW1"})?;
+    let (prefix, domain): (&[u8], &[u8]) = if p.indexed() {
+        (b"LBM1", b"pangrova.lance-oss-btree-manifest.v1\0")
+    } else if p.quality() {
+        (b"LQW1", b"pangrova.lance-quality-manifest-preplan.v1\0")
+    } else if p.scalar() {
+        (b"SPW1", b"pangrova.lance-ordinary-scalar-manifest.v1\0")
+    } else {
+        (b"PPW1", b"pangrova.lance-protected-manifest-preplan.v1\0")
+    };
+    let mut raw = p.approval.strip_prefix(prefix)?;
     if frame(&mut raw)? != p.wire_query
         || frame(&mut raw)? != p.wire_fence
         || frame(&mut raw)? != p.pin
@@ -43,7 +52,7 @@ fn signer(p: &Worker, provider: &CryptoProvider) -> Option<([u8; 32], u64)> {
         return None;
     }
     let cut = p.approval.len().checked_sub(raw.len())?;
-    let mut message = if p.quality(){b"pangrova.lance-quality-manifest-preplan.v1\0".to_vec()}else if p.scalar(){b"pangrova.lance-ordinary-scalar-manifest.v1\0".to_vec()}else{b"pangrova.lance-protected-manifest-preplan.v1\0".to_vec()};
+    let mut message = domain.to_vec();
     message.extend(&p.approval[..cut]);
     verify_tls13_signature(
         &message,

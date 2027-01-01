@@ -111,6 +111,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     private QueryOwnerEndpoint registeredQueryOwner;
     private volatile WorkerManager workerManager;
     private volatile MetaLancePublication lancePublication;
+    private volatile MetaRealtimeCreation realtimeCreation;
     private ScheduledFuture<?> renewalTask;
     private ScheduledFuture<?> workerTask;
     private ScheduledFuture<?> catalogTask;
@@ -772,6 +773,20 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     /** Selected Meta transport settings used only to derive role-specific selected credentials. */
     synchronized MetaDeploymentSettings settings() {
         return deploymentSettings;
+    }
+
+    synchronized void attachRealtimeCreation(MetaRealtimeCreation value) {
+        if (realtimeCreation != null || closed) {
+            throw new IllegalStateException("Realtime initialization owner cannot be replaced");
+        }
+        realtimeCreation = Objects.requireNonNull(value);
+    }
+
+    MetaRealtimeCreation realtimeCreation() {
+        if (closed || realtimeCreation == null) {
+            throw new IllegalStateException("Original realtime initialization has not been installed");
+        }
+        return realtimeCreation;
     }
 
     synchronized void attachLancePublication(MetaLancePublication publication) {

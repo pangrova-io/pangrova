@@ -10,6 +10,7 @@ import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
+import org.pangrova.protocol.catalog.NativeRealtimeGenesisCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
 import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
 import org.pangrova.protocol.catalog.NativeLanceBlobCodec;
@@ -459,6 +460,17 @@ public final class NativeDatasetControlService implements AutoCloseable {
         if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_EXTERNAL_MANIFEST_OBSERVE) {
             return executeExternalObservation(command, intent.deadline());
         }
+        if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT) {
+            var schema = command.getPayload().unpack(DatasetSchemaFingerprintRequest.class);
+            if (schema.hasEventGenesis()) {
+                if (realtimeEvents == null) throw new IllegalStateException("No qualified original event control");
+                realtimeEvents.confirmGenesis(command, schema);
+                var response = executeJoined(command, catalog, schema.getEventGenesis().getMetadataBudgetBytes(),
+                        intent.deadline());
+                realtimeEvents.requireGenesis(command, schema);
+                return response;
+            }
+        }
         if (intent.output().isPresent()) {
             catalog.requireDatasetLocation(
                     intent.output().get().getLance().getDatasetUri());
@@ -811,6 +823,12 @@ public final class NativeDatasetControlService implements AutoCloseable {
                     } else if (request.hasBlobFieldId()) {
                         NativeDatasetReadPlanCodec.decodeBlobField(request, result);
                     } else NativeDatasetReadPlanCodec.decode(request, result);
+                }
+                case RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT -> {
+                    var schema = command.getPayload().unpack(DatasetSchemaFingerprintRequest.class);
+                    var actual = result.getPayload().unpack(org.pangrova.protocol.v2.DatasetSchemaFingerprintResult.class);
+                    if (schema.hasEventGenesis()) NativeRealtimeGenesisCodec.requireCandidate(schema, actual);
+                    else if (actual.hasEventGenesis()) throw new IllegalStateException("Unrequested event metadata");
                 }
                 case RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE -> NativeDatasetMutationCodec.requireCandidate(
                         command.getPayload().unpack(org.pangrova.protocol.v2.PrepareRowDeleteRequest.class),

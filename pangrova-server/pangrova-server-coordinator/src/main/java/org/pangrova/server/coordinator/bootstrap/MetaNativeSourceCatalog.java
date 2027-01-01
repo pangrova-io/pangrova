@@ -44,7 +44,7 @@ import java.util.OptionalLong;
  * silent empty authority.
  */
 sealed class MetaNativeSourceCatalog implements ManagedSourceCatalog, StageFileSnapshotAuthority,
-        PaimonServingCatalog.Provider permits MetaSelectedIcebergCatalog {
+        PaimonServingCatalog.Provider permits MetaSelectedIcebergCatalog, MetaObservedBtreeCatalog {
     private final CatalogDescriptor descriptor;
     private final MetaNativeDatasetAuthorities.EligibleReads eligible;
     private final MetaStageFileAuthority stageFiles;

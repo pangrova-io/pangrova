@@ -1805,7 +1805,9 @@ impl CurrentDdlOwner<'_> {
     ) -> Result<(), CodecError> {
         self.execution_route.validate()?;
         clock.validate()?;
-        self.anchor.encode(1)?;
+        // The publication cut belongs to the persisted anchor. There is no
+        // synthetic log index at this point in a selected owner check.
+        self.anchor.validate_transition()?;
         let a = &self.anchor.anchor;
         if self.identity != expected
             || self.execution_route.scope_id != crate::root::directory::EXECUTION_OWNER_SCOPE
@@ -1893,7 +1895,7 @@ pub enum SourceIntent {
     Index(Box<crate::source::indexing::Intent>),
     Embedding(Box<crate::source::embedding::Intent>),
     AiModel(Box<crate::source::ai_model::Intent>),
-    EventPublication(Box<crate::source::event::publication::Intent>),
+    EventPublication(Box<crate::source::event::publication::Command>),
     EventSlot(Box<crate::source::event::slot::Command>),
     LanceOrdinarySlot(Box<crate::source::ordinary::Command>),
     GeneratedPublication(Box<crate::source::generated::Intent>),
@@ -2235,7 +2237,7 @@ impl SourceIntent {
             58 => SourceIntent::Embedding(Box::new(crate::source::embedding::Intent::read(r)?)),
             108 => SourceIntent::AiModel(Box::new(crate::source::ai_model::Intent::read(r)?)),
             68 => SourceIntent::EventPublication(Box::new(
-                crate::source::event::publication::Intent::read(r)?,
+                crate::source::event::publication::Command::read(r)?,
             )),
             65 => SourceIntent::EventSlot(Box::new(crate::source::event::slot::Command::read(r)?)),
             67 => SourceIntent::LanceOrdinarySlot(Box::new(
@@ -2712,11 +2714,11 @@ impl SourceIntent {
             ),
             Self::Embedding(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
             Self::AiModel(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
-            Self::EventPublication(i) => (
-                Role::Coordinator,
-                i.owner.coordinator_certificate_sha256,
-                Some(i.owner.coordinator_enrollment_revision),
-            ),
+            Self::EventPublication(i) => {
+                let owner = i.authority().owner;
+                (Role::Coordinator, owner.coordinator_certificate_sha256,
+                    Some(owner.coordinator_enrollment_revision))
+            }
             Self::EventSlot(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
             Self::LanceOrdinarySlot(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
             Self::GeneratedPublication(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
@@ -4198,6 +4200,53 @@ mod tests {
     mod interop;
     use super::*;
     use crate::source::acl::AclCell;
+    #[test]
+    fn current_owner_preserves_the_original_publication_cut() {
+        let at = |epoch_second| InstantValue { epoch_second, nano: 0 };
+        let route = MetaScopeRoute {
+            cluster_incarnation: b"cluster".to_vec(),
+            group_id: b"root".to_vec(),
+            scope_id: crate::root::directory::EXECUTION_OWNER_SCOPE.to_vec(),
+            owner_epoch: 1,
+            authority_epoch: 1,
+            directory_revision: 1,
+        };
+        let identity = DdlExecutionOwner {
+            execution_id: "read".into(),
+            owner_id: "coordinator".into(),
+            owner_incarnation: "inc".into(),
+            fence: 7,
+            coordinator_certificate_sha256: [1; 32],
+            coordinator_enrollment_revision: 2,
+        };
+        let mut anchor = AnchorState {
+            anchor: crate::command::AnchorReceipt {
+                execution_id: identity.execution_id.clone(),
+                owner_id: identity.owner_id.clone(),
+                owner_incarnation: identity.owner_incarnation.clone(),
+                fencing_token: identity.fence,
+                acquired_at: at(1),
+                expires_at: at(5),
+            },
+            version: 1,
+            query_tenant: Some("tenant".into()),
+            publication_revision: Some(11),
+            quality_parent: None,
+            coordinator_work: None,
+            recovery_drain_state: 0,
+            retired: false,
+            shuffle_sealed: false,
+        };
+        let persisted = anchor.encode(12).unwrap();
+        let (_, selected) = AnchorState::decode(&persisted).unwrap();
+        let owner = CurrentDdlOwner { identity: &identity, anchor: &selected, execution_route: &route };
+        owner.require(&identity, &route, at(2)).unwrap();
+        assert!(owner.require(&identity, &route, at(5)).is_err());
+        assert!(anchor.encode(11).is_err());
+        anchor.query_tenant = None;
+        assert!(CurrentDdlOwner { anchor: &anchor, ..owner }.require(&identity, &route, at(2)).is_err());
+    }
+
     #[test]
     fn source_activation_families_are_unique_and_have_an_exclusive_end() {
         let mut seen = std::collections::BTreeSet::new();

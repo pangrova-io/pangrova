@@ -35,7 +35,7 @@ public interface TaskAdmissionAuthority {
         LanceQualityOriginal originalLanceQuality(org.pangrova.protocol.rest.task.SubmitTaskRequest request);
     }
     interface OrdinaryLance extends TaskAdmissionAuthority {
-        TaskAdmissionProof verifyOrdinaryLance(TaskAdmissionSealRequest seal,ByteString approval);
+        TaskAdmissionProof verifyOrdinaryLance(org.pangrova.protocol.rest.task.SubmitTaskRequest request);
         OrdinaryLanceOriginal originalOrdinaryLance(org.pangrova.protocol.rest.task.SubmitTaskRequest request);
     }
 

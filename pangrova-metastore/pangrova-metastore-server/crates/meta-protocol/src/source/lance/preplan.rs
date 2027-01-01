@@ -13,7 +13,10 @@ pub struct Worker {
 }
 impl Worker {
     pub fn quality(&self)->bool{self.pin.len()==125 && self.pin.starts_with(b"LQN1") && self.pin[4]==4}
-    pub fn scalar(&self)->bool { self.pin.len()==125 && self.pin.starts_with(b"LSN1") && self.pin[4]==3 }
+    pub fn indexed(&self) -> bool {
+        self.pin.len() == 125 && self.pin.starts_with(b"LBN1") && self.pin[4] == 5
+    }
+    pub fn scalar(&self)->bool { self.indexed() || self.pin.len()==125 && self.pin.starts_with(b"LSN1") && self.pin[4]==3 }
     pub fn valid(&self) -> bool {
         self.fence.validate().is_ok()
             && (1..=4096).contains(&self.wire_query.len())

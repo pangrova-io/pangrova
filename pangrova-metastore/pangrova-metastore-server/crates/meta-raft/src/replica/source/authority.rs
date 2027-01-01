@@ -1461,6 +1461,7 @@ pub(crate) async fn read_realtime_event_publication(
                 actor,
                 observed,
                 crate::codec::stored_from_library(&selected.applied.1),
+                inner.crypto_provider()?,
                 inner.apply_limits,
             )
         },

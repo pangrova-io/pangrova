@@ -66,11 +66,12 @@ final class ProcessSecurityAuthority implements AutoCloseable {
                         .withStartupTimeout(Duration.ofSeconds(120)));
     }
 
-    void start(java.nio.file.Path workspace, IndependentStageStorage storage) throws Exception {
+    void start(java.nio.file.Path workspace, IndependentStageStorage storage,
+            ProcessMetaAuthority.Features features) throws Exception {
         try {
             if (storageCreated) throw new IllegalStateException("Process roster already signed");
             storageCreated = true;
-            authority = new ProcessMetaAuthority(workspace, storage, this);
+            authority = new ProcessMetaAuthority(workspace, storage, this, features);
             ldap.start();
             verifyDirectory();
         } catch (Exception | Error startupFailure) {

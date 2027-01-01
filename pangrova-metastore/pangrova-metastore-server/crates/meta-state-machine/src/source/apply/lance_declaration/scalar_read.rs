@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A planner sees exact metadata only. The independent Worker must repeat the same ACL cut and task authorization before DATA.
 use super::*;
-use meta_protocol::source::lance::scalar_read::{Decision, Owner};
+use meta_protocol::source::lance::scalar_read::{self, Decision, Index, Owner};
 use meta_protocol::source::transport::SourceTransportActor;
 
 /// An unforgeable-in-source capability. No raw/query-only endpoint may construct this token.
@@ -38,6 +38,50 @@ pub(in crate::source) fn committed(s:&mut Selected<'_, '_>, current:&published::
     super::version::committed(s, current, version)
 }
 
+/// The OSS reader borrows the live SQL anchor. No persistent grant survives its terminal
+/// transition. The request may neither follow a later index nor reopen a prior version.
+struct Indexed {
+    pin: Vec<u8>,
+    files: Vec<meta_protocol::object::ImmutableObjectRef>,
+    index: Index,
+}
+
+fn indexed(
+    s: &mut Selected<'_, '_>,
+    owner: &Owner,
+    principal: &str,
+    revision: u64,
+    head: &published::SourceHead,
+    declaration: &Declaration,
+) -> io::Result<Option<Indexed>> {
+    if !head.source.dataset_uri.starts_with("oss://")
+        || !(2..=256).contains(&head.version)
+        || (owner.version != 0 && owner.version != head.version)
+        || head.accepted.is_some() || head.ordinary.is_none() || head.rows == 0
+        || head.source != declaration.source || declaration.schema_sha256 != head.schema_sha256
+    {
+        return Ok(None);
+    }
+    let Some((frozen, admission)) = s.admission_record(owner.query.as_bytes())? else {
+        return Ok(None);
+    };
+    let key = published::source_head_key(s.generation, &head.source).map_err(err)?;
+    let Some((published, SourceCell::Head(current))) = s.table_cell::<SourceCell>(key)? else {
+        return Ok(None);
+    };
+    if current != *head || published > frozen || admission.owner.principal != principal
+        || admission.owner.tenant != head.source.table.tenant
+    {
+        return Ok(None);
+    }
+    let Some((index, files)) = lance_ordinary_slot::accepted_btree_members(
+        s, &ScalarCut(head), principal, revision,
+    )? else { return Ok(None); };
+    let pin = scalar_read::selection(owner, principal, revision, declaration, head, Some(&index))
+        .map_err(err)?;
+    Ok((!s.exhausted).then_some(Indexed { pin, files, index }))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn planning(s:&mut Selected<'_, '_>,q:&Query,owner:&Owner,head:published::SourceHead,decl:Declaration,
     policy:Option<AclCell>,until:InstantValue,now:InstantValue,target:&MetaScopeRoute,transport:&SourceTransportActor,
@@ -56,11 +100,21 @@ pub(super) fn planning(s:&mut Selected<'_, '_>,q:&Query,owner:&Owner,head:publis
     if lease.anchor.query_tenant.as_deref()!=Some(&q.table.tenant) || lease.anchor.coordinator_work.is_some()
         || !journal::permits_ddl_statement(s,&issuer,accepted,&admitted,now,provider)? {return Ok(None);}
     let expiry=until.min(admitted.expires_at).min(lease.member_expires_at).min(lease.anchor.anchor.expires_at);
+    let mut data = Vec::new();
     let (decision, selected)=match policy {
         Some(AclCell::LanceProtectedRead(p)) if p.source==head.source && p.schema_sha256==decl.schema_sha256
                 && p.declaration_sha256==decl.declaration_sha256 && p.expected_authorization_revision<q.authorization_revision
                 && head.version>0 && owner.version<=head.version =>(Decision::Protected(p.digest().map_err(err)?),head),
         Some(_)=>return Ok(None),
+        None if head.source.dataset_uri.starts_with("oss://") => {
+            if !full_select(s, &q.principal, q.authorization_revision, &head.source)? {
+                return Ok(None);
+            }
+            let Some(evidence) = indexed(s, owner, &q.principal, q.authorization_revision, &head, &decl)?
+            else { return Ok(None); };
+            data = evidence.files;
+            (Decision::Indexed(evidence.pin), head)
+        }
         None=>{
             if !full_select(s,&q.principal,q.authorization_revision,&head.source)? {return Ok(None);}
             let Some(pinned)=committed(s,&head,&decl,owner.version)? else{return Ok(None);};
@@ -70,7 +124,7 @@ pub(super) fn planning(s:&mut Selected<'_, '_>,q:&Query,owner:&Owner,head:publis
     };
     if s.exhausted{return Ok(None);}
     Ok(Some(Observation{scalar:Some(decision),quality:None,sql_release:None,blob_audit:None,custody_counts:None,protected_policy:None,
-        positive_blob:None,data:vec![],declaration:decl,head:selected,valid_through:expiry}))
+        positive_blob:None,data,declaration:decl,head:selected,valid_through:expiry}))
 }
 
 /// Only the already verified ordinary SELECT dispatch can reach this; not routed from any catalog/maintenance RPC.
@@ -91,8 +145,14 @@ pub(in crate::source) fn worker(s:&mut Selected<'_, '_>, task:&meta_protocol::so
     let Slot::Document(decl)=*row else{return Ok(None);};let physical=Slot::Physical(src.clone());
     if current.source!=*src || cat.require_lance_source(t,&src.deployment_incarnation,src.deployment_revision,&src.dataset_uri).is_err()
         || s.source(physical.key(s.generation).map_err(err)?)?!=Some(SourceCell::LanceDeclaration(Box::new(physical))) {return Ok(None);}
-    let Some(h)=committed(s,&current,&decl,task.version)? else{return Ok(None);};
     let q=Owner{query:owner.execution_id.clone(),accepted,version:task.version};
+    if task.indexed() {
+        let Some(evidence) = indexed(s, &q, principal, task.revision, &current, &decl)?
+        else { return Ok(None); };
+        if meta_common::digest::sha256(&evidence.pin) != task.pin { return Ok(None); }
+        return Ok(task.worker_selection(&current, &evidence.files, Some(&evidence.index)).ok());
+    }
+    let Some(h)=committed(s,&current,&decl,task.version)? else{return Ok(None);};
     let raw=meta_protocol::source::lance::scalar_read::pin(&q,principal,task.revision,&decl,&h).map_err(err)?;
     if meta_common::digest::sha256(&raw)!=task.pin {return Ok(None);}
     let Some(files)=lance_ordinary_slot::accepted_scalar_members(s,&ScalarCut(&h))? else{return Ok(None);};

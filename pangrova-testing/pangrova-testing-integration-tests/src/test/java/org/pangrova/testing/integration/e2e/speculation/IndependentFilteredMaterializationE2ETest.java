@@ -29,7 +29,13 @@ class IndependentFilteredMaterializationE2ETest extends ContainerTestBase {
             var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(objects);
             processes.allowCatalog("lake", "db");
             processes.enableOrdinaryWriteReceipts();
+            processes.enableMaterializationDefinitions();
             processes.startCoordinatorAndFirstWorker();
+            // The same principal has CREATE authority but a COMBINED host has no publication credentials.
+            var rejected = processes.executeSql("CREATE CATALOG lake WITH ('connector'='iceberg','type'='meta',"
+                    + "'warehouse'='s3://fixture-bucket/warehouse')", GRPC_TLS);
+            assertThat(rejected.exitCode()).isNotZero();
+            assertThat(rejected.errors()).contains("Meta authorization does not cover CREATE CATALOG");
             IndependentIcebergWriteE2ETest.declareCatalog(processes, endpoint, "lake", "warehouse");
             processes.command("CREATE SCHEMA lake.db", GRPC_TLS);
             Path report;

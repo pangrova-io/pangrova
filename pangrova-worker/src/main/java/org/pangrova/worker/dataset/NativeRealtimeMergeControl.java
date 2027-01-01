@@ -21,13 +21,14 @@ import org.pangrova.worker.memory.AllocationListener;
 
 import java.util.Optional;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 /** Serialized by the registered event control. A live spill and its original memory owner retire together. */
 final class NativeRealtimeMergeControl implements AutoCloseable {
     private final WorkerCatalogRuntime catalogs;
     private final AllocationListener allocation;
-    private final NativeRealtimeEventControl.OriginalProof authority;
+    private final BiConsumer<RuntimeCommand, LanceRealtimeMergeRequest> confirm;
     private final Consumer<LanceRealtimeMergeRequest> fence;
     private final Timer timer;
     private final ReentrantLock lock = new ReentrantLock();
@@ -36,11 +37,11 @@ final class NativeRealtimeMergeControl implements AutoCloseable {
     private ByteString retiredPlan;
 
     NativeRealtimeMergeControl(WorkerCatalogRuntime catalogs, AllocationListener allocation,
-            NativeRealtimeEventControl.OriginalProof authority, Consumer<LanceRealtimeMergeRequest> fence,
+            BiConsumer<RuntimeCommand, LanceRealtimeMergeRequest> confirm, Consumer<LanceRealtimeMergeRequest> fence,
             Timer timer) {
         this.catalogs = catalogs;
         this.allocation = allocation;
-        this.authority = authority;
+        this.confirm = confirm;
         this.fence = fence;
         this.timer = timer;
     }
@@ -63,8 +64,7 @@ final class NativeRealtimeMergeControl implements AutoCloseable {
         }
         var original = NativeRealtimeMergeCodec.requireRequest(request);
         var plan = request.getPlan();
-        fence.accept(request);
-        authority.requireOriginal(command, plan.getDeadlineEpochMs());
+        confirm.accept(command, request);
         fence.accept(request);
         if (request.hasObserve()) {
             var held = acquire(request, original);

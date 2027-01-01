@@ -9,7 +9,6 @@ import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.protocol.catalog.RealtimeMergeAuthority;
-import org.pangrova.protocol.catalog.SourceRealtimeEventInitializationAuthority;
 import org.pangrova.protocol.catalog.StageFileSnapshotAuthority;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.protocol.catalog.LanceGeneratedSourceQualification;
@@ -531,7 +530,8 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
 
     synchronized void enrollScalarRead(org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole proof,
             OrdinaryFileDeployment.Roster roster,
-            org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts ports) {
+            org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts ports,
+            java.util.function.Function<String, org.pangrova.query.lifecycle.QueryStateMachine> states) {
         if (closed || scalarIndexReadRelease != null || scalarReadEnrollment != null) {
             throw new IllegalStateException("Original scalar index selected-read release cannot be replaced");
         }
@@ -548,9 +548,27 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             if (worker.isEmpty()) return Optional.empty();
             var reader = worker.orElseThrow();
             var owner = query.queryAuthority().orElseThrow();
-            var catalog = requireAuthority(source.deployment(), org.pangrova.protocol.catalog.NativeObservedIndexPins.class);
             var target = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarget(
                     id, reader.workerExecutionIdentity().toProto(), reader.capabilityInventory(), profile);
+            if (profile == org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile.OSS_SINGLE) {
+                var state = states.apply(owner.queryId());
+                if (state == null || state.connectorAuthority() != owner || owner.isClosed()
+                        || !state.isOwnedBy(query.userIdentity().principal())
+                        || !query.tenantId().equals(state.getTenantId())) throw new SecurityException("Retired SQL reader");
+                if (!(state.requireSelectedReadPlan() instanceof MetaOrdinaryLanceEvidence evidence)) {
+                    return Optional.empty();
+                }
+                return MetaBtreeSelection.qualify(evidence, owner, key, source, predicate, target, eligibleReads(),
+                        dependencies, client, btreeCommands, () -> {
+                            if (states.apply(owner.queryId()) != state || state.requireSelectedReadPlan() != evidence
+                                    || currentScalarReader(enrolled).filter(readyForPrivateControl)
+                                            .filter(peer -> peer.workerExecutionIdentity().toProto().equals(target.identity())
+                                                    && peer.capabilityInventory().equals(target.inventory())).isEmpty()) {
+                                throw new SecurityException("Changed original OSS B-tree reader");
+                            }
+                        });
+            }
+            var catalog = requireAuthority(source.deployment(), org.pangrova.protocol.catalog.NativeObservedIndexPins.class);
             if (profile == org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL) {
                 return dependencies.indexReads().acquireQualified(owner, key, source, catalog,
                         pin -> catalog.pinObservedResidualScalarIndex(
@@ -579,7 +597,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         return role.matches(current) ? Optional.of(current) : Optional.empty();
     }
 
-    private synchronized Optional<org.pangrova.coordinator.worker.WorkerInfo> currentOssScalarManifestReader() {
+    synchronized Optional<org.pangrova.coordinator.worker.WorkerInfo> currentOssScalarManifestReader() {
         if (closed) return Optional.empty();
         if (scalarReadEnrollment != null) {
             var cohort = org.pangrova.server.bootstrap.VerifiedDatasetDeployment
@@ -696,18 +714,26 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
 
     /** Only the separately verified same-version initializer release can install this private role. */
     synchronized void installRealtimeEventInitialization(String runningArtifact,
-            org.pangrova.coordinator.metadata.WorkerRealtimeEventInitializer.Qualification proof) {
+            org.pangrova.coordinator.metadata.WorkerRealtimeEventInitializer.Qualification proof,
+            Optional<Supplier<org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider>> conditionalCreator) {
         if (closed || realtimeInitializer != null) {
             throw new IllegalStateException("Original realtime initialization cannot be replaced");
         }
-        realtimeInitializer = new org.pangrova.coordinator.metadata.WorkerRealtimeEventInitializer(
+        var initializer = new org.pangrova.coordinator.metadata.WorkerRealtimeEventInitializer(
                 runningArtifact, proof, dependencies, client);
+        meta.installRealtimeCreation(initializer, client, secrets, conditionalCreator);
+        realtimeInitializer = initializer;
     }
 
     /** No trusted release is enrolled by ordinary Native metadata startup. */
     org.pangrova.protocol.v2.RuntimeCommand requireRealtimeEventProof(String workerId,
             org.pangrova.protocol.execution.identity.WorkerExecutionIdentity peer,
             org.pangrova.protocol.v2.RuntimeCommand command) throws com.google.protobuf.InvalidProtocolBufferException {
+        if (command.getCommandType() == org.pangrova.protocol.v2.RuntimeCommandType
+                .RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT) {
+            meta().requireGenesis(workerId, peer, command);
+            return command;
+        }
         if (command.getCommandType() == org.pangrova.protocol.v2.RuntimeCommandType
                 .RUNTIME_COMMAND_TYPE_PREPARE_REALTIME_EVENT_INITIALIZATION
                 || command.getCommandType() == org.pangrova.protocol.v2.RuntimeCommandType
@@ -720,8 +746,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 initializer = realtimeInitializer;
             }
             var proof = initializer.requirePeer(workerId, peer, command);
-            requireAuthority(proof.source().deployment(), SourceRealtimeEventInitializationAuthority.class)
-                    .requireRealtimeInitializationProof(proof);
+            meta().requireInitialization(proof);
             return command;
         }
         org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher role;

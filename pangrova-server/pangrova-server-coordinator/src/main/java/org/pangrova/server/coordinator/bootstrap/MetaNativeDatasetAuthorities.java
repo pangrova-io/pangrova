@@ -147,6 +147,23 @@ final class MetaNativeDatasetAuthorities {
         return files;
     }
 
+    void installRealtimeCreation(org.pangrova.coordinator.metadata.WorkerRealtimeEventInitializer initializer,
+            NativeDatasetControlClient client, org.pangrova.security.api.secret.SecretResolver secrets,
+            Optional<Supplier<org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider>> conditionalCreator) {
+        var storage = conditionalCreator.map(provider -> new OrdinaryPublicationStorage(secrets, provider))
+                .orElseGet(() -> new OrdinaryPublicationStorage(secrets));
+        runtime.attachRealtimeCreation(new MetaRealtimeCreation(runtime, initializer, client, storage));
+    }
+
+    void requireGenesis(String workerId, org.pangrova.protocol.execution.identity.WorkerExecutionIdentity peer,
+            org.pangrova.protocol.v2.RuntimeCommand command) throws com.google.protobuf.InvalidProtocolBufferException {
+        runtime.realtimeCreation().requireGenesis(workerId, peer, command);
+    }
+
+    void requireInitialization(org.pangrova.protocol.catalog.RealtimeEventInitializationEvidence.CommandProof proof) {
+        runtime.realtimeCreation().requireCurrent(proof);
+    }
+
     MetaRealtimeEventPublication eventPublication() {
         return new MetaRealtimeEventPublication(runtime, maintenance);
     }

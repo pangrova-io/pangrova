@@ -476,9 +476,9 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             if(!(authority instanceof TaskAdmissionAuthority.OrdinaryLance scoped) || request.copySourceRead()!=null)
                 throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Missing ordinary scalar Lance authority");
             org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.require(task,approval);
-            var seal=CanonicalTaskAdmissionSeals.create(task);
-            verifyWorkerExecutionIdentity(task.getAttempt());verifyAdmissionDeadline(task.getDeadlineEpochMs());
-            proof=scoped.verifyOrdinaryLance(seal,approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = scoped.verifyOrdinaryLance(request);
             if(proof==null || proof.ordinaryScalar().isEmpty())throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"No original ordinary scalar worker input");
         } else if(approval.startsWith(SubmitTaskRequest.DATASET_SNAPSHOT_SCAN_PREFIX)){
             if(!(authority instanceof TaskAdmissionAuthority.DatasetSnapshotScan scoped) || request.copySourceRead()!=null)

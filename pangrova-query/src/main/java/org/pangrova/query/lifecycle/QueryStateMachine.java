@@ -295,7 +295,10 @@ public class QueryStateMachine {
     private volatile ExecutionAnchor journalGrant;
 
     /** Retains the immutable original grant for subsequent lifecycle recording and journal retirement. */
-    public void bindJournalGrant(ExecutionAnchor grant) { journalGrant = grant; }
+    public synchronized void bindJournalGrant(ExecutionAnchor grant) {
+        if (joinedResultCleanup != null) throw new IllegalStateException("Recovered owner is already bound");
+        journalGrant = grant;
+    }
 
     public ExecutionAnchor journalGrant() { return journalGrant; }
 

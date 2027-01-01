@@ -4,7 +4,7 @@
 use super::*;
 use meta_protocol::{
     command::InstantValue,
-    source::event::{dispatch::{self, Dispatch}, posting::{Observation, Permit, Query}, slot::{self, Phase}},
+    source::event::{dispatch::{self, Dispatch}, posting::{Observation, Permit, Publication, Query}, slot::{self, Phase}},
     task::window::TaskWindowIdentity,
     worker::WorkerLifecycle,
 };
@@ -72,6 +72,7 @@ pub fn read_realtime_event_publication(
     transport: &meta_protocol::source::transport::SourceTransportActor,
     now: InstantValue,
     membership: meta_protocol::storage::PersistedStoredMembership,
+    provider: &rustls::crypto::CryptoProvider,
     limits: crate::ApplyLimits,
 ) -> io::Result<Option<Observation>> {
     let mut selected = Selected::at_prior(view, generation, applied, membership, limits);
@@ -79,6 +80,37 @@ pub fn read_realtime_event_publication(
         transport.certificate_sha256, transport.enrollment_revision, &query.actor,
         &query.incarnation, target, now, CoordinatorPurpose::NewQuery,
     )? else {return Ok(None)};
+    if let Some(original) = &query.original_step {
+        let scope = original.authority();
+        let source = scope.source;
+        if query.commit.is_some() || query.resolve_revision.is_some()
+            || query.membership != [0;32] || query.manifest != [0;32]
+            || query.table != source.table || query.table_id != source.table_id
+            || query.catalog_revision != source.deployment_revision
+            || query.catalog_incarnation != source.deployment_incarnation
+            || query.principal != scope.principal || query.actor != scope.owner.owner_id
+            || query.incarnation != scope.owner.owner_incarnation
+            || scope.owner.coordinator_certificate_sha256 != transport.certificate_sha256
+            || scope.owner.coordinator_enrollment_revision != transport.enrollment_revision
+        {
+            return Ok(None);
+        }
+        use meta_protocol::source::event::publication::{Command,Row};
+        let row = match selected.source(original.key(generation).map_err(err)?)? {
+            Some(SourceCell::EventPublication(Row::Genesis(step)))=> Command::Genesis(step),
+            Some(SourceCell::EventPublication(Row::Creation(step)))=> Command::Initialize(step),
+            Some(SourceCell::EventPublication(Row::Objects(step)))=> Command::Objects(step),
+            _=>return Ok(None),
+        };
+        if !row.contains(original) || selected.exhausted { return Ok(None); }
+        let Some(auth) = event_publication::creator(&mut selected, &row, target, now, provider)? else {
+            return Ok(None);
+        };
+        let until = auth.expires_at.map_or(valid_through, |until| valid_through.min(until));
+        return Ok((!selected.exhausted && now < until).then_some(Observation {
+            valid_through: until, state: Publication::Step(Box::new(row)), assignment: None, slots: Vec::new(),
+        }));
+    }
     let t = &query.table;
     let Some(acl) = load_acl(&mut selected, &t.tenant, &query.principal)? else {return Ok(None)};
     let refs = acl.refs();
@@ -107,7 +139,7 @@ pub fn read_realtime_event_publication(
         || catalog.require_lance_source(t,&s.deployment_incarnation,s.deployment_revision,&s.dataset_uri).is_err() {
         return Ok(None);
     }
-    let mut observation = Observation {head, valid_through, assignment: None, slots: Vec::new()};
+    let mut observation = Observation {state: Publication::Head(head), valid_through, assignment: None, slots: Vec::new()};
     let Some((execution,fingerprint)) = &query.commit else {return Ok(Some(observation))};
     let key = dispatch::key(generation,execution).map_err(err)?;
     let Some(SourceCell::EventDispatch(plan)) = selected.source(key)? else {return Ok(None)};

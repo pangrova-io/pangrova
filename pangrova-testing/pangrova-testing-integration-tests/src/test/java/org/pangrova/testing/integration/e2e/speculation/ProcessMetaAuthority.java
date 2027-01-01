@@ -46,10 +46,23 @@ final class ProcessMetaAuthority implements AutoCloseable {
     private final ObjectLocation queryJournal;
     private final boolean ownsObjects;
     private final String frameScope;
-    private final Map<String, String> routes = new HashMap<>();
+    enum Role { QUERY, COMBINED, MAINTENANCE, WORKER }
 
-    ProcessMetaAuthority(Path directory, IndependentStageStorage storage, ProcessSecurityAuthority principals)
-            throws Exception {
+    record Features(boolean combined, boolean streams, boolean materializations, boolean generated) {
+        void write(DataOutputStream out) throws IOException {
+            out.writeBoolean(combined);
+            out.writeBoolean(streams);
+            out.writeBoolean(materializations);
+            out.writeBoolean(generated);
+        }
+    }
+
+    private final Map<String, String> routes = new HashMap<>();
+    private final Map<String, String> catalogWrites = new HashMap<>();
+    private final Map<String, String> catalogReads = new HashMap<>();
+
+    ProcessMetaAuthority(Path directory, IndependentStageStorage storage, ProcessSecurityAuthority principals,
+            Features features) throws Exception {
         work = Files.createTempDirectory(directory, "meta-").toRealPath();
         ownsObjects = storage == null;
         objects = ownsObjects ? new IndependentStageStorage() : storage;
@@ -59,11 +72,15 @@ final class ProcessMetaAuthority implements AutoCloseable {
             try (var trust = objects.trustSdkInIsolatedJvm();
                     var sts = StsClient.builder().endpointOverride(objects.directEndpoint()).region(Region.US_EAST_1)
                             .credentialsProvider(objects.credentials()).build()) {
-                var frame = route(sts, "source-frame");
+                var frame = route(sts, "source-frame", routes, false);
                 frameScope = frame.revisionScopeSha256();
-                var catalog = route(sts, "catalog-config");
+                var catalog = route(sts, "catalog-config", catalogWrites, false);
+                var reader = route(sts, "catalog-config", catalogReads, true);
+                if (!reader.revisionScopeSha256().equals(catalog.revisionScopeSha256())) {
+                    throw new IOException("Catalog reader and writer scopes differ");
+                }
                 config = catalog;
-                var journal = route(sts, "query-journal");
+                var journal = route(sts, "query-journal", routes, false);
                 queryJournal = journal;
                 var args = new java.util.ArrayList<>(List.of(frame.revisionScopeSha256(), catalog.revisionScopeSha256(),
                         journal.revisionScopeSha256(), journal.baseKey()));
@@ -74,6 +91,7 @@ final class ProcessMetaAuthority implements AutoCloseable {
             process = started;
             replies = new DataInputStream(process.getInputStream());
             commands = new DataOutputStream(process.getOutputStream());
+            features.write(commands);
             principals.writeRoster(commands);
             commands.flush();
             if (principals.paimonFirstRead().isPresent()) {
@@ -92,19 +110,24 @@ final class ProcessMetaAuthority implements AutoCloseable {
         }
     }
 
-    private ObjectLocation route(StsClient sts, String purpose) {
+    private ObjectLocation route(StsClient sts, String purpose, Map<String, String> settings, boolean readOnly) {
         String key = "private/" + purpose;
         String bucket = objects.sourceBucket();
         String resource = "arn:aws:s3:::" + bucket;
-        String role = "meta-" + purpose;
-        String policy = JsonMapperFactory.shared().valueToTree(Map.of("Version", "2012-10-17", "Statement", List.of(
-                Map.of("Effect", "Allow", "Action", List.of("s3:PutObject", "s3:GetObject", "s3:GetObjectVersion",
-                        "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"), "Resource", List.of(resource + "/" + key + "/*")),
-                Map.of("Effect", "Allow", "Action", List.of("s3:GetBucketVersioning", "s3:GetBucketLocation"),
-                        "Resource", List.of(resource)),
-                Map.of("Effect", "Allow", "Action", List.of("s3:ListBucket", "s3:ListBucketVersions"),
-                        "Resource", List.of(resource), "Condition", Map.of("StringLike", Map.of("s3:prefix", key + "/*"))))))
-                .toString();
+        String role = "meta-" + purpose + (readOnly ? "-reader" : "");
+        var actions = readOnly ? List.of("s3:GetObject", "s3:GetObjectVersion")
+                : List.of("s3:PutObject", "s3:GetObject", "s3:GetObjectVersion",
+                        "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts");
+        var grants = new java.util.ArrayList<Map<String, Object>>();
+        grants.add(Map.of("Effect", "Allow", "Action", actions, "Resource", List.of(resource + "/" + key + "/*")));
+        grants.add(Map.of("Effect", "Allow", "Action", List.of("s3:GetBucketVersioning", "s3:GetBucketLocation"),
+                "Resource", List.of(resource)));
+        if (!readOnly) {
+            grants.add(Map.of("Effect", "Allow", "Action", List.of("s3:ListBucket", "s3:ListBucketVersions"),
+                    "Resource", List.of(resource), "Condition", Map.of("StringLike", Map.of("s3:prefix", key + "/*"))));
+        }
+        String policy = JsonMapperFactory.shared().valueToTree(
+                Map.of("Version", "2012-10-17", "Statement", grants)).toString();
         var token = sts.assumeRole(request -> request.roleArn("arn:aws:iam::123456789012:role/" + role)
                 .roleSessionName(role).durationSeconds(1800).policy(policy)).credentials();
         var credentials = Map.of("access-key-id", token.accessKeyId(), "secret-access-key", token.secretAccessKey(),
@@ -113,15 +136,15 @@ final class ProcessMetaAuthority implements AutoCloseable {
         String base = "meta." + purpose + "-provider.storage.";
         String uri = "s3://" + bucket + "/" + key;
         String endpoint = objects.directEndpoint().toString();
-        routes.put(base + "root-uri", uri);
-        routes.put(base + "provider", "S3");
-        routes.put(base + "scope-name", purpose);
-        routes.put(base + "region", "us-east-1");
-        routes.put(base + "endpoint", endpoint);
-        routes.put(base + "expected-owner", options.get("expected-bucket-owner"));
-        routes.put(base + "sse-type", options.get("sse-type"));
-        routes.put(base + "path-style-access", "true");
-        credentials.forEach((property, value) -> routes.put(base + property, value));
+        settings.put(base + "root-uri", uri);
+        settings.put(base + "provider", "S3");
+        settings.put(base + "scope-name", purpose);
+        settings.put(base + "region", "us-east-1");
+        settings.put(base + "endpoint", endpoint);
+        settings.put(base + "expected-owner", options.get("expected-bucket-owner"));
+        settings.put(base + "sse-type", options.get("sse-type"));
+        settings.put(base + "path-style-access", "true");
+        credentials.forEach((property, value) -> settings.put(base + property, value));
         return ObjectLocation.forRoot(purpose, StorageType.S3, uri, endpoint, "us-east-1", credentials, options);
     }
 
@@ -1188,10 +1211,12 @@ final class ProcessMetaAuthority implements AutoCloseable {
         Process start(String settings) throws IOException;
     }
 
-    synchronized Process start(boolean worker, String name, Path ledger, Launch launch) throws IOException {
+    synchronized Process start(Role role, String name, Path ledger, Launch launch) throws IOException {
+        boolean worker = role == Role.WORKER;
         var previous = latest(ledger);
-        commands.write(worker ? 2 : 1);
+        commands.write(1);
         commands.writeUTF(name);
+        commands.writeUTF(role.name());
         commands.flush();
         response();
         var config = new HashMap<String, String>();
@@ -1204,11 +1229,22 @@ final class ProcessMetaAuthority implements AutoCloseable {
             }
         }
         var deployment = PangrovaConfiguration.fromYaml(config);
-        var leaf = worker ? MetaDeploymentSettings.selectWorker(deployment).orElseThrow().leafSha256()
-                : MetaDeploymentSettings.selectCoordinator(deployment).orElseThrow().leafSha256();
+        String leaf;
+        if (worker) {
+            leaf = MetaDeploymentSettings.selectWorker(deployment).orElseThrow().leafSha256();
+        } else {
+            var selected = MetaDeploymentSettings.selectCoordinator(deployment).orElseThrow();
+            if (selected.catalogConfigProvider().isPresent() != (role == Role.QUERY)
+                    || selected.semanticDefinitionProvider().isPresent()
+                    || selected.qualityResultProvider().isPresent() != (role == Role.COMBINED)) {
+                throw new IOException("Unexpected Meta provider assignment for " + role);
+            }
+            leaf = selected.leafSha256();
+            config.putAll(routes);
+            config.putAll(role == Role.QUERY ? catalogWrites : catalogReads);
+        }
         var ready = Path.of(config.get("meta.client." + (worker ? "worker" : "coordinator")
                 + ".enrollment-ready-directory"));
-        if (!worker) config.putAll(routes);
         var settings = new StringBuilder("\n");
         for (var setting : config.entrySet()) {
             settings.append(setting.getKey()).append(": ")

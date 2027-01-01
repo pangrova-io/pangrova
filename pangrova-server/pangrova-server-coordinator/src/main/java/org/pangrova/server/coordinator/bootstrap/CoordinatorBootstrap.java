@@ -1283,8 +1283,13 @@ public final class CoordinatorBootstrap {
         releasePolicies.searchRead().ifPresent(proof ->
                 enrolledDatasetControl().enrollSearchRead(proof, roster, nativeReadReceiptPorts));
         releasePolicies.searchPublication().ifPresent(pair -> enrolledDatasetControl().enrollSearch(pair, roster));
-        releasePolicies.scalarRead().ifPresent(proof ->
-                enrolledDatasetControl().enrollScalarRead(proof, roster, nativeReadReceiptPorts));
+        releasePolicies.scalarRead().ifPresent(proof -> {
+            var controls = enrolledDatasetControl();
+            controls.enrollScalarRead(proof, roster, nativeReadReceiptPorts,
+                    id -> query.queryManager().getStateMachine(id));
+            security.metaCatalogAuthority().protectedLance().ifPresent(reader ->
+                    reader.ordinary.bindOssReader(controls::currentOssScalarManifestReader));
+        });
         releasePolicies.scalarPublication().ifPresent(pair -> enrolledDatasetControl().enrollScalarIndex(pair, roster));
         releasePolicies.retainedOssBlob().ifPresent(verified -> {
             String id = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.retainedBlobWorkerId(verified);

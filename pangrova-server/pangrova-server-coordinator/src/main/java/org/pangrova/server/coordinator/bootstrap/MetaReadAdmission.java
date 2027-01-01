@@ -27,8 +27,10 @@ final class MetaReadAdmission {
             return Optional.empty();
         }
         try {
-            if (!(new org.pangrova.parser.syntax.AntlrSqlParser().parse(sql)
-                    instanceof org.pangrova.parser.api.ast.Query)) return Optional.empty();
+            var parsed = org.pangrova.parser.syntax.TimeTravelSqlClauses.extract(sql);
+            if (!org.pangrova.coordinator.query.execution.phase.CompilationPhase.canRetainRead(parsed)) {
+                return Optional.empty();
+            }
         } catch (RuntimeException invalid) {
             return Optional.empty();
         }

@@ -5878,6 +5878,7 @@ file {
     field { name: "manifest_sha256" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "manifestSha256" }
     field { name: "claim" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRealtimeEventPublicationRequest.Claim" json_name: "claim" }
     field { name: "resolve_authorization_revision" number: 16 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "resolveAuthorizationRevision" }
+    field { name: "original_event_step" number: 17 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalEventStep" }
     nested_type {
       name: "Claim"
       field { name: "execution_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
@@ -5925,6 +5926,7 @@ file {
     field { name: "membership" number: 19 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "membership" }
     field { name: "rows" number: 20 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rows" }
     field { name: "transaction" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceClosedDataFile" json_name: "transaction" }
+    field { name: "current_event_step" number: 22 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "currentEventStep" }
   }
   message_type {
     name: "ReadRealtimeEventPublicationResponse"

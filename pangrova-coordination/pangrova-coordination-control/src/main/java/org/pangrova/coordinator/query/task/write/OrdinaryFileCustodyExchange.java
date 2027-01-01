@@ -196,6 +196,17 @@ public final class OrdinaryFileCustodyExchange {
         if (command.getCommandType() == org.pangrova.protocol.v2.RuntimeCommandType
                 .RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS) {
             LanceScalarIndexCommandProof.schema(command, authenticated);
+        } else if (command.getCommandType() == org.pangrova.protocol.v2.RuntimeCommandType
+                .RUNTIME_COMMAND_TYPE_LANCE_SCALAR_INDEX_READ_PLAN) {
+            var plan = command.getPayload().unpack(org.pangrova.protocol.v2.LanceScalarIndexReadControlRequest.class);
+            var peer = plan.getTargetWorker();
+            var target = new LanceScalarIndexEvidence.Worker(plan.getTargetWorkerId(),
+                    peer.getAdmissionDomainId(), peer.getIncarnationId());
+            if (!authenticated.equals(target) || plan.getControlEpoch() < 1
+                    || !plan.getPlan().getAcceptedSnapshot().getDatasetUri().startsWith("oss://")
+                    || plan.getPlan().getDeadlineEpochMs() <= System.currentTimeMillis()) {
+                throw new SecurityException("Changed original OSS B-tree plan reader");
+            }
         } else {
             LanceScalarIndexCommandProof.from(command, authenticated);
         }

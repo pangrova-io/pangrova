@@ -4,6 +4,8 @@ import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
+import org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.FileFormat;
@@ -20,7 +22,7 @@ public final class OrdinaryLanceScalarTaskContract {
     private OrdinaryLanceScalarTaskContract() {}
     public static DataSplit split(CatalogExecutionBinding catalog,String source,String physicalId,String uri,ScanPartitionDetail fragment) {
         var pin=OrdinaryLanceScalarPin.decode(fragment.getOrdinaryLanceScalarPin());
-        if (!catalog.getConnectorProvider().equals("lance") || catalog.getCatalogRevision()<=0 || catalog.getCatalogIncarnationId().isEmpty()
+        if (pin.ossBtree() || !catalog.getConnectorProvider().equals("lance") || catalog.getCatalogRevision()<=0 || catalog.getCatalogIncarnationId().isEmpty()
                 || !source.startsWith(catalog.getCatalogName()+".") || source.split("\\.",-1).length!=3
                 || !java.util.UUID.fromString(physicalId).toString().equals(physicalId)
                 || !uri.startsWith("s3://") || !uri.endsWith("/"+physicalId+".lance")
@@ -42,11 +44,25 @@ public final class OrdinaryLanceScalarTaskContract {
         var expected=split(s.getCatalog(),s.getSourceId(),s.getDataObjectId(),s.getOpaqueLocation(),s.getFileDetail().getScanPartition());
         if(!expected.equals(s))throw invalid();return s.getSplitId();
     }
+    public static boolean ossBtree(TaskRequest task) {
+        return task.getSplitsCount() == 1 && task.getSplits(0).getFileDetail().hasLanceScalarIndex()
+                && task.getSplits(0).getOpaqueLocation().startsWith("oss://");
+    }
+
     public static boolean candidate(TaskRequest task){
-        return task.getSplitsList().stream().anyMatch(s->!s.getFileDetail().getScanPartition().getOrdinaryLanceScalarPin().isEmpty());
+        return ossBtree(task) || task.getSplitsList().stream().anyMatch(s->!s.getFileDetail().getScanPartition().getOrdinaryLanceScalarPin().isEmpty());
     }
     public static java.util.List<DataSplit> requireRoster(TaskRequest task){
         var all=ManagedReadPlan.requireEnvelope(task,256);var first=all.get(0);var initial=first.getFileDetail().getScanPartition();
+        if (ossBtree(task)) {
+            var selection = first.getFileDetail().getLanceScalarIndex();
+            var plan = ManagedReadPlan.parse(task.getSubstraitPlan());
+            var canonical = NativeScalarIndexReadCodec.split(first.getSourceId(), selection, plan,
+                    NativeScalarIndexReadProfile.OSS_SINGLE);
+            if (!first.equals(canonical) || !"id".equals(selection.getFieldName())) throw invalid();
+            requirePlan(task.getSubstraitPlan(), first.getSourceId());
+            return all;
+        }
         long previous=-1;
         for(var s:all){
             requireSplitId(s);var f=s.getFileDetail().getScanPartition();
@@ -68,12 +84,17 @@ public final class OrdinaryLanceScalarTaskContract {
     public static DataSplit requireShape(TaskRequest task){return requireRoster(task).get(0);}
     /** Rebind all private LST1 fields, including the exact original retained plan and split. */
     public static ByteString require(TaskRequest task,ByteString approval){
-        var split=requireShape(task);var p=OrdinaryLanceScalarPin.decode(split.getFileDetail().getScanPartition().getOrdinaryLanceScalarPin());
+        var split=requireShape(task);
         if(!approval.startsWith(MARKER) || approval.size()<6 || approval.size()>3072)throw invalid();
         var all=approval.asReadOnlyByteBuffer();all.position(4);int n=Short.toUnsignedInt(all.getShort());
         if(n<1 || n>1800 || n>all.remaining())throw invalid();
         var raw=approval.substring(6,6+n);var b=raw.asReadOnlyByteBuffer();
-        if(b.remaining()<5 || b.getInt()!=0x4c535431)throw invalid();
+        if (ossBtree(task)) {
+            requireBtree(task, split, b);
+            return raw;
+        }
+        var p = OrdinaryLanceScalarPin.decode(split.getFileDetail().getScanPartition().getOrdinaryLanceScalarPin());
+        if(p.ossBtree() || b.remaining()<5 || b.getInt()!=0x4c535431)throw invalid();
         String tenant=text(b),catalog=text(b),schema=text(b),table=text(b),id=text(b),uri=text(b),inc=text(b);
         if(!tenant.equals(task.getSecurity().getTenantId()) || !(catalog+"."+schema+"."+table).equals(split.getSourceId())
                 || !id.equals(split.getDataObjectId()) || !uri.equals(split.getOpaqueLocation()) || !inc.equals(split.getCatalog().getCatalogIncarnationId())
@@ -84,6 +105,26 @@ public final class OrdinaryLanceScalarTaskContract {
                 || !sha(b).equals(rosterDigest(task)) || b.hasRemaining())throw invalid();
         return raw;
     }
+    private static void requireBtree(TaskRequest task, DataSplit split, ByteBuffer b) {
+        if (b.remaining() < 5 || b.getInt() != 0x4c425431) throw invalid();
+        var wire = split.getFileDetail().getLanceScalarIndex().getAcceptedSnapshot();
+        var source = SourceSnapshotCodec.decode(wire, split.getCatalog());
+        String tenant = text(b), catalog = text(b), schema = text(b), table = text(b);
+        if (!tenant.equals(source.tenant()) || !tenant.equals(task.getSecurity().getTenantId())
+                || !catalog.equals(source.deployment().catalog())
+                || !(catalog + "." + schema + "." + table).equals(split.getSourceId())
+                || !text(b).equals(source.tableId()) || !text(b).equals(source.datasetUri())
+                || !text(b).equals(source.deployment().incarnation())
+                || b.remaining() != 5 * Long.BYTES + 6 * 32
+                || b.getLong() != source.generation() || b.getLong() != source.deployment().revision()
+                || !sha(b).equals(source.exactRevisionScopeSha256()) || b.getLong() <= 0
+                || b.getLong() != source.version() || b.getLong() != Math.addExact(source.version(), 1)
+                || sha(b).equals("0".repeat(64)) || !sha(b).equals(source.membershipId())
+                || !sha(b).equals(HexFormat.of().formatHex(source.manifestSha256()))
+                || !sha(b).equals(Sha256Digests.sha256Hex(task.getSubstraitPlan().toByteArray()))
+                || !sha(b).equals(rosterDigest(task)) || b.hasRemaining()) throw invalid();
+    }
+
     /** Single admitted SQL relation; never a table function, file URI, extension relation, nested source or writer. */
     public static java.util.List<String> requirePlan(ByteString bytes,String source){
         var plan=ManagedReadPlan.parse(bytes);

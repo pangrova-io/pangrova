@@ -5,7 +5,7 @@ use super::*;
 mod finalize;
 mod membership;
 pub(in crate::source) use finalize::retained_winners;
-pub(super) use membership::{accepted_members,accepted_scalar_members};
+pub(super) use membership::{accepted_btree_members, accepted_members, accepted_scalar_members};
 use meta_protocol::{
     command::InstantValue,
     source::ordinary::{self, Action, Command, Observation, Phase, Query, Slot},
@@ -199,7 +199,7 @@ pub(in crate::source) fn current(
         let DeclarationSlot::Document(d) = *row else {
             return Ok(false);
         };
-        if d.source != *source
+        if d.event_table() || d.source != *source
             || d.schema_sha256 != plan.schema
             || d.declaration_sha256 != plan.source_digest
             || head != d.initial()

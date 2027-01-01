@@ -12,12 +12,24 @@ import org.pangrova.worker.task.admission.WorkerAdmissionFences;
 public final class WorkerOrdinaryLanceRead {
     private WorkerOrdinaryLanceRead(){}
     public static TaskRequest prepare(SubmitTaskRequest submission, WorkerCatalogRuntime catalogs,
-            WorkerAdmissionFences.CurrentOwner owner, OrdinaryLanceOriginal originalRead){
-        var selected=originalRead.binding();
-        var task=submission.taskRequest();
-        var roster=OrdinaryLanceScalarTaskContract.requireRoster(task);
+            WorkerAdmissionFences.CurrentOwner owner, OrdinaryLanceOriginal originalRead,
+            NativeScalarReadTaskQualification scalarRole) {
+        var task = submission.taskRequest();
         OrdinaryLanceScalarTaskContract.require(task,submission.taskApproval());
         if(catalogs==null || owner==null || submission.copySourceRead()!=null || task.getWorkerLocalStorageBindingsCount()!=0)throw denied();
+        if (OrdinaryLanceScalarTaskContract.ossBtree(task)) {
+            if (!(originalRead instanceof OrdinaryLanceOriginal.Btree read) || scalarRole == null) throw denied();
+            read.requireIssued(task, submission.taskApproval());
+            WorkerNativeStorageTasks.requireCurrent(task, owner);
+            read.requireCurrent().run();
+            var local = scalarRole.prepareOssBtree(task, catalogs);
+            read.requireCurrent().run();
+            WorkerNativeStorageTasks.requireCurrent(task, owner);
+            return local;
+        }
+        if (!(originalRead instanceof OrdinaryLanceOriginal.Table table)) throw denied();
+        var selected = table.binding();
+        var roster = OrdinaryLanceScalarTaskContract.requireRoster(task);
         var original=roster.get(0);var fragment=original.getFileDetail().getScanPartition();
         var pin=org.pangrova.protocol.catalog.OrdinaryLanceScalarPin.decode(fragment.getOrdinaryLanceScalarPin());
         var uri=original.getOpaqueLocation();

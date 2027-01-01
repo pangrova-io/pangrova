@@ -31,6 +31,17 @@ public final class LanceManagedDeclarationFormat implements LanceDeclarationForm
     public SourceTableState declareForPublication(String catalog, String tenant, String physicalId, String uri,
             ConnectorTableMetadata table, Function<NativeDatasetSchemaProfile, byte[]> ordinary,
             Function<java.util.List<String>, org.pangrova.connector.api.metadata.NativeDatasetInputSchema> blob) {
+        if (LanceRealtimeTableDeclaration.declared(table.properties())) {
+            LanceMetadata.requireManagedDeclaration(table);
+            var columns = LanceMetadata.createColumns(table);
+            var profile = LanceRealtimeTableDeclaration.profile(table.properties(), columns);
+            if (!"event_id".equals(table.properties().get("primary-key")) || !uri.startsWith("s3://")
+                    || !uri.endsWith("/" + physicalId + ".lance")) {
+                throw new IllegalArgumentException("Realtime publication requires a managed S3 event table");
+            }
+            return LanceCatalogStore.state(new LanceTableHandle(catalog, tenant, table.table(), physicalId,
+                    uri, columns, table.properties(), ordinary.apply(profile), 0, 1, 0));
+        }
         if (!LanceManagedBlobDeclaration.declared(table.properties())) {
             return declare(catalog, tenant, physicalId, uri, table, ordinary);
         }

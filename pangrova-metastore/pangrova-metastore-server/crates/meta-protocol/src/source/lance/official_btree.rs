@@ -298,7 +298,7 @@ fn id(domain: &str, fingerprint: &str) -> String {
     b[8] = (b[8] & 0x3f) | 0x80;
     crate::source::compaction::uuid((&b[..16]).try_into().expect("fixed 16 byte UUID"))
 }
-fn membership(s: &SourceIdentity, objects: &BTreeMap<String, ImmutableObjectRef>) -> Option<Hash> {
+pub(super) fn membership(s: &SourceIdentity, objects: &BTreeMap<String, ImmutableObjectRef>) -> Option<Hash> {
     let mut h = Sha256::new();
     frame(&mut h, "pangrova-catalog-object-members-v1");
     frame(&mut h, &hex(&s.exact_storage_scope_sha256));

@@ -228,7 +228,7 @@ public final class LanceDeclarationClient {
         if(!row.getSelection().equals(source) || !row.hasOrdinaryScalarPlan() || row.hasProtectedPolicy()
                 || row.hasOriginalSqlBlobRelease() || row.hasOriginalSqlBlobField()
                 || row.hasOriginalBlobVersionAudit() || row.hasBlobCustodyCounts() || row.hasOriginalExtentReceiptFrame()
-                || row.hasBlobHead() || row.hasMaintenance() || row.getDataFilesCount()!=0)throw invalid(ERROR);
+                || row.hasBlobHead() || row.hasMaintenance() || row.getDataFilesCount()>MAX_MEMBERS+MAX_BTREE_MEMBERS)throw invalid(ERROR);
         var observed=ReadObservationChecks.requireReadCut(route,row.getSelection().getRoute(),row.getApplied(),row.getObservedAt(),deadline);
         workflow.limit(ReadObservationChecks.requireExpiry(observed,row.getObservationExpiresAt(),deadline,ERROR));
         var choice=row.getOrdinaryScalarPlan();
@@ -237,31 +237,53 @@ public final class LanceDeclarationClient {
             if(!hidden.equals(LanceDeclarationObservation.getDefaultInstance()))throw invalid(ERROR);
             return new LanceScalarRead.ProtectedRequired(digest(choice.getProtectedPolicyRequired()));
         }
+        boolean btree = row.getDatasetUri().startsWith("oss://");
+        if (!btree && row.getDataFilesCount() != 0) throw invalid(ERROR);
         if(!choice.hasOrdinaryPin() || !row.hasManifest() || row.getHeadRevision()!=Math.addExact(row.getVersion(),1)
                 || row.getVersion()<=0 || version>0 && version!=row.getVersion() || row.getRowCount()<0
                 || row.getTableUuid().size()!=16 || row.getDeclaration().isEmpty() || row.getDeclaration().size()>MAX_DOCUMENT
-                || !row.getDatasetUri().startsWith("s3://") || !row.getDatasetUri().endsWith("/"+row.getPhysicalId()+".lance")
+                || !btree && !row.getDatasetUri().startsWith("s3://") || !row.getDatasetUri().endsWith("/"+row.getPhysicalId()+".lance")
                 || !row.getDeclarationSha256().equals(ByteString.copyFrom(Sha256Digests.sha256().digest(row.getDeclaration().toByteArray()))))throw invalid(ERROR);
         var id=row.getTableUuid().asReadOnlyByteBuffer();var uuid=new UUID(id.getLong(),id.getLong());
         var physical=new SourcePublicationIntentCodec.SourceIdentity(name.tenant(),name.catalog(),name.schema(),name.table(),
                 row.getPhysicalId(),row.getDatasetUri(),name.catalogIncarnation(),row.getGeneration(),name.catalogRevision(),digest(row.getExactStorageScopeSha256()));
         if(!uuid.equals(originalPhysicalUuid(name.tenant(),name.catalog(),name.catalogIncarnation(),physical.tableId(),physical.generation())))throw invalid(ERROR);
         String fingerprint=digest(row.getCommitFingerprint());var manifest=manifest(physical.datasetUri(),fingerprint,physical.exactStorageScopeSha256(),row.getManifest());
+        Optional<LanceScalarRead.Btree> index = Optional.empty();
+        if (btree) {
+            var pin = choice.getOrdinaryPin().asReadOnlyByteBuffer();
+            if (pin.remaining() < 48 || pin.getInt() != 0x4c425031) throw invalid(ERROR);
+            var selected = new Observed(row.getGeneration(), row.getHeadRevision(), row.getVersion(), row.getRowCount(),
+                    row.getSchemaSha256(), row.getDeclaration(), uuid, row.getPhysicalId(), row.getDatasetUri(),
+                    physical.exactStorageScopeSha256(), digest(row.getHeadPayloadSha256()),
+                    Optional.of(new Parent(fingerprint, manifest)));
+            var members = exactMembers(selected, row);
+            int field = pin.getInt(pin.limit() - 44);
+            index = Optional.of(new LanceScalarRead.Btree(field, members));
+        }
+        var authorized = index;
         var raw=ByteString.copyFrom(encode(out->{
-            out.writeInt(0x4c535031);SourcePublicationIntentCodec.writeSourceIdentity(out,physical);
+            out.writeInt(btree ? 0x4c425031 : 0x4c535031);SourcePublicationIntentCodec.writeSourceIdentity(out,physical);
             SourceCatalogIntentCodec.frame(out,queryId.getBytes(java.nio.charset.StandardCharsets.UTF_8));
             SourceCatalogIntentCodec.frame(out,name.principal().getBytes(java.nio.charset.StandardCharsets.UTF_8));
             for(long n:new long[]{name.authorizationRevision(),row.getVersion(),row.getHeadRevision(),row.getRowCount()})out.writeLong(n);
             for(var h:java.util.List.of(source.getOrdinaryScalarSelection().getOriginalAcceptanceSha256(),row.getDeclarationSha256(),
                     row.getSchemaSha256(),row.getCommitFingerprint(),row.getHeadPayloadSha256()))out.write(digestBytes(digest(h)));
-            out.writeByte(1);out.write(digestBytes(physical.exactStorageScopeSha256()));
+            out.writeByte(btree ? 2 : 1);out.write(digestBytes(physical.exactStorageScopeSha256()));
             SourceCatalogIntentCodec.frame(out,row.getManifest().getObjectKey().getBytes(java.nio.charset.StandardCharsets.UTF_8));
             SourceCatalogIntentCodec.frame(out,row.getManifest().getVersionId().getBytes(java.nio.charset.StandardCharsets.UTF_8));
             out.writeLong(manifest.revision().sizeBytes());out.write(digestBytes(manifest.sha256()));
+            if (authorized.isPresent()) {
+                var selected = authorized.orElseThrow();
+                out.writeInt(selected.fieldId());
+                out.writeInt(selected.members().data().size());
+                out.writeInt(selected.members().indexes().size());
+                out.write(digestBytes(selected.membershipSha256()));
+            }
         }));
         if(raw.size()>8192 || !raw.equals(choice.getOrdinaryPin()))throw invalid(ERROR);
         return new LanceScalarRead.Ordinary(physical,uuid,row.getHeadRevision(),row.getVersion(),row.getRowCount(),fingerprint,
-                digest(row.getSchemaSha256()),row.getDeclaration(),manifest,raw);
+                digest(row.getSchemaSha256()),row.getDeclaration(),manifest,raw,index);
     }
 
     /** The original SQL-specific view. It cannot yield raw members, an object reader, unfiltered statistics or a Blob receipt. */

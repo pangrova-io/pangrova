@@ -101,12 +101,18 @@ pub fn read_lance_preplan(
         value.valid_through=value.valid_through.min(member.expires_at);return Ok(Some(value));
     }
     if proof.scalar(){
-        let Some(meta_protocol::source::lance::scalar_read::Decision::Ordinary(raw))=&value.scalar else{return Ok(None);};
+        use meta_protocol::source::lance::scalar_read::Decision;
+        let (raw, mut pin) = match &value.scalar {
+            Some(Decision::Ordinary(raw)) if !proof.indexed() && raw.starts_with(b"LSP1")
+                && value.data.is_empty() => (raw, b"LSN1\x03".to_vec()),
+            Some(Decision::Indexed(raw)) if proof.indexed() && raw.starts_with(b"LBP1")
+                && !value.data.is_empty() => (raw, b"LBN1\x05".to_vec()),
+            _ => return Ok(None),
+        };
         let Some(original)=&value.head.ordinary else{return Ok(None);};
-        if value.protected_policy.is_some() || !value.data.is_empty() || value.head.accepted.is_some()
-            || value.head.version!=version || !raw.starts_with(b"LSP1"){return Ok(None);}
+        if value.protected_policy.is_some() || value.head.accepted.is_some()
+            || value.head.version!=version {return Ok(None);}
         use sha2::{Digest,Sha256};
-        let mut pin=b"LSN1".to_vec();pin.push(3);
         for n in [query.authorization_revision,version,value.head.head_revision]{pin.extend(n.to_be_bytes());}
         pin.extend(Sha256::digest(raw));pin.extend(original.fingerprint);pin.extend(original.manifest.content_sha256);
         if pin!=proof.pin{return Ok(None);}

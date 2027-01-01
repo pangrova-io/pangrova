@@ -571,6 +571,13 @@ pub(super) async fn read(
                     return Err(ReadFailure::Unavailable);}
                 Some(wire::LanceScalarPlanningEvidence{decision:Some(ResultKind::OrdinaryPin(pin))})
             }
+            Some(Decision::Indexed(pin))=>{
+                if pin.len()>8192 || !pin.starts_with(b"LBP1") || !(2..=264).contains(&v.value.data.len())
+                    || !v.value.head.source.dataset_uri.starts_with("oss://") || v.value.head.rows==0
+                    || v.value.head.ordinary.is_none() || v.value.head.accepted.is_some() || v.value.protected_policy.is_some() {
+                    return Err(ReadFailure::Unavailable);}
+                Some(wire::LanceScalarPlanningEvidence{decision:Some(ResultKind::OrdinaryPin(pin))})
+            }
             None=>None
         };
         let original_oss_btree_data_sha256=if request.original_oss_btree_ddl.is_some(){

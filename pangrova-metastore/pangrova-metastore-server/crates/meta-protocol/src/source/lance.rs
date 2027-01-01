@@ -37,6 +37,25 @@ pub struct Declaration {
     pub document: Vec<u8>,
 }
 impl Declaration {
+    /// Only a typed EVENT_TABLE declaration may advance from SQL CREATE to MemWAL.
+    /// Parse the original document without normalizing or rewriting its signed bytes.
+    pub fn event_table(&self) -> bool {
+        #[derive(serde::Deserialize)]
+        struct Properties {
+            #[serde(rename = "cdc.target.kind")]
+            kind: String,
+            #[serde(rename = "primary-key")]
+            primary_key: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Table {
+            properties: Properties,
+        }
+        serde_json::from_slice::<Table>(&self.document).is_ok_and(|table| {
+            table.properties.kind == "EVENT_TABLE" && table.properties.primary_key == "event_id"
+        })
+    }
+
     pub fn initial(&self) -> SourceHead {
         SourceHead {
             source: self.source.clone(),
@@ -391,6 +410,22 @@ mod tests {
                 document,
             },
         }
+    }
+
+    #[test]
+    fn event_declaration_requires_the_original_typed_primary_key() {
+        let mut declaration=command().declaration;
+        for document in [
+            r#"{"properties":{"primary-key":"event_id"}}"#,
+            r#"{"properties":{"cdc.target.kind":"EVENT_TABLE","primary-key":"other"}}"#,
+            r#"{"properties":{"cdc.target.kind":"EVENT_TABLE","primary-key":"other","primary-key":"event_id"}}"#,
+            r#"{"properties":{"cdc.target.kind":"EVENT_TABLE","primary-key":["event_id"]}}"#,
+        ] {
+            declaration.document = document.as_bytes().to_vec();
+            assert!(!declaration.event_table());
+        }
+        declaration.document = br#"{"columns":[],"properties":{"cdc.target.kind":"EVENT_TABLE","primary-key":"event_id"}}"#.to_vec();
+        assert!(declaration.event_table());
     }
 
     #[test]

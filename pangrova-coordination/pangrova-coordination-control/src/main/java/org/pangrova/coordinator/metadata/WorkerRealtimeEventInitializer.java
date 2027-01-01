@@ -84,15 +84,19 @@ public final class WorkerRealtimeEventInitializer {
     /** Confirm the same registered and independently qualified process that was sealed in the original command. */
     public RealtimeEventInitializationEvidence.CommandProof requirePeer(String workerId, WorkerExecutionIdentity peer,
             RuntimeCommand command) throws InvalidProtocolBufferException {
-        if (dependencies.workers().get().stream().noneMatch(worker -> eligible(worker)
-                && worker.workerId().equals(workerId) && peer.equals(worker.workerExecutionIdentity()))) {
-            throw new IllegalStateException("Realtime initialization requires its actual qualified registered Worker");
-        }
+        requireEnrolled(workerId, peer);
         var proof = RealtimeEventInitializationEvidence.commandProof(command, workerId, peer);
         if (!qualified(StorageObjectScope.requireRemoteProvider(proof.source().datasetUri()))) {
             throw new IllegalStateException("Original realtime initialization provider is not qualified");
         }
         return proof;
+    }
+
+    public void requireEnrolled(String workerId, WorkerExecutionIdentity peer) {
+        if (dependencies.workers().get().stream().noneMatch(worker -> eligible(worker)
+                && worker.workerId().equals(workerId) && peer.equals(worker.workerExecutionIdentity()))) {
+            throw new IllegalStateException("Realtime initialization requires its actual qualified registered Worker");
+        }
     }
 
     SourceSnapshot complete(SourceRealtimeEventInitializationIntent intent, CatalogExecutionBinding catalog,
@@ -166,6 +170,36 @@ public final class WorkerRealtimeEventInitializer {
         return authority.adoptRealtimeInitialization(intent, prepared, retained);
     }
 
+    /** Select an independently enrolled process for each side of the metadata handoff. */
+    public WorkerInfo selectWorker(Optional<WorkerInfo> previous) {
+        return selectWhere(worker -> previous.filter(original -> worker.workerId().equals(original.workerId())
+                || worker.workerExecutionIdentity().equals(original.workerExecutionIdentity())).isEmpty());
+    }
+
+    public String release(StorageType provider) {
+        if (!qualified(provider)) throw new IllegalStateException("Missing qualified realtime initialization role");
+        return qualification.providerAcceptanceSha256().get(provider);
+    }
+
+    /** Invoke only the exact registered target of the already authorized command. */
+    public PrepareRealtimeEventInitializationResult prepare(WorkerInfo target,
+            PrepareRealtimeEventInitializationRequest request) throws InvalidProtocolBufferException {
+        var wire = command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_PREPARE_REALTIME_EVENT_INITIALIZATION, request);
+        requirePeer(target.workerId(), target.workerExecutionIdentity(), wire);
+        var response = client.call(endpoint(target), wire, request.getDeadlineEpochMs());
+        return response.getPayload().unpack(PrepareRealtimeEventInitializationResult.class);
+    }
+
+    public RealtimeEventInitializationEvidence.Observed observe(WorkerInfo target,
+            RealtimeEventInitializationEvidence.Observation request) throws InvalidProtocolBufferException {
+        var wire = command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_OBSERVE_REALTIME_EVENT_INITIALIZATION,
+                request.request());
+        requirePeer(target.workerId(), target.workerExecutionIdentity(), wire);
+        var response = client.call(endpoint(target), wire, request.deadlineEpochMs());
+        return RealtimeEventInitializationEvidence.reopenObserved(request, response.getPayload().unpack(
+                org.pangrova.protocol.v2.ObserveRealtimeEventInitializationResult.class).toByteArray());
+    }
+
     private boolean eligible(WorkerInfo worker) {
         return worker.healthState() == HealthState.ACTIVE && worker.workerExecutionIdentity() != null
                 && worker.cdcIngestSupported() && Sha256Digests.equalSha256(qualification.nativeInventorySha256(),
@@ -173,9 +207,12 @@ public final class WorkerRealtimeEventInitializer {
     }
 
     private WorkerInfo select(Optional<PrepareRealtimeEventInitializationRequest> excluded) {
-        return dependencies.workers().get().stream().filter(this::eligible)
-                .filter(worker -> excluded.filter(original -> worker.workerId().equals(original.getTargetWorkerId())
-                    || worker.workerExecutionIdentity().toProto().equals(original.getTargetWorker())).isEmpty())
+        return selectWhere(worker -> excluded.filter(original -> worker.workerId().equals(original.getTargetWorkerId())
+                || worker.workerExecutionIdentity().toProto().equals(original.getTargetWorker())).isEmpty());
+    }
+
+    private WorkerInfo selectWhere(java.util.function.Predicate<WorkerInfo> allowed) {
+        return dependencies.workers().get().stream().filter(this::eligible).filter(allowed)
                 .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
                 .orElseThrow(NativeDatasetWorkerUnavailableException::new);
     }

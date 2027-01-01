@@ -171,6 +171,10 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore, ExecutionA
             requireSettled(executionId);
             var cut = readOwnership(current, executionId, absolute, 0);
             var observed = cut.hasOwner() ? Optional.of(cut.getOwner()) : Optional.<PersistedExecutionOwnership>empty();
+            // Generic jobs never acquire a tenant's retained SQL slot by guessing its execution ID.
+            if (original.isEmpty() && observed.filter(PersistedExecutionOwnership::hasQueryTenant).isPresent()) {
+                return Optional.empty();
+            }
             if (original.isPresent()) {
                 if (observed.isEmpty()) return Optional.empty();
                 var previous = original.orElseThrow();

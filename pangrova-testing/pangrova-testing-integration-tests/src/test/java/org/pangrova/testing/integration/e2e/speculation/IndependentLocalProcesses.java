@@ -22,6 +22,7 @@ import org.pangrova.server.coordinator.bootstrap.RealtimeEventQualificationMain;
 import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.testing.integration.e2e.SharedTestContainers;
+import org.pangrova.testing.integration.e2e.speculation.ProcessMetaAuthority.Role;
 import org.pangrova.testing.testkit.TestProjectPaths;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.slf4j.Logger;
@@ -52,7 +53,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
-/** Three production Main classes in three owned local JVMs; the test JVM never owns an engine. */
+/** Each production role runs in its own JVM. The test JVM never owns an engine. */
 final class IndependentLocalProcesses implements AutoCloseable {
     private static final String COORDINATOR_HOST = "127.0.0.1";
     private static final Logger LOG = LoggerFactory.getLogger(IndependentLocalProcesses.class);
@@ -65,6 +66,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private final org.pangrova.worker.function.NativeFunctionConfig functions;
     private final boolean indexing;
     private boolean scheduledMaterializations;
+    private boolean materializationDefinitions;
     private final Inet4Address advertisedAddress;
     private final boolean speculation;
     private final String cdcKafkaBootstrap;
@@ -72,6 +74,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private final ProcessSecurityAuthority security;
     private final boolean ownsSecurity;
     private final String nodeName;
+    private IndependentLocalProcesses catalogPublisher;
     private final ProcessStatusReportRelay reports;
     private final TestTlsAuthority tls;
     private final TestTlsAuthority.Identity coordinatorIdentity;
@@ -214,14 +217,14 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     private IndependentLocalProcesses(org.pangrova.worker.function.NativeFunctionConfig functions,
             boolean speculation, ShuffleMode shuffleMode, String cdcKafkaBootstrap, boolean indexing) throws Exception {
-        this(functions, speculation, shuffleMode, cdcKafkaBootstrap, indexing, null, null);
+        this(functions, speculation, shuffleMode, cdcKafkaBootstrap, indexing, null, null, "local");
     }
 
     private IndependentLocalProcesses(org.pangrova.worker.function.NativeFunctionConfig functions,
             boolean speculation, ShuffleMode shuffleMode, String cdcKafkaBootstrap, boolean indexing,
-            ProcessSecurityAuthority sharedSecurity, TestTlsAuthority sharedTls) throws Exception {
+            ProcessSecurityAuthority sharedSecurity, TestTlsAuthority sharedTls, String nodeName) throws Exception {
         ownsSecurity = sharedSecurity == null;
-        nodeName = ownsSecurity ? "local" : "peer";
+        this.nodeName = nodeName;
         securityClosed = !ownsSecurity;
         tlsClosed = !ownsSecurity;
         this.cdcKafkaBootstrap = cdcKafkaBootstrap;
@@ -305,6 +308,13 @@ final class IndependentLocalProcesses implements AutoCloseable {
         security.useSingleQuerySlot();
     }
 
+    void enableMaterializationDefinitions() {
+        if (coordinator != null || !ownsSecurity) {
+            throw new IllegalStateException("Select definition purposes before signing the process roster");
+        }
+        materializationDefinitions = true;
+    }
+
     /** Keep the real maintenance election enabled across Coordinator restarts. */
     void enableScheduledMaterializations() {
         if (coordinator != null || scheduledMaterializations) {
@@ -313,8 +323,17 @@ final class IndependentLocalProcesses implements AutoCloseable {
         scheduledMaterializations = true;
     }
 
+    private Role queryRole() {
+        return cdcKafkaBootstrap != null || indexing || scheduledMaterializations ? Role.COMBINED : Role.QUERY;
+    }
+
     void startCoordinatorAndFirstWorker() throws Exception {
-        if (ownsSecurity) security.start(workspace, stageStorage);
+        if (ownsSecurity) {
+            security.start(workspace, stageStorage, new ProcessMetaAuthority.Features(
+                    queryRole() == Role.COMBINED, cdcKafkaBootstrap != null,
+                    materializationDefinitions || scheduledMaterializations,
+                    !functions.configForPlugin("ai-inference").isEmpty()));
+        }
         if (shuffleMode == ShuffleMode.REMOTE) {
             remoteShuffle = ProcessRemoteShuffle.start(workspace, tls, availablePort(),
                     pairedShuffleServices ? availablePort() : 0,
@@ -325,7 +344,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     IndependentLocalProcesses startPeer() throws Exception {
-        var peer = new IndependentLocalProcesses(functions, false, ShuffleMode.NATIVE, null, false, security, tls);
+        var peer = new IndependentLocalProcesses(functions, false, ShuffleMode.NATIVE, null, false, security, tls, "peer");
         try {
             peer.startCoordinatorAndFirstWorker();
             return peer;
@@ -338,6 +357,32 @@ final class IndependentLocalProcesses implements AutoCloseable {
             }
             throw failure;
         }
+    }
+
+    /** Only catalog publication needs a dedicated QUERY identity. It shares the cluster and starts no Worker. */
+    private synchronized IndependentLocalProcesses catalogWriter() throws Exception {
+        if (queryRole() == Role.QUERY) return this;
+        if (catalogPublisher == null) {
+            var writer = new IndependentLocalProcesses(functions, false, ShuffleMode.NATIVE,
+                    null, false, security, tls, "catalog");
+            catalogPublisher = writer;
+            writer.stageStorage = stageStorage;
+            writer.externalRegistrationEnvironment = externalRegistrationEnvironment;
+            writer.externalRegistrationTrustStore = externalRegistrationTrustStore;
+            writer.ordinaryWriteTrustStore = ordinaryWriteTrustStore;
+            writer.ordinaryS3Ca = ordinaryS3Ca;
+            writer.paimonMinio = paimonMinio;
+            writer.reports.connect(URI.create("http://127.0.0.1:" + writer.coordinatorPort));
+            try {
+                writer.launchQueryCoordinator();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("Catalog publisher diagnostics at "
+                        + writer.retainDiagnostics()));
+                throw failure;
+            }
+        }
+        requireAlive(catalogPublisher.coordinator);
+        return catalogPublisher;
     }
 
     private String workerId(int index) {
@@ -557,8 +602,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return live.workerExecutionIdentity().toProto();
     }
 
-    void enrollRealtimeEventWorkers() throws Exception {
-        enrollOrdinaryWorkers(this::configureRealtimeEventProbe);
+    void enrollRealtimeEventWorkers(URI qualifiedEndpoint) throws Exception {
+        enrollOrdinaryWorkers(() -> configureRealtimeEventProbe(qualifiedEndpoint));
     }
 
     private void enrollOrdinaryWorkers(WhileCoordinatorStopped configure) throws Exception {
@@ -1603,8 +1648,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
             main = canonicalFrozenStageCoordinator ? FrozenStageTerminalFixtureMain.class.getName() : fixture.getName();
         }
         coordinator = launch("coordinator", classpath, main,
-                artifacts.coordinatorPlugins(), coordinatorYaml(
-                        cdcKafkaBootstrap != null || indexing || scheduledMaterializations ? "COMBINED" : "QUERY"),
+                artifacts.coordinatorPlugins(), coordinatorSettings(queryRole()),
                 "-Xms128m", "-Xmx512m",
                 "-XX:MaxDirectMemorySize=128m",
                 // CLI status polling and multi-file seeding exceed the public default of 100/min.
@@ -1620,7 +1664,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         startMaintenanceOnly();
     }
 
-    private void configureRealtimeEventProbe() throws Exception {
+    private void configureRealtimeEventProbe(URI qualifiedEndpoint) throws Exception {
         var initial = acceptedWorkers.get(workerId(1)).request();
         byte[] inventory = CapabilityInventoryCodec.decode(initial.capabilityInventory()).toByteArray();
         var second = acceptedWorkers.get(workerId(2)).request();
@@ -1635,7 +1679,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         var probe = new RealtimeEventQualificationMain.Preflight(
                 LocalRuntimeArtifacts.hash(artifacts.roleArtifact("coordinator")),
                 LocalRuntimeArtifacts.hash(artifacts.roleArtifact("worker")), artifacts.nativeSha256(),
-                artifacts.manifestSha256(), LocalRuntimeArtifacts.hash(registration));
+                artifacts.manifestSha256(), LocalRuntimeArtifacts.hash(registration), qualifiedEndpoint.toString());
         JsonMapperFactory.shared().writeValue(directory.resolve("preflight.json").toFile(), probe);
     }
 
@@ -2461,7 +2505,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     void startMaintenanceOnly() throws Exception {
         coordinator = launch("maintenance", artifacts.coordinatorClasspath(),
                 "org.pangrova.server.coordinator.bootstrap.PangrovaCoordinatorMain",
-                artifacts.coordinatorPlugins(), coordinatorYaml("MAINTENANCE"), "-Xms128m", "-Xmx512m", "-XX:MaxDirectMemorySize=128m");
+                artifacts.coordinatorPlugins(), coordinatorSettings(Role.MAINTENANCE), "-Xms128m", "-Xmx512m", "-XX:MaxDirectMemorySize=128m");
         Awaitility.await("standalone maintenance CDC leader").atMost(STARTUP_TIMEOUT).until(() -> {
             requireAlive(coordinator);
             String log = Files.readString(coordinator.log());
@@ -2517,7 +2561,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
             mainClass = fixture.getName();
         }
         OwnedProcess process = launch(id, classpath, mainClass,
-                artifacts.workerPlugins(), workerYaml(id, spill, shuffleSpill), "-Xms128m",
+                artifacts.workerPlugins(), new HostSettings(Role.WORKER, workerYaml(id, spill, shuffleSpill)), "-Xms128m",
                 originalSdkWrites ? "-Xmx"+sdkHeapMiB()+"m" : "-Xmx384m",
                 "-XX:MaxDirectMemorySize=128m", "-Dio.netty.maxDirectMemory=0");
         workers.put(id, process);
@@ -2622,6 +2666,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
     org.pangrova.connector.api.metadata.SourceCatalogDeclaration sourceDeclaration(String name)
             throws IOException, InterruptedException {
         var selection = security.meta().catalog(coordinatorId(), name);
+        return exactDeclaration(name, selection).orElseThrow(() -> new IOException("Exact catalog lookup failed 404"));
+    }
+
+    private Optional<org.pangrova.connector.api.metadata.SourceCatalogDeclaration> exactDeclaration(
+            String name, ProcessMetaAuthority.Catalog selection) throws IOException, InterruptedException {
         var uri = URI.create("http://127.0.0.1:" + coordinatorPort + "/v1/internal/catalog-deployments/"
                 + java.net.URLEncoder.encode(name, StandardCharsets.UTF_8).replace("+", "%20") + "?incarnation="
                 + java.net.URLEncoder.encode(selection.incarnation(), StandardCharsets.UTF_8)
@@ -2629,6 +2678,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         var request = HttpRequest.newBuilder(uri).header("Authorization", "Bearer " + internalSecret)
                 .timeout(Duration.ofSeconds(5)).GET().build();
         var response = http.send(request, HttpResponse.BodyHandlers.ofByteArray());
+        if (response.statusCode() == 404) return Optional.empty();
         if (response.statusCode() != 200) throw new IOException("Exact catalog lookup failed " + response.statusCode());
         var record = JsonMapperFactory.shared().readValue(response.body(),
                 org.pangrova.protocol.rest.catalog.CatalogDeploymentResponse.class);
@@ -2639,8 +2689,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
         }
         var deployment = new org.pangrova.connector.api.metadata.SourceCatalogDeployment(
                 name, selection.incarnation(), selection.revision());
-        return new org.pangrova.connector.api.metadata.SourceCatalogDeclaration(deployment,
-                selection.provider(), record.properties(), record.allowedTenants(), record.storageContract());
+        return Optional.of(new org.pangrova.connector.api.metadata.SourceCatalogDeclaration(deployment,
+                selection.provider(), record.properties(), record.allowedTenants(), record.storageContract()));
     }
 
     org.pangrova.table.api.maintenance.TableMaintenanceRun originalCompaction(java.util.UUID run)
@@ -2903,10 +2953,42 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return result;
     }
 
+    private static final java.util.regex.Pattern CREATE_CATALOG = java.util.regex.Pattern.compile(
+            "^CREATE CATALOG ([a-z_][a-z0-9_]*) (?:WITH|USING) ");
+
+    /** Fixture setup chooses its writer before submission. Direct executeSql always targets the tested host. */
     QueryResult command(String sql, ResultProtocol clientProtocol) throws Exception {
+        var create = CREATE_CATALOG.matcher(sql);
+        if (queryRole() == Role.COMBINED && create.find()) {
+            var writer = catalogWriter();
+            var result = writer.command(sql, clientProtocol);
+            awaitPublishedCatalog(writer, create.group(1));
+            return result;
+        }
         var result = requireSuccessfulExecution(executeSql(sql, clientProtocol), ResultDisposition.NONE, clientProtocol);
         captureLanceSnapshots();
         return result;
+    }
+
+    void createCatalogViaJdbc(String name, String sql) throws Exception {
+        var create = CREATE_CATALOG.matcher(sql);
+        if (!create.find() || !name.equals(create.group(1))) {
+            throw new IllegalArgumentException("Expected the named catalog declaration");
+        }
+        var writer = catalogWriter();
+        try (var connection = writer.openJdbc(); var statement = connection.createStatement()) {
+            statement.execute(sql);
+        }
+        if (writer != this) awaitPublishedCatalog(writer, name);
+    }
+
+    private void awaitPublishedCatalog(IndependentLocalProcesses writer, String name) throws IOException {
+        var original = security.meta().catalog(writer.coordinatorId(), name);
+        Awaitility.await("COMBINED observes the QUERY publication of " + name).atMost(STARTUP_TIMEOUT)
+                .until(() -> {
+                    requireAlive(coordinator);
+                    return exactDeclaration(name, original).isPresent();
+                });
     }
 
     QueryResult requireSuccessfulExecution(
@@ -3356,11 +3438,13 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 + JsonMapperFactory.shared().writeValueAsString(plugins.orElseThrow().toString()) + "\n";
     }
 
+    private record HostSettings(Role role, String yaml) {}
+
     private OwnedProcess launch(String name, String classpath, String mainClass, Optional<Path> plugins,
-                                String yaml, String... jvmArgs) throws IOException {
+                                HostSettings host, String... jvmArgs) throws IOException {
         Path config = privateFile(name, ".yml");
         Path log = privateFile(name, ".log");
-        boolean worker = name.startsWith(nodeName + "-worker-");
+        boolean worker = host.role() == Role.WORKER;
         List<String> command = new ArrayList<>();
         command.add(javaExecutable.toString());
         command.addAll(Arrays.asList(jvmArgs));
@@ -3471,8 +3555,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
             builder.environment().remove("OPENLINEAGE_API_KEY");
         }
         Path ledger = workspace.resolve(worker ? "admission-" + name : "coordinator-admission");
-        Process process = security.meta().start(worker, worker ? name : coordinatorId(), ledger, settings -> {
-            Files.writeString(config, roleConfiguration(yaml + settings, plugins), StandardCharsets.UTF_8);
+        Process process = security.meta().start(host.role(), worker ? name : coordinatorId(), ledger, settings -> {
+            Files.writeString(config, roleConfiguration(host.yaml() + settings, plugins), StandardCharsets.UTF_8);
             return builder.start();
         });
         OwnedProcess owner = new OwnedProcess(name, process, config, log);
@@ -3484,14 +3568,14 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return owner;
     }
 
-    private String coordinatorYaml(String role) {
+    private HostSettings coordinatorSettings(Role role) {
         boolean realtime = coordinatorReleaseArguments.contains("--realtime-release")
                 || coordinatorQualification != null && coordinatorQualification.launcher()
                         == RealtimeEventQualificationMain.class;
         boolean originalInputTasks = ordinaryReceiptPort != 0 || (coordinatorQualification != null
                 && coordinatorQualification.launcher()
                         == org.pangrova.server.coordinator.bootstrap.ManagedBlobQualificationMain.class);
-        return """
+        return new HostSettings(role, """
                 coordinator:
                   id: "%s"
                   host: "%s"
@@ -3561,7 +3645,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                         ? "coordinator.compaction.deployment-provider: " + FrozenStageFixtureControlProvider.NAME + "\n"
                             + "coordinator.compaction.deployment.properties." + FrozenStageFixtureControlProvider.MANIFEST
                             + ": " + coordinatorQualification.directory().resolve("control-manifest.json") + "\n"
-                        : "");
+                        : ""));
     }
 
     private void logProcessSpawn(String role, long pid) {
@@ -3805,6 +3889,17 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     private void closeOwnersAndAuthorities(boolean[] interrupted) throws Exception {
         Exception failure = stopAllOwned(interrupted);
+        if (catalogPublisher != null) {
+            try {
+                if (preserveDiagnostics) catalogPublisher.retainDiagnostics();
+                catalogPublisher.close();
+                catalogPublisher = null;
+            } catch (Exception cleanup) {
+                preserveDiagnostics = true;
+                if (failure != null) cleanup.addSuppressed(failure);
+                throw cleanup;
+            }
+        }
         if (owned.stream().anyMatch(owner -> owner.process().isAlive())) {
             preserveDiagnostics = true;
             throw new IllegalStateException(
