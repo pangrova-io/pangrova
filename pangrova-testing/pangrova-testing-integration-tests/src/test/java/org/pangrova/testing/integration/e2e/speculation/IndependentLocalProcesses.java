@@ -2709,22 +2709,26 @@ final class IndependentLocalProcesses implements AutoCloseable {
         if (shuffleMode != ShuffleMode.REMOTE || !ownsSecurity || nativeProofReader == null) {
             throw new IllegalStateException("Expected the original managed Remote Shuffle host");
         }
-        var grants = security.icebergFirstRead().orElseThrow();
-        grants.requirePublished(security.meta(), coordinatorId(), nativeAllocation);
+        requireOriginalIcebergSources();
     }
 
     void requireMaterializationSources() throws IOException {
         if (!ownsSecurity || !materializationDefinitions || nativeProofReader == null || nativeProofWriter == null) {
             throw new IllegalStateException("Expected the original managed materialization host");
         }
+        requireOriginalIcebergSources();
+    }
+
+    private void requireOriginalIcebergSources() throws IOException {
         var grants = security.icebergFirstRead().orElseThrow();
         if (nativeAllocation != null) {
             requireNativePair();
             if (!grants.catalog().name().equals(installedNativeCatalog)) {
-                throw new IllegalStateException("Unconfirmed materialization writer qualification");
+                throw new IllegalStateException("Unconfirmed original Iceberg writer qualification");
             }
         }
         grants.requirePublished(security.meta(), coordinatorId(), nativeAllocation);
+        if (nativeAllocation != null) requireNativePair();
     }
 
     org.pangrova.filesystem.api.object.ObjectLocation materializationArchive() {

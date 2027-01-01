@@ -48,7 +48,10 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
                 IndependentMaterializationFixture.start(processes, storage, SOURCE, "id");
                 processes.command("CREATE TABLE " + SOURCE + " (id BIGINT)", GRPC_TLS);
                 var append = "INSERT INTO " + SOURCE + " VALUES (2), (2), (7)";
-                if (!emptyDeclaration) processes.command(append, GRPC_TLS);
+                if (!emptyDeclaration) {
+                    processes.command(append, GRPC_TLS);
+                    processes.requireMaterializationSources();
+                }
                 processes.query("CREATE DYNAMIC TABLE " + DYNAMIC
                         + " REFRESH_MODE = INCREMENTAL INCREMENTAL_STRATEGY = APPEND_ONLY AS SELECT id FROM "
                         + SOURCE, GRPC_TLS);
@@ -58,6 +61,7 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
                     assertThat(original.snapshot()).isEmpty();
                     assertThat(original.headRevision()).isEqualTo(1L);
                     processes.command(append, GRPC_TLS);
+                    processes.requireMaterializationSources();
                     assertThat(processes.publication(DYNAMIC).orElseThrow().active().orElseThrow().id()).isEqualTo(empty);
                     processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " REFRESH", GRPC_TLS);
                     var published = processes.publication(DYNAMIC).orElseThrow().active().orElseThrow().id();
@@ -71,6 +75,7 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
                 var prior = processes.materializationRetained(DYNAMIC, first).selection(1);
                 assertThat(prior.snapshot()).isPresent();
                 processes.command("INSERT INTO " + SOURCE + " VALUES (7), (11)", GRPC_TLS);
+                processes.requireMaterializationSources();
                 assertThat(processes.publication(DYNAMIC).orElseThrow().active().orElseThrow().id()).isEqualTo(first);
                 processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " REFRESH", GRPC_TLS);
                 var next = assertPublished(processes, DYNAMIC, "INCREMENTAL_APPEND_ONLY", first, 2L, 2L, 7L, 7L, 11L);
@@ -161,6 +166,7 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
                 // A second refresh must start from the first interval's TARGET, not the bootstrap.
                 var cdcPrior = processes.materializationPhysical(DYNAMIC, cdc);
                 processes.command("INSERT INTO " + SOURCE + " VALUES (5, 'us', 2)", GRPC_TLS);
+                processes.requireMaterializationSources();
                 processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " REFRESH", GRPC_TLS);
                 assertThat(assertAggregatePublished(processes, DYNAMIC, "INCREMENTAL_CDC", cdcPrior,
                         List.of(new AggregateRow("eu", 14), new AggregateRow("us", 9), new AggregateRow(null, 9))))

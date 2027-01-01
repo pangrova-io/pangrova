@@ -52,6 +52,8 @@ record IcebergFirstReadProvisioning(CatalogDescriptor catalog, Map<String, List<
         var ids = new HashSet<UUID>();
         var roots = new HashSet<String>();
         var memberships = new HashSet<String>();
+        var heads = new TreeMap<String, ProcessMetaAuthority.IcebergHead>();
+        var deadlines = new java.util.ArrayList<MetaCallDeadline>();
         for (var table : tables.keySet()) {
             var head = meta.iceberg(coordinator, catalog.name(), "default", table);
             if (!head.deployment().equals(deployment) || head.snapshot() <= 0
@@ -72,12 +74,19 @@ record IcebergFirstReadProvisioning(CatalogDescriptor catalog, Map<String, List<
             if (local != null) {
                 var workflow = MetaCallDeadline.start(original.expiresAt(), NativeProofRoles.SDK_TIMEOUT);
                 local.requireMetadata(original, workflow);
-                if (!head.equals(meta.iceberg(coordinator, catalog.name(), "default", table))) {
-                    throw new IOException("Published Iceberg head changed during first read of " + table);
-                }
                 workflow.requireLive();
+                heads.put(table, head);
+                deadlines.add(workflow);
             }
         }
+        // Finish the complete roster first. An earlier head can change while another
+        // source's original is being observed. Compare the exact revisions again.
+        for (var entry : heads.entrySet()) {
+            if (!entry.getValue().equals(meta.iceberg(coordinator, catalog.name(), "default", entry.getKey()))) {
+                throw new IOException("Published Iceberg head changed during first read of " + entry.getKey());
+            }
+        }
+        deadlines.forEach(MetaCallDeadline::requireLive);
     }
 
     void install(ObjectLocation config, IndependentStageStorage storage, DataInputStream in, DataOutputStream out,
