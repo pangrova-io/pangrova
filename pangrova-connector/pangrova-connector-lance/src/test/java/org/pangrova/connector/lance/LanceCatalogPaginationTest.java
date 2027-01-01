@@ -109,6 +109,38 @@ class LanceCatalogPaginationTest {
     }
 
     @Test
+    void schemaExistenceKeepsPresentAndAbsentNamesDistinct() {
+        var names = new ArrayList<String>();
+        var authority = authority((method, args) -> {
+            if (!"schemaExists".equals(method)) throw new UnsupportedOperationException(method);
+            assertThat(args[0]).isEqualTo("tenant-a");
+            String schema = (String) args[1];
+            names.add(schema);
+            return "paged".equals(schema);
+        });
+
+        var store = new LanceCatalogStore(authority, 1);
+        assertThat(store.schemaExists("lance_catalog", "tenant-a", "paged")).isTrue();
+        assertThat(store.schemaExists("lance_catalog", "tenant-a", "absent")).isFalse();
+        assertThat(names).containsExactly("paged", "absent");
+    }
+
+    @Test
+    void emptySchemaDirectoryStopsAtItsFirstPage() {
+        var cursors = new ArrayList<String>();
+        var authority = authority((method, args) -> {
+            if (!"listSchemas".equals(method)) throw new UnsupportedOperationException(method);
+            assertThat(args[0]).isEqualTo("tenant-a");
+            assertThat((int) args[2]).isOne();
+            cursors.add((String) args[1]);
+            return List.of();
+        });
+
+        assertThat(new LanceCatalogStore(authority, 1).listSchemas("lance_catalog", "tenant-a")).isEmpty();
+        assertThat(cursors).containsExactly("");
+    }
+
+    @Test
     void rejectsNonPositiveOrUnboundedPageRequests() {
         var authority = authority((method, args) -> {
             throw new UnsupportedOperationException(method);
