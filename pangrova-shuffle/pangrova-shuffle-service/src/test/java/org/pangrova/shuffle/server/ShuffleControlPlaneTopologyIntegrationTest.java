@@ -53,7 +53,7 @@ class ShuffleControlPlaneTopologyIntegrationTest {
                 try (var restarted = MetaShuffleStore.create(config)) {
                     restarted.requireObjectNamespace(config.objectStorage());
                     assertThat(restarted.findAllocation(shuffle).orElseThrow().identity().queryId()).isEqualTo(query);
-                    meta.retire(query, owner.getFencingToken());
+                    assertThat(meta.seal(query, owner.getFencingToken())).isTrue();
                     assertThatThrownBy(() -> restarted.read(shuffle)).isInstanceOf(SecurityException.class);
                 }
             }

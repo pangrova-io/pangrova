@@ -5,8 +5,10 @@ import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.protocol.meta.v1.ExecutionAcquireFresh;
 import org.pangrova.protocol.meta.v1.ExecutionExpectedOwner;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationReceipt;
 import org.pangrova.protocol.meta.v1.ExecutionReplaceExpired;
 import org.pangrova.protocol.meta.v1.ExecutionRetireOwner;
+import org.pangrova.protocol.meta.v1.ExecutionSealShuffle;
 import org.pangrova.protocol.meta.v1.ExecutionYieldOwner;
 import org.pangrova.protocol.meta.v1.PersistedExecutionOwnership;
 
@@ -49,6 +51,7 @@ public record LiveShuffleAuthority(Path certificate, Path clientRoot, Path trust
             int operation = commands.read();
             if (operation < 0) return;
             var query = commands.readUTF();
+            boolean hasScope = false;
             var selected = switch (operation) {
                 case 1 -> submit(owner, query, ExecutionOwnerMutationRequest.newBuilder()
                         .setAcquireFresh(ExecutionAcquireFresh.newBuilder().setLeaseMillis(commands.readLong())));
@@ -63,6 +66,21 @@ public record LiveShuffleAuthority(Path certificate, Path clientRoot, Path trust
                     if (length < 1 || length > 262_144) throw new IOException("Invalid Shuffle intent fixture size");
                     journal.reserve(active, commands.readNBytes(length));
                     yield active;
+                }
+                case 8 -> {
+                    var active = current(owner, query);
+                    var prior = expected(active);
+                    if (commands.readLong() != prior.getFencingToken()) throw new IOException("Wrong Shuffle seal owner");
+                    var receipt = confirmed(owner, query, ExecutionOwnerMutationRequest.newBuilder()
+                            .setSealShuffle(ExecutionSealShuffle.newBuilder().setExpected(prior)));
+                    var after = current(owner, query);
+                    if (!receipt.hasShuffleSealed() || !receipt.getShuffleSealed().hasHasScope()
+                            || !after.getAnchor().equals(active.getAnchor())
+                            || after.getVersion() != Math.addExact(active.getVersion(), 1)) {
+                        throw new IOException("Unconfirmed terminal Shuffle seal");
+                    }
+                    hasScope = receipt.getShuffleSealed().getHasScope();
+                    yield after;
                 }
                 case 3 -> {
                     var active = current(owner, query);
@@ -91,6 +109,7 @@ public record LiveShuffleAuthority(Path certificate, Path clientRoot, Path trust
             replies.writeUTF(selected.getAnchor().getOwnerId());
             replies.writeUTF(selected.getAnchor().getOwnerIncarnation());
             replies.writeLong(selected.getAnchor().getFencingToken());
+            if (operation == 8) replies.writeBoolean(hasScope);
             replies.flush();
         }
     }
@@ -116,16 +135,24 @@ public record LiveShuffleAuthority(Path certificate, Path clientRoot, Path trust
 
     private static PersistedExecutionOwnership submit(ExecutionOwnerClient client, String query,
             ExecutionOwnerMutationRequest.Builder mutation) throws IOException {
+        var receipt = confirmed(client, query, mutation);
+        if (!receipt.hasAnchor() || !receipt.getAnchor().equals(current(client, query))) {
+            throw new IOException("Shuffle execution owner not confirmed");
+        }
+        return receipt.getAnchor();
+    }
+
+    private static ExecutionOwnerMutationReceipt confirmed(ExecutionOwnerClient client, String query,
+            ExecutionOwnerMutationRequest.Builder mutation) throws IOException {
         var request = mutation.setExecutionId(query)
                 .setOperationId(ByteString.copyFromUtf8(UUID.randomUUID().toString())).build();
         var operation = client.begin(request, deadline());
         var result = operation.submit();
-        if (!result.hasReceipt() || !result.getReceipt().hasAnchor()
-                || !result.getReceipt().equals(client.resolve(operation.original(), deadline()).getReceipt())
-                || !result.getReceipt().getAnchor().equals(current(client, query))) {
-            throw new IOException("Shuffle execution owner not confirmed " + result.getRejected().getReason());
+        if (!result.hasReceipt()
+                || !result.getReceipt().equals(client.resolve(operation.original(), deadline()).getReceipt())) {
+            throw new IOException("Shuffle execution receipt not confirmed " + result.getRejected().getReason());
         }
-        return result.getReceipt().getAnchor();
+        return result.getReceipt();
     }
 
     private static Instant deadline() {

@@ -124,25 +124,28 @@ final class MetaShuffleStore extends MetaShuffleCleanup implements ShuffleLifecy
         return Instant.ofEpochSecond(t.getEpochSecond(), t.getNano()).toEpochMilli();
     }
 
-    private long live(String query, ExecutionOwnerIdentity owner) {
-        return lease(query, owner).expires();
-    }
+    private record Lease(ShuffleCustodyOwner owner, long expires, int recovery, boolean sealed) {}
 
-    private record Lease(ShuffleCustodyOwner owner, long expires, int recovery) {}
-
-    private Lease lease(String query, ExecutionOwnerIdentity owner) {
+    private Lease ownership(String query, ExecutionOwnerIdentity owner) {
         var request = ShuffleCustodyOwner.newBuilder().setQueryId(query).setOwnerId(owner.getOwnerId())
                 .setOwnerIncarnation(owner.getOwnerIncarnation()).setFencingToken(owner.getFencingToken());
         var view = client.read(ReadShuffleCustodyRequest.newBuilder().setLiveOwner(request));
-        if (!view.hasRecoveryState() || view.getRecoveryState() < 0 || view.getRecoveryState() > 2) {
-            throw new SecurityException("Missing execution recovery state");
+        if (!view.hasOwnerExpiresAt() || !view.hasRecoveryState() || !view.hasSealed()
+                || view.getRecoveryState() < 0 || view.getRecoveryState() > 2) {
+            throw new SecurityException("Missing execution recovery or Shuffle seal state");
         }
-        return new Lease(request.build(), millis(view.getOwnerExpiresAt()), view.getRecoveryState());
+        return new Lease(request.build(), millis(view.getOwnerExpiresAt()), view.getRecoveryState(), view.getSealed());
+    }
+
+    private Lease dataLease(String query, ExecutionOwnerIdentity owner) {
+        var grant = ownership(query, owner);
+        if (grant.sealed()) throw new SecurityException("shuffle authority denied after terminal seal");
+        return grant;
     }
 
     @Override
     public void requireLiveOwner(String query, ExecutionOwnerIdentity owner) {
-        live(query, owner);
+        dataLease(query, owner);
     }
 
     static void requireRetention(long expiry, long now) {
@@ -168,7 +171,9 @@ final class MetaShuffleStore extends MetaShuffleCleanup implements ShuffleLifecy
             if (observer != null && observer.getFencingToken() <= cut.owner.getFencingToken()) {
                 throw new SecurityException("shuffle observation requires a successor and sealed data");
             }
-            var grant = lease(cut.query, observer == null ? cut.owner : observer);
+            // A successor may check the exact original publication after the terminal seal.
+            // Observation grants no data window, writer authority or control renewal.
+            var grant = observer == null ? dataLease(cut.query, cut.owner) : ownership(cut.query, observer);
             expiry = grant.expires();
             if (producer != null && grant.recovery() != 0) {
                 var proof = ShuffleRecoveryAccess.load(client, grant.owner());
@@ -254,7 +259,7 @@ final class MetaShuffleStore extends MetaShuffleCleanup implements ShuffleLifecy
         if (!cut.owner.equals(owner) && owner.getFencingToken() <= cut.owner.getFencingToken()) {
             throw new SecurityException("cleanup requires the original owner or a fenced successor");
         }
-        requireLiveOwner(cut.query, owner);
+        ownership(cut.query, owner);
     }
 
     @Override
@@ -264,6 +269,9 @@ final class MetaShuffleStore extends MetaShuffleCleanup implements ShuffleLifecy
         switch (cut.scope.getPhase()) {
             case ACTIVE -> {
                 if (cut.owner.equals(owner)) {
+                    // The live anchor still authorizes cleanup after admission has
+                    // closed. A cleanup ticket cannot extend a sealed data grant.
+                    if (ownership(query, owner).sealed()) return;
                     cut.expires = Math.max(cut.expires, expiry);
                     cut.publish(client, 1, owner, expiry);
                 } else {
@@ -286,6 +294,7 @@ final class MetaShuffleStore extends MetaShuffleCleanup implements ShuffleLifecy
             if (owner.getFencingToken() <= cut.owner.getFencingToken() || cut.scope.getPhase() != Phase.ACTIVE) {
                 throw new SecurityException("shuffle finalization requires a live successor");
             }
+            dataLease(cut.query, owner);
             cut.items.values().forEach(item -> item.grants.clear());
             cut.expires = Math.max(expiry, cut.expires);
             var current = cut.items.get(id);
@@ -308,6 +317,7 @@ final class MetaShuffleStore extends MetaShuffleCleanup implements ShuffleLifecy
         if (item == null || !cut.owner.equals(owner) || expiry <= cut.now) {
             throw new SecurityException("shuffle allocation unavailable for renewal");
         }
+        dataLease(query, owner);
         item.expires = Math.max(item.expires, expiry);
         cut.expires = Math.max(cut.expires, expiry);
         cut.publish(client, 1, owner, expiry);
@@ -322,7 +332,7 @@ final class MetaShuffleStore extends MetaShuffleCleanup implements ShuffleLifecy
             throw new SecurityException("unavailable shuffle task grant");
         }
         var allocation = allocation(cut, selected);
-        var grant = lease(cut.query, owner);
+        var grant = dataLease(cut.query, owner);
         if (grant.recovery() != 0) {
             if (!coordinatorPeer) throw new SecurityException("Recovery cannot renew a bearer grant");
             ShuffleAccessControl.requireConsumerIdentity(attempt);
@@ -368,7 +378,7 @@ final class MetaShuffleStore extends MetaShuffleCleanup implements ShuffleLifecy
         if (drain <= 0 || selected == null || cut.scope.getPhase() != Phase.ACTIVE) {
             throw new SecurityException("shuffle read denied");
         }
-        var current = lease(query, owner);
+        var current = dataLease(query, owner);
         var allocation = allocation(cut, selected);
         long revision = authorizeRead(cut, current, attempt, allocation, readUntil,
                 new ShuffleRecoveryAccess.ReadSelection(partition, range));
@@ -430,7 +440,7 @@ final class MetaShuffleStore extends MetaShuffleCleanup implements ShuffleLifecy
         var cut = scope(query);
         var current = cut.pins.get(id);
         if (current == null) throw new SecurityException("shuffle read pin not found");
-        var selected = lease(query, owner);
+        var selected = dataLease(query, owner);
         long proof = authorizeRead(cut, selected, null, null, current.until(), null);
         return pin(cut, selected, null, current.shuffle(), current.until(), current.drain(), id, proof);
     }
@@ -440,7 +450,7 @@ final class MetaShuffleStore extends MetaShuffleCleanup implements ShuffleLifecy
         var cut = scope(consumer.getQueryOrJobId());
         var current = cut.pins.get(id);
         if (current == null) throw new SecurityException("Shuffle task read is closed, expired or terminally fenced");
-        var selected = lease(cut.query, consumer.getExecutionOwner());
+        var selected = dataLease(cut.query, consumer.getExecutionOwner());
         var command = binding(shuffleId);
         if (command == null) throw new SecurityException("Missing Shuffle allocation");
         long proof = authorizeRead(cut, selected, consumer, allocation(cut, command), readUntil, null);

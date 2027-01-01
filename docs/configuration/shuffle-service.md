@@ -241,8 +241,14 @@ with an unknown outcome keeps the prefix scheduled for compensation. Writers
 for different stages of the same query share the scope lock. Each allocation
 serializes its batch sequence and producer-winner updates.
 
-When terminal cleanup closes the scope, the current execution owner can renew
-cleanup access while in-flight I/O drains. A successor can recover cleanup
+MetaServer seals Shuffle admission on the execution anchor before terminal
+cleanup starts. A live owner observation must include the seal state.
+Once sealed, the service rejects new data reads and writes and stops renewing
+data access. Existing read pins and write reservations can still settle.
+The current owner can obtain cleanup access while in-flight I/O drains,
+without extending any data grant. When the seal reports an existing scope,
+the owner must finish cleanup before retiring the execution anchor.
+A successor can recover cleanup
 access after acquiring the durable anchor. If cleanup already finished, the
 service returns the original revocation token, convergence time and handoff
 flag to the live owner without deleting anything again. The token identifies

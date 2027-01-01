@@ -78,6 +78,18 @@ public final class MetaShuffleAuthority implements AutoCloseable {
         return request(5, query, 60_000);
     }
 
+    /** Only an explicit false receipt proves that no remote cleanup is necessary. */
+    public synchronized boolean seal(String query, long token) {
+        var selected = request(8, query, token);
+        try {
+            boolean hasScope = replies.readBoolean();
+            if (selected.fencingToken() != token) throw new IllegalStateException("Shuffle seal changed owner");
+            return hasScope;
+        } catch (IOException failure) {
+            throw new IllegalStateException("Missing terminal Shuffle seal receipt for " + query, failure);
+        }
+    }
+
     public Owner retire(String query, long token) {
         return request(3, query, token);
     }

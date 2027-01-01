@@ -120,7 +120,6 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     private static TestTlsAuthority.Identity leaf;
     private static MetaShuffleAuthority authority;
     private static ExecutionOwnerIdentity original;
-    private static final java.util.Map<String, Long> LEASES = new java.util.LinkedHashMap<>();
 
     @BeforeAll
     static void startBackends() throws Exception {
@@ -143,14 +142,12 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     }
 
     @AfterEach
-    void releaseExecutionLeases() throws Exception {
-        try (var selected = authority) {
-            for (var entry : LEASES.entrySet()) {
-                var retired = selected.retire(entry.getKey(), entry.getValue());
-                assertThat(retired.fencingToken()).isEqualTo(entry.getValue());
-            }
+    void closeAuthority() throws Exception {
+        try {
+            // Each scenario owns its signed Root. Shutdown must not manufacture
+            // retirement for scopes intentionally left active, pinned or unresolved.
+            if (authority != null) authority.close();
         } finally {
-            LEASES.clear();
             original = null;
             authority = null;
         }
@@ -1038,7 +1035,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             finalizeEmptyShuffle(store, query, shuffle, until);
             var pin = store.openRead(query, owner(), shuffle, 0, 0, until, 30_000).pin();
             var cut = store.scope(query);
-            retire(query);
+            assertThat(authority.seal(query, owner().getFencingToken())).isTrue();
             assertThatThrownBy(() -> cut.publish(store.client, 1, owner(), until))
                     .isInstanceOf(SecurityException.class);
             assertThatThrownBy(() -> store.grantReadWindow(query, owner(), pin.id()))
@@ -1130,7 +1127,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             long started = System.nanoTime();
             var pin = store.openRead(query, owner(), shuffle, 0, 0, until, 30_000).pin();
             try (var lease = new ShuffleReadLease(store, query, owner(), pin, clock, started, now)) {
-                retire(query);
+                assertThat(authority.seal(query, owner().getFencingToken())).isTrue();
                 assertThatThrownBy(() -> lease.requireLive(now + ShuffleReadLease.WINDOW_MILLIS))
                         .isInstanceOf(SecurityException.class);
             }
@@ -1148,19 +1145,38 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             long until = System.currentTimeMillis() + 60_000;
             finalizeEmptyShuffle(store, query, shuffle, until);
             store.register(registerCommand(query, writableShuffle, 2, until));
+            var writer = attempt(0, 1).toBuilder().setQueryOrJobId(query).setStageId(2).build();
+            permit(store, writableShuffle, writer);
+            var pending = store.batchStore().openWriteWindow(writableShuffle, writer, 30_000);
             var pin = store.openRead(query, owner(), shuffle, 0, 0, until, 30_000).pin();
-            retire(query);
+            assertThat(authority.seal(query, owner().getFencingToken())).isTrue();
             assertThatThrownBy(() -> store.grantReadWindow(query, owner(), pin.id()))
                     .isInstanceOf(SecurityException.class).hasMessageContaining("shuffle authority denied");
             assertThatThrownBy(() -> store.openRead(query, owner(), shuffle, 0, 0, until, 30_000))
                     .isInstanceOf(SecurityException.class).hasMessageContaining("shuffle authority denied");
-            var producer = attempt(0, 1).toBuilder().setQueryOrJobId(query).build();
-            var writer = producer.toBuilder().setStageId(2).build();
+            assertThatThrownBy(() -> permit(store, writableShuffle, writer))
+                    .isInstanceOf(SecurityException.class).hasMessageContaining("shuffle authority denied");
             assertThatThrownBy(() -> store.batchStore().openWriteWindow(writableShuffle, writer, 30_000))
                     .isInstanceOf(SecurityException.class).hasMessageContaining("shuffle authority denied");
+            store.batchStore().settleWriteWindow(pending, writableShuffle, writer);
+            assertThat(writeReservations(writableShuffle)).isZero();
             store.releaseRead(pin.id());
             assertThat(protectedReaders(query)).isZero();
             assertThatThrownBy(() -> store.requireLiveOwner(query, owner())).isInstanceOf(SecurityException.class);
+            try (var engine = openHarness().engine) {
+                long sealedRevision = revision(query);
+                var access = engine.renewAccess(RenewAccessRequest.newBuilder()
+                        .setOperation(ShuffleAccessOperation.SHUFFLE_ACCESS_OPERATION_CLEANUP)
+                        .setQueryId(query).setExecutionOwner(owner()).build(), true);
+                assertThat(revision(query)).isEqualTo(sealedRevision);
+                var command = CleanupRequest.newBuilder().setQueryId(query).setExecutionOwner(owner())
+                        .setAccessCapability(access.getAccessCapability()).build();
+                var receipt = engine.cleanup(command);
+                assertThat(receipt.getRevocationGeneration()).isEqualTo(owner().getFencingToken());
+                assertThat(engine.cleanup(command)).isEqualTo(receipt);
+                retire(query);
+                assertThatThrownBy(() -> engine.cleanup(command)).isInstanceOf(SecurityException.class);
+            }
         }
     }
 
@@ -1645,7 +1661,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     void terminalIntentFencesLateRegistrationEvenWithoutShuffleScope() throws Exception {
         String queryId = "terminal-before-register-query";
         seedAnchor(queryId);
-        retire(queryId);
+        assertThat(authority.seal(queryId, owner().getFencingToken())).isFalse();
         try (var store = MetaShuffleStore.create(config())) {
             assertThatThrownBy(() -> store.register(registerCommand(
                     queryId, "terminal-before-register-shuffle", 1, System.currentTimeMillis() + 60_000)))
@@ -1657,6 +1673,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
                         .isInstanceOf(SecurityException.class);
                 assertThat(restarted.findAllocation("terminal-before-register-shuffle")).isEmpty();
             }
+            retire(queryId);
         }
     }
 
@@ -2088,17 +2105,14 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
 
     private static void seedAnchor(String query) {
         original = identity(authority.acquire(query, Duration.ofSeconds(60)));
-        LEASES.put(query, original.getFencingToken());
         assertThat(identity(authority.current(query))).isEqualTo(original);
     }
 
     private static ExecutionOwnerIdentity takeOver(String query) {
-        LEASES.remove(query);
         return identity(authority.successor(query));
     }
 
     private static void retire(String query) {
-        LEASES.remove(query);
         var retired = identity(authority.retire(query, owner().getFencingToken()));
         assertThat(retired).isEqualTo(owner());
     }
