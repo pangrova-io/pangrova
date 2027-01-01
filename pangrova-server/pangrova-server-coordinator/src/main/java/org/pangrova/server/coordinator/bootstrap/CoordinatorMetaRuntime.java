@@ -434,27 +434,42 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
                 deadline, workflow);
     }
 
-    /** Dedicated TaskWindow channel bound to the current own process fence. */
-    synchronized TaskWindowRecovery taskWindows(int maxAnchors) {
-        if (session == null || closed || retired) {
-            throw new IllegalStateException("Coordinator Meta task window requires a live registered membership");
+    /**
+     * Joins one in-flight hard renewal or drain while the original registration remains valid.
+     * Routine lease maintenance must not make existing execution authorities transiently unavailable.
+     */
+    private CoordinatorProcessFence requireRegisteredExecutionFence(String operation) {
+        var selected = session;
+        if (selected == null || closed || retired) {
+            throw new IllegalStateException("Coordinator Meta " + operation + " requires a live registered membership");
         }
         if (!registeredLeaseLive()) {
-            throw new IllegalStateException("Coordinator Meta task window requires a live registered hard lease");
+            var budget = CoordinatorMembershipSession.hardOperationBudget().plusSeconds(1);
+            var workflow = MetaCallDeadline.start(MetaCallDeadline.absoluteAfter(budget), budget);
+            if (stopping) {
+                selected.requireConfirmedRegistration(workflow);
+            } else {
+                selected.requireConfirmedReady(workflow);
+            }
+            if (closed || retired || session != selected) {
+                throw new IllegalStateException("Coordinator Meta " + operation
+                        + " requires a live registered membership");
+            }
         }
-        return executionRoute.on(taskWindowClient).executionOwner(session.expectedPrivatePeerFence(), maxAnchors)
+        return selected.expectedPrivatePeerFence();
+    }
+
+    /** Dedicated TaskWindow channel bound to the current own process fence. */
+    synchronized TaskWindowRecovery taskWindows(int maxAnchors) {
+        var fence = requireRegisteredExecutionFence("task window");
+        return executionRoute.on(taskWindowClient).executionOwner(fence, maxAnchors)
                 .taskWindows();
     }
 
     /** Original selected execution-owner client bound to the current own process fence. */
     synchronized ExecutionOwnerClient executionOwner(int maxAnchors) {
-        if (session == null || closed || retired) {
-            throw new IllegalStateException("Coordinator Meta execution owner requires a live registered membership");
-        }
-        if (!registeredLeaseLive()) {
-            throw new IllegalStateException("Coordinator Meta execution owner requires a live registered hard lease");
-        }
-        return executionRoute.on(client).executionOwner(session.expectedPrivatePeerFence(), maxAnchors);
+        var fence = requireRegisteredExecutionFence("execution owner");
+        return executionRoute.on(client).executionOwner(fence, maxAnchors);
     }
 
     /** Exact execution-owner authority for the single Meta anchor store. */

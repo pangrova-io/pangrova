@@ -3796,6 +3796,37 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     @Test
+    void existingExecutionClientsJoinRenewalWithoutTransientUnavailability() throws Exception {
+        try (var fixture = new Fixture()) {
+            var runtime = fixture.runtime;
+            runtime.start(18080);
+            var executor = ManagedExecutorFactory.newSingleThreadExecutor("execution-client-renewal");
+            var release = new CountDownLatch(1);
+            var nextRelease = new CountDownLatch(1);
+            try {
+                holdNextRenewal(fixture, release);
+                var owners = executor.submit(() -> runtime.executionOwner(8));
+                assertThatThrownBy(() -> owners.get(75, TimeUnit.MILLISECONDS))
+                        .isInstanceOf(TimeoutException.class);
+                release.countDown();
+                assertThat(owners.get(2, TimeUnit.SECONDS)).isNotNull();
+                await().atMost(Duration.ofSeconds(2)).until(runtime::registeredLeaseLive);
+                holdNextRenewal(fixture, nextRelease);
+                var windows = executor.submit(() -> runtime.taskWindows(8));
+                assertThatThrownBy(() -> windows.get(75, TimeUnit.MILLISECONDS))
+                        .isInstanceOf(TimeoutException.class);
+                nextRelease.countDown();
+                assertThat(windows.get(2, TimeUnit.SECONDS)).isNotNull();
+            } finally {
+                release.countDown();
+                nextRelease.countDown();
+                executor.shutdownNow();
+                assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+            }
+        }
+    }
+
+    @Test
     void laterResolutionCannotReviveAnUnconfirmedDrainingRenewal() throws Exception {
         try (var fixture = new Fixture()) {
             var runtime = fixture.runtime;

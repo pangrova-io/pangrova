@@ -8,6 +8,7 @@ public final class TenantCapacityExceededException extends RuntimeException {
     private static final long serialVersionUID = 1L;
 
     public TenantCapacityExceededException(String tenantId, int capacity) {
-        super("concurrent query limit reached for tenant " + tenantId + " (capacity " + capacity + ")");
+        super("Tenant quota exceeded: concurrent query limit reached for tenant "
+                + tenantId + " (capacity " + capacity + ")");
     }
 }

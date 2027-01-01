@@ -1042,6 +1042,7 @@ final class MetaExecutionAnchorStoreTest {
         var failure = assertThrows(TenantCapacityExceededException.class,
                 () -> store.tryAcquireLimitedQuery("query", "coord", "one", LEASE, "tenant", 2));
         assertTrue(failure.getMessage().contains("tenant (capacity 2)"));
+        assertTrue(failure.getMessage().contains("quota exceeded"));
         assertTrue(service.original.getAcquireFresh().hasTenantPermit());
         for (var reason : List.of(ExecutionOwnerRejected.Reason.CAPACITY, ExecutionOwnerRejected.Reason.CONFLICT)) {
             service.denial = reason;

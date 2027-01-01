@@ -167,10 +167,16 @@ public final class CoordinatorStatementCrashRecoveryTest {
                 SubmitQueryResponse.class);
         assertThat(receipt.resultDisposition()).isEqualTo(ResultDisposition.PENDING);
         var state = base(host) + receipt.queryId() + "/state";
+        var stateMachine = host.getQueryManager().getStateMachine(receipt.queryId());
+        assertThat(stateMachine).isNotNull();
         await().atMost(LIMIT).untilAsserted(() -> {
             var terminal = LiveMetaQueryHost.readState(client, state + "?history=true", token);
             assertThat(terminal.state()).isEqualTo("FINISHED");
-            assertThat(terminal.resultDisposition()).isEqualTo(ResultDisposition.UNAVAILABLE);
+            var event = stateMachine.journalEvent(org.pangrova.query.api.enums.QueryState.FINISHED, () -> {
+                throw new AssertionError("Missing durable terminal query event");
+            });
+            assertThat(event.terminalOutcome()).isNotNull();
+            assertThat(event.terminalOutcome().resultDisposition()).isEqualTo(ResultDisposition.UNAVAILABLE);
         });
         var ready = LiveMetaQueryHost.readState(client, state, token);
         assertThat(ready.resultEndpoint()).isNotNull();
