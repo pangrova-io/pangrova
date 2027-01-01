@@ -139,7 +139,7 @@ public final class CoordinatorOptions {
                             "NATIVE uses Arrow Flight shuffle; LOCAL pins disk-backed exchanges to one Worker; "
                             + "REMOTE delegates to the "
                             + "external shuffle service so a dead Worker's output can be re-read instead of "
-                            + "recomputed. REMOTE requires endpoints, shared PostgreSQL execution authority "
+                            + "recomputed. REMOTE requires endpoints, MetaServer execution authority "
                             + "and mutual TLS.")
                     .build();
 

@@ -212,8 +212,8 @@ continues to require closed admission and physical operation drain.
 
 External commit receipts and declarations belong to `.api.commit`. Query-owned
 `WriteCommitJournal`, `WriteCommitOutbox`, `WriteCommitEntry`, `WriteCommitFingerprint`
-and `JournalWriteException` belong to `persistence-query-api`. The same-connection
-`ExecutionTransactionFence` is in `persistence-jdbc-api`, not the Connector API.
+and `JournalWriteException` belong to `persistence-query-api`. The durable execution
+transaction fence belongs to the Meta authority, not the Connector API.
 `SourceCatalogDeployment`, `SourceTableKey`, `SourceTableState` and `SourceSnapshot`
 are standalone API values; the `ManagedSourceCatalog` extension consumes them.
 This split preserves the original validation, authority checks and SQL transaction owners.

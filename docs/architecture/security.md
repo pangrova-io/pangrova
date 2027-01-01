@@ -983,10 +983,9 @@ Worker callback is therefore the same privilege the Coordinator checked at place
 and that field can no longer be decorative. Worker-side egress governance —
 `AI_MEDIA_EGRESS`, budgets, concurrency, secret resolution — is unchanged.
 
-Tests: `PrivilegeDdlParserTest`, `JdbcPrivilegeMutationRepositoryTest`, and
-`PrivilegeSqlExecutionTest` cover grammar/printing, real PostgreSQL transactions,
-current-role races, lost commit acknowledgement, audit rollback, dependency
-cleanup, production registration/dispatch, and cross-instance authority reads.
+Tests: `PrivilegeDdlParserTest`, `PrivilegeSqlExecutionTest`, and `SecurityBootstrapGrantsTest`
+cover grammar/printing, signed authority mutations, current-role races, dependency cleanup,
+production registration/dispatch, and cross-instance authority reads.
 `SqlPrivilegeAuthorityE2ETest` additionally submits GRANT/REVOKE/receipt SQL through
 HTTP, removes broad fixture authority before executing an actual Native query,
 proves the SQL-issued grant enables reads and a subsequent SQL revoke denies the

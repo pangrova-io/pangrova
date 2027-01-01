@@ -3115,9 +3115,9 @@ Staged rollout (system properties):
 | `pangrova.table-control.external-readonly` | `false` | Enforce rejection of DML/DROP on `OBSERVED`/`LINKED` |
 | `pangrova.table-control.legacy-write-allowlist` | empty | Comma-separated `catalog.schema.table` names lazily registered as `MANAGED` during migration |
 
-Enforcement must use `JdbcTableControlStore` (wired whenever the metadata datasource exists)
-so every coordinator reaches the same ownership decision. The in-memory store is limited to
-tests and metadata-less modes.
+Enforcement must use the shared `TableControlStore` authority so every coordinator
+reaches the same ownership decision. The in-memory store is limited to tests and
+metadata-less modes.
 
 
 ---

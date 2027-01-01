@@ -793,8 +793,8 @@ identity-bound authored masks with mandatory PII masks derived from these bindin
 `ColumnMaskingProcessor` renders their SQL through the same typed operator contracts
 used by ordinary queries. The resulting expression executes in Native.
 
-`PostgresTableControlWriteAuthority` reads the current table/catalog identity and the same
-bindings on the durable publication transaction through the Workflow provider. A background raw-artifact read cannot
+`TableControlWriteAuthority` revalidates the current table/catalog identity and the same
+bindings through the Workflow provider on the durable publication transaction. A background raw-artifact read cannot
 bypass a canonical classification merely because another coordinator has not received
 an event. Production bootstrap does not create a second event-maintained mask authority.
 

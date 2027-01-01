@@ -8,7 +8,7 @@ export PANGROVA_HOME
 pangrova_require_role_dependency() {
     local name="${2##*/}"
     case "$name" in
-        pangrova-metastore-*-postgresql-*.jar|pangrova-metastore-jdbc-*.jar|pangrova-metastore-migrations-*.jar|postgresql-*.jar|HikariCP-*.jar|flyway-*.jar)
+        pangrova-metastore-*-postgresql-*.jar|pangrova-metastore-*-jdbc-*.jar|pangrova-metastore-jdbc-*.jar|pangrova-metastore-migrations-*.jar|pangrova-persistence-*.jar|postgresql-*.jar|pgjdbc-*.jar|HikariCP-*.jar|flyway-*.jar)
             echo "ERROR: Retired internal storage dependency in $1 runtime: $name. Rebuild the role package." >&2
             return 1 ;;
     esac

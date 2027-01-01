@@ -16,8 +16,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * In-memory write commit journal for single-node or non-HA deployments.
  *
  * <p>Provides idempotency within a single JVM lifetime but does not survive
- * process restarts. Use the JDBC backend
- * for crash-recovery durability.</p>
+ * process restarts. Use a durable write journal for crash-recovery durability.</p>
  */
 public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
 
@@ -80,7 +79,7 @@ public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
             throw new IllegalArgumentException("Only PENDING write intents may be recorded");
         }
         if (entry.copyFile() != null) {
-            throw new IllegalStateException("COPY requires a durable PostgreSQL write journal");
+            throw new IllegalStateException("COPY requires a durable write journal");
         }
         var redo = entries.compute(entry.queryId(), (ignored, existing) -> {
             if (existing == null) {
@@ -199,12 +198,12 @@ public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
 
     @Override
     public void recordCopyFilePublication(WriteCommitEntry entry, CopyFilePublication publication) {
-        throw new IllegalStateException("COPY requires a durable PostgreSQL publication store");
+        throw new IllegalStateException("COPY requires a durable publication store");
     }
 
     @Override
     public Optional<CopyFilePublication> findCopyFilePublication(WriteCommitEntry entry) {
-        throw new IllegalStateException("COPY requires a durable PostgreSQL publication store");
+        throw new IllegalStateException("COPY requires a durable publication store");
     }
 
     @Override

@@ -101,9 +101,12 @@ class IcebergRelease:
 # verified separately by the connector's own installation policy.
 RETIRED_STORAGE = re.compile(
     r"org/pangrova/persistence/(?:jdbc/|[^/]+/postgresql/)"
-    r"|org/postgresql/Driver[.]class$|com/zaxxer/hikari/HikariDataSource[.]class$"
-    r"|org/flywaydb/core/Flyway[.]class$|META-INF/pangrova/schema-migrations[.]tsv$"
+    r"|org/postgresql/|com/zaxxer/hikari/|org/flywaydb/"
+    r"|META-INF/pangrova/schema-migrations[.]tsv$"
 )
+RETIRED_DEPENDENCY = re.compile(
+    r"^(?:pangrova-metastore-.*(?:postgresql|jdbc|migrations)|pangrova-persistence-.*"
+    r"|postgresql-|pgjdbc-|HikariCP-|flyway-).*[.]jar$")
 
 
 def host_member(role, source, member):
@@ -111,6 +114,11 @@ def host_member(role, source, member):
     if RETIRED_STORAGE.match(path):
         raise ValueError(f"Retired internal storage in {role} runtime {source.name}: {member}")
     return path
+
+
+def reject_retired_dependency(role, name):
+    if RETIRED_DEPENDENCY.match(name):
+        raise ValueError(f"Retired internal storage dependency in {role} runtime: {name}")
 
 
 def inspect_executables(project):
@@ -1314,6 +1322,7 @@ def stage(project, library, qualify_lance=False, install_lance=False, qualify_pa
                 continue
             if name in names or any(ch in name for ch in ":\r\n"):
                 raise ValueError(f"Ambiguous {role} runtime JAR name: {name}")
+            reject_retired_dependency(role, name)
             if ((role == "worker" and name.startswith(("pangrova-planner-", "pangrova-server-coordinator-",
                                                       "pangrova-coordination-control-")))
                     or (role == "coordinator" and name.startswith(("pangrova-worker-", "pangrova-server-worker-", "pangrova-bundle-")))

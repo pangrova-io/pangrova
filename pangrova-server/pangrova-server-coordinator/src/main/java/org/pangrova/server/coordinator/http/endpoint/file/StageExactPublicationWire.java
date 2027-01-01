@@ -11,7 +11,7 @@ import org.pangrova.protocol.rest.file.StageExactPublicationHttp;
 
 import java.util.Optional;
 
-/** Pure projection of the domain records; the JDBC receiver alone grants custody or records evidence. */
+/** Pure projection of the domain records; the authorized Stage receiver alone grants custody or records evidence. */
 final class StageExactPublicationWire {
     private StageExactPublicationWire() {}
 

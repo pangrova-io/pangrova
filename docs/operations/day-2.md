@@ -157,9 +157,9 @@ JDBC-backed tables are not rejected merely because their table root uses S3.
 
 Configure the Iceberg catalog with `type=jdbc`, a `jdbc:postgresql:` `uri`,
 `warehouse`, `jdbc.user`, and `jdbc.password` (credentials supplied through the
-deployment's secret handling). The coordinator assembly includes the PostgreSQL
-runtime driver; the connector declares it as an optional runtime dependency for
-other assemblies. The ordinary connector factory uses SDK `CatalogUtil` wiring.
+deployment's secret handling). The driver belongs only to the connector's isolated
+plugin runtime; the Coordinator and Worker host role closures contain no PostgreSQL
+driver. The ordinary connector factory uses SDK `CatalogUtil` wiring.
 
 The currently verified non-JDBC path remains Hadoop catalog metadata on local
 files with atomic version publication. REST, Hive, HDFS and Hadoop-catalog object

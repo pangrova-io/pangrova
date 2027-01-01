@@ -637,6 +637,88 @@ class RuntimeClasspathTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Duplicate Iceberg checksum"):
             stage.IcebergRelease(self.home)
 
+    def test_retired_storage_dependencies_are_rejected_by_role_launchers(self):
+        lib = self.home / "lib/coordinator"
+        lib.mkdir(parents=True)
+        (lib / "host.jar").touch()
+        retired_jars = (
+            "postgresql-42.7.4.jar",
+            "pgjdbc-42.7.4.jar",
+            "HikariCP-6.2.1.jar",
+            "flyway-core-10.0.0.jar",
+            "pangrova-metastore-table-postgresql-1.0.0.jar",
+            "pangrova-metastore-query-jdbc-1.0.0.jar",
+            "pangrova-metastore-migrations-1.0.0.jar",
+            "pangrova-persistence-table-1.0.0.jar",
+        )
+        for retired in retired_jars:
+            with self.subTest(retired=retired):
+                jar = lib / retired
+                jar.touch()
+                (lib / "classpath.list").write_text(f"host.jar\n{retired}\n")
+                result = self.resolve("coordinator")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Retired internal storage dependency", result.stderr)
+                self.assertEqual(result.stdout, "")
+                jar.unlink()
+        dependency_dir = self.home / "maven home"
+        for path in lib.iterdir():
+            path.unlink()
+        lib.rmdir()
+        dependency_dir.mkdir()
+        retired_dependency = dependency_dir / "postgresql-42.7.4.jar"
+        retired_dependency.touch()
+        self.package("pangrova-server/pangrova-server-coordinator",
+                     "pangrova-server-coordinator", [retired_dependency])
+        result = self.resolve("coordinator")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Retired internal storage dependency", result.stderr)
+
+    def test_staged_roles_reject_retired_storage_packages_and_jars(self):
+        spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")
+        stage = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stage)
+        source = self.home / "staged.jar"
+        for member in (
+                "org/postgresql/Driver.class",
+                "org/postgresql/core/PGConnection.class",
+                "com/zaxxer/hikari/HikariPool.class",
+                "org/flywaydb/core/Flyway.class",
+                "META-INF/pangrova/schema-migrations.tsv",
+                "META-INF/versions/17/org/postgresql/Driver.class",
+                "org/pangrova/persistence/jdbc/RetiredStore.class",
+                "org/pangrova/persistence/table/postgresql/RetiredStore.class"):
+            with self.subTest(member=member), self.assertRaisesRegex(ValueError, "Retired internal storage"):
+                stage.host_member("worker", source, member)
+        for allowed in ("org/pangrova/worker/Worker.class",
+                        "META-INF/services/java.sql.Driver",
+                        "META-INF/services/org.pangrova.connector.api.plugin.ConnectorFactory"):
+            self.assertEqual(allowed, stage.host_member("worker", source, allowed))
+        for jar_name in ("postgresql-42.7.4.jar", "pgjdbc-42.7.4.jar", "HikariCP-6.2.1.jar",
+                         "flyway-core-10.0.0.jar",
+                         "pangrova-metastore-table-postgresql-1.0.0.jar",
+                         "pangrova-metastore-query-jdbc-1.0.0.jar",
+                         "pangrova-metastore-migrations-1.0.0.jar",
+                         "pangrova-persistence-table-1.0.0.jar"):
+            with self.subTest(jar=jar_name), self.assertRaisesRegex(
+                    ValueError, "Retired internal storage dependency"):
+                stage.reject_retired_dependency("worker", jar_name)
+        for jar_name in ("pangrova-metastore-client-1.0.0.jar",
+                         "pangrova-connector-iceberg-1.0.0.jar",
+                         "pangrova-metastore-query-memory-1.0.0.jar"):
+            stage.reject_retired_dependency("worker", jar_name)
+        project = self.home / "project"
+        target = project / "pangrova-shuffle/pangrova-shuffle-service/target"
+        target.mkdir(parents=True)
+        executable = target / "pangrova-shuffle-service-1.0.0-exec.jar"
+        with ZipFile(executable, "w") as jar:
+            jar.writestr("org/postgresql/Driver.class", b"")
+        with self.assertRaisesRegex(ValueError, "Retired internal storage"):
+            stage.inspect_executables(project)
+        with ZipFile(executable, "w") as jar:
+            jar.writestr("org/pangrova/shuffle/deployment/PangrovaShuffleServer.class", b"")
+        stage.inspect_executables(project)
+
     def test_unbuilt_role_fails_with_actionable_build_command(self):
         result = self.resolve('coordinator')
         self.assertNotEqual(result.returncode, 0)

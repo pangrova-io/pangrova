@@ -1,3 +1,4 @@
+# External Iceberg JDBC metadata catalog; not Pangrova internal metadata.
 # Scoped Iceberg S3 uses one explicit JDBC metadata catalog and the exact
 # same literal storage routing for Coordinator and Native Worker.
 # Use secret references only for credentials; set literal warehouse/endpoint/region.
