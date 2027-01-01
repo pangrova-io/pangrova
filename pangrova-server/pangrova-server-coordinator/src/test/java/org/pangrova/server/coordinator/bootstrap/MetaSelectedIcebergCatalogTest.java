@@ -93,6 +93,20 @@ class MetaSelectedIcebergCatalogTest {
     }
 
     @Test
+    void nameResolutionCannotReplaceTheExactSnapshotOrItsNativeEvidence() {
+        var selected = input(true, Optional.empty(), Optional.empty(), Map.of());
+        assertThat(MetaIcebergServingReads.requireSameSelection(selected, selected)).isSameAs(selected);
+        var recreated = input(true, Optional.empty(), Optional.empty(), Map.of());
+        assertThatThrownBy(() -> MetaIcebergServingReads.requireSameSelection(selected, recreated))
+                .isInstanceOf(SecurityException.class);
+        var digestOnly = new IcebergInputReader.Input(selected.uuid(), selected.table(), selected.snapshot(),
+                selected.metadata(), selected.metadataSha256(), Optional.of("c".repeat(64)), Optional.empty(),
+                List.of(), selected.rowFilter(), selected.columns(), selected.tagRevision(), selected.expiresAt());
+        assertThatThrownBy(() -> MetaIcebergServingReads.requireSameSelection(digestOnly, digestOnly))
+                .isInstanceOf(SecurityException.class);
+    }
+
+    @Test
     void sdkFileViewCannotBypassColumnMaskFilterOrTags() {
         for (var input : List.of(input(false, Optional.empty(), Optional.empty(), Map.of()),
                 input(true, Optional.of("NULL"), Optional.empty(), Map.of()),

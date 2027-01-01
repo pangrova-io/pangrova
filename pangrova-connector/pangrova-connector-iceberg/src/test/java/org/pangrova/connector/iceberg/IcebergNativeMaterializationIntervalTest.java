@@ -188,6 +188,22 @@ class IcebergNativeMaterializationIntervalTest {
     }
 
     @Test
+    void firstGroupedSnapshotRejectsRepeatedIdentifiersAcrossOriginalFiles() throws Exception {
+        try (var catalog = catalog()) {
+            var table = identifiedTable(catalog);
+            var first = writeIdentified(table, "first-id-" + System.nanoTime(), 1, "eu", "a");
+            var repeated = writeIdentified(table, "reused-id-" + System.nanoTime(), 1, "ap", "b");
+            table.newFastAppend().appendFile(first).appendFile(repeated).commit();
+            var original = endpoint(table);
+            var uuid = UUID.fromString(table.operations().current().uuid());
+            assertThatThrownBy(() -> IcebergNativeMaterializationGrouped.requireFirstSnapshot(
+                    uuid, table.location(), original, List.of("region")))
+                    .isInstanceOf(org.pangrova.connector.api.exception.MaterializationSourceException.class)
+                    .hasMessageContaining("not unique");
+        }
+    }
+
+    @Test
     void keyedMembershipDrivesExactDualPredicateContractAndFingerprint() throws Exception {
         try (var catalog = catalog()) {
             var table = identifiedTable(catalog);
@@ -200,6 +216,9 @@ class IcebergNativeMaterializationIntervalTest {
             var target = endpoint(table);
             var uuid = UUID.fromString(table.operations().current().uuid());
             var sdk = java.util.ServiceLoader.load(ManagedIcebergDeclaration.class).findFirst().orElseThrow();
+            sdk.requireFirstGroupedSnapshot(uuid, table.location(), before, List.of("region"));
+            assertThatThrownBy(() -> sdk.requireFirstGroupedSnapshot(uuid, table.location(), target, List.of("region")))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("first direct append");
             var proven = sdk.planMaterializationGroupedMembership(uuid, table.location(), SOURCE, before, target,
                     ChangeSetMode.CDC, List.of("region"));
             assertThat(proven.keys()).extracting(key -> key.values().get(0).canonical())

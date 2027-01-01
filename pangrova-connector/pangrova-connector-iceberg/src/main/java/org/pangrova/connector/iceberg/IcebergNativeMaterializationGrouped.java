@@ -21,6 +21,22 @@ final class IcebergNativeMaterializationGrouped {
 
     private record Opened(BaseTable table, IcebergArchiveClosureFileIO io) {}
 
+    static void requireFirstSnapshot(UUID tableUuid, String root, IntervalEndpoint target,
+            List<String> groupingColumns) throws IOException {
+        var opened = open(tableUuid, root, target);
+        var first = opened.table().currentSnapshot();
+        if (first.parentId() != null || first.sequenceNumber() != 1
+                || !org.apache.iceberg.DataOperations.APPEND.equals(first.operation())) {
+            throw new IllegalArgumentException("Expected the first direct append to an empty declaration");
+        }
+        try {
+            IcebergAffectedKeyProof.requireIdentifiedRows(opened.table(), target.snapshot(), List.copyOf(groupingColumns));
+            opened.io().requireComplete();
+        } catch (UncheckedIOException failure) {
+            throw failure.getCause();
+        }
+    }
+
     static AffectedKeyMembership plan(UUID tableUuid, String root, SourceRef source, IntervalEndpoint before,
             IntervalEndpoint target, ChangeSetMode mode, List<String> groupingColumns) throws IOException {
         if (!"iceberg".equals(source.connectorId()) || before.snapshot() == target.snapshot()

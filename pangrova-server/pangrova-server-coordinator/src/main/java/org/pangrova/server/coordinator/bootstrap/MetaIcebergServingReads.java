@@ -144,11 +144,23 @@ record MetaIcebergServingReads(SecretResolver secrets, Optional<MetaIcebergNativ
     }
 
     private static Input exact(Cut cut, Target target, Input original) {
-        var access = cut.access();
+        return exact(cut.access(), target, original, cut.access().deadline());
+    }
+
+    /** Qualify a name-based observation for reopening its original objects under the same read authority. */
+    static Input exact(CoordinatorMetaCatalogAuthority.Access access, Target target, Input original,
+            java.time.Instant deadline) {
+        requireUnrestricted(original);
+        access.workflow().limit(original.expiresAt());
         var result = access.runtime().managedIcebergCatalogAuthority().inputs().read(target,
                 Optional.of(original.uuid()), Optional.of(original.snapshot()), Optional.empty(),
-                access.deadline(), access.workflow());
+                deadline, access.workflow());
+        return requireSameSelection(original, result);
+    }
+
+    static Input requireSameSelection(Input original, IcebergInputReader.Result result) {
         if (!(result instanceof Input exact) || !exact.uuid().equals(original.uuid())
+                || exact.membershipSha256().isPresent() && exact.nativeEvidence().isEmpty()
                 || !exact.table().equals(original.table()) || !exact.snapshot().equals(original.snapshot())
                 || !exact.metadata().equals(original.metadata()) || !exact.metadataSha256().equals(original.metadataSha256())
                 || !exact.membershipSha256().equals(original.membershipSha256())

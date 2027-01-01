@@ -227,7 +227,7 @@ public final class ReadTaskApproval {
         var cdc = task.getCdcIngest();
         if (!input.uuid().toString().equals(cdc.getTargetTableUuid())
                 || cdc.getBaseSnapshotId() != input.snapshot().snapshotId()
-                || input.snapshot().writePolicy().isPresent()) {
+                || !input.supportsCdcAppend(Instant.now())) {
             throw new IllegalArgumentException("Mismatched Iceberg CDC input");
         }
         return binding(target, input, task, cdc.getWrite().getConnector().getCatalog(),
@@ -664,9 +664,7 @@ public final class ReadTaskApproval {
     private static void requireUnfilteredSnapshot(IcebergInputReader.Input input, boolean write) {
         if (input.writeProof().isEmpty() || !write && input.snapshot().writePolicy().isPresent()
                 || input.membershipSha256().isPresent()
-                || !Instant.now().isBefore(input.expiresAt()) || input.columns().isEmpty()
-                || input.rowFilter().isPresent() || input.columns().stream().anyMatch(c -> !c.readable()
-                        || c.requiresMask())) {
+                || !input.unfilteredAt(Instant.now())) {
             throw new IllegalArgumentException("Changed Iceberg authority or projection");
         }
     }

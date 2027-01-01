@@ -183,6 +183,18 @@ public final class IcebergInputReader {
         public Optional<String> writeProof() {
             return snapshot.writePolicy().or(() -> signedRosterSha256);
         }
+
+        boolean unfilteredAt(Instant now) {
+            return now.isBefore(expiresAt) && !columns.isEmpty() && rowFilter.isEmpty()
+                    && columns.stream().allMatch(column -> column.readable() && !column.requiresMask());
+        }
+
+        /** Check the same signed physical parent before charging a CDC execution and at task issuance. */
+        public boolean supportsCdcAppend(Instant now) {
+            return snapshot.snapshotId() > 0 && snapshot.writePolicy().isEmpty()
+                    && signedRosterSha256.isPresent() && !members.isEmpty()
+                    && membershipSha256.isEmpty() && unfilteredAt(now);
+        }
     }
 
     /** Read the current declaration or recheck the exact snapshot using the original deadline. */

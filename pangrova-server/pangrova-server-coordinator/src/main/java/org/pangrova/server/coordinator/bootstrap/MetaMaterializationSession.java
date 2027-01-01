@@ -380,9 +380,13 @@ final class MetaMaterializationSession {
         if (response instanceof IcebergInputReader.Unavailable rejection) {
             throw MetaMaterializationRejection.classify(rejection.reason());
         }
-        var input = (IcebergInputReader.Input) response;
-        if (input.rowFilter().isPresent()) throw denied();
-        access.workflow().limit(input.expiresAt());
+        var observed = (IcebergInputReader.Input) response;
+        if (observed.rowFilter().isPresent()) throw denied();
+        access.workflow().limit(observed.expiresAt());
+        // Name lookup returns the membership digest. Only a second selection naming the original
+        // UUID and snapshot may carry the immutable archive that proves a native generation.
+        var input = observed.snapshot().snapshotId() > 0 && observed.membershipSha256().isPresent()
+                ? MetaIcebergServingReads.exact(access, target, observed, deadline) : observed;
         var declaration = new MetaIcebergPlanningRead(config.projection(), config.secrets())
                 .declaration(table, catalog, access, input);
         var columns = declaration.selection().declaration().requireExactDeclaration().typedColumns();
@@ -507,6 +511,10 @@ final class MetaMaterializationSession {
                 ||!before.tableUuid().equals(row.sources().get(0).tableUuid())||!source.source().equals(row.sources().get(0))
                 || (!keyed && actual.nativeEvidence().isEmpty()) || actual.snapshot().snapshotId() <= 0
                 || before.headRevision() >= actual.snapshot().headRevision()) throw unavailable();
+        var archive=config.intervalProofReader().orElseThrow(MetaMaterializations::unavailable).archive();
+        var catalog=access.catalog(source.source().name().catalog()).orElseThrow(MetaMaterializationSession::denied);
+        var descriptor=config.projection().getCatalogDescriptor(catalog.name()).filter(catalog::matches)
+                .filter(MetaCatalogDeploymentProjection::managedIceberg).orElseThrow(MetaMaterializationSession::denied);
         if (before.snapshot().isEmpty()) {
             // An empty declaration is evidence of no prior rows, not a readable historical table.
             // The first APPEND is the sole input. Meta must match the original declaration and
@@ -517,15 +525,17 @@ final class MetaMaterializationSession {
                     || actual.nativeEvidence().isEmpty() || actual.membershipSha256().isEmpty()
                     || actual.rowFilter().isPresent() || actual.columns().isEmpty()
                     || actual.columns().stream().anyMatch(c -> !c.readable() || c.requiresMask())) throw unavailable();
+            try {
+                MetaMaterializationIntervalRead.requireFirstSnapshot(actual, grouping, descriptor.properties(),
+                        config.secrets(), access, archive, this::requireCurrent);
+            } catch (IOException failed) {
+                throw failure(failed);
+            }
             firstSnapshot = new FirstSnapshot(mode, active.id(), HexFormat.of().formatHex(before.useSha256().toByteArray()),
                     actual.snapshot().snapshotId(), actual.snapshot().headSha256());
             return;
         }
         if (before.snapshot().orElseThrow() == actual.snapshot().snapshotId()) throw unavailable();
-        var archive=config.intervalProofReader().orElseThrow(MetaMaterializations::unavailable).archive();
-        var catalog=access.catalog(source.source().name().catalog()).orElseThrow(MetaMaterializationSession::denied);
-        var descriptor=config.projection().getCatalogDescriptor(catalog.name()).filter(catalog::matches)
-                .filter(MetaCatalogDeploymentProjection::managedIceberg).orElseThrow(MetaMaterializationSession::denied);
         org.pangrova.protocol.catalog.MaterializationGroupedMembership grouped=null;
         if(keyed){
             try{

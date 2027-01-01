@@ -40,14 +40,15 @@ final class SourceCatalogAclViewTest {
     }
 
     @Test
-    void externalRegistrationIsIndependentOfManagedDdl() {
+    void lanceRegistrationAndDdlRequireTheirOwnActions() {
         var lake = List.of(catalog("lake", List.of("tenant-a")));
         var create = List.of(grant(1, "CREATE_TABLE", "SCHEMA", "lake", "raw", null, null));
         var allowed = observation(List.of(), List.of("raw"), create, lake);
         assertTrue(allowed.canChangeRegistration("lake", "raw", true));
         assertFalse(allowed.canChangeRegistration("lake", "raw", false));
         assertFalse(allowed.canChangeRegistration("lake", "other", true));
-        assertFalse(allowed.canManage(ManagedDdl.CREATE_TABLE, "lake", "raw"));
+        assertTrue(allowed.canManage(ManagedDdl.CREATE_TABLE, "lake", "raw"));
+        assertFalse(allowed.canManage(ManagedDdl.DROP, "lake", "raw"));
         var alter = List.of(grant(1, "ALTER", "SCHEMA", "lake", "raw", null, null));
         var removal = observation(List.of(), List.of(), alter, lake);
         assertTrue(removal.canChangeRegistration("lake", "raw", false));
@@ -59,13 +60,13 @@ final class SourceCatalogAclViewTest {
     }
 
     @Test
-    void managedPaimonRequiresSchemaWideCreateOrAlterInTheServingTenant() {
+    void managedPaimonRequiresSchemaWideDdlInTheServingTenant() {
         var active = new Catalog("lake", "inc", 1, "aa".repeat(32), "paimon", "CONNECTOR", "ACTIVE",
                 "SERVING", List.of("tenant-a"));
         var grants = List.of(grant(1, "ALL", "CATALOG", "lake", null, null, null));
         var allowed = observation(List.of(), List.of("raw"), grants, List.of(active));
         for (var action : ManagedDdl.values()) {
-            assertEquals(action == ManagedDdl.CREATE_TABLE || action == ManagedDdl.ALTER,
+            assertEquals(action == ManagedDdl.CREATE_TABLE || action == ManagedDdl.ALTER || action == ManagedDdl.DROP,
                     allowed.canManage(action, "lake", "raw"));
         }
         assertFalse(allowed.canManage(ManagedDdl.CREATE_TABLE, "lake", "other"));
@@ -93,10 +94,34 @@ final class SourceCatalogAclViewTest {
                 new Catalog("lake", "inc", 1, "aa".repeat(32), "paimon", "CONNECTOR", "ACTIVE",
                         "PRIVATE_RETAINED_METADATA", List.of()),
                 new Catalog("lake", "inc", 1, "aa".repeat(32), "paimon", "CONNECTOR", "SUSPENDED",
-                        "SERVING", List.of()), catalog("lake", List.of()))) {
+                        "SERVING", List.of()),
+                new Catalog("lake", "inc", 1, "aa".repeat(32), "hive", "CONNECTOR", "ACTIVE",
+                        "SERVING", List.of()))) {
             var blocked = observation(List.of(), List.of(), grants, List.of(rejected));
             assertFalse(blocked.canManage(ManagedDdl.CREATE_TABLE, "lake", "raw"));
             assertFalse(blocked.canManage(ManagedDdl.ALTER, "lake", "raw"));
+            assertFalse(blocked.canManage(ManagedDdl.DROP, "lake", "raw"));
+        }
+    }
+
+    @Test
+    void dropNeedsItsOwnGrantAndCannotFollowAnOldNamedTableIntoAReplacement() {
+        for (String provider : List.of("lance", "paimon", "iceberg")) {
+            var active = List.of(new Catalog("lake", "inc", 1, "aa".repeat(32), provider, "CONNECTOR",
+                    "ACTIVE", "SERVING", List.of("tenant-a")));
+            var scoped = List.of(grant(1, "DROP", "SCHEMA", "lake", "raw", null, null));
+            var allowed = observation(List.of(), List.of(), scoped, active);
+            assertTrue(allowed.canManage(ManagedDdl.DROP, "lake", "raw"));
+            assertFalse(allowed.canManage(ManagedDdl.DROP, "lake", "other"));
+            assertFalse(allowed.canManage(ManagedDdl.CREATE_TABLE, "lake", "raw"));
+            assertFalse(allowed.canManage(ManagedDdl.RENAME_TABLE, "lake", "raw"));
+            var named = List.of(grant(1, "DROP", "TABLE", "lake", "raw", "orders", null));
+            assertFalse(observation(List.of(), List.of(), named, active)
+                    .canManage(ManagedDdl.DROP, "lake", "raw"));
+            var unrelated = List.of(grant(1, "ALTER", "SCHEMA", "lake", "raw", null, null),
+                    grant(2, "CREATE_TABLE", "SCHEMA", "lake", "raw", null, null));
+            assertFalse(observation(List.of(), List.of(), unrelated, active)
+                    .canManage(ManagedDdl.DROP, "lake", "raw"));
         }
     }
 

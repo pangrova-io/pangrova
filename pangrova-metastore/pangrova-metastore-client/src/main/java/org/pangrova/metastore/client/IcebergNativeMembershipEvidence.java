@@ -85,8 +85,12 @@ public final class IcebergNativeMembershipEvidence {
             IcebergInputObservation result,
             ExactObjectRevision metadata)
             throws IOException {
+        // Dataset reads carry their own source hold, live read lease, manifest,
+        // execution and acceptance. The enclosing decoder matched the full
+        // selection before the native inventory can be opened.
         if (!result.hasNativeMembershipEvidence()) {
-            if (request.hasMaterializationReader() && result.hasMembershipSha256()) throw invalid();
+            if (request.hasDatasetSnapshot()
+                    || request.hasMaterializationReader() && result.hasMembershipSha256()) throw invalid();
             return Optional.empty();
         }
         if (!result.hasMembershipSha256()
@@ -97,7 +101,7 @@ public final class IcebergNativeMembershipEvidence {
                 || !request.hasSnapshot()
                 || !request.getSnapshot().equals(result.getSnapshot())
                 || result.getSnapshot().getSnapshotId() <= 0
-                || !(request.hasSelect() || request.hasMaterializationReader())
+                || !(request.hasSelect() || request.hasMaterializationReader() || request.hasDatasetSnapshot())
                 || result.hasRowFilter()
                 || result.getColumnsCount() == 0
                 || result.getColumnsList().stream().anyMatch(c -> !c.getReadable() || c.hasMask()))
@@ -113,7 +117,7 @@ public final class IcebergNativeMembershipEvidence {
     }
 
     /**
-     * Decode only the exact membership of a separately authenticated positive SELECT/MRD task
+     * Decode only the exact membership of a separately authenticated positive SELECT, Dataset or materialization
      * observation.
      */
     public static IcebergNativeMembershipEvidence fromAuthorizedSnapshot(

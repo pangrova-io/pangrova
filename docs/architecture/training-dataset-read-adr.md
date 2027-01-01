@@ -13,6 +13,18 @@ A read-only Dataset source query can combine authorized scans with a top-level
 `UNION ALL`. Publication compiles every branch under the query owner and checks
 the resulting scans against the declared source snapshots.
 
+### Pinned managed Iceberg reads
+
+For an ordinary Dataset read the Coordinator requests the retained table UUID
+and exact positive snapshot under the original Dataset version, source hold,
+read lease, manifest, execution and acceptance. MetaServer verifies the
+current subject and grants before returning the historical object inventory.
+The client checks the complete echoed selection, native membership digest,
+original provider versions, complete readable columns and absence of filters
+or masks. Missing evidence or a changed lease prevents dispatch. The Worker
+must validate the same original task. A fresh table lookup or an ordinary
+append grant cannot replace the retained inventory.
+
 ### MetaServer version ownership
 
 The deployed catalog uses one Dataset owner for SQL, read admission and maintenance.

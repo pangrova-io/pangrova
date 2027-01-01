@@ -135,6 +135,11 @@ final class IcebergAffectedKeyProof {
 
     record Shape(List<Types.NestedField> identifier, List<Types.NestedField> grouping) {}
 
+    static void requireIdentifiedRows(Table table, long snapshot, List<String> groupColumns) {
+        var shape = shape(table, groupColumns);
+        read(table, snapshot, shape.identifier(), shape.grouping());
+    }
+
     static Shape shape(Table table, List<String> groupColumns) {
         var allFields = table.schema().columns();
         if (allFields.isEmpty() || allFields.size() > 64 || allFields.stream().anyMatch(field -> !supported(field))) {

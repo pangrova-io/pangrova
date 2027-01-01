@@ -266,6 +266,19 @@ final class MetaMaterializationIntervalRead {
                 properties,secrets,access,archive,current);
     }
 
+    static void requireFirstSnapshot(IcebergInputReader.Input target, List<String> grouping,
+            Map<String,String> properties, SecretResolver secrets, CoordinatorMetaCatalogAuthority.Access access,
+            IcebergMembershipArchiveReader archive, Runnable current) throws IOException {
+        current.run();
+        var reference = new MetadataReceipt(target.table().metadataLocation(), target.metadata(), target.metadataSha256());
+        var root = target.table().location();
+        var endpoint = intervalEndpoint(reference, root, target.nativeEvidence().orElseThrow(
+                MetaMaterializationIntervalRead::denied), target.snapshot().snapshotId(),
+                properties, secrets, access, archive, current);
+        MetaIcebergOriginals.decoder().requireFirstGroupedSnapshot(target.uuid(), root, endpoint, grouping);
+        current.run();
+    }
+
     private static ManagedIcebergDeclaration.IntervalEndpoint intervalEndpoint(MetadataReceipt reference,String root,
             org.pangrova.metastore.client.IcebergNativeMembershipEvidence membership,long snapshot,
             Map<String,String> properties,SecretResolver secrets,CoordinatorMetaCatalogAuthority.Access access,

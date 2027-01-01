@@ -67,10 +67,10 @@ record MetaCdcTarget(MetaManagedInsert deployment, Scope scope, Target target, I
                 catalog.incarnationId(), catalog.revision(), table.schema(), table.table());
         var observed = access.runtime().managedIcebergCatalogAuthority().inputs().writeParent(target,
                 Optional.empty(), Optional.empty(), access.deadline(), access.workflow());
-        if (!(observed instanceof Input input) || input.snapshot().snapshotId() <= 0
-                || input.writeProof().isEmpty() || input.rowFilter().isPresent() || input.columns().isEmpty()
-                || input.columns().stream().anyMatch(c -> !c.readable() || c.requiresMask())) {
-            throw new SecurityException("CDC requires its exact unrestricted write parent");
+        // A valid ordinary append grant alone cannot satisfy the scheduled CDC task contract.
+        // Reject before acquiring the stable occurrence for this source offset.
+        if (!(observed instanceof Input input) || !input.supportsCdcAppend(java.time.Instant.now())) {
+            throw new SecurityException("CDC requires its exact signed and unrestricted published roster");
         }
         var session = StreamConnectorSession.sessionFor(stream);
         return deployment.openConnector(access, descriptor, (handle, factory) -> {

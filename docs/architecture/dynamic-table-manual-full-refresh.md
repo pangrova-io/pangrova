@@ -147,7 +147,10 @@ An empty declaration has no incremental snapshot boundary. For affected-key
 and snapshot CDC groups, a first direct append to the same table and original
 declaration supplies the first positive snapshot. MetaServer verifies the
 previous published generation, retained source, original append receipt,
-table identity and current head. The Worker computes the original typed
+table identity and current head. The connector reopens that exact snapshot,
+checks its parentless first append and verifies required, unique identifiers
+across all original rows under the same read budget as later intervals.
+The Worker computes the original typed
 aggregate over that single snapshot. History records this calculation as
 `FULL`. A second append before the first refresh, a different table or a
 missing original receipt fails this check. Subsequent changes require the

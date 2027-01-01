@@ -351,7 +351,8 @@ public final class SourceCatalogAclView {
                                     && (action == ManagedDdl.CREATE_TABLE || action == ManagedDdl.CREATE_SCHEMA
                                         || action == ManagedDdl.DROP_SCHEMA || action == ManagedDdl.DROP)
                             || c.provider().equals("paimon")
-                                    && (action == ManagedDdl.CREATE_TABLE || action == ManagedDdl.ALTER))).isPresent();
+                                    && (action == ManagedDdl.CREATE_TABLE || action == ManagedDdl.ALTER
+                                        || action == ManagedDdl.DROP))).isPresent();
         }
 
         /** A name-only grant cannot follow replacement of an Iceberg table UUID. */

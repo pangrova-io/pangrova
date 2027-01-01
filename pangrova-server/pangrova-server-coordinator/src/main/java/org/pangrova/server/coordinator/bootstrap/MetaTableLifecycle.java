@@ -150,6 +150,7 @@ record MetaTableLifecycle(CoordinatorMetaCatalogAuthority authority, MetaCatalog
         var descriptor = projection.getCatalogDescriptor(name).orElseThrow();
         if (destination == null && catalog.matches(descriptor)
                 && MetaCatalogDeploymentProjection.managedPaimon(descriptor)) {
+            projection.requirePaimonNamespace(descriptor);
             var client = access.runtime().paimonCatalog();
             var selected = client.selectDrop(binding.owner(), binding.acceptanceSha256(), access.tenant(),
                     access.principal(), name, catalog.incarnationId(), catalog.revision(), source.schema(),

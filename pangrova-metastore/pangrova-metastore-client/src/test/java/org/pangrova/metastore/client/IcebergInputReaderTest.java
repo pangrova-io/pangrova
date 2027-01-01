@@ -6,12 +6,15 @@ import io.grpc.StatusRuntimeException;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.metastore.api.ImmutableRootRef;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.SourceBootstrapCodec.ReadMember;
 import org.pangrova.metastore.client.SourceBootstrapCodec.ReadMemberKind;
 import org.pangrova.metastore.client.SourceBootstrapCodec.ReadSnapshot;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.IcebergDatasetSnapshotSelection;
+import org.pangrova.protocol.meta.v1.IcebergDatasetVersion;
 import org.pangrova.protocol.meta.v1.IcebergInputObservation;
 import org.pangrova.protocol.meta.v1.IcebergInputSnapshot;
 import org.pangrova.protocol.meta.v1.IcebergMetadataSelection;
@@ -91,6 +94,78 @@ class IcebergInputReaderTest {
         }
         value.getSnapshotBuilder().setHeadSha256(IcebergInputReader.signedHead(value.build()));
         return value;
+    }
+
+    @Test
+    void datasetReadRequiresItsOwnLeaseAndExactNativeEvidence() throws Exception {
+        var value = observation().clearSignedMetadataSha256();
+        value.getColumnsBuilder(1).setReadable(true);
+        var scope = IcebergDatasetSnapshotSelection.newBuilder()
+                .setDataset(IcebergDatasetVersion.newBuilder().setTenant("tenant").setCatalog("lake")
+                        .setSchema("sales").setName("training").setVersion(7))
+                .setSourceHoldSha256(DIGEST).setReadLeaseIdentitySha256(DIGEST)
+                .setDatasetManifestSha256(DIGEST).setOriginalReadId("query-7").setAcceptanceSha256(DIGEST);
+        var pinned = request.toBuilder().setTableUuid(value.getTableUuid()).setSnapshot(value.getSnapshot())
+                .setDatasetSnapshot(scope).build();
+        var proof = datasetProof();
+        var hash = java.security.MessageDigest.getInstance("SHA-256");
+        hash.update("PANGROVA-META-NATIVE-FORMAT-MEMBERSHIP-V1\0".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        value.setSelection(pinned).setNativeMembershipEvidence(proof)
+                .setMembershipSha256(ByteString.copyFrom(hash.digest(proof.toByteArray())));
+        var selected = IcebergInputReader.decode(pinned, value.build(), deadline);
+        assertEquals(3, selected.nativeEvidence().orElseThrow().originalMemberCount());
+        assertTrue(!selected.supportsCdcAppend(now));
+        var changedLease = pinned.toBuilder().setDatasetSnapshot(scope.setReadLeaseIdentitySha256(
+                ByteString.copyFrom(new byte[32]))).build();
+        assertThrows(StatusRuntimeException.class, () -> IcebergInputReader.decode(changedLease, value.build(), deadline));
+        assertThrows(StatusRuntimeException.class, () -> IcebergInputReader.decode(pinned,
+                value.clone().setRowFilter("id > 0").build(), deadline));
+        assertThrows(StatusRuntimeException.class, () -> IcebergInputReader.decode(pinned,
+                value.clone().clearNativeMembershipEvidence().build(), deadline));
+        assertThrows(StatusRuntimeException.class, () -> IcebergInputReader.decode(pinned,
+                value.clone().setMembershipSha256(DIGEST).build(), deadline));
+    }
+
+    private ByteString datasetProof() {
+        var nativeOwner = new ImmutableRootRef.ManagedFormatOwner(
+                new ImmutableRootRef.ScopeId(request.getRoute().getScopeId().toByteArray()),
+                ImmutableRootRef.NativeFormat.ICEBERG, "56".repeat(32));
+        var proofScope = "45".repeat(32);
+        var policy = "11".repeat(32);
+        var accepted = "23".repeat(32);
+        var signed = new ObjectRef(new ExactObjectRevision(StorageType.S3, proofScope,
+                "proof/native-policy/" + policy + ".bin", "policy", 72), "22".repeat(32));
+        var membership = new ObjectRef(new ExactObjectRevision(StorageType.S3, proofScope,
+                "proof/native-membership/" + nativeOwner.stableTableSha256() + "/" + accepted + ".bin",
+                "membership", 320), "33".repeat(32));
+        var root = new ImmutableRootRef(ImmutableRootRef.RootType.NATIVE_FORMAT_MEMBERSHIP,
+                nativeOwner, 1, 1, "78".repeat(32), membership, 3, ImmutableRootRef.MANAGED_NATIVE_FEATURES,
+                accepted, Optional.empty());
+        var encoded = ImmutableRootRefCodec.encode(root,
+                new ImmutableRootRef.Limits(1024, 3, ImmutableRootRef.MANAGED_NATIVE_FEATURES));
+        return ByteString.copyFrom(SourceCatalogIntentCodec.encode(out -> {
+            out.writeUTF("s3://archive/proof");
+            out.write(HexFormat.of().parseHex(proofScope));
+            DIGEST.writeTo(out);
+            out.write(HexFormat.of().parseHex(policy));
+            ImmutableRootRefCodec.writeObject(out, signed);
+            out.writeShort(encoded.length);
+            out.write(encoded);
+            DIGEST.writeTo(out);
+            DIGEST.writeTo(out);
+        }));
+    }
+
+    @Test
+    void cdcRequiresALiveUnrestrictedSignedRosterBeforeChargingTheWindow() {
+        var roster = signedRoster();
+        assertTrue(!IcebergInputReader.decode(request, roster.build(), deadline).supportsCdcAppend(now));
+        roster.getColumnsBuilder(1).setReadable(true);
+        var parent = IcebergInputReader.decode(request, roster.build(), deadline);
+        assertTrue(parent.supportsCdcAppend(now));
+        assertTrue(!parent.supportsCdcAppend(deadline));
+        roster.setRowFilter("id > 1");
+        assertTrue(!IcebergInputReader.decode(request, roster.build(), deadline).supportsCdcAppend(now));
     }
 
     @Test
@@ -207,6 +282,7 @@ class IcebergInputReaderTest {
         assertTrue(parent.members().isEmpty());
         assertTrue(parent.signedRosterSha256().isEmpty());
         assertEquals(Optional.of("ab".repeat(32)), parent.writeProof());
+        assertTrue(!parent.supportsCdcAppend(now));
         assertThrows(StatusRuntimeException.class, () -> IcebergInputReader.decode(request,
                 value.clone().setSelection(request).build(), deadline));
         assertThrows(StatusRuntimeException.class, () -> IcebergInputReader.decode(write,
