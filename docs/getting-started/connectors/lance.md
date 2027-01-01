@@ -312,6 +312,22 @@ digest from the selected V2 manifest and the catalog revision that accepted it.
 The Coordinator checks the same identity when issuing a task. A changed
 catalog revision requires a new authorization before a Worker can read it.
 
+### Retaining an ordinary S3 snapshot for a training dataset
+
+The dataset owner needs full-table SELECT on the source and ALTER on
+the target dataset. MetaServer checks the current grants and the
+original dataset declaration against the selected table ID, version,
+manifest and schema. Different authorized users may have written the
+source appends. Each append must still match its committed receipt.
+
+During partition planning, the Coordinator checks the requesting query
+before and after the Worker reads the manifest. It uses the count and
+digest of the selected version’s data files. A newer append cannot
+replace that version. A missing receipt, a revoked grant or a recreated
+table blocks the read. This path excludes renamed bindings, protected
+projections, Blob and indexed OSS sources. An export also needs its own
+live, unissued page lease to obtain the original file versions.
+
 ## Writing data
 
 ```sql

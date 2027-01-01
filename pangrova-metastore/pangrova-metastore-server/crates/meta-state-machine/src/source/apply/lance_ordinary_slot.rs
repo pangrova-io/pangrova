@@ -5,7 +5,7 @@ use super::*;
 mod finalize;
 mod membership;
 pub(in crate::source) use finalize::retained_winners;
-pub(super) use membership::{accepted_btree_members, accepted_members, accepted_scalar_members};
+pub(super) use membership::{accepted_btree_members, accepted_dataset_members, accepted_members, accepted_scalar_members};
 use meta_protocol::{
     command::InstantValue,
     source::ordinary::{self, Action, Command, Observation, Phase, Query, Slot},

@@ -40,6 +40,19 @@ pub(in crate::source::apply) fn accepted_scalar_members(
     Ok(accepted_chain(selected, proof.head(), None, Selection::Exact)?.map(|v| v.files))
 }
 
+/// A retained S3 source may span SQL appends by distinct authorized publishers.
+/// No writer identity is borrowed. Index records require a separate publisher and cannot enter this cut.
+pub(in crate::source::apply) fn accepted_dataset_members(
+    selected: &mut Selected<'_, '_>,
+    proof: &super::super::lance_declaration::DatasetCut<'_>,
+) -> io::Result<Option<Vec<ImmutableObjectRef>>> {
+    let head = proof.head();
+    if !head.source.dataset_uri.starts_with("s3://") || head.accepted.is_some() {
+        return Ok(None);
+    }
+    Ok(accepted_chain(selected, head, None, Selection::Exact)?.map(|v| v.files))
+}
+
 /// Require the original publisher throughout the append chain and the joined index build.
 /// An ordinary OSS append without this exact published index never becomes a scalar reader.
 pub(in crate::source::apply) fn accepted_btree_members(
@@ -171,7 +184,7 @@ fn accepted_chain(
     }
     let mut seen = std::collections::BTreeSet::new();
     Ok((!selected.exhausted
-        // Only the exact writer's pinned original may attest a real empty publication.
+        // Only an exact, authorized publication may attest a real empty roster.
         // The loop above proved every elected zero-row sidecar, the SQL journal, and the positive manifest.
         // Compaction (no original writer) must still have material to compact.
         && (!members.is_empty() || (rows == 0 && purpose == Selection::Exact))

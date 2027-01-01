@@ -4,6 +4,14 @@
 use super::*;
 use meta_protocol::source::lance::DatasetOriginal;
 
+/// Constructed only after the original Dataset document, its source slot and current
+/// read grant agree. This is neither an INSERT grant nor an external provider pin.
+pub(in crate::source::apply) struct DatasetCut<'a>(&'a published::SourceHead);
+
+impl DatasetCut<'_> {
+    pub(in crate::source::apply) fn head(&self) -> &published::SourceHead { self.0 }
+}
+
 pub(super) fn read(
     s: &mut Selected<'_, '_>, q: &Query, held: &DatasetOriginal,
     current: published::SourceHead, declaration: Declaration, expires: InstantValue, now: InstantValue,
@@ -74,10 +82,13 @@ pub(super) fn exact(s:&mut Selected<'_, '_>, table:&meta_protocol::source::acl::
         && h.phase != 0 && (!held.include_members || h.phase == 3))
     else { return Ok(None); };
     let Some(physical) = &member.lance else { return Ok(None); };
-    if !projection.accepts_custody(current.source.dataset_uri.starts_with("s3://"),
-            member.phase, physical.co_located, held.include_members)
-        || physical.co_located && !meta_protocol::source::training::lance::ordinary_lance_owner(
-            dataset, member, &current.source)
+    let ordinary_s3 = current.source.dataset_uri.starts_with("s3://");
+    if !projection.accepts_custody(ordinary_s3, member.phase, physical.co_located, held.include_members)
+        || ordinary_s3 && (current.source.table != *table || current.source != declaration.source
+            || current.source.table_uuid().map_err(err)? != table_uuid || declaration.event_table()
+            || !meta_protocol::source::training::lance::ordinary_lance_owner(dataset, member, &current.source)
+            || s.acl(AclIdentity::AuthorizationRevision)? != Some(AclCell::AuthorizationRevision(authorization_revision))
+            || !read::semantic::visible_catalog(s, &table.tenant, &table.catalog)?)
     {
         return Ok(None);
     }
@@ -111,9 +122,14 @@ pub(super) fn exact(s:&mut Selected<'_, '_>, table:&meta_protocol::source::acl::
     }) {
         return Ok(None);
     }
-    // The full chain below checks every writer, including the original indexed DDL.
-    let Some(data) = lance_ordinary_slot::accepted_members(s, &head, Some((principal,authorization_revision)))?
-        else { return Ok(None); };
+    // The S3 Dataset owns the selected publication, not the historical writers' roles.
+    // Reconstruct every committed winner. Keep the external and indexed path writer-bound.
+    let roster = if ordinary_s3 {
+        lance_ordinary_slot::accepted_dataset_members(s, &DatasetCut(&head))?
+    } else {
+        lance_ordinary_slot::accepted_members(s, &head, Some((principal, authorization_revision)))?
+    };
+    let Some(data) = roster else { return Ok(None); };
     if s.exhausted { return Ok(None); }
     Ok(Some(Observation { name_revision: None, sql_release:None, blob_audit:None, custody_counts: None, scalar:None,quality:None, protected_policy:None, positive_blob:None, data: if held.include_members { data } else { Vec::new() },
         valid_through: expires.min(dataset.expires), declaration, head }))

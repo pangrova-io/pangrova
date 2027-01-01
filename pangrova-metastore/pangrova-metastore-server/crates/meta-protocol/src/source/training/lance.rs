@@ -176,6 +176,22 @@ mod tests {
     }
 
     #[test]
+    fn intended_member_already_binds_the_original_reader_and_immutable_publication() {
+        let (mut row, source) = candidate("MATERIALIZED");
+        row.holds[0].phase = 1;
+        row.holds[0].lance.as_mut().unwrap().co_located = false;
+        assert!(ordinary_lance_owner(&row, &row.holds[0], &source));
+        row.principal = "other".into();
+        assert!(!ordinary_lance_owner(&row, &row.holds[0], &source));
+        row.principal = "alice".into();
+        row.holds[0].lance.as_mut().unwrap().snapshot += 1;
+        assert!(!ordinary_lance_owner(&row, &row.holds[0], &source));
+        row.holds[0].lance.as_mut().unwrap().snapshot -= 1;
+        row.holds[0].identity[0] ^= 1;
+        assert!(!ordinary_lance_owner(&row, &row.holds[0], &source));
+    }
+
+    #[test]
     fn materialized_and_snapshot_require_the_same_original_s3_member_and_owner() {
         for strategy in ["MATERIALIZED", "SNAPSHOT"] {
             let (mut row, source) = candidate(strategy);
