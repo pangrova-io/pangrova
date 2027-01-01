@@ -44,6 +44,22 @@ fn revoked_writer(
     {
         return Ok(None);
     }
+    // Root revocation fences the credential. The registry tombstone
+    // independently proves that this exact coordinator incarnation retired.
+    let identity = coordinator::CoordinatorIdentity {
+        coordinator_id: old.logical_id.clone(),
+        incarnation: old.process_incarnation.clone(),
+    };
+    let key = coordinator::retired_key(s.generation, &identity).map_err(err)?;
+    let Some(raw) = s.get_family(Family::Auxiliary, key)? else { return Ok(None) };
+    let retirement = coordinator::RetiredCoordinatorIdentity::decode(&raw).map_err(err)?;
+    prior(retirement.retired_revision, s.previous)?;
+    if retirement.fence.identity != identity
+        || retirement.certificate_sha256 != actor.certificate_sha256
+        || retirement.retired_revision <= actor.enrollment_revision || s.exhausted
+    {
+        return Ok(None);
+    }
     Ok(Some(old))
 }
 

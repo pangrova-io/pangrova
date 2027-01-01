@@ -170,6 +170,9 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
     }
 
     fn optional_raw(&mut self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        self.optional_family_raw(Family::State, key)
+    }
+    fn optional_family_raw(&mut self, family: Family, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
         self.remaining_records = self
             .remaining_records
             .checked_sub(1)
@@ -178,10 +181,10 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             .projected
             .binary_search_by(|(k, _)| k.as_slice().cmp(key))
         {
-            Ok(index) => Some(self.projected[index].1.clone()),
-            Err(_) => self
+            Ok(index) if family == Family::State => Some(self.projected[index].1.clone()),
+            _ => self
                 .view
-                .read(Family::State, key)
+                .read(family, key)
                 .map_err(io::Error::other)?,
         };
         self.remaining_bytes = self

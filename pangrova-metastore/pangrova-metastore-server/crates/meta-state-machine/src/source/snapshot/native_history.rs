@@ -2,6 +2,7 @@
 //! Snapshot-only evidence. Build the unique writer chain once per pinned image
 //! and require every retained policy row to be reachable from its original witness.
 use super::*;
+use meta_protocol::coordinator;
 use meta_protocol::managed::{
     format::ManagedFormatJournal,
     names::NativeNameCustody,
@@ -108,7 +109,19 @@ impl SourceSnapshotContext<'_, '_> {
                 let key = directory::actor_enrollment_key(g, old.policy.body.writer.certificate_sha256)
                     .map_err(err)?;
                 let (revoked, former) = RootActorEnrollment::decode(&self.raw(&key)?).map_err(err)?;
-                if former.active || revoked <= old.installed_revision || revoked >= installed
+                let identity = coordinator::CoordinatorIdentity {
+                    coordinator_id: former.logical_id.clone(),
+                    incarnation: former.process_incarnation.clone(),
+                };
+                let key = coordinator::retired_key(g, &identity).map_err(err)?;
+                let raw = self.optional_family_raw(Family::Auxiliary, &key)?
+                    .ok_or_else(|| err("missing retired native writer incarnation"))?;
+                let retirement = coordinator::RetiredCoordinatorIdentity::decode(&raw).map_err(err)?;
+                if retirement.fence.identity != identity
+                    || retirement.certificate_sha256 != old.policy.body.writer.certificate_sha256
+                    || retirement.retired_revision <= old.policy.body.writer.enrollment_revision
+                    || retirement.retired_revision >= installed
+                    || former.active || revoked <= old.installed_revision || revoked >= installed
                     || former.role != RootActorRole::Coordinator || next.role != RootActorRole::Coordinator
                     || observer.role != RootActorRole::Coordinator
                     || former.logical_id != next.logical_id || former.process_incarnation == next.process_incarnation
@@ -119,6 +132,9 @@ impl SourceSnapshotContext<'_, '_> {
                     return Err(err("native writer was not replaced by its enrolled successor"));
                 }
             } else {
+                if prior.as_ref().is_some_and(|p| p.custody_changed_at.index < installed) {
+                    return Err(err("native predecessor custody predates its first install"));
+                }
                 fresh.require_install(&origin, policy, installed, &custody, self.applied_log)
                     .map_err(err)?;
             }
@@ -167,13 +183,40 @@ impl SourceSnapshotContext<'_, '_> {
         let at = journal.current_applied();
         let terminal = matches!(journal.phase,
             ManagedFormatJournalPhase::Accepted { .. } | ManagedFormatJournalPhase::Aborted { .. });
-        if journal.created.index <= term.installed || !journal.created.at_or_before(at)
-            || (!terminal && term.retired.is_some())
-            || term.retired.is_some_and(|r| at.index >= r.index || !at.at_or_before(r))
+        if !covers_journal(term.installed, term.retired, journal.created, at, terminal)
             || term.policy.body.namespace(term.policy.original.clone()).map_err(err)? != *namespace
         {
             return Err(err("native original journal outside its writer term"));
         }
         Ok((term.installed, term.policy.clone()))
+    }
+}
+
+fn covers_journal(
+    installed: u64,
+    retired: Option<PersistedLogId>,
+    created: PersistedLogId,
+    at: PersistedLogId,
+    terminal: bool,
+) -> bool {
+    created.index > installed && created.at_or_before(at)
+        && retired.is_none_or(|r| terminal && at.index < r.index && at.at_or_before(r))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retired_writer_only_covers_a_terminal_original_strictly_inside_its_term() {
+        let cut = |index| PersistedLogId { term: 2, node_id: 1, index };
+        let retired = Some(cut(20));
+        assert!(covers_journal(10, None, cut(11), cut(18), false));
+        assert!(covers_journal(10, retired, cut(11), cut(19), true));
+        assert!(!covers_journal(10, retired, cut(11), cut(19), false));
+        assert!(!covers_journal(10, retired, cut(10), cut(19), true));
+        assert!(!covers_journal(10, retired, cut(11), cut(20), true));
+        assert!(!covers_journal(10, retired, cut(21), cut(22), true));
+        assert!(!covers_journal(10, retired, cut(11), PersistedLogId { term: 3, ..cut(19) }, true));
     }
 }
