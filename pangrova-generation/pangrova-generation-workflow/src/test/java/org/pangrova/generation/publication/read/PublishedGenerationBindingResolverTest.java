@@ -476,6 +476,31 @@ class PublishedGenerationBindingResolverTest {
     }
 
     @Test
+    void generatedBuildRequiresEveryOriginalSourceButAnIssuedReadMayBindJustOne() {
+        var fixture = frozenGeneratedVectorIndex(2);
+        var manifest = fixture.store().findPublishedGeneration(TENANT, "index-1", "7", "snapshot-1").orElseThrow();
+        var identity = manifest.dependencySet().nativeGeneratedVectorIdentity(
+                manifest.sourceId(), manifest.sourceSnapshot()).orElseThrow();
+        var roster = fixture.splits().stream().collect(java.util.stream.Collectors.toMap(
+                DataSplit::getDataObjectId, split -> GenerationSplit.of(split.getDataObjectId(), split.toByteArray())));
+        var held = generatedOverlay(identity, roster);
+        var source = held.manifest();
+        var full = new GenerationResolutionIntent(TENANT, source.artifactId(), source.artifactType(),
+                source.generation(), source.sourceId(), source.sourceSnapshot(),
+                GenerationSourceCoverage.COMPLETE_GENERATION, Optional.of(source.dependencySet()));
+        var window = new GenerationResolutionIntent(TENANT, source.artifactId(), source.artifactType(),
+                source.generation(), source.sourceId(), source.sourceSnapshot(),
+                GenerationSourceCoverage.QUERY_SOURCE_SUBSET, Optional.of(source.dependencySet()));
+        var first = fixture.splits().get(0);
+        assertThat(held.template(full, fixture.splits()).binding())
+                .isEqualTo(held.template(window, List.of(first)).binding());
+        assertThatThrownBy(() -> held.template(full, List.of(first))).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> held.template(full, List.of(first, first))).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> held.template(full, List.of(first, split("foreign", "snapshot-1"))))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
     void foregroundAnnRequiresTheOriginalReaderAndRechecksModelBeforeDispatch() {
         var fixture = frozenGeneratedVectorIndex();
         var store = fixture.store();
@@ -558,15 +583,16 @@ class PublishedGenerationBindingResolverTest {
                 format.getFormatId(), format.getMajorVersion(), format.getMinorVersion(),
                 java.util.HexFormat.of().formatHex(format.getSchemaSha256().toByteArray()), format.getWriterBuildId(),
                 "metadata://artifact-generation/" + original.manifestSha256(), original.manifestSha256(),
-                2, 10, 200, PUBLISHED_AT);
+                2 * splits.size(), 10L * splits.size(), 200L * splits.size(), PUBLISHED_AT);
         var sink = OperatorBinding.newBuilder().setPlanNodeId("producer")
                 .setCapability(BuiltInCapabilityCatalog.generatedValuesArtifactBuildPlanRef()).setOutputArtifact(write);
         var dispatch = GenerationDispatchSpecFactory.create(manifest.jobId(),
                 org.pangrova.generation.submission.GenerationStageGraphFactory.forArtifactPages(new byte[]{1},
                         OperatorBindingSet.newBuilder().addBindings(sink).build().toByteArray(), List.of(), List.of()),
                 TENANT, "principal", scope, new GenerationDispatchSpec.ResourceGrant(1, 1, 1, 1));
-        return new Overlay(manifest, dispatch, splits, List.of(output("object-a", "GENERATED_VALUES", 0),
-                output("object-a", "ROW_LOCATORS", 1)));
+        return new Overlay(manifest, dispatch, splits, splits.keySet().stream().sorted()
+                .flatMap(id -> java.util.stream.Stream.of(output(id, "GENERATED_VALUES", 0),
+                        output(id, "ROW_LOCATORS", 1))).toList());
     }
 
     private record FrozenGeneratedVectorFixture(StoreStub store, OperatorBinding binding, List<DataSplit> splits) {}

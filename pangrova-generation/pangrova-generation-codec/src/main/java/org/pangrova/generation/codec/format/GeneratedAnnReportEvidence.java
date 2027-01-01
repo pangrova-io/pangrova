@@ -36,6 +36,7 @@ public final class GeneratedAnnReportEvidence {
             var stored = org.pangrova.protocol.v2.DataSplit.parseFrom(indexedBytes);
             var original = org.pangrova.protocol.v2.DataSplit.parseFrom(generatedBytes);
             if (!stored.hasCatalog()
+                    || original.hasCatalog() && !stored.getCatalog().equals(original.getCatalog())
                     || !Sha256Digests.equalSha256(deployment, requestedDeployment)
                     || !Sha256Digests.matchesSha256(stored.getCatalog().toByteArray(), deployment)
                     || !stored.toBuilder().clearCatalog().build().equals(original.toBuilder().clearCatalog().build())

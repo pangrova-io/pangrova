@@ -102,6 +102,15 @@ record MetaGeneratedAnnDispatch(CatalogRegistry catalogs, Supplier<MetaSourceObj
             for (var page : producer.pages()) {
                 for (var split : page.splits()) if (frozen.put(split.dataObjectId(), split) != null) throw denied();
             }
+            // A page is entitled to a subset only after the immutable build covers the complete publisher.
+            var remaining = new java.util.HashSet<>(frozen.keySet());
+            for (var page : index.pages()) {
+                if (page.stageId() != lease.stageId() || page.splits().size() != 1) throw denied();
+                for (var planned : page.splits()) {
+                    if (!remaining.remove(planned.dataObjectId())) throw denied();
+                }
+            }
+            if (!remaining.isEmpty()) throw denied();
             for (var split : splits) {
                 var source = frozen.get(split.getDataObjectId());
                 if (source == null) throw denied();

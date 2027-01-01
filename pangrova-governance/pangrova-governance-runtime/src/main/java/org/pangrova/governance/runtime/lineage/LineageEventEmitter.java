@@ -349,6 +349,7 @@ public final class LineageEventEmitter implements AutoCloseable {
         long backoffMs = 1000;
         while (running && !Thread.currentThread().isInterrupted()) {
             QueryLineageOutbox.Delivery delivery = null;
+            boolean accepted = false;
             try {
                 var claimed = outbox.claim(namespace, Duration.ofSeconds(DURABLE_DELIVERY_LEASE_SECONDS));
                 if (claimed.isEmpty()) {
@@ -357,11 +358,14 @@ public final class LineageEventEmitter implements AutoCloseable {
                 }
                 delivery = claimed.orElseThrow();
                 backend.send(LineageFacts.event(delivery.fact()));
+                accepted = true;
                 outbox.acknowledge(delivery);
                 backoffMs = 1000;
             } catch (RuntimeException failure) {
                 LOG.warn("event=lineage_durable_delivery_pending admitted_fact_retained=true", failure);
-                if (delivery != null) {
+                // A successful send may already have a committed ACK. Never make the
+                // accepted event retryable while that exact claim could still be live.
+                if (delivery != null && !accepted) {
                     try {
                         outbox.release(delivery);
                     } catch (RuntimeException release) {

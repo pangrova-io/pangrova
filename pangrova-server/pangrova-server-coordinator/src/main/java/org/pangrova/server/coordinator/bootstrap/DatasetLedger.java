@@ -6,6 +6,7 @@ import com.google.protobuf.ByteString;
 import org.pangrova.ai.control.enums.TrainingDatasetPinState;
 import org.pangrova.ai.control.enums.TrainingDatasetReadState;
 import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
+import org.pangrova.ai.control.enums.TrainingDatasetReleaseAction;
 import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.ai.control.feature.DatasetDerivedMediaAuthority;
 import org.pangrova.ai.control.feature.DatasetExternalMediaAnnotation;
@@ -223,7 +224,39 @@ final class DatasetLedger {
                 DatasetMediaLineage.release(row, this),Boolean.TRUE.equals(exportReleaseClaimed));
     }
 
+    /** A recovered acknowledgement names an original member, never a position or a count. */
+    private void requireReleaseRoster(Row row) {
+        if (claims.isEmpty()) {
+            if (!released.isEmpty() || phase == Phase.RETIRED && !row.intent().isEmpty()) {
+                throw new IllegalStateException("Dataset release is missing its original claims");
+            }
+            return;
+        }
+        if ((phase != Phase.RELEASING && phase != Phase.RETIRED) || row.intent().isEmpty()
+                || claims.size() != row.holds().size() || !claims.keySet().containsAll(released)
+                || phase == Phase.RETIRED && !released.equals(claims.keySet())) {
+            throw new IllegalStateException("Incomplete or foreign Dataset release roster");
+        }
+        var document = MetaTrainingDatasets.Document.decode(row);
+        var identities = new java.util.HashSet<java.util.UUID>();
+        for (int ordinal = 0; ordinal < document.holds().size(); ordinal++) {
+            var member = document.holds().get(ordinal);
+            var claim = claims.get(member.owner());
+            var action = switch (row.holds().get(ordinal).phase()) {
+                case PINNED -> TrainingDatasetReleaseAction.UNPIN_CONFIRMED;
+                case INTENDED, ENTERED -> TrainingDatasetReleaseAction.REVOKE_UNCERTAIN;
+                case ABSENT -> throw new IllegalStateException("Attempt to release an absent Dataset source");
+            };
+            if (claim == null || !member.equals(claim.hold()) || !claim.key().equals(document.definition().key())
+                    || claim.action() != action || claim.claimedAt().isBefore(row.expires())
+                    || !identities.add(claim.claimId())) {
+                throw new IllegalStateException("Dataset release differs from its exact original member");
+            }
+        }
+    }
+
     Control encode(Row row) {
+        requireReleaseRoster(row);
         return control(row, MetaTrainingDatasets.Document.bytes(this));
     }
 
@@ -242,6 +275,7 @@ final class DatasetLedger {
             };
             ledger.reads.put(read.id(), Admission.from(new ReadLease(original.lease().request(), original.generation(), state), original.purpose()));
         }
+        ledger.requireReleaseRoster(row);
         if (!ledger.reserved.keySet().containsAll(ledger.reclaimed.keySet())
                 || ledger.reserved.keySet().stream().anyMatch(slot -> slot < 0)
                 || !control.equals(ledger.control(row, control.records()))) {

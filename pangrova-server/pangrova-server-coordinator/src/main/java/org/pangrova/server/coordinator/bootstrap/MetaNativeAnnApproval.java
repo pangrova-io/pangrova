@@ -101,11 +101,15 @@ final class MetaNativeAnnApproval {
             var generated = original.job().dependencySet().nativeGeneratedVectorIdentity(
                     split.getSourceId(), split.getSourceSnapshot());
             if (generated.isPresent() != work.hasGeneratedAnnConsumption()) throw denied();
-            if (actual.overlay().isPresent()) {
-                requireOverlay(jobs, r, original, generated.orElseThrow().publication(),
-                        actual.overlay().orElseThrow().getArtifacts(0), source, end, wf);
-            }
             generated.ifPresent(heldInput -> GeneratedAnnReportEvidence.require(work, heldInput.publication(), source));
+            if (actual.overlay().isPresent()) {
+                var overlay = actual.overlay().orElseThrow().getArtifacts(0);
+                if (overlay.getSplitObjectsList().stream()
+                        .anyMatch(member -> member.getRowCount() != work.getGeneratedAnnConsumption().getConsumedRows())) {
+                    throw denied();
+                }
+                requireOverlay(jobs, r, original, generated.orElseThrow().publication(), overlay, source, end, wf);
+            }
             if (!work.getJobId().equals(held.original().executionId())
                     || !work.getPageId().equals(page.pageId())
                     || !work.getSourceId().equals(split.getSourceId())

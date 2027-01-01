@@ -470,6 +470,18 @@ public final class SourceCatalogAclView {
             return schema != null && authorized(Privilege.SHOW_TABLES, catalog, schema, null);
         }
 
+        /** A filtered listing must not combine table decisions from different grants or deployments. */
+        public boolean confirmsTableListing(Observation original, String catalog, String schema) {
+            return checked && authorized && canShowTables(catalog, schema)
+                    && tenant.equals(original.tenant) && principal.equals(original.principal)
+                    && authorizationRevision == original.authorizationRevision
+                    && appliedRevision >= original.appliedRevision
+                    && membershipRole.equals(original.membershipRole)
+                    && allowedSchemas.equals(original.allowedSchemas) && allowedCatalogs.equals(original.allowedCatalogs)
+                    && grants.roles().equals(original.grants.roles())
+                    && findCatalog(catalog).equals(original.findCatalog(catalog));
+        }
+
         public boolean canShowColumns(String catalog, String schema, String table) {
             return schema != null && table != null
                     && authorized(Privilege.SHOW_COLUMNS, catalog, schema, table);

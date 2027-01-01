@@ -679,9 +679,11 @@ uses a durable member-owned release claim for both singleton and multi-source
 retirement. After exact public/qualification query drain, materialized read
 drain, terminal export and immutable manifest retirement, each member receives
 a stable claim for confirmed unpin or terminal revocation of uncertain acquire.
-Connector operations are outside the PostgreSQL lifecycle lock; retries reuse
-the action and identity. All positive completed member ACKs are required before
-parent release and artifact reclaim. A never-attempted definition retires
+Connector operations run outside the MetaServer state transition. Recovery
+matches each claim to the original Dataset key, member, owner and pin phase.
+It rejects an acknowledgement for another member, a reused claim ID or a
+change from uncertain revocation to confirmed unpin. Release and artifact
+reclaim require acknowledgements from every original owner. A never-attempted definition retires
 without inventing a physical receipt; missing ACK evidence remains held.
 Iceberg uncertain acquisition needs terminal revocation proof; Lance uses
 its exact owner tombstone, including late acquire.

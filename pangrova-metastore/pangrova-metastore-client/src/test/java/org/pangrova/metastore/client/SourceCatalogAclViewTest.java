@@ -150,6 +150,31 @@ final class SourceCatalogAclViewTest {
     }
 
     @Test
+    void aPartialListingCannotSurviveRevocationOrReuseAnOlderAcl() {
+        var lake = catalog("lake", List.of("tenant-a"));
+        var show = grant(1, "SHOW_TABLES", "SCHEMA", "lake", "raw", null, null);
+        var select = grant(2, "SELECT", "TABLE", "lake", "raw", "orders", null);
+        var original = observation(List.of(), List.of(), List.of(show, select), List.of(lake));
+        var revoked = observation(List.of(), List.of(), List.of(show), List.of(lake));
+        var replacement = new Catalog("lake", "next", 2, "bb".repeat(32), "lance", "CONNECTOR",
+                "ACTIVE", "SERVING", List.of("tenant-a"));
+        var current = listing(original, 2, 10, lake);
+        assertTrue(current.confirmsTableListing(original, "lake", "raw"));
+        assertTrue(revoked.canShowTables("lake", "raw"));
+        assertFalse(listing(revoked, 3, 10, lake).confirmsTableListing(original, "lake", "raw"));
+        assertFalse(listing(revoked, 2, 10, lake).confirmsTableListing(original, "lake", "raw"));
+        assertFalse(listing(original, 3, 10, lake).confirmsTableListing(original, "lake", "raw"));
+        assertFalse(listing(original, 2, 8, lake).confirmsTableListing(original, "lake", "raw"));
+        assertFalse(listing(original, 2, 10, replacement).confirmsTableListing(original, "lake", "raw"));
+    }
+
+    private static Observation listing(Observation acl, long revision, long applied, Catalog catalog) {
+        return new Observation(acl.tenant(), acl.principal(), revision, applied, AT, AT.plusSeconds(4), true,
+                acl.allowedCatalogs(), acl.allowedSchemas(), acl.membershipRole(), acl.directRoles(), acl.grants(),
+                List.of(catalog), true, true);
+    }
+
+    @Test
     void managedInsertRequiresSchemaCoverageAndCurrentTenantVisibility() {
         var roster = List.of(catalog("lake", List.of("tenant-a")));
         var grants = List.of(grant(1, "INSERT", "TABLE", "lake", "raw", "*", null));

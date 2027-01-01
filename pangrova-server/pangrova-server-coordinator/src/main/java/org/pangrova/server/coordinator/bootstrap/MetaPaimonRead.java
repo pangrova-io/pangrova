@@ -233,6 +233,8 @@ final class MetaPaimonRead {
                         // The caller may see the name only under a current whole-table grant.
                     }
                 }
+                // A later hidden row can be the first sign of a role revocation. Do not publish the earlier prefix.
+                access.requireCurrentTableListing(catalog, schema);
                 projection.requireCurrent(access.tenant(), List.of(snapshot));
                 access.requireLive();
                 return List.copyOf(visible);

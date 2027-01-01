@@ -815,8 +815,11 @@ final class MetaDatasetLifecycle extends MetaTrainingDatasets implements Trainin
     }
 
     private boolean released(Edit edit) {
-        return drained(edit) && (edit.before().row().intent().isEmpty()
-                || edit.ledger().released.size() == edit.document().holds().size());
+        if (!drained(edit)) return false;
+        if (edit.before().row().intent().isEmpty()) return true;
+        var ledger = edit.ledger();
+        return ledger.released.equals(ledger.claims.keySet())
+                && edit.document().holds().stream().allMatch(member -> ledger.released.contains(member.owner()));
     }
 
     /** Slot order is the accepted manifest or the sealed original page and receipt order. */

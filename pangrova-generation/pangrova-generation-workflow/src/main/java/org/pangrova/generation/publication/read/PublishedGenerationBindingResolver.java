@@ -134,7 +134,10 @@ public final class PublishedGenerationBindingResolver {
                     || requested.stream().anyMatch(split->!split.getSourceId().equals(intent.sourceId())
                         || !split.getSourceSnapshot().equals(intent.sourceSnapshot()))) throw invalidOverlay();
             requested.forEach(GenerationSourceSplitValidator::validateSplit);
-            var ids=splitIdentities(requested).orElseThrow();
+            var ids=splitIdentities(requested).orElseThrow(Overlay::invalidOverlay);
+            // Compare before projecting a dispatch window. A valid subset cannot establish a full build.
+            if (intent.coverage() == GenerationSourceCoverage.COMPLETE_GENERATION
+                    && !splits.keySet().equals(ids.keySet())) throw invalidOverlay();
             var original=new HashMap<String,GenerationSplit>();
             ids.keySet().forEach(id->{if(splits.containsKey(id)) original.put(id,splits.get(id));});
             if (!matchesSourceRanges(original,ids)) throw invalidOverlay();
@@ -689,6 +692,20 @@ public final class PublishedGenerationBindingResolver {
         return Map.copyOf(selected);
     }
 
+    /** Equal totals cannot certify an index that dropped rows in one source and duplicated another. */
+    private static Map<String, Long> sourceRows(Map<String, GenerationSplit> splits, List<GenerationOutput> outputs) {
+        var rows = new HashMap<String, Long>();
+        for (var output : outputs) {
+            if (!"ROW_LOCATORS".equals(output.objectRole())) continue;
+            if (output.scope() != GenerationOutputScope.SOURCE_OBJECT
+                    || rows.putIfAbsent(output.sourceObjectId(), output.rowCount()) != null) {
+                throw Overlay.invalidOverlay();
+            }
+        }
+        if (!rows.keySet().equals(splits.keySet())) throw Overlay.invalidOverlay();
+        return rows;
+    }
+
     /** Both holds were admitted in the same Meta operation. Reopen the exact overlay for this reader. */
     private void forEachGeneratedAnnWindow(NativeIndexWindow index, LiveRead reader, List<List<DataSplit>> tasks,
             Consumer<GenerationJobStore.GeneratedAnnRead> completed) {
@@ -703,7 +720,11 @@ public final class PublishedGenerationBindingResolver {
         var physical = GenerationDependencySet.nativeSourceSnapshot(read.sourceId(), read.sourceSnapshot(),
                 identity.source());
         if (!read.manifestSha256().equals(original.manifestSha256())
-                || !index.splits().keySet().equals(overlay.splits().keySet())) throw Overlay.invalidOverlay();
+                || !index.splits().keySet().equals(overlay.splits().keySet())
+                || manifest.rowCount() != original.rowCount()
+                || !sourceRows(index.splits(), index.outputs()).equals(sourceRows(overlay.splits(), overlay.outputs()))) {
+            throw Overlay.invalidOverlay();
+        }
         var intent = new GenerationResolutionIntent(manifest.tenantId(), read.artifactId(),
                 GenerationOutputTypeIds.GENERATED_COLUMN_VALUES, read.generation(), read.sourceId(),
                 read.sourceSnapshot(), GenerationSourceCoverage.QUERY_SOURCE_SUBSET, Optional.of(physical));

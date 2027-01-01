@@ -407,6 +407,34 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
             return evaluate(acl -> acl.canManage(action, catalog, schema));
         }
 
+        void requireCurrentTableListing(String catalog, String schema) {
+            requireLive();
+            var original = verified.observation();
+            var check = new SourceCatalogAclView.Check(SourceCatalogAclView.Privilege.SHOW_TABLES, catalog, schema, null);
+            try {
+                var result = runtime.sourceCatalogAuthority().readCatalogAcl(original.tenant(), original.principal(),
+                        Optional.of(check), OptionalLong.of(original.authorizationRevision()), original.expiresAt(), workflow);
+                if (result instanceof SourceCatalogAuthorityClient.Unavailable failure) {
+                    if (failure.reason() == Reason.PERMISSION_DENIED) {
+                        throw new AccessDeniedException("Table listing permission changed");
+                    }
+                    throw new CatalogBackendException("Cannot confirm table listing: " + failure.reason());
+                }
+                var current = (SourceCatalogAuthorityClient.VerifiedCatalogAcl) result;
+                if (!current.observation().confirmsTableListing(original, catalog, schema)) {
+                    throw new AccessDeniedException("Table listing authorization changed");
+                }
+                current.requireLive();
+                requireLive();
+            } catch (StatusRuntimeException rpc) {
+                if (rpc.getStatus().getCode() == Status.Code.PERMISSION_DENIED
+                        || rpc.getStatus().getCode() == Status.Code.UNAUTHENTICATED) {
+                    throw new AccessDeniedException("Table listing authorization denied");
+                }
+                throw new CatalogBackendException("Cannot confirm current table listing", rpc);
+            }
+        }
+
         List<String> visibleNames(CatalogSnapshot catalog, Optional<String> schema) {
             requireLive();
             try {

@@ -87,8 +87,11 @@ after a Coordinator stops before its MetaServer acknowledgement commits.
 A terminal becomes eligible after the START acknowledgement commits.
 
 The Coordinator reads the pending count from MetaServer for its configured
-namespace. An outstanding claim continues to count toward the backlog. A successor
-can claim the same frozen fact after release or expiry. An earlier claim token
+namespace. An outstanding claim continues to count toward the backlog. When an
+HTTP send succeeds but the MetaServer acknowledgement remains unconfirmed, the
+Coordinator leaves the claim intact. A successor can claim the same frozen fact
+after expiry if the acknowledgement did not commit. A failed send can release
+its claim early. An earlier claim token
 cannot acknowledge the successor's delivery. Changing the namespace does not
 move a pending delivery to the new namespace.
 
