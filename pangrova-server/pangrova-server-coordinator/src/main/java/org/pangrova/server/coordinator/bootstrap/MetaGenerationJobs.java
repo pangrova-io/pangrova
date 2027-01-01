@@ -10,6 +10,7 @@ import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.enums.GenerationExecutionKind;
 import org.pangrova.generation.api.enums.GenerationGraphPurpose;
 import org.pangrova.generation.api.enums.GenerationJobState;
+import org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException;
 import org.pangrova.generation.api.identity.GenerationJobKey;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.generation.api.job.GenerationJob;
@@ -95,7 +96,9 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
         if (work.nextPage().isEmpty()) return Optional.empty();
         var original = restore(work.original());
         if (!original.dispatch().stageGraph().exchanges().isEmpty()) {
-            throw new IllegalStateException("Relational exchanges require an atomic stage cohort");
+            // No stage runtime took this graph. Defer the original job through the bounded
+            // scheduler path, before leasing any page. Other jobs in the poll can still run.
+            throw new GenerationSourceUnqualifiedException("Relational exchanges require an atomic stage cohort");
         }
         int rank = work.nextPage().orElseThrow();
         String pageId = work.initial().get(rank).id();
