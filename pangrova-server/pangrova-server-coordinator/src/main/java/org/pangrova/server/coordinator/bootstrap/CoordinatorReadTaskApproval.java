@@ -538,7 +538,10 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
             throw new SecurityException("Changed materialization output");
         }
         if (task.getSplitsCount()==0) {
-            if (scheduled.isPresent()) throw new SecurityException("Empty foreground proof cannot substitute a scheduled lease");
+            if (intent.interval().isPresent() || intent.dependency().isPresent()) {
+                throw new SecurityException("An empty declaration cannot replace a retained materialization input");
+            }
+            scheduled.ifPresent(MetaScheduledMaterializationRun::requireHolder);
             var evidence=MetaEmptyMaterializationEvidence.require(state);
             var selected=evidence.selection();
             selected.recheckOriginal(state.connectorAuthority());
@@ -549,9 +552,11 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
                 throw new SecurityException("Changed original empty materialization task");
             }
             var commitment=state.journalAcceptanceSha256(event);
-            var binding=CoordinatorMetaSqlSessionAdmission.initialQueryEvent(session.orElseThrow());
-            requireInsertAcceptance(event,state.journalGrant(),binding,selected.target(),
-                    session.orElseThrow().scopedRequestFingerprint(),commitment);
+            var binding = scheduled.map(MetaScheduledMaterializationRun::binding)
+                    .orElseGet(() -> CoordinatorMetaSqlSessionAdmission.initialQueryEvent(session.orElseThrow()));
+            var scoped = scheduled.map(MetaScheduledMaterializationRun::scopedRequestFingerprint)
+                    .orElseGet(() -> session.orElseThrow().scopedRequestFingerprint());
+            requireInsertAcceptance(event, state.journalGrant(), binding, selected.target(), scoped, commitment);
             var output=Sha256Digests.sha256Hex(write.writeOutputBinding());
             var authorization=org.pangrova.coordinator.query.task.write.ManagedInsertAuthority
                     .authorizationSha256(approval.receipt());

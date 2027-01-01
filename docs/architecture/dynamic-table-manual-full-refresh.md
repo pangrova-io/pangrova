@@ -147,6 +147,17 @@ enter that generation. The Worker commits an empty candidate with a real
 manifest, and subsequent rows become visible only after another refresh.
 An empty identity cannot serve as an incremental snapshot boundary.
 
+For a scheduled full refresh, MetaServer must also find the accepted occurrence
+and its live maintenance lease in the same view. The declaration must name one
+physical input. Its tenant, catalog incarnation, schema, table, UUID and
+authorization revision must still match. A missing read or failed lookup
+cannot establish an empty source. The Worker receives the zero-split writer
+only with the independently verified first-declaration proof and the original
+scheduled request. After publication, `SHOW MATERIALIZATION REFRESH HISTORY`
+records the scheduled execution. The superseded generation enters
+`SHOW MATERIALIZATION GC HISTORY` with decision `DEFER` and state `PENDING`
+while retention and reader clearance remain outstanding.
+
 - The definition revision, its captured session defaults, and the definer
   identity are immutable; a later refresh re-plans the stored definition under
   the same authority. The candidate schema and Native INSERT use those same

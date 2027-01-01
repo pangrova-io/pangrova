@@ -177,11 +177,19 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
                 processes.command("CREATE TABLE " + SOURCE + " (id BIGINT)", GRPC_TLS);
                 processes.query("CREATE DYNAMIC TABLE " + DYNAMIC
                         + " REFRESH_MODE = SNAPSHOT AS SELECT id FROM " + SOURCE, GRPC_TLS);
-                var empty = assertPublished(processes, DYNAMIC, "FULL", null);
+                var initial = assertPublished(processes, DYNAMIC, "FULL", null);
                 processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " SET TARGET_LAG = 'PT10S'", GRPC_TLS);
+                // No INSERT yet. This occurrence must use a leased empty-declaration proof,
+                // never the foreground CREATE grant or an inferred empty data scan.
+                Awaitility.await("scheduled refresh over an unchanged empty Iceberg declaration")
+                        .atMost(Duration.ofSeconds(75)).untilAsserted(() -> assertScheduledPublication(processes, initial));
                 processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " SUSPEND", GRPC_TLS);
+                var empty = assertPublished(processes, DYNAMIC, "FULL", null);
+                assertThat(empty).isNotEqualTo(initial);
+                assertThat(processes.materializationPhysical(DYNAMIC, empty).trigger()).isEqualTo("SCHEDULED");
                 processes.command("INSERT INTO " + SOURCE + " VALUES (42), (42), (57)", GRPC_TLS);
                 processes.restartQueryCoordinator();
+                assertScheduledHistory(processes, initial);
                 assertThat(assertPublished(processes, DYNAMIC, "FULL", null)).isEqualTo(empty);
                 assertThat(processes.query("SHOW DYNAMIC TABLES", GRPC_TLS).output())
                         .contains(DYNAMIC, "SUSPENDED", "PT10S", empty.toString());
@@ -261,6 +269,33 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
         for (var amount : actual) {
             if (amount != null) {
                 assertThat(amount.scale()).isEqualTo(8);
+            }
+        }
+    }
+
+    private static void assertScheduledHistory(IndependentLocalProcesses processes, UUID retired) throws Exception {
+        try (var connection = processes.openJdbc(); var statement = connection.createStatement()) {
+            try (var rows = statement.executeQuery("SHOW MATERIALIZATION REFRESH HISTORY FOR " + DYNAMIC)) {
+                boolean published = false;
+                while (rows.next()) {
+                    assertThat(rows.getString("object")).isEqualTo(DYNAMIC);
+                    published |= "SCHEDULED".equals(rows.getString("trigger"))
+                            && "PUBLISHED".equals(rows.getString("state"));
+                }
+                assertThat(published).isTrue();
+            }
+            try (var rows = statement.executeQuery("SHOW MATERIALIZATION GC HISTORY FOR " + DYNAMIC)) {
+                int found = 0;
+                while (rows.next()) {
+                    assertThat(rows.getString("object")).isEqualTo(DYNAMIC);
+                    if (retired.toString().equals(rows.getString("generation"))) {
+                        assertThat(rows.getString("decision")).isEqualTo("DEFER");
+                        assertThat(rows.getString("state")).isEqualTo("PENDING");
+                        assertThat(rows.getString("evidence")).isNotBlank();
+                        found++;
+                    }
+                }
+                assertThat(found).isOne();
             }
         }
     }

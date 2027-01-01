@@ -72,17 +72,62 @@ pub fn read_iceberg_input(
         let Some(held)=selected.ddl_owner(owner,context.source_route,context.now)? else {return Ok(None)};
         let Some((_,admission,receipt))=super::live_freeze(
             &mut selected,context.source_route,owner.execution_id.as_bytes(),context.now)? else {return Ok(None)};
-        if admission.owner.tenant!=request.tenant || admission.owner.principal!=request.principal
-            || held.anchor.query_tenant.as_deref()!=Some(request.tenant.as_str())
-            || crate::source::publication::require_freeze_outcome(&admission,&receipt).is_err()
-            || !journal::permits_ddl_statement(&mut selected,owner,*acceptance_sha256,&admission,
-                context.now,context.provider)? {
+        if admission.owner.tenant != request.tenant
+            || admission.owner.principal != request.principal
+            || held.anchor.query_tenant.as_deref() != Some(request.tenant.as_str())
+            || crate::source::publication::require_freeze_outcome(&admission, &receipt).is_err()
+        {
             return Ok(None);
         }
-        let horizon=through.min(held.member_expires_at).min(held.anchor.anchor.expires_at)
+        let mut horizon = through
+            .min(held.member_expires_at)
+            .min(held.anchor.anchor.expires_at)
             .min(admission.expires_at);
-        if horizon<=context.now || selected.exhausted {return Ok(None);}
-        return select_impl(&mut selected,request,context.now,horizon,false,true);
+        // A scheduled occurrence is never an ordinary DDL grant. It can observe only the
+        // single physical source of its own declaration while its original lease is active.
+        let expected = if let meta_protocol::source::query::QueryOrigin::ScheduledMaterialization(run) =
+            admission.origin
+        {
+            let Some(selection) = selected.scheduled_materialization(
+                run, &admission.owner, Some(owner), context.now,
+            )? else {
+                return Ok(None);
+            };
+            let [declared] = selection.declaration.identity.sources.as_slice() else {
+                return Ok(None);
+            };
+            let Some(source) = declared.ordinary() else {
+                return Ok(None);
+            };
+            if selection.schedule.lease.is_none()
+                || run.authorization_revision != request.authorization_revision
+                || source.tenant != request.tenant
+                || source.catalog != request.catalog
+                || source.catalog_incarnation != request.catalog_incarnation
+                || source.schema != request.schema
+                || source.table != request.table
+                || request.table_uuid.is_some_and(|id| id != source.table_uuid)
+                || !journal::permits_active_statement(
+                    &mut selected, owner, *acceptance_sha256, &admission, context.now, context.provider,
+                )?
+            {
+                return Ok(None);
+            }
+            horizon = horizon.min(selection.until);
+            Some(source.table_uuid)
+        } else {
+            if !journal::permits_ddl_statement(
+                &mut selected, owner, *acceptance_sha256, &admission, context.now, context.provider,
+            )? {
+                return Ok(None);
+            }
+            None
+        };
+        if horizon <= context.now || selected.exhausted {
+            return Ok(None);
+        }
+        return Ok(select_impl(&mut selected, request, context.now, horizon, false, true)?
+            .filter(|input| expected.is_none_or(|uuid| input.table.table_uuid == uuid)));
     }
     if matches!(request.purpose, IcebergReadPurpose::Quality { .. }) {
         let Some(expiry) = journal::quality_expiry(&mut selected, context, request)? else {

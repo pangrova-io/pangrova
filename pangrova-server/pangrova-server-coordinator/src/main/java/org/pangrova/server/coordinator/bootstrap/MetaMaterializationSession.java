@@ -367,9 +367,10 @@ final class MetaMaterializationSession {
                 catalog.name(), catalog.incarnationId(), catalog.revision(), table.schema(), table.table());
         var response = access.runtime().managedIcebergCatalogAuthority().inputs().read(target,
                 Optional.empty(), Optional.empty(), Optional.empty(), deadline, access.workflow());
-        if (response instanceof IcebergInputReader.Unavailable && scheduled.isEmpty()) {
-            // This is an explicit positive no-snapshot selection from the same
-            // original DDL owner. A failed latest read is never itself evidence.
+        if (response instanceof IcebergInputReader.Unavailable) {
+            // A failed latest read is never an empty result. The proof below must name the
+            // original owner and, for a scheduled occurrence, its leased physical source.
+            scheduled.ifPresent(MetaScheduledMaterializationRun::requireHolder);
             response=access.runtime().managedIcebergCatalogAuthority().inputs().readEmptyDeclaration(target,
                     Optional.empty(),Optional.empty(),binding.owner(),binding.acceptanceSha256(),deadline,access.workflow());
         }
