@@ -266,7 +266,7 @@ public final class GenerationClient {
         if (!"VECTOR_INDEX".equals(job.artifactType()) || !"BUILD".equals(job.executionKind())
                 || !SourceAuthorityChecks.digestMatches(owner.coordinatorCertificate(), certificate)
                 || position < 0 || position >= work.initial().size() || fence <= 0 || rank < -1 || rank >= 4096
-                || work.publication().isPresent() || work.cancelled().isPresent() || work.failed().isPresent()) {
+                || !work.canPrepareTask()) {
             throw invalid("Expected a live vector index page lease");
         }
         return ByteString.copyFrom(inputLease(work, owner, position, fence, rank));
@@ -320,7 +320,7 @@ public final class GenerationClient {
                 || !SourceAuthorityChecks.digestMatches(owner.coordinatorCertificate(), certificate)
                 || !job.executionId().equals(owner.anchor().executionId())
                 || position < 0 || position >= work.initial().size() || fence <= 0
-                || work.publication().isPresent() || work.cancelled().isPresent() || work.failed().isPresent()
+                || !work.canPrepareTask()
                 || hold.phase() != TrainingDatasetClient.Phase.PINNED
                 || hold.lance().filter(TrainingDatasetClient.LanceHold::coLocated).isEmpty()) {
             throw invalid("Expected a live ordinary Lance export page");
@@ -707,6 +707,12 @@ public final class GenerationClient {
             });
         }
 
+        /** Current ACLs can survive a terminal job. A lease and a commit-time check are still required. */
+        public boolean canPrepareTask() {
+            return grant.isPresent() && publication.isEmpty() && cancelled.isEmpty() && failed.isEmpty()
+                    && reported.filter(progress -> progress.completed() == progress.expected()).isEmpty();
+        }
+
         public List<Page> initial() {
             return firstStage(original);
         }
@@ -739,6 +745,9 @@ public final class GenerationClient {
     private long applyPage(Work work, DdlOwner owner, long epoch, int rank, long fence, Instant expires, PageAction action,
             SourceCatalogIntentCodec.Writer bodyWriter, Instant deadline, MetaCallDeadline workflow) {
         var pages = work.initial();
+        if (action == PageAction.ISSUE && !work.canPrepareTask()) {
+            throw invalid("Generation job cannot issue another task");
+        }
         if (action != PageAction.LEASE && fence == 0 || !SourceAuthorityChecks.digestMatches(owner.coordinatorCertificate(), certificate)
                 || epoch <= 0 || rank < 0 || rank >= pages.size() || fence < 0
                 || fence == 0 && work.nextPage().orElse(-1) != rank

@@ -76,6 +76,7 @@ class GenerationClientTest {
         var result = new GenerationClient.Work(job, java.util.Optional.empty(), java.util.Optional.empty(),
                 java.util.Optional.of(grant), java.util.Optional.empty(), java.util.Optional.empty(), progress);
         assertThat(result.publication()).isEmpty();
+        assertThat(result.canPrepareTask()).isFalse();
         assertThat(result.reported().orElseThrow().lastCompletedAt()).isEqualTo(at);
         assertThatThrownBy(() -> new GenerationClient.Work(job, java.util.Optional.empty(), java.util.Optional.empty(),
                 java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty(), progress))
@@ -104,6 +105,19 @@ class GenerationClientTest {
         var work=new GenerationClient.Work(job,java.util.Optional.empty(),java.util.Optional.empty(),
                 java.util.Optional.empty(),java.util.Optional.empty(),java.util.Optional.empty(),java.util.Optional.empty(),failed);
         assertThat(work.failed().orElseThrow().reported()).isOne();
+        var grant = java.util.Optional.of(new GenerationClient.Grant(
+                ByteString.copyFrom(Sha256Digests.sha256().digest(job.canonical())), java.util.Set.of("reader")));
+        var absent = java.util.Optional.<java.time.Instant>empty();
+        var active = new GenerationClient.Work(job, java.util.Optional.empty(), java.util.Optional.empty(),
+                grant, absent, java.util.Optional.empty());
+        assertThat(active.canPrepareTask()).isTrue();
+        var stopped = new GenerationClient.Work(job, java.util.Optional.empty(), java.util.Optional.empty(),
+                grant, absent, java.util.Optional.empty(), java.util.Optional.empty(), failed);
+        assertThat(stopped.canPrepareTask()).isFalse();
+        assertThat(stopped.failed()).isEqualTo(failed);
+        var cancelled = new GenerationClient.Work(job, java.util.Optional.empty(), java.util.Optional.empty(),
+                grant, java.util.Optional.of(at), java.util.Optional.empty());
+        assertThat(cancelled.canPrepareTask()).isFalse();
         assertThat(work.cancelled()).isEmpty();
         assertThat(work.reported()).isEmpty();
         assertThat(work.publication()).isEmpty();

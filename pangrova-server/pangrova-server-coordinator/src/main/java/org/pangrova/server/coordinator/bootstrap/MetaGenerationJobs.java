@@ -424,7 +424,7 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
                 "Generation requires an exact current source read policy"));
         var page = original.pages().stream().filter(v -> v.pageId().equals(lease.pageId())).findFirst().orElseThrow();
         var dispatch = original.dispatch();
-        if (work.cancelled().isPresent() || work.publication().isPresent() || !lease.expiresAt().isAfter(now)
+        if (!work.canPrepareTask() || !lease.expiresAt().isAfter(now)
                 || !dispatch.stageGraph().exchanges().isEmpty() || lease.attemptId() != 0
                 || !lease.dependencyPageIds().equals(page.dependencyPageIds())
                 || page.stageId() != lease.stageId() || page.partitionId() != lease.partitionId()
