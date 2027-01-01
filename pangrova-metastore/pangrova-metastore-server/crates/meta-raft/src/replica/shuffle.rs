@@ -53,7 +53,7 @@ pub(crate) async fn read(
     )
     .await?;
     let expires = match &selected.value {
-        Ok(Observation::Live(t, _)) => until.min(*t),
+        Ok(Observation::Live(t, _, _)) => until.min(*t),
         Ok(Observation::Proof(v)) => until.min(v.expires),
         _ => until,
     };

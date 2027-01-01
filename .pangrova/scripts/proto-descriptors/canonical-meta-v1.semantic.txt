@@ -7324,8 +7324,10 @@ file {
     field { name: "page" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "page" }
     field { name: "proof" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ShuffleProof" oneof_index: 0 json_name: "proof" }
     field { name: "recovery_state" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "recoveryState" proto3_optional: true }
+    field { name: "sealed" number: 10 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 2 json_name: "sealed" proto3_optional: true }
     oneof_decl { name: "result" }
     oneof_decl { name: "_recovery_state" }
+    oneof_decl { name: "_sealed" }
   }
   message_type {
     name: "ShuffleCustodyScope"

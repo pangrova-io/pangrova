@@ -83,6 +83,9 @@ message ShuffleCustodyObservation {
     ShuffleProof proof = 9;
   }
   optional uint32 recovery_state = 8;
+  // Always present for live_owner. A live sealed owner may settle or clean up,
+  // but cannot create a new allocation, grant or data access window.
+  optional bool sealed = 10;
 }
 message ShuffleCustodyScope {
   ShuffleCustodyOwner owner = 1;

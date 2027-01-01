@@ -212,8 +212,10 @@ impl Rpc for ShuffleService {
             .await;
         let (cut, out) = self.verified(result, auth)?;
         let mut recovery_state = None;
+        let mut sealed = None;
         let result = match out {
-            Observation::Live(t, r) => {
+            Observation::Live(t, r, closed) => {
+                sealed = Some(closed);
                 recovery_state = Some(u32::from(r));
                 R::OwnerExpiresAt(wire_time(t))
             }
@@ -259,6 +261,7 @@ impl Rpc for ShuffleService {
             cut: Some(cut),
             result: Some(result),
             recovery_state,
+            sealed,
         }))
     }
 }

@@ -126,7 +126,9 @@ impl Selection<'_, '_, '_> {
                 if let Some(owner) = &v.owner {
                     if (owner != &scope.owner
                         && !(matches!(v.mode, 2 | 8 | 9 | 10) && owner.token > scope.owner.token))
-                        || !self.live(owner)?
+                        || self.live_anchor(owner)?.is_none_or(|anchor| {
+                            anchor.shuffle_sealed && !matches!(v.mode, 2 | 9)
+                        })
                     {
                         return Ok(Err(Refusal::Permission));
                     }

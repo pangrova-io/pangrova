@@ -47,7 +47,7 @@ pub enum Query {
 
 pub enum Observation {
     Activation(u64),
-    Live(InstantValue, u8),
+    Live(InstantValue, u8, bool),
     Proof(Evidence),
     Scope(Option<Scope>),
     Next(Option<String>),
@@ -83,10 +83,7 @@ impl Selection<'_, '_, '_> {
         Ok(Some(record))
     }
     fn live(&mut self, owner: &Owner) -> io::Result<bool> {
-        Ok(self.expiry(owner)?.is_some())
-    }
-    fn expiry(&mut self, owner: &Owner) -> io::Result<Option<(InstantValue, u8)>> {
-        Ok(self.live_anchor(owner)?.map(|row| (row.anchor.expires_at, row.recovery_drain_state)))
+        Ok(self.live_anchor(owner)?.is_some())
     }
 
     fn live_anchor(&mut self, owner: &Owner) -> io::Result<Option<AnchorState>> {
@@ -179,8 +176,8 @@ impl Selection<'_, '_, '_> {
                 .map(Observation::Proof)),
             Query::Prepare(_) => Ok(Ok(Observation::Activation(activation))),
             Query::Live(owner) => Ok(self
-                .expiry(&owner)?
-                .map(|(t, r)| Observation::Live(t, r))
+                .live_anchor(&owner)?
+                .map(|row| Observation::Live(row.anchor.expires_at, row.recovery_drain_state, row.shuffle_sealed))
                 .ok_or(Refusal::Permission)),
             Query::Scope(query) => Ok(Ok(Observation::Scope(self.scope(&query)?))),
             Query::Next(after) => Ok(Ok(Observation::Next(self.next(&after)?))),
