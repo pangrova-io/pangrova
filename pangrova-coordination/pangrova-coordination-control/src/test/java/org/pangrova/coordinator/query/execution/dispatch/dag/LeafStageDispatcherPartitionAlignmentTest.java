@@ -3,6 +3,16 @@ package org.pangrova.coordinator.query.execution.dispatch.dag;
 import org.pangrova.coordinator.query.execution.dispatch.shuffle.ExchangeSourceBuilder;
 import org.pangrova.coordinator.query.execution.split.QuerySplit;
 import org.pangrova.coordinator.query.execution.dispatch.dag.binding.StageSplitPartitions;
+import org.pangrova.coordination.api.membership.WorkerShuffleDeployment;
+import org.pangrova.coordinator.scheduler.placement.DefaultWorkerSelector;
+import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
+import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.coordinator.worker.WorkerManager;
+import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry;
+import org.pangrova.scheduler.api.exception.NoAvailableWorkerException;
+import org.pangrova.scheduler.api.resource.SpillBudget;
+import org.pangrova.scheduler.placement.TaskScheduler;
+import org.pangrova.scheduler.strategies.placement.LoadBalancedStrategy;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.shuffle.api.ShuffleCommitReceipt;
@@ -33,6 +43,7 @@ import org.apache.calcite.plan.volcano.VolcanoPlanner;
 import org.apache.calcite.rel.logical.LogicalValues;
 import org.apache.calcite.rex.RexBuilder;
 import java.util.Map;
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -171,6 +182,41 @@ class LeafStageDispatcherPartitionAlignmentTest {
             assertThat(config.serdeFormat()).isEqualTo("ARROW_BATCH");
             assertThat(config.numPartitions()).isEqualTo(partitions);
         }
+    }
+
+    @Test
+    void remotePlacementCombinesThePrivateListenerWithTheOriginalReadRoleBeforeIssue() {
+        var deployment = new WorkerShuffleDeployment("REMOTE", "pangrova");
+        var workers = new WorkerManager(20_000, 60_000, new InMemoryWorkerRegistry(), deployment);
+        var ordinary = remoteWorker("ordinary", 0, deployment);
+        var secured = remoteWorker("secured", 8443, deployment);
+        workers.registerWorker(ordinary);
+        workers.registerWorker(secured);
+        var selector = new DefaultWorkerSelector(workers,
+                new TaskScheduler(new LoadBalancedStrategy(), ignored -> Optional.of("default")),
+                null, new SpillBudget(0L)).bindStagePlacement(null);
+        var output = LeafStageDispatcher.requireReadTransport(Optional.empty(), true, false).orElseThrow();
+        var input = LeafStageDispatcher.requireReadTransport(Optional.empty(), false, true).orElseThrow();
+        assertThat(selector.selectMatchingCohortWorker(null, List.of(), List.of(), 0, Map.of(), Map.of(), output)
+                .workerId()).isEqualTo(secured.workerId());
+        assertThat(selector.selectMatchingScanWorker(null, List.of(), List.of(), 1, Map.of(), input)
+                .workerId()).isEqualTo(secured.workerId());
+        java.util.function.Predicate<WorkerInfo> role = worker -> worker.workerId().equals(ordinary.workerId());
+        var both = LeafStageDispatcher.requireReadTransport(Optional.of(role), true, true).orElseThrow();
+        assertThatThrownBy(() -> selector.selectMatchingCohortWorker(
+                null, List.of(), List.of(), 1, Map.of(), Map.of(), both))
+                .isInstanceOf(NoAvailableWorkerException.class);
+        assertThat(LeafStageDispatcher.requireReadTransport(Optional.of(role), false, false)).contains(role);
+        assertThat(LeafStageDispatcher.requireReadTransport(Optional.empty(), false, false)).isEmpty();
+    }
+
+    private static WorkerInfo remoteWorker(String id, int privatePort, WorkerShuffleDeployment deployment) {
+        var worker = TestWorkerInfoBuilder.active(id, id + ".test", 8080, 9090);
+        return new WorkerInfo(id, worker.host(), worker.httpPort(), worker.transportPort(), 9091,
+                worker.healthState(), worker.memoryPressure(), worker.cpuUtilization(), worker.inFlightTaskCount(),
+                worker.availableMemoryBytes(), worker.lastHeartbeat(), worker.performanceScore(), "default",
+                worker.protocolVersion(), null, List.of(), null, worker.capabilityInventory(), privatePort,
+                worker.workerExecutionIdentity(), deployment);
     }
 
     @Test

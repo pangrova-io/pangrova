@@ -23,6 +23,7 @@ import org.pangrova.protocol.catalog.NativeOfficialIndexReadCodec;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
 import org.pangrova.protocol.v2.ResultColumnLogicalType;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableStageRuntime;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.OriginalResultIssuanceGate;
@@ -306,7 +307,8 @@ final class LeafStageDispatcher {
         int taskCount = prepared.registration().expectedProducerCount();
         var candidates = placeCompleteCohort(placement, taskCount, taskCount, prepared::partitionWork,
                 (partition, work, windowWork, assigned) -> placement.selectMatchingCohortWorker(
-                        prepared.tenant(), List.of(), List.of(), work, windowWork, assigned, qualification),
+                        prepared.tenant(), List.of(), List.of(), work, windowWork, assigned,
+                        qualification.and(LeafStageDispatcher::remoteTransport)),
                 (partition, worker, grant) -> prepared.request(
                         partition, grant, deadline, now, registered.allocation(), registered.handle()));
         var issued = partitions.dispatchRecoveredAdaptiveCompute(candidates, registered.issuance(), onCommitted);
@@ -326,7 +328,8 @@ final class LeafStageDispatcher {
         int partitions = gate.partitionCount();
         return placeCompleteCohort(placement, partitions, partitions, gate::partitionWork,
                 (partition, work, windowWork, assigned) -> placement.selectMatchingCohortWorker(
-                        gate.tenantId(), List.of(), List.of(), work, windowWork, assigned, qualification),
+                        gate.tenantId(), List.of(), List.of(), work, windowWork, assigned,
+                        qualification.and(LeafStageDispatcher::remoteTransport)),
                 (partition, worker, grant) -> gate.preparePartition(partition, grant, deadline, now));
     }
 
@@ -566,7 +569,7 @@ final class LeafStageDispatcher {
         if (nativeIndex.isPresent()) {
             return prepared.placement().selectMatchingCohortWorker(input.session().tenantId(),
                     prepared.partitionFilePaths().get(partition), bindings, work, windowWork, assigned,
-                    nativeIndex.orElseThrow());
+                    withReadTransport(prepared, nativeIndex).orElseThrow());
         }
         var replacement = prepared.writePlacement();
         if (replacement.isPresent()) {
@@ -574,7 +577,7 @@ final class LeafStageDispatcher {
         }
         var stageWriter = frozenStageWriter(input);
         if (stageWriter.isPresent()) return selectFrozenStageWriter(input, prepared, stageWriter.orElseThrow());
-        var retained = retainedFormatPlacement(input, prepared, partition);
+        var retained = readPlacement(input, prepared, partition);
         if (retained.isPresent()) {
             return prepared.placement().selectMatchingCohortWorker(input.session().tenantId(),
                     prepared.partitionFilePaths().get(partition), bindings, work, windowWork, assigned,
@@ -588,6 +591,34 @@ final class LeafStageDispatcher {
         return prepared.placement().selectCohortWorker(input.session().tenantId(),
                 work > 0 ? prepared.partitionFilePaths().get(partition) : List.of(),
                 bindings, work, windowWork, assigned);
+    }
+
+    private Optional<Predicate<WorkerInfo>> readPlacement(LeafDispatch input, PreparedDispatch prepared,
+            int partition) {
+        var retained = retainedFormatPlacement(input, prepared, partition);
+        if (input.writeConfig() != null || input.indexReadWorker().isPresent()
+                || input.synchronousInsert().isPresent()) return retained;
+        return withReadTransport(prepared, retained);
+    }
+
+    private Optional<Predicate<WorkerInfo>> withReadTransport(PreparedDispatch prepared,
+            Optional<Predicate<WorkerInfo>> role) {
+        return requireReadTransport(role, remoteShuffle && prepared.shuffleConfig() != null,
+                prepared.exchangeInputs().hasExternal());
+    }
+
+    // A REMOTE deployment also runs ordinary tasks. Only actual external inputs and outputs
+    // require a private listener, before an individual or complete cohort is durably issued.
+    static Optional<Predicate<WorkerInfo>> requireReadTransport(Optional<Predicate<WorkerInfo>> role,
+            boolean producer, boolean consumer) {
+        if (!producer && !consumer) return role;
+        Predicate<WorkerInfo> transport = LeafStageDispatcher::remoteTransport;
+        return Optional.of(role.map(transport::and).orElse(transport));
+    }
+
+    private static boolean remoteTransport(WorkerInfo worker) {
+        var installed = worker.shuffleDeployment();
+        return worker.copyTaskTlsPort() > 0 && installed != null && "REMOTE".equals(installed.mode());
     }
 
     private Optional<java.util.function.Predicate<WorkerInfo>> retainedFormatPlacement(
@@ -697,7 +728,7 @@ final class LeafStageDispatcher {
         if (nativeIndex.isPresent()) {
             return prepared.placement().selectMatchingScanWorker(input.session().tenantId(),
                     prepared.partitionFilePaths().get(partition), bindings, work, windowWork,
-                    nativeIndex.orElseThrow());
+                    withReadTransport(prepared, nativeIndex).orElseThrow());
         }
         var replacement = prepared.writePlacement();
         if (replacement.isPresent()) {
@@ -705,7 +736,7 @@ final class LeafStageDispatcher {
         }
         var stageWriter = frozenStageWriter(input);
         if (stageWriter.isPresent()) return selectFrozenStageWriter(input, prepared, stageWriter.orElseThrow());
-        var retained = retainedFormatPlacement(input, prepared, partition);
+        var retained = readPlacement(input, prepared, partition);
         if (retained.isPresent()) {
             return prepared.placement().selectMatchingScanWorker(input.session().tenantId(),
                     prepared.partitionFilePaths().get(partition), input.boundPlan().operatorBindings(),
