@@ -229,6 +229,13 @@ impl Selection<'_, '_, '_> {
             _ => return Ok(Err(Refusal::Conflict)),
         };
         let current = self.row(Key::Allocation(&request.shuffle))?;
+        // The binding survives cleanup. A fresh query has no generation row and
+        // must still be denied ownership of the old prefix.
+        if let Some(Row::Allocation(old)) = &current {
+            if old.owner.query != owner.query || old.owner.token > owner.token {
+                return Ok(Err(Refusal::Permission));
+            }
+        }
         let generation = self.row(Key::Generation(&owner.query, request.stage, request.epoch))?;
         let binding = match (current, generation) {
             (None, None) => {
@@ -243,9 +250,6 @@ impl Selection<'_, '_, '_> {
             (Some(Row::Allocation(old)), Some(Row::Generation { shuffle, .. }))
                 if shuffle == request.shuffle =>
             {
-                if old.owner.query != owner.query || old.owner.token > owner.token {
-                    return Ok(Err(Refusal::Permission));
-                }
                 let old = Registration {
                     owner: owner.clone(),
                     ..old

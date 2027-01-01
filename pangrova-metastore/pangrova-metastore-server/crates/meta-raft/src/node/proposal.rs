@@ -1,7 +1,48 @@
 //! One proposal gate accounts for queue time, retained capacity and append uncertainty.
 use super::{err, MetaConfig, RunningGroup};
-use meta_protocol::command::InstantValue;
+use crate::replica::ReadFailure;
+use meta_protocol::command::{InstantValue, TypedResponse};
+use meta_protocol::shuffle::record::Refusal;
 use std::{io, sync::Arc};
+
+// Only the signed budget check inside the gate can prove that this
+// proposal never reached Raft. An I/O error with the same kind during
+// append, apply or a read cannot establish that fact.
+#[derive(Debug)]
+struct LogAdmissionDenied(io::Error);
+
+impl std::fmt::Display for LogAdmissionDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for LogAdmissionDenied {}
+
+fn admission_error(error: io::Error) -> io::Error {
+    match error.kind() {
+        io::ErrorKind::StorageFull => io::Error::new(error.kind(), LogAdmissionDenied(error)),
+        _ => error,
+    }
+}
+
+fn control_failure(error: io::Error) -> ReadFailure {
+    match error.kind() {
+        io::ErrorKind::TimedOut => ReadFailure::DeadlineExceeded,
+        io::ErrorKind::InvalidInput => ReadFailure::PermissionDenied,
+        _ => ReadFailure::Unavailable,
+    }
+}
+
+fn shuffle_failure(error: io::Error) -> Result<TypedResponse, ReadFailure> {
+    if error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<LogAdmissionDenied>())
+    {
+        Ok(TypedResponse::ShuffleRejected(Refusal::Capacity))
+    } else {
+        Err(control_failure(error))
+    }
+}
 
 #[cfg(test)]
 tokio::task_local! {
@@ -26,9 +67,17 @@ impl RunningGroup {
         deadline: crate::replica::ReadDeadline,
         clock: Arc<dyn crate::replica::TrustedReadClock>,
     ) -> Result<meta_protocol::command::TypedResponse, crate::replica::ReadFailure> {
-        self.submit_root_control_with_id(command, deadline, clock)
+        let shuffle = matches!(&command, meta_protocol::command::TypedCommand::Shuffle(_));
+        self.submit_root_inner(command, Some((deadline, clock)))
             .await
             .map(|(_, reply)| reply)
+            .or_else(|error| {
+                if shuffle {
+                    shuffle_failure(error)
+                } else {
+                    Err(control_failure(error))
+                }
+            })
     }
     pub(crate) async fn submit_root_control_with_id(
         &self,
@@ -44,15 +93,7 @@ impl RunningGroup {
     > {
         self.submit_root_inner(command, Some((deadline, clock)))
             .await
-            .map_err(|e| {
-                if e.kind() == io::ErrorKind::TimedOut {
-                    crate::replica::ReadFailure::DeadlineExceeded
-                } else if e.kind() == io::ErrorKind::InvalidInput {
-                    crate::replica::ReadFailure::PermissionDenied
-                } else {
-                    crate::replica::ReadFailure::Unavailable
-                }
-            })
+            .map_err(control_failure)
     }
     // Same actual owner/gate for bootstrap, root admin and original provider
     // admission. Internal typed callers cannot choose reserved capacity.
@@ -171,7 +212,7 @@ impl RunningGroup {
                 .await?
             {
                 receipt_fence = used.receipt_fence();
-                used.require(max, reserved)?;
+                used.require(max, reserved).map_err(admission_error)?;
             }
             if receipt_work && receipt_fence.is_none() {
                 return Err(io::Error::new(
@@ -271,5 +312,31 @@ impl RunningGroup {
                 .map_err(err)?,
             None => task.await.map_err(err)?,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shuffle_only_reports_capacity_for_signed_admission_denial() {
+        let full = || io::Error::from(io::ErrorKind::StorageFull);
+        assert!(matches!(
+            shuffle_failure(admission_error(full())),
+            Ok(TypedResponse::ShuffleRejected(Refusal::Capacity))
+        ));
+        assert!(matches!(
+            shuffle_failure(full()),
+            Err(ReadFailure::Unavailable)
+        ));
+        assert!(matches!(
+            shuffle_failure(admission_error(io::Error::other("reserve underflow"))),
+            Err(ReadFailure::Unavailable)
+        ));
+        assert!(matches!(
+            shuffle_failure(io::Error::from(io::ErrorKind::TimedOut)),
+            Err(ReadFailure::DeadlineExceeded)
+        ));
     }
 }

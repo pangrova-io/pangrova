@@ -6,8 +6,10 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.HexFormat;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 import com.google.protobuf.ByteString;
 import io.grpc.ManagedChannel;
@@ -31,7 +33,7 @@ import org.pangrova.shuffle.checksum.ShuffleChecksums;
 import org.pangrova.shuffle.config.ShuffleServiceConfig;
 import org.pangrova.shuffle.server.ShuffleServiceModel.RegisterCommand;
 
-/** The sole transport for Shuffle custody. Neither retries nor automatic endpoint failover are enabled. */
+/** One custody submission. A lost reply permits only a read of the original receipt. */
 final class MetaShuffleClient implements AutoCloseable {
     private static final String NAMESPACE = "PANGROVA-META-SHUFFLE-NAMESPACE-V1\0";
 
@@ -151,6 +153,7 @@ final class MetaShuffleClient implements AutoCloseable {
     private static RuntimeException failure(StatusRuntimeException exception) {
         return switch (exception.getStatus().getCode()) {
             case PERMISSION_DENIED, UNAUTHENTICATED -> new SecurityException("shuffle authority denied", exception);
+            case RESOURCE_EXHAUSTED -> new IllegalStateException("shuffle authority capacity exhausted", exception);
             case ABORTED -> new IllegalStateException("shuffle metadata conflict or missing original", exception);
             default -> new IllegalStateException("shuffle authority unavailable", exception);
         };
@@ -165,17 +168,9 @@ final class MetaShuffleClient implements AutoCloseable {
         var digest = ByteString.copyFrom(ShuffleChecksums.sha256(body));
         var request = ApplyShuffleCustodyRequest.newBuilder().setCanonicalIntent(ByteString.copyFrom(body))
                 .setIntentSha256(digest).build();
-        ShuffleCustodyReceipt receipt;
-        try {
-            receipt = rpc().applyShuffleCustody(request);
-        } catch (StatusRuntimeException error) {
-            Status.Code code = error.getStatus().getCode();
-            if (code != Status.Code.DEADLINE_EXCEEDED && code != Status.Code.UNAVAILABLE
-                    && code != Status.Code.UNKNOWN && code != Status.Code.CANCELLED) {
-                throw failure(error);
-            }
-            receipt = original(op, digest, error);
-        }
+        var receipt = submitOnce(op, digest, () -> rpc().applyShuffleCustody(request),
+                () -> rpc().readOriginalShuffleCustody(ReadOriginalShuffleCustodyRequest.newBuilder()
+                        .setAuthority(authority()).setOperationId(op).setIntentSha256(digest).build()));
         verify(receipt.getCut());
         if (!receipt.getIntentSha256().equals(digest) || !receipt.getOperationId().equals(op)
                 || receipt.getCommittedRevision() <= 0
@@ -185,14 +180,29 @@ final class MetaShuffleClient implements AutoCloseable {
         return receipt.getCommittedRevision();
     }
 
-    private ShuffleCustodyReceipt original(ByteString operation, ByteString digest, StatusRuntimeException failure) {
+    private static boolean isTransient(StatusRuntimeException error) {
+        Status.Code code = error.getStatus().getCode();
+        return code == Status.Code.DEADLINE_EXCEEDED || code == Status.Code.UNAVAILABLE
+                || code == Status.Code.UNKNOWN || code == Status.Code.CANCELLED;
+    }
+
+    static ShuffleCustodyReceipt submitOnce(ByteString operation, ByteString digest,
+            Supplier<ShuffleCustodyReceipt> submit, Supplier<ShuffleCustodyReceipt> readOriginal) {
         try {
-            return rpc().readOriginalShuffleCustody(ReadOriginalShuffleCustodyRequest.newBuilder()
-                    .setAuthority(authority()).setOperationId(operation).setIntentSha256(digest).build());
-        } catch (StatusRuntimeException unavailable) {
-            unavailable.addSuppressed(failure);
-            throw new IllegalStateException("shuffle outcome unknown for operation " + java.util.HexFormat.of().formatHex(operation.toByteArray()),
-                    unavailable);
+            return submit.get();
+        } catch (StatusRuntimeException submission) {
+            if (!isTransient(submission)) throw failure(submission);
+            try {
+                return readOriginal.get();
+            } catch (StatusRuntimeException lookup) {
+                // A missing receipt cannot rule out a delayed commit of the first submission.
+                var hex = HexFormat.of();
+                var pending = new IllegalStateException("shuffle outcome unknown for operation "
+                        + hex.formatHex(operation.toByteArray()) + " intent " + hex.formatHex(digest.toByteArray()),
+                        submission);
+                pending.addSuppressed(lookup);
+                throw pending;
+            }
         }
     }
 

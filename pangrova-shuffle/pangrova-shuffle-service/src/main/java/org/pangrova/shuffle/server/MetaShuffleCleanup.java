@@ -78,7 +78,8 @@ abstract class MetaShuffleCleanup implements ShuffleCleanupStore {
 
     private CleanupPlan claim(ShuffleCustodyState cut, CleanupCommand command, CleanupLease lease) {
         cut.dropExpired();
-        if (!cut.pins.isEmpty() || blockedUntil(cut) > cut.now) {
+        long blocked = blockedUntil(cut);
+        if (!cut.pins.isEmpty() || blocked > cut.now) {
             if (command != null && cut.scope.getPhase() == Phase.ACTIVE) {
                 cut.generation = Math.addExact(cut.scope.getRevision(), 1);
                 cut.publish(client, 2, command.owner(), lease.expiresAtMs());
@@ -91,7 +92,13 @@ abstract class MetaShuffleCleanup implements ShuffleCleanupStore {
         boolean active = cut.scope.getPhase() == Phase.ACTIVE;
         cut.lease = lease.owner();
         cut.leaseUntil = lease.expiresAtMs();
-        cut.uncertain |= blockedUntil(cut) != 0;
+        if (!cut.uncertain && blocked != 0) {
+            cut.uncertain = true;
+            for (var item : cut.items.values()) {
+                item.terminalSweep = MetaShuffleBatches.recoveryAfter(item.inventory) == 0;
+                if (!item.terminalSweep) item.sweepDue = cut.now;
+            }
+        }
         if (active) cut.generation = Math.addExact(cut.scope.getRevision(), 1);
         if (command != null) {
             cut.publish(client, active ? 2 : 9, command.owner(), cut.leaseUntil);
@@ -140,12 +147,14 @@ abstract class MetaShuffleCleanup implements ShuffleCleanupStore {
 
     @Override
     public Optional<String> claimUncertainSweep(String owner, long duration) {
+        if (owner.isBlank() || duration <= 0) throw new IllegalArgumentException("invalid shuffle sweep lease");
         for (String id = next(""); id != null; id = next(id)) {
             var cut = scope(id);
             if (cut.scope.getPhase() != Phase.CLEANED || !cut.uncertain) continue;
             for (var candidate : cut.items.entrySet()) {
                 var entry = candidate.getValue();
-                if (entry.sweepDue > cut.now) continue;
+                // A terminal claim interrupted before completion still has an owner.
+                if (entry.sweepDue > cut.now || entry.terminalSweep && entry.sweepOwner.isEmpty()) continue;
                 entry.sweepOwner = owner;
                 entry.terminalSweep = MetaShuffleBatches.recoveryAfter(entry.inventory) == 0;
                 entry.sweepDue = Math.addExact(cut.now, duration);
@@ -167,7 +176,9 @@ abstract class MetaShuffleCleanup implements ShuffleCleanupStore {
             }
             long until = entry.sweepDue;
             if (completed) entry.sweepOwner = "";
-            entry.sweepDue = completed && entry.terminalSweep ? Long.MAX_VALUE : Math.addExact(cut.now, duration);
+            // The cleanup receipt records the original handoff. Only the claimed
+            // prefix retires and only if it was settled before the listing began.
+            entry.sweepDue = completed && entry.terminalSweep ? 0 : Math.addExact(cut.now, duration);
             cut.publish(client, 6, null, until);
             return;
         }

@@ -33,7 +33,9 @@ import io.grpc.stub.ClientCallStreamObserver;
 import io.grpc.stub.ClientResponseObserver;
 
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -117,34 +119,44 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     private static ExecutionOwnerIdentity original;
     private static final java.util.Map<String, Long> LEASES = new java.util.LinkedHashMap<>();
 
-    @org.junit.jupiter.api.AfterEach
-    void releaseExecutionLeases() {
-        for (var entry : LEASES.entrySet()) {
-            var retired = authority.retire(entry.getKey(), entry.getValue());
-            assertThat(retired.fencingToken()).isEqualTo(entry.getValue());
-        }
-        LEASES.clear();
-    }
-
     @BeforeAll
     static void startBackends() throws Exception {
         tls = new TestTlsAuthority(workspace);
         leaf = tls.issue("service", "localhost", false);
-        authority = MetaShuffleAuthority.start(workspace, leaf.certificateChain(), tls.root());
         MINIO.start();
-        try (var store = MetaShuffleStore.create(config())) {
-            store.requireObjectNamespace(config().objectStorage());
-        }
         try (S3Client client = s3Client()) {
             client.createBucket(CreateBucketRequest.builder().bucket(BUCKET).build());
         }
     }
 
+    @BeforeEach
+    void startAuthority(@TempDir Path scenario) throws Exception {
+        // A signed Root without archive release has a finite log. Share it across restarts
+        // of the same scenario, never across unrelated cleanup inventories and lease histories.
+        authority = MetaShuffleAuthority.start(scenario, leaf.certificateChain(), tls.root());
+        try (var store = MetaShuffleStore.create(config())) {
+            store.requireObjectNamespace(config().objectStorage());
+        }
+    }
+
+    @AfterEach
+    void releaseExecutionLeases() throws Exception {
+        try (var selected = authority) {
+            for (var entry : LEASES.entrySet()) {
+                var retired = selected.retire(entry.getKey(), entry.getValue());
+                assertThat(retired.fencingToken()).isEqualTo(entry.getValue());
+            }
+        } finally {
+            LEASES.clear();
+            original = null;
+            authority = null;
+        }
+    }
+
     @AfterAll
     static void stopBackends() throws Exception {
-        MINIO.stop();
         try {
-            if (authority != null) authority.close();
+            MINIO.stop();
         } finally {
             if (tls != null) tls.close();
         }
@@ -514,23 +526,36 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         try (var client = s3Client(); var store = MetaShuffleStore.create(config())) {
             var allocation = store.register(registerCommand(query, shuffle, 1, System.currentTimeMillis() + 300_000));
             UUID written = UUID.fromString(store.beginManifestWrite(allocation, key, 50));
-            store.beginManifestWrite(allocation, key, 50);
+            UUID wrongKey = UUID.fromString(store.beginManifestWrite(allocation, key, 50));
+            byte[] other = {8};
+            byte[] otherDigest = ShuffleChecksums.sha256(other);
+            String otherKey = ShufflePartitionManifest.objectKey(shuffle, otherDigest);
+            UUID wrongId = UUID.fromString(store.beginManifestWrite(allocation, otherKey, 50));
             client.createBucket(request -> request.bucket(bucket));
             client.putBucketVersioning(request -> request.bucket(bucket)
                     .versioningConfiguration(config -> config.status(BucketVersioningStatus.ENABLED)));
             var storage = ShuffleStorageFixture.open(client, bucket, "integration");
             storage.putManifestNode(key, bytes, digest, written);
             client.deleteObject(request -> request.bucket(bucket).key("integration/" + key));
-            expireWriteReservations(shuffle, 2);
+            // An exact key with an unknown reservation and a known reservation
+            // on a foreign key cannot settle either pending write.
+            storage.putManifestNode(otherKey, other, otherDigest, UUID.randomUUID());
+            byte[] foreign = {9};
+            byte[] foreignDigest = ShuffleChecksums.sha256(foreign);
+            storage.putManifestNode(ShufflePartitionManifest.objectKey(shuffle, foreignDigest),
+                    foreign, foreignDigest, wrongKey);
+            expireWriteReservations(shuffle, 3);
             var cleanup = new ShuffleCleanupCoordinator(store, storage, Clock.systemUTC());
             assertThat(cleanup.cleanup(new CleanupCommand(query, owner())).uncertainWriteHandoff()).isTrue();
-            assertThat(writeReservations(shuffle)).isOne();
+            assertThat(MetaShuffleBatches.inventory(store.readRetiring(shuffle)).windows)
+                    .containsOnlyKeys(wrongKey, wrongId);
             assertThat(cleanup.sweepUncertainPrefixes(1)).isOne();
-            assertThat(writeReservations(shuffle)).isOne();
+            assertThat(MetaShuffleBatches.inventory(store.readRetiring(shuffle)).windows)
+                    .containsOnlyKeys(wrongKey, wrongId);
             assertThat(isUncertainSweepScheduled(shuffle)).isTrue();
             assertThat(storage.listVersions(shuffle + "/", 10).versions()).isEmpty();
         } finally {
-            isolateUnresolvedScope(shuffle);
+            assertRetiredSweepState(shuffle);
         }
     }
 
@@ -1572,7 +1597,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             assertThat(hasTombstone(shuffle)).isTrue();
             assertThat(store.claimUncertainSweep(UUID.randomUUID().toString(), 300_000)).isEmpty();
             store.completeCleanup(plan);
-            isolateUnresolvedScope(shuffle);
+            assertRetiredSweepState(shuffle);
         }
     }
 
@@ -1679,10 +1704,10 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         try (MetaShuffleStore store = MetaShuffleStore.create(config())) {
             assertThatThrownBy(() -> store.register(registerCommand(
                     freshQueryId, shuffleId, 1, System.currentTimeMillis() + 60_000)))
-                    .isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("metadata conflict");
+                    .isInstanceOf(SecurityException.class).hasMessageContaining("shuffle authority denied");
+            assertThat(store.findAllocation(shuffleId)).isEmpty();
         }
-        isolateUnresolvedScope(shuffleId);
+        assertRetiredSweepState(shuffleId);
     }
 
     @Test
@@ -1704,8 +1729,9 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             var manifest = store.beginManifestWrite(
                     store.findAllocation(shuffleId).orElseThrow(), manifestKey, 50);
             expireWriteReservations(shuffleId, 2);
-            var receipt = engine.cleanup(CleanupRequest.newBuilder().setQueryId(queryId)
-                    .setExecutionOwner(owner()).setAccessCapability(registered.getCleanupCapability()).build());
+            var cleanup = CleanupRequest.newBuilder().setQueryId(queryId)
+                    .setExecutionOwner(owner()).setAccessCapability(registered.getCleanupCapability()).build();
+            var receipt = engine.cleanup(cleanup);
             assertThat(receipt.getUncertainWriteHandoff()).isTrue();
             assertThat(writeReservations(shuffleId)).isEqualTo(2);
 
@@ -1743,13 +1769,15 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
                     .prefix("integration/" + shuffleId + "/").build()).contents()).isEmpty();
             assertThat(isUncertainSweepScheduled(shuffleId)).isFalse();
             assertThat(engine.sweepUncertainWritePrefixes(1)).isZero();
+            assertThat(engine.cleanup(cleanup)).isEqualTo(receipt);
 
             String nextQuery = "after-final-sweep-" + UUID.randomUUID();
             seedAnchor(nextQuery);
             assertThatThrownBy(() -> store.register(registerCommand(nextQuery, shuffleId, 1, System.currentTimeMillis() + 60_000)))
-                    .isInstanceOf(SecurityException.class).hasMessageContaining("remains fenced");
+                    .isInstanceOf(SecurityException.class).hasMessageContaining("shuffle authority denied");
+            assertThat(store.findAllocation(shuffleId)).isEmpty();
         } finally {
-            isolateUnresolvedScope(shuffleId);
+            assertRetiredSweepState(shuffleId);
         }
     }
 
@@ -1800,7 +1828,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             assertThat(engine.sweepUncertainWritePrefixes(1)).isOne();
             assertThat(isUncertainSweepScheduled(shuffleId)).isFalse();
         } finally {
-            isolateUnresolvedScope(shuffleId);
+            assertRetiredSweepState(shuffleId);
         }
     }
 
@@ -1840,6 +1868,8 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         seedAnchor(query);
         try (var store = MetaShuffleStore.create(config())) {
             var allocation = store.register(registerCommand(query, shuffleId, 1, System.currentTimeMillis() + 60_000));
+            // A sibling without a pending write must not consume the first sweep lease.
+            store.register(registerCommand(query, "confirmed-" + shuffleId, 2, System.currentTimeMillis() + 60_000));
             store.beginManifestWrite(allocation, ShufflePartitionManifest.objectKey(shuffleId, new byte[32]), 50);
             expireWriteReservations(shuffleId, 1);
             var plan = claimCleanup(store, new CleanupCommand(query, owner()), lease("lease-test"));
@@ -1862,7 +1892,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             assertThat(isUncertainSweepScheduled(shuffleId)).isTrue();
             assertThat(first.claimUncertainSweep(firstOwner, 300_000)).isEmpty();
         }
-        isolateUnresolvedScope(shuffleId);
+        assertRetiredSweepState(shuffleId);
     }
 
     @Test
@@ -1915,11 +1945,11 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         }
     }
 
-    private static void isolateUnresolvedScope(String shuffle) throws Exception {
+    private static void assertRetiredSweepState(String shuffle) throws Exception {
         var scope = scopeFor(shuffle);
         assertThat(scope.retiredAt).isPositive();
-        if (!scope.uncertain) return;
-        if (scope.items.get(shuffle).sweepDue > 0) makeUncertainSweepDue(shuffle);
+        if (!scope.uncertain || scope.items.get(shuffle).sweepDue == 0) return;
+        makeUncertainSweepDue(shuffle);
         try (var store = MetaShuffleStore.create(config())) {
             assertThat(store.claimUncertainSweep(UUID.randomUUID().toString(), 300_000)).contains(shuffle);
         }

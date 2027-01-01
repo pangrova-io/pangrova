@@ -70,7 +70,8 @@ impl Selection<'_, '_, '_> {
                 root: [0; 32],
             },
             Some(Row::Book(book)) if book.phase == ACTIVE => book,
-            _ => return Ok(Err(Refusal::Conflict)),
+            Some(Row::Book(_)) => return Ok(Err(Refusal::Permission)),
+            _ => return Err(err("shuffle inventory mismatch")),
         };
         if let Err(i) = book.ids.binary_search(&registration.shuffle) {
             if book.ids.len() >= MAX_ALLOCATIONS {

@@ -171,6 +171,13 @@ actor or a different object namespace prevents the service from starting.
 Refresh the configuration from Root after any change to the selected epochs or
 process credentials. Missing or stale execution ownership blocks publication.
 
+The service submits each custody change once. After a lost response it asks
+MetaServer for the receipt matching the original operation ID and intent digest.
+A missing receipt leaves the change unresolved because the original commit may
+still finish. Do not resubmit it. Capacity exhaustion also stops the operation.
+Check both the signed Root log retention budget and the custody state budget.
+Staged pages consume log space even when a later revision check rejects publication.
+
 Start the service and bind its object namespace before admitting remote
 Shuffle queries. For each remote task cohort the Coordinator reserves every
 Worker window, then publishes the sealed attempts under the original SQL
@@ -227,7 +234,9 @@ write reservation UUID in S3 user metadata. The cleanup service reads that
 metadata on the listed object version before deleting it and settles only the matching reservation
 for that object key. An older object without this metadata leaves the reservation
 pending until the writer acknowledges its own PUT. The service retires the periodic
-sweep after a complete sweep claimed with all reservations settled. Any PUT
+sweep for each prefix after a complete sweep claimed with all its reservations
+settled. The original cleanup receipt retains its handoff flag even after the
+last prefix converges. Any PUT
 with an unknown outcome keeps the prefix scheduled for compensation. Writers
 for different stages of the same query share the scope lock. Each allocation
 serializes its batch sequence and producer-winner updates.
