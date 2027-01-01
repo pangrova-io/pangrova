@@ -4407,7 +4407,6 @@ artifacts:
         - pangrova-indexing-codec
         - pangrova-indexing-strategies-builtin
         - pangrova-materialization-api
-        - pangrova-materialization-lifecycle
         - pangrova-metadata-api
         - pangrova-metadata-catalog
         - pangrova-metastore-client
