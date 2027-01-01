@@ -1860,6 +1860,11 @@ final class QueryBootstrap {
         if (stageImports != null) stageImports.recover(anchor);
     }
 
+    MetaIcebergServingReads icebergServingReads() {
+        return new MetaIcebergServingReads(secretResolver, nativeProofReader,
+                id -> queryManager == null ? null : queryManager.getStateMachine(id));
+    }
+
     QueryManager queryManager() { return queryManager; }
 
     void observeOriginalProposals(MetaReadCheckpoints.ProposalObserver observer) {

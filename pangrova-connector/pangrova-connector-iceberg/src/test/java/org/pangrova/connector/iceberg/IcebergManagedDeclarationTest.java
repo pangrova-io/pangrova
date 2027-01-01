@@ -105,9 +105,16 @@ class IcebergManagedDeclarationTest {
             var second = appendStatisticsFile(table, "second", 11, 12, 13);
             var latest = table.operations().current();
             var uuid = UUID.fromString(latest.uuid());
+            var latestBytes = read(table, latest.metadataFileLocation());
+            var latestId = latest.currentSnapshot().snapshotId();
+            assertThat(decoder.ancestorSequence(uuid, latest.location(), latestId, firstId, latestBytes))
+                    .isEqualTo(earlier.currentSnapshot().sequenceNumber());
+            assertThatThrownBy(() -> decoder.ancestorSequence(uuid, latest.location(), firstId, latestId, firstBytes))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> decoder.ancestorSequence(UUID.randomUUID(), latest.location(), latestId,
+                    firstId, latestBytes)).isInstanceOf(IllegalArgumentException.class);
             var firstSelected = decoder.bind(TABLE, uuid, earlier.location(), firstId, FIELDS, firstBytes);
-            var latestSelected = decoder.bind(TABLE, uuid, latest.location(), latest.currentSnapshot().snapshotId(),
-                    FIELDS, read(table, latest.metadataFileLocation()));
+            var latestSelected = decoder.bind(TABLE, uuid, latest.location(), latestId, FIELDS, latestBytes);
 
             assertThat(readStatisticsRows(table, firstId))
                     .containsExactlyInAnyOrder(-7L, 9_007_199_254_740_993L);

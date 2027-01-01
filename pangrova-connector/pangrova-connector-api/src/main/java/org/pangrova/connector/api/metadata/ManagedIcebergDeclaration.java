@@ -101,6 +101,9 @@ public interface ManagedIcebergDeclaration {
     RetainedWrite retainedWrite(UUID uuid, String root, long snapshot, Map<Integer, String> fields,
             MetadataObject metadata, String tenant, String versionBefore);
 
+    /** Resolve an ancestor of this exact head. Its SDK sequence is a selector, never a file grant. */
+    long ancestorSequence(UUID tableUuid, String tableRoot, long headSnapshot, long ancestor, MetadataObject original);
+
     /** Sequence of this exact official snapshot for the original, mutually authenticated Writer. */
     long snapshotSequence(ConnectorReadSelection selected);
 

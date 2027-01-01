@@ -352,6 +352,25 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
     }
 
     @Override
+    public long ancestorSequence(UUID tableUuid, String tableRoot, long headSnapshot, long ancestor,
+            MetadataObject object) {
+        var metadata = original(tableUuid, tableRoot, object);
+        var current = metadata.currentSnapshot();
+        if (ancestor <= 0 || current == null || current.snapshotId() != headSnapshot) {
+            throw new IllegalArgumentException("Missing selected Iceberg head");
+        }
+        while (current.parentId() != null) {
+            var parent = metadata.snapshot(current.parentId());
+            if (parent == null || parent.sequenceNumber() <= 0 || parent.sequenceNumber() >= current.sequenceNumber()) {
+                break;
+            }
+            if (parent.snapshotId() == ancestor) return parent.sequenceNumber();
+            current = parent;
+        }
+        throw new IllegalArgumentException("Iceberg snapshot is not retained in the selected ancestry");
+    }
+
+    @Override
     public long snapshotSequence(ConnectorReadSelection selected) {
         if (!(selected.handle() instanceof Declaration declaration)) {
             throw new IllegalArgumentException("Not an original managed Iceberg declaration");

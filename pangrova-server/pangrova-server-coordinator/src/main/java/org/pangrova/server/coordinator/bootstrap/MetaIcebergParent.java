@@ -1,6 +1,5 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.common.text.Utf8Order;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceTableKey;
@@ -8,7 +7,6 @@ import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.exception.CatalogBackendException;
 import org.pangrova.metastore.client.IcebergInputReader;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
-import org.pangrova.protocol.catalog.CatalogObjectMembership.Receipt;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
 import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
@@ -16,9 +14,7 @@ import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.secret.SecretResolver;
 import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
 
-import java.net.URI;
 import java.util.Optional;
-import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 /** Verifies the current catalog identity, ACL and signed object versions before opening the SDK parent. */
@@ -57,23 +53,10 @@ record MetaIcebergParent(IcebergCompactionAdmission admission, IcebergInputReade
         var plan = new CatalogWriteObjectReservation.Plan(write.executionId(), write.fingerprint(),
                 declaration.deployment(), key.tenant(), name.schema(), name.table(), run.tableId(),
                 input.uuid(), write.baseSnapshot(), input.metadata().provider(), scope);
-        var members = new TreeMap<String, Receipt>(Utf8Order::compareUnsigned);
+        var retained = MetaIcebergMembers.signed(input);
         var uri = input.table().metadataLocation();
-        members.put(uri, new CatalogObjectMembership.ExactReceipt(uri, input.metadata(),
-                input.metadataSha256()).toMembershipReceipt(scope));
-        var bucket = URI.create(root).resolve("/").toASCIIString();
-        for (var member : input.members()) {
-            var object = member.object();
-            String path = bucket + object.revision().objectKey();
-            var receipt = new CatalogObjectMembership.ExactReceipt(path, object.revision(),
-                    object.contentSha256()).toMembershipReceipt(scope);
-            if (members.putIfAbsent(path, receipt) != null) {
-                throw new IllegalStateException("Duplicate managed Iceberg member");
-            }
-        }
-        var membership = CatalogObjectMembership.retained(scope, members.values().iterator());
         var parent = new IcebergCatalogPublication.Retained(plan, uri, snapshot, write.sequence(),
-                membership.digest(scope), members);
+                retained.digest(), retained.members());
         access.requireLive();
         return Optional.of(new MetaIcebergParent(new IcebergCompactionAdmission(principal, run, parent),
                 target, input, declaration));

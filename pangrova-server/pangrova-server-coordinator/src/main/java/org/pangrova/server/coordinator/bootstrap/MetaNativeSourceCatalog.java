@@ -37,13 +37,14 @@ import java.util.OptionalLong;
 /**
  * Connector-boundary aggregate for a Meta-managed source deployment. The Meta owners retain
  * all validation and identity checks; unqualified tenant/key operations that Meta authorizes
- * only with a ConnectorSession are not reimplemented here. Meta SQL planning and SDK writes
+ * only with a ConnectorSession are denied. Managed Iceberg uses the SelectedNative role.
+ * Meta SQL planning and SDK writes
  * consume MetaPaimonRead/MetaLanceInsert/MetaManagedInsert directly; a connector that calls
  * an unqualified operation fails with an explicit absent-capability error instead of a
  * silent empty authority.
  */
-final class MetaNativeSourceCatalog implements ManagedSourceCatalog, StageFileSnapshotAuthority,
-        PaimonServingCatalog.Provider {
+sealed class MetaNativeSourceCatalog implements ManagedSourceCatalog, StageFileSnapshotAuthority,
+        PaimonServingCatalog.Provider permits MetaSelectedIcebergCatalog {
     private final CatalogDescriptor descriptor;
     private final MetaNativeDatasetAuthorities.EligibleReads eligible;
     private final MetaStageFileAuthority stageFiles;

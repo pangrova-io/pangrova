@@ -36,14 +36,19 @@ final class MetaNativeDatasetAuthorities {
     private final MetaRealtimeEventStages events;
     private final Supplier<OptionalLong> maintenance;
     private final Optional<CoordinatorMetaCatalogAuthority> authority;
+    private final Supplier<MetaIcebergServingReads> iceberg;
 
     MetaNativeDatasetAuthorities(CoordinatorMetaRuntime runtime, MetaCatalogDeploymentProjection catalogs,
             Supplier<OptionalLong> maintenance) {
-        this(runtime, catalogs, maintenance, null);
+        this(runtime, catalogs, maintenance, null, () -> {
+            throw new CatalogBackendException("The admitted Iceberg read owner is unavailable");
+        });
     }
 
     MetaNativeDatasetAuthorities(CoordinatorMetaRuntime runtime, MetaCatalogDeploymentProjection catalogs,
-            Supplier<OptionalLong> maintenance, CoordinatorMetaCatalogAuthority authority) {
+            Supplier<OptionalLong> maintenance, CoordinatorMetaCatalogAuthority authority,
+            Supplier<MetaIcebergServingReads> iceberg) {
+        this.iceberg = Objects.requireNonNull(iceberg);
         this.runtime = Objects.requireNonNull(runtime);
         this.projection = Objects.requireNonNull(catalogs);
         files = new MetaLanceOrdinarySlots(runtime, catalogs);
@@ -83,12 +88,19 @@ final class MetaNativeDatasetAuthorities {
                 || descriptor.properties().containsKey("external_read_root")) {
             return Optional.empty();
         }
-        return Optional.of(new MetaNativeSourceCatalog(descriptor, eligible, new MetaStageFileAuthority(),
-                runtime, projection, authority.orElse(null)));
+        return Optional.of(servingCatalog(descriptor, eligible));
     }
 
     ManagedSourceCatalog catalog(SourceCatalogDeployment deployment, EligibleReads eligible) {
-        var descriptor = requireDeployment(deployment);
+        return servingCatalog(requireDeployment(deployment), eligible);
+    }
+
+    private ManagedSourceCatalog servingCatalog(CatalogDescriptor descriptor, EligibleReads eligible) {
+        if (MetaCatalogDeploymentProjection.managedIceberg(descriptor)) {
+            return new MetaSelectedIcebergCatalog(descriptor, eligible, projection,
+                    authority.orElseThrow(() -> new CatalogBackendException("Missing Iceberg catalog authority")),
+                    iceberg);
+        }
         return new MetaNativeSourceCatalog(descriptor, eligible, new MetaStageFileAuthority(),
                 runtime, projection, authority.orElse(null));
     }

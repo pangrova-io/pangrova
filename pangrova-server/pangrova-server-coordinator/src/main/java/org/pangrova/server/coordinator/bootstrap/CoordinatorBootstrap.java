@@ -1075,7 +1075,7 @@ public final class CoordinatorBootstrap {
         var owners = new MetaNativeDatasetAuthorities(metaRuntime, metaCatalogProjection,
                 () -> maintenanceLeaderElection == null ? java.util.OptionalLong.empty()
                         : maintenanceLeaderElection.verifiedHeldEpoch(),
-                security.metaCatalogAuthority());
+                security.metaCatalogAuthority(), () -> query.icebergServingReads());
         nativeDatasetControl = new NativeDatasetControlBootstrap(config.internalAuthSecret(), () -> query,
                 ha::haService, owners, secretResolver);
         releasePolicies.realtimeEvents().install(nativeDatasetControl);
