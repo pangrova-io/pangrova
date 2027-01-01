@@ -313,7 +313,7 @@ class IcebergNativeMaterializationIntervalTest {
     }
 
     private static InMemoryCatalog catalog(){
-        var catalog=new InMemoryCatalog();catalog.initialize("lake",Map.of("warehouse","s3://bucket/lake"));catalog.createNamespace(Namespace.of("sales"));return catalog;
+        var catalog=new InMemoryCatalog();catalog.initialize("lake",Map.of("warehouse","s3://bucket/lake-"+java.util.UUID.randomUUID()));catalog.createNamespace(Namespace.of("sales"));return catalog;
     }
     private static BaseTable table(InMemoryCatalog catalog,PartitionSpec spec){
         return (BaseTable)catalog.createTable(TableIdentifier.of("sales","orders"),SCHEMA,spec,Map.of("format-version","2"));
