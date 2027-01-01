@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -127,6 +128,97 @@ TEST_F(NativeDatasetControlTest, SchemaMetadataObservationRetainsTheSameNativePh
   EXPECT_EQ(observed.schema()->field(0)->type()->id(), arrow::Type::INT64);
 }
 
+
+TEST_F(NativeDatasetControlTest, EventGenesisIsBoundToNormalizedSchemaAndOneCombinedMetadataGrant) {
+  auto request = schemaRequest();
+  request.clear_schema();
+  request.clear_column_types();
+  request.set_schema_profile(proto::LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT);
+  for (const std::string_view name : {"event_id", "source_provider", "source_incarnation", "topic",
+           "partition", "offset", "decode_ordinal", "operation", "before_image", "after_image",
+           "source_table", "source_schema_sha256", "source_record_sha256"}) {
+    request.mutable_schema()->add_names(std::string(name));
+    auto* physical = request.mutable_schema()->mutable_struct_()->add_types();
+    auto* logical = request.add_column_types();
+    if (name == "partition" || name == "decode_ordinal") {
+      physical->mutable_i32()->set_nullability(substrait::Type_Nullability_NULLABILITY_NULLABLE);
+      logical->set_canonical_sql("INTEGER");
+    } else if (name == "offset") {
+      physical->mutable_i64()->set_nullability(substrait::Type_Nullability_NULLABILITY_NULLABLE);
+      logical->set_canonical_sql("BIGINT");
+    } else if (name == "before_image" || name == "after_image") {
+      physical->mutable_binary()->set_nullability(substrait::Type_Nullability_NULLABILITY_NULLABLE);
+      logical->set_canonical_sql("VARBINARY");
+    } else {
+      physical->mutable_string()->set_nullability(substrait::Type_Nullability_NULLABILITY_NULLABLE);
+      logical->set_canonical_sql("VARCHAR");
+    }
+    *logical->mutable_substrait_type() = *physical;
+  }
+  constexpr auto type = proto::RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT;
+  const auto observed = dispatch(type, request);
+  ASSERT_TRUE(observed.success()) << observed.error().message();
+  proto::DatasetSchemaFingerprintResult baseline;
+  ASSERT_TRUE(observed.payload().UnpackTo(&baseline));
+  ASSERT_FALSE(baseline.has_event_genesis());
+
+  auto* genesis = request.mutable_event_genesis();
+  genesis->set_schema_sha256(baseline.physical_schema_sha256().digest());
+  genesis->set_intent_sha256(digest("original event publication"));
+  genesis->set_transaction_uuid("2eabbcb1-c4b8-4ea2-8c64-3f3126dd619a");
+  genesis->set_timestamp_millis(1'700'000'000'000ULL);
+  genesis->set_metadata_budget_bytes(8 * 1024 * 1024);
+  genesis->set_execution_id("create-event-table");
+  genesis->mutable_execution_owner()->set_owner_id("coordinator");
+  genesis->mutable_execution_owner()->set_owner_incarnation("coordinator-one");
+  genesis->mutable_execution_owner()->set_fencing_token(3);
+  genesis->set_control_epoch(2);
+  genesis->set_target_worker_id("worker");
+  genesis->mutable_target_worker()->set_admission_domain_id("domain");
+  genesis->mutable_target_worker()->set_incarnation_id("worker-one");
+  const auto prepared = dispatch(type, request);
+  ASSERT_TRUE(prepared.success()) << prepared.error().message();
+  proto::DatasetSchemaFingerprintResult result;
+  ASSERT_TRUE(prepared.payload().UnpackTo(&result));
+  ASSERT_TRUE(result.has_event_genesis());
+  EXPECT_EQ(result.physical_schema_sha256().digest(), baseline.physical_schema_sha256().digest());
+  EXPECT_TRUE(result.input_arrow_schema_ipc().empty());
+  const auto& candidate = result.event_genesis();
+  ASSERT_FALSE(candidate.transaction_bytes().empty());
+  ASSERT_FALSE(candidate.manifest_bytes().empty());
+  const auto bytes = candidate.transaction_bytes().size() + candidate.manifest_bytes().size();
+  ASSERT_LE(bytes, genesis->metadata_budget_bytes());
+
+  const std::vector<std::function<void(proto::DatasetSchemaFingerprintRequest&)>> mutations{
+      [](auto& r) { r.set_schema_profile(proto::LANCE_DATASET_SCHEMA_PROFILE_STANDARD); },
+      [](auto& r) { r.set_schema_profile(proto::LANCE_DATASET_SCHEMA_PROFILE_ORDINARY_VECTOR); },
+      [](auto& r) { r.set_include_input_arrow_schema(true); },
+      [](auto& r) { r.add_managed_blob_columns("before_image"); },
+      [](auto& r) { r.mutable_schema()->set_names(0, "wrong_event_key"); },
+      [](auto& r) { r.mutable_event_genesis()->set_schema_sha256(digest("different schema")); },
+      [](auto& r) { r.mutable_event_genesis()->set_intent_sha256(std::string(32, '\0')); },
+      [](auto& r) { r.mutable_event_genesis()->set_transaction_uuid("2Eabbcb1-c4b8-4ea2-8c64-3f3126dd619a"); },
+      [](auto& r) { r.mutable_event_genesis()->set_transaction_uuid("00000000-0000-0000-0000-000000000000"); },
+      [](auto& r) { r.mutable_event_genesis()->clear_execution_id(); },
+      [](auto& r) { r.mutable_event_genesis()->mutable_execution_owner()->clear_fencing_token(); },
+      [](auto& r) { r.mutable_event_genesis()->clear_control_epoch(); },
+      [](auto& r) { r.mutable_event_genesis()->clear_target_worker_id(); },
+      [](auto& r) { r.mutable_event_genesis()->mutable_target_worker()->clear_incarnation_id(); },
+      [](auto& r) { r.mutable_event_genesis()->set_timestamp_millis(0); },
+      [](auto& r) { r.mutable_event_genesis()->set_timestamp_millis(r.deadline_epoch_ms()); },
+      [](auto& r) { r.mutable_event_genesis()->set_metadata_budget_bytes(0); },
+      [](auto& r) { r.mutable_event_genesis()->set_metadata_budget_bytes(8 * 1024 * 1024 + 1); },
+      [bytes](auto& r) { r.mutable_event_genesis()->set_metadata_budget_bytes(bytes - 1); }};
+  for (size_t index = 0; index < mutations.size(); ++index) {
+    SCOPED_TRACE(index);
+    auto invalid = request;
+    mutations[index](invalid);
+    const auto rejected = dispatch(type, invalid);
+    EXPECT_FALSE(rejected.success());
+    EXPECT_EQ(rejected.error().error_class(), proto::ERROR_CLASS_INVALID_REQUEST);
+    EXPECT_FALSE(rejected.has_payload());
+  }
+}
 
 TEST_F(NativeDatasetControlTest, ManagedBlobInputObservationSeparatesOfficialTargetFromSqlRow) {
   auto request = schemaRequest();

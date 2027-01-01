@@ -229,6 +229,16 @@ typedef struct LanceCRealtimeEventReceipt {
 /* Borrows a standard ordered Arrow schema and transfers the official exact event schema. */
 int32_t lance_ffi_realtime_event_table_schema(const struct ArrowSchema* input,
     struct ArrowSchema* output, uint8_t* output_sha256, size_t output_len);
+/* Freeze the empty v1 event table in memory. Borrows the normalized schema,
+ * two 32-byte digests and 16 network-order UUID bytes until return. The
+ * positive millisecond timestamp must fit in signed epoch nanoseconds.
+ * metadata_budget covers BOTH objects (1 byte to 8 MiB). Pass distinct
+ * empty outputs. On 0, release each exactly once with lance_ffi_buffer_free;
+ * on -1 no output is transferred. No provider I/O or catalog publication. */
+int32_t lance_ffi_realtime_event_initial_prepare(const struct ArrowSchema* schema,
+    const uint8_t* schema_sha256, const uint8_t* intent_sha256,
+    uint64_t timestamp_millis, const uint8_t* transaction_uuid, uint64_t metadata_budget,
+    LanceCBuffer* out_transaction, LanceCBuffer* out_manifest);
 /* Output contains the actual observed official MemWAL directory identity. */
 int32_t lance_ffi_realtime_event_store_observe(const LanceCStorage* storage,
     const LanceCRealtimeEventBase* base, LanceCBuffer* output);

@@ -5739,8 +5739,22 @@ file {
     field { name: "include_input_arrow_schema" number: 6 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "includeInputArrowSchema" }
     field { name: "managed_blob_columns" number: 8 label: LABEL_REPEATED type: TYPE_STRING json_name: "managedBlobColumns" }
     field { name: "schema_profile" number: 9 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceDatasetSchemaProfile" json_name: "schemaProfile" }
+    field { name: "event_genesis" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceEventGenesisRequest" json_name: "eventGenesis" }
     reserved_range { start: 7 end: 8 }
     reserved_name: "managed_blob_column"
+  }
+  message_type {
+    name: "LanceEventGenesisRequest"
+    field { name: "intent_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
+    field { name: "transaction_uuid" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "transactionUuid" }
+    field { name: "timestamp_millis" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "timestampMillis" }
+    field { name: "metadata_budget_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "metadataBudgetBytes" }
+    field { name: "schema_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "schemaSha256" }
+    field { name: "execution_id" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "execution_owner" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "control_epoch" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "target_worker_id" number: 9 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "targetWorkerId" }
+    field { name: "target_worker" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "targetWorker" }
   }
   message_type {
     name: "DatasetSchemaFingerprintResult"
@@ -5748,6 +5762,12 @@ file {
     field { name: "input_arrow_schema_ipc" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "inputArrowSchemaIpc" }
     field { name: "input_arrow_schema_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "inputArrowSchemaSha256" }
     field { name: "managed_blob_target_schema_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "managedBlobTargetSchemaSha256" }
+    field { name: "event_genesis" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceEventGenesisResult" json_name: "eventGenesis" }
+  }
+  message_type {
+    name: "LanceEventGenesisResult"
+    field { name: "manifest_bytes" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "manifestBytes" }
+    field { name: "transaction_bytes" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "transactionBytes" }
   }
   message_type {
     name: "DistributedWriteFragment"

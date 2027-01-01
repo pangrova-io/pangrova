@@ -13,6 +13,7 @@ namespace pangrova::resource { class TaskObjectReadBudget; }
 
 namespace pangrova::protocol::v2 {
 class DatasetSchemaFingerprintRequest;
+class DatasetSchemaFingerprintResult;
 class PrepareDistributedWriteRequest;
 class PrepareDistributedWriteResult;
 class CleanupSourceObjectsRequest;
@@ -58,6 +59,10 @@ class LanceDatasetPublication final {
   static std::array<uint8_t, 32> schemaFingerprint(const ArrowSchema& schema);
   static std::array<uint8_t, 32> realtimeEventTableSchema(
       const ArrowSchema& input, ArrowSchema& exact);
+  /** Borrow the normalized event schema and return private v1 metadata without opening storage. */
+  static void prepareRealtimeEventGenesis(
+      const protocol::v2::DatasetSchemaFingerprintRequest& request, const ArrowSchema& exact,
+      protocol::v2::DatasetSchemaFingerprintResult& result);
   static std::array<uint8_t, 32> managedBlobInputSchema(
       const ArrowSchema& input, const std::vector<const char*>& columns, ArrowSchema& logical);
   /** Invalid input throws; an indeterminate FFI publication returns UNKNOWN. */

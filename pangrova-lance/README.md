@@ -24,11 +24,17 @@ query service.
   Only the existing catalog authority can publish it. Qualify these names
   with the domain when referring to them outside their implementation.
 - [`table/snapshot.rs`](src/table/snapshot.rs) owns `SnapshotReadSession`.
-  [`table/realtime`](src/table/realtime) implements read and mutation
-  operations under that already-qualified session; [`realtime/event_memwal.rs`](src/realtime/event_memwal.rs)
-  owns event-log state shared across operations. The C entry points in
-  [`ffi/realtime`](src/ffi/realtime) translate the ABI and do not confer
-  independent snapshot or storage access.
+  [`table/realtime`](src/table/realtime) uses a qualified session for reads
+  and changes to accepted tables. Before any snapshot exists,
+  `lance_ffi_realtime_event_initial_prepare` checks the normalized event
+  schema and its primary key, then freezes the empty v1 transaction and
+  manifest in memory under a combined 8 MiB maximum. The caller owns both
+  buffers and releases each with `lance_ffi_buffer_free`. The catalog must
+  accept the exact v1 objects before MemWAL initialization can prepare v2.
+  [`realtime/event_memwal.rs`](src/realtime/event_memwal.rs) owns event-log
+  state shared across operations. The C adapters in
+  [`ffi/realtime`](src/ffi/realtime) grant no independent snapshot or
+  storage access.
 - [`ffi/index`](src/ffi/index) is the physical home of the index-control
   adapters. Rust declares those adapters under `table::snapshot` so they can
   use the same session-private checks. That is not a second index owner or a

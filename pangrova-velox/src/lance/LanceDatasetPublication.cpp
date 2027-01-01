@@ -398,6 +398,23 @@ void validateStorageVector(const proto::LogicalType& logical) {
   require(has_dimension && has_element, "Dataset VECTOR dimension or element constraint is missing");
 }
 
+std::array<uint8_t, 16> eventTransactionUuid(const std::string& text) {
+  constexpr auto invalid = "Expected a canonical nonzero realtime event transaction UUID";
+  require(text.size() == 36, invalid);
+  std::array<uint8_t, 16> bytes{};
+  size_t position = 0;
+  for (size_t i = 0; i < bytes.size(); ++i) {
+    if (i == 4 || i == 6 || i == 8 || i == 10) require(text[position++] == '-', invalid);
+    for (int nibble = 0; nibble < 2; ++nibble) {
+      const auto c = text[position++];
+      require((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'), invalid);
+      bytes[i] = static_cast<uint8_t>(bytes[i] * 16 + (c <= '9' ? c - '0' : c - 'a' + 10));
+    }
+  }
+  require(std::any_of(bytes.begin(), bytes.end(), [](uint8_t byte) { return byte != 0; }), invalid);
+  return bytes;
+}
+
 }  // namespace
 
 void LanceDatasetPublication::validateSchemaRequest(const proto::DatasetSchemaFingerprintRequest& request) {
@@ -414,6 +431,20 @@ void LanceDatasetPublication::validateSchemaRequest(const proto::DatasetSchemaFi
   require(request.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_STANDARD ||
       ((request.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT || vectorProfile) &&
        request.managed_blob_columns().empty()), "Invalid Native dataset schema profile");
+  if (request.has_event_genesis()) {
+    const auto& intent = request.event_genesis();
+    validateOwner(intent.execution_owner());
+    require(text(intent.execution_id()) && intent.control_epoch() > 0 && text(intent.target_worker_id()) &&
+        text(intent.target_worker().admission_domain_id()) && text(intent.target_worker().incarnation_id()),
+        "Realtime event genesis requires its original execution and target Worker");
+    require(request.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT &&
+        !request.include_input_arrow_schema() && intent.schema_sha256().size() == 32 &&
+        intent.intent_sha256().size() == 32 && intent.intent_sha256().find_first_not_of('\0') != std::string::npos &&
+        intent.timestamp_millis() > 0 && intent.timestamp_millis() < request.deadline_epoch_ms() &&
+        intent.timestamp_millis() <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) / 1'000'000 &&
+        intent.metadata_budget_bytes() > 0 && intent.metadata_budget_bytes() <= 8 * 1024 * 1024,
+        "Realtime event genesis requires its bounded original event intent");
+  }
   if (vectorProfile) {
     require(std::any_of(request.column_types().begin(), request.column_types().end(), [](const auto& column) {
       return column.canonical_sql().starts_with("VECTOR(");
@@ -465,6 +496,41 @@ std::array<uint8_t, 32> LanceDatasetPublication::realtimeEventTableSchema(
         (error ? error : "no FFI diagnostic"));
   }
   return result;
+}
+
+void LanceDatasetPublication::prepareRealtimeEventGenesis(
+    const proto::DatasetSchemaFingerprintRequest& request, const ArrowSchema& exact,
+    proto::DatasetSchemaFingerprintResult& result) {
+  const auto& intent = request.event_genesis();
+  require(request.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT &&
+      exact.release != nullptr && checksum(result.physical_schema_sha256()) &&
+      equal(intent.schema_sha256(), result.physical_schema_sha256().digest()) &&
+      intent.intent_sha256().size() == 32, "Realtime event intent does not match the normalized schema");
+  const auto transaction = eventTransactionUuid(intent.transaction_uuid());
+  const auto budget = intent.metadata_budget_bytes();
+  struct Metadata final {
+    LanceCBuffer transaction{};
+    LanceCBuffer manifest{};
+    ~Metadata() {
+      if (transaction.data) lance_ffi_buffer_free(transaction);
+      if (manifest.data) lance_ffi_buffer_free(manifest);
+    }
+  } metadata;
+  if (lance_ffi_realtime_event_initial_prepare(&exact,
+          reinterpret_cast<const uint8_t*>(intent.schema_sha256().data()),
+          reinterpret_cast<const uint8_t*>(intent.intent_sha256().data()),
+          intent.timestamp_millis(), transaction.data(), budget, &metadata.transaction, &metadata.manifest) != 0) {
+    const char* error = lance_ffi_last_error();
+    throw std::invalid_argument(std::string("Realtime event candidate preparation failed: ") +
+        (error ? error : "no FFI diagnostic"));
+  }
+  require(metadata.transaction.data && metadata.transaction.len > 0 && metadata.transaction.len <= budget &&
+      metadata.manifest.data && metadata.manifest.len > 0 && metadata.manifest.len <= budget - metadata.transaction.len,
+      "Realtime event metadata is empty or exceeds its combined grant");
+  validateDeadline(request.deadline_epoch_ms());
+  auto* candidate = result.mutable_event_genesis();
+  candidate->set_transaction_bytes(metadata.transaction.data, metadata.transaction.len);
+  candidate->set_manifest_bytes(metadata.manifest.data, metadata.manifest.len);
 }
 
 std::array<uint8_t, 32> LanceDatasetPublication::managedBlobInputSchema(

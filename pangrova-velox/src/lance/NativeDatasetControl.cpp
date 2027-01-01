@@ -142,6 +142,9 @@ proto::RuntimeCommandResponse NativeDatasetControl::schemaFingerprint(
     proto::DatasetSchemaFingerprintResult result;
     result.mutable_physical_schema_sha256()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
     result.mutable_physical_schema_sha256()->set_digest(fingerprint.data(), fingerprint.size());
+    if (eventProfile && request.has_event_genesis()) {
+      lance::LanceDatasetPublication::prepareRealtimeEventGenesis(request, realtime.schema, result);
+    }
     if (request.include_input_arrow_schema()) {
       SchemaGuard logical;
       ArrowSchema* selected = eventProfile ? &realtime.schema : vectorProfile ? &vectorSchema.schema : &schema.schema;

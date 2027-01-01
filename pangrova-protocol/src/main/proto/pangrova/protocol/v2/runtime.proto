@@ -485,6 +485,21 @@ message DatasetSchemaFingerprintRequest {
   // Explicit top-level fields, in this exact schema's order. Not permission to publish.
   repeated string managed_blob_columns = 8;
   LanceDatasetSchemaProfile schema_profile = 9;
+  // Prepare only. The Worker has no authority to install these objects.
+  LanceEventGenesisRequest event_genesis = 10;
+}
+
+message LanceEventGenesisRequest {
+  bytes intent_sha256 = 1;
+  string transaction_uuid = 2;
+  uint64 timestamp_millis = 3;
+  uint64 metadata_budget_bytes = 4;
+  bytes schema_sha256 = 5;
+  string execution_id = 6;
+  ExecutionOwnerIdentity execution_owner = 7;
+  uint64 control_epoch = 8;
+  string target_worker_id = 9;
+  WorkerExecutionIdentity target_worker = 10;
 }
 
 message DatasetSchemaFingerprintResult {
@@ -494,6 +509,13 @@ message DatasetSchemaFingerprintResult {
   // Only the explicit managed Blob schema observation can establish this
   // target digest. The ordinary Native input fingerprint above is unchanged.
   Checksum managed_blob_target_schema_sha256 = 4;
+  LanceEventGenesisResult event_genesis = 5;
+}
+
+// The exact pair is retained and verified before atomic publication in MetaServer.
+message LanceEventGenesisResult {
+  bytes manifest_bytes = 1;
+  bytes transaction_bytes = 2;
 }
 
 // Each winner is exact task-attempt evidence, not a row payload. sha256 covers
