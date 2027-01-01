@@ -40,6 +40,7 @@ import org.pangrova.security.api.identity.UserIdentity;
 
 import java.time.Clock;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /** Governed Feature View catalog and durable export operations. */
@@ -88,10 +89,12 @@ public final class FeatureViewStatementService {
                 actor.user(), id.catalogName(), id.schemaName(), id.viewName());
         var definition = validator.validate(statement.definitionJson());
         authorizeSource(actor, definition.sourceTable());
-        var compiled = sourceCompiler.compile(definition.sourceQuery(),
-                sourceSession(session, definition.sourceTable()));
+        var compiledSource = sourceCompiler.compileForExport(definition.sourceQuery(),
+                sourceSession(session, definition.sourceTable()), Map.of(), Map.of());
+        var compiled = compiledSource.relation();
         var bindings = exportService.admission(
-                DurableFeatureExportService.stagePrefix(id, statement.version()), session);
+                        DurableFeatureExportService.stagePrefix(id, statement.version()), session)
+                .resolve(compiled, compiledSource.frozenRetrievals());
         validator.validateCompiledSource(definition, compiled, exportService.generatedExportsConfigured(), bindings);
         FeatureViewVersion candidate = new FeatureViewVersion(
                 id, statement.version(), actor.user().principal(),
@@ -154,14 +157,15 @@ public final class FeatureViewStatementService {
                 source.catalog(), source.schema(), source.table());
         var selected = sourceSession(session, source).withSourceSnapshots(
                 java.util.Map.of(key, snapshotId(statement.sourceSnapshot())));
-        return exportService.submit(version, statement.sourceSnapshot(),
+        return exportService.submitCompiled(version, statement.sourceSnapshot(),
                 SessionContextConverter.toConnectorSession(selected, source.catalog(), source.schema()),
                 actor.user().principal(), read -> {
-                    var compiled = sourceCompiler.compile(definition.sourceQuery(), selected,
-                            java.util.Map.of(source, read), java.util.Map.of());
-                    validator.validateCompiledSource(definition, compiled,
+                    var compiled = sourceCompiler.compileForExport(definition.sourceQuery(), selected,
+                            Map.of(source, read), Map.of());
+                    validator.validateCompiledSource(definition, compiled.relation(),
                             exportService.generatedExportsConfigured(), exportService.admission(
-                                    DurableFeatureExportService.stagePrefix(id, statement.version()), session));
+                                            DurableFeatureExportService.stagePrefix(id, statement.version()), session)
+                                    .resolve(compiled.relation(), compiled.frozenRetrievals()));
                     return compiled;
                 }, session);
     }

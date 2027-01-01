@@ -256,9 +256,73 @@ public final class PublishedGenerationBindingResolver {
                 manifest.rowCount(), manifest.totalBytes(), dispatch.authorizationScope().definitionSnapshot()));
     }
 
+    /**
+     * Resolves the exact object-free template of one complete published generation for a frozen
+     * durable consumer before its task split window is allocated. The publication tenant,
+     * artifact, generation, source snapshot, dependency set, format and original build owner are
+     * all verified here; exact task source coverage is still verified when tasks materialize.
+     */
+    public Optional<CompleteTemplate> resolveCompleteTemplate(GenerationResolutionIntent intent) {
+        if (store == null) {
+            return Optional.empty();
+        }
+        Objects.requireNonNull(intent, "intent must not be null");
+        if (intent.coverage() != GenerationSourceCoverage.COMPLETE_GENERATION) {
+            return Optional.empty();
+        }
+        GenerationManifest manifest = store.findPublishedGeneration(
+                intent.tenantId(), intent.artifactId(), intent.generation(), intent.sourceSnapshot())
+                .orElse(null);
+        if (manifest == null) {
+            return Optional.empty();
+        }
+        PublishedGenerationBindingValidator.validateManifest(intent, manifest);
+        if (intent.expectedDependencies()
+                .filter(expected -> !expected.equals(manifest.dependencySet())).isPresent()) {
+            return Optional.empty();
+        }
+        if (manifest.dependencySet().nativeGeneratedVectorIdentity(
+                manifest.sourceId(), manifest.sourceSnapshot()).isPresent()) {
+            // A generated ANN input requires its original live source window and model proof.
+            return Optional.empty();
+        }
+        GenerationOutputFormat contract = PublishedGenerationBindingValidator.requireFormatContract(
+                manifest.formatId(), manifest.artifactType());
+        long sourceRoles = contract.sourceMapRoles().values().stream()
+                .filter(role -> role.scope() == GenerationOutputScope.SOURCE_OBJECT)
+                .count();
+        long finalizeRoles = contract.generationFinalizeRoles().size();
+        long sourceObjects = sourceRoles <= 0 ? -1
+                : (manifest.objectCount() - finalizeRoles) / sourceRoles;
+        if (sourceRoles <= 0 || manifest.objectCount() < finalizeRoles
+                || (manifest.objectCount() - finalizeRoles) % sourceRoles != 0
+                || sourceObjects <= 0 || sourceObjects > Integer.MAX_VALUE) {
+            return Optional.empty();
+        }
+        GenerationDispatchSpec dispatch = store.findDispatchSpec(manifest.tenantId(), manifest.jobId())
+                .orElseThrow(() -> new IllegalStateException(
+                        "published artifact has no immutable dispatch specification"));
+        ArtifactWriteBinding writeTemplate = loadWriteTemplate(dispatch);
+        PublishedGenerationBindingValidator.validateWriteTemplate(manifest, writeTemplate);
+        var resolved = new ResolvedTemplate(bindingTemplate(manifest, writeTemplate),
+                manifest.rowCount(), manifest.totalBytes(),
+                dispatch.authorizationScope().definitionSnapshot());
+        return Optional.of(new CompleteTemplate(resolved, Math.toIntExact(sourceObjects)));
+    }
+
     /** Verified binding, resource totals and definition from the admitted publication and dispatch specification. */
     public record ResolvedTemplate(ArtifactBinding binding, long rowCount, long totalBytes,
                                    Optional<DefinitionSnapshot> definitionSnapshot) {}
+
+    /** Complete published template with its exact source-object count derived from the format contract. */
+    public record CompleteTemplate(ResolvedTemplate template, int sourceObjectCount) {
+        public CompleteTemplate {
+            Objects.requireNonNull(template, "template");
+            if (sourceObjectCount <= 0) {
+                throw new IllegalArgumentException("complete published artifact requires source objects");
+            }
+        }
+    }
 
     private static boolean matchesCoverage(GenerationSourceCoverage coverage, long published, long requested) {
         return coverage == GenerationSourceCoverage.COMPLETE_GENERATION ? published == requested

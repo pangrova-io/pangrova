@@ -243,6 +243,57 @@ final class QueryPipelineExecutor {
         }
     }
 
+    /**
+     * Compiles one export source together with the exact retrieval generation intents frozen by
+     * the same planner identity for its non-exact retrieval hints. A source without non-exact
+     * retrieval or without an owning planner carries no frozen intent and stays fail-closed.
+     */
+    AuthorizedSourceCompilation compileExportSource(String sql, QuerySession session,
+            Map<QualifiedTableName, ConnectorReadSelection> selections,
+            Map<QualifiedTableName, SourceCatalogDeployment> metadataOnlyDeployments) {
+        requireAuthorizedSession(session);
+        var exact = Map.copyOf(selections);
+        var metadata = Map.copyOf(metadataOnlyDeployments);
+        if (!exact.keySet().containsAll(metadata.keySet())) {
+            throw new IllegalArgumentException("Metadata-only deployment is outside the exact source vector");
+        }
+        if (exact.isEmpty()) {
+            if (!metadata.isEmpty()) {
+                throw new IllegalArgumentException("Metadata-only deployment requires exact physical selections");
+            }
+            return compileProtectedRelationWithIntents(sql, session, Map.of(), Map.of());
+        }
+        if (catalogRegistry == null || !session.sourceIncrementalRanges().isEmpty()) {
+            throw new IllegalArgumentException("Selected compilation requires complete physical source snapshots");
+        }
+        var owner = session.queryAuthority().orElseThrow(() ->
+                new IllegalStateException("Selected compilation requires its live query owner"));
+        try (var operation = owner.enterOperation()) {
+            var deployments = selectedDeployments(session, exact.keySet(), metadata);
+            var compiled = compileProtectedRelationWithIntents(sql, session, exact, metadata);
+            if (!deployments.equals(selectedDeployments(session, exact.keySet(), metadata)) || owner.isClosed()) {
+                throw new IllegalStateException("Selected compilation lost its current owner or catalog deployment");
+            }
+            return compiled;
+        }
+    }
+
+    private AuthorizedSourceCompilation compileProtectedRelationWithIntents(String sql, QuerySession session,
+            Map<QualifiedTableName, ConnectorReadSelection> selections,
+            Map<QualifiedTableName, SourceCatalogDeployment> metadataOnlyDeployments) {
+        var compiled = compileProtectedRelation(sql, session, selections, metadataOnlyDeployments);
+        var relation = compiled.relation();
+        boolean nonExact = relation.stageGraph().stages().stream()
+                .flatMap(stage -> stage.serializedPlan().retrievalTopKHints().stream())
+                .anyMatch(hint -> hint.kind() != org.pangrova.planner.api.enums.RetrievalKind.EXACT);
+        if (!nonExact || schedulingEngine == null) {
+            return new AuthorizedSourceCompilation(relation, List.of());
+        }
+        var intents = schedulingEngine.freezeRetrievalArtifactIntents(compiled.plan(), session,
+                compiled.statement(), compiled.normalizedSql());
+        return new AuthorizedSourceCompilation(relation, intents);
+    }
+
     private Map<String, CatalogDeploymentIdentity> selectedDeployments(QuerySession session,
             java.util.Set<QualifiedTableName> sources, Map<QualifiedTableName, SourceCatalogDeployment> metadata) {
         var deployments = new java.util.HashMap<String, CatalogDeploymentIdentity>();
@@ -275,7 +326,8 @@ final class QueryPipelineExecutor {
         return compileProtectedRelation(sql, session, selections, metadataOnlyDeployments).relation();
     }
 
-    private record ProtectedRelationCompile(AuthorizedRelation relation, PlannedQuery plan, SqlCompiler compiler) {}
+    private record ProtectedRelationCompile(AuthorizedRelation relation, PlannedQuery plan, SqlCompiler compiler,
+            Statement statement, String normalizedSql) {}
 
     private ProtectedRelationCompile compileProtectedRelation(String sql, QuerySession session,
             Map<QualifiedTableName, ConnectorReadSelection> selections,
@@ -322,7 +374,7 @@ final class QueryPipelineExecutor {
                 plan.queryOutputColumnTypeNames(), plan.effectivePlanDigest(),
                 plan.isSplitIndependent(), CompiledScanSchemas.extract(bytes), protectedResult.policies(),
                 plan.serializeAuthorizedStageGraph(compiler, 0));
-        return new ProtectedRelationCompile(relation, plan, compiler);
+        return new ProtectedRelationCompile(relation, plan, compiler, parsed.statement(), normalized.parsedSql().sql());
     }
 
     record RankedReadCompile(org.pangrova.coordinator.indexing.read.OfficialRankedReadPlan.LiveStage stage,

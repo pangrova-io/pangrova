@@ -287,6 +287,24 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                 : compileSelectedAuthorizedRelation(sql, session, selections, metadataOnlyDeployments);
     }
 
+    /**
+     * Compiles one export source with the exact retrieval intents frozen by the same planner.
+     * Plain/exact sources carry no retrieval intent and remain unchanged.
+     */
+    public AuthorizedSourceCompilation compileAuthorizedExportSource(String sql, QuerySession session,
+            java.util.Map<org.pangrova.connector.api.metadata.table.QualifiedTableName,
+                    org.pangrova.connector.api.metadata.table.ConnectorReadSelection> selections,
+            java.util.Map<org.pangrova.connector.api.metadata.table.QualifiedTableName,
+                    org.pangrova.connector.api.metadata.SourceCatalogDeployment> metadataOnlyDeployments) {
+        checkNotNull(sql, "sql must not be null");
+        if (selections.isEmpty() && !metadataOnlyDeployments.isEmpty()) {
+            throw new IllegalArgumentException("Exact metadata-only source requires selected physical sources");
+        }
+        return pipelineExecutor.compileExportSource(sql, session,
+                selections == null ? java.util.Map.of() : selections,
+                metadataOnlyDeployments == null ? java.util.Map.of() : metadataOnlyDeployments);
+    }
+
     /** Internal retained-source compilation; no public dispatch admission is created. */
     public AuthorizedRelation compileSelectedAuthorizedRelation(String sql, QuerySession session,
             java.util.Map<org.pangrova.connector.api.metadata.table.QualifiedTableName,

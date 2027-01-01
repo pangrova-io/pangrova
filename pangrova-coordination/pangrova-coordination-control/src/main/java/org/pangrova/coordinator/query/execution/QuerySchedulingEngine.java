@@ -136,6 +136,21 @@ final class QuerySchedulingEngine {
         return deps.dagEngine();
     }
 
+    /**
+     * Freezes the exact retrieval generation intents for one compiled export source through the
+     * same index enrichment and collector live SQL uses. Missing index authority yields no intent.
+     */
+    List<org.pangrova.execution.stage.intent.RetrievalGenerationIntent> freezeRetrievalArtifactIntents(
+            PlannedQuery plannedQuery, QuerySession session, Statement statement, String originalSql) {
+        var context = new DispatchQueryContext(Map.of(), originalSql, null);
+        var enriched = enricher.enrichWithVectorSearch(plannedQuery, context, session.queryId(),
+                session.tenantId(), session.userIdentity() == null ? null : session.userIdentity().principal());
+        enriched = enricher.enrichWithReranker(plannedQuery::splitSources, enriched, statement,
+                session.queryId(), session.tenantId());
+        return retrievalIntents.collectRetrievalArtifactIntents(enriched.vectorSearchNode(),
+                enriched.rerankerPlan(), session.tenantId(), plannedQuery.splitSources());
+    }
+
     /** Schedules one original ranked read through the ordinary live output stage and completion owner. */
     CompletionStage<DispatchResult> startOfficialRankedRead(QueryStateMachine state, QuerySession session,
             QueryPipelineExecutor.RankedReadCompile compiled) {

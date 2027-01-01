@@ -29,6 +29,7 @@ import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.planner.analysis.AuthorizedRelation;
 
+import java.util.List;
 import java.util.Objects;
 import java.util.function.Function;
 
@@ -65,10 +66,18 @@ public final class DurableFeatureExportService {
             SnapshotGenerationSplitPlanner splitPlanner, String baseArtifactUri, CatalogRegistry catalogRegistry,
             org.pangrova.coordinator.scheduler.placement.WorkerSelector workers,
             FeatureExportModelIdentity modelIdentities) {
+        this(buildStore, splitPlanner, baseArtifactUri, catalogRegistry, workers, modelIdentities, null);
+    }
+
+    /** Exact published retrieval generations require their owner next to the model registry owner. */
+    public DurableFeatureExportService(CatalogExportBuildStore buildStore,
+            SnapshotGenerationSplitPlanner splitPlanner, String baseArtifactUri, CatalogRegistry catalogRegistry,
+            org.pangrova.coordinator.scheduler.placement.WorkerSelector workers,
+            FeatureExportModelIdentity modelIdentities, FeatureExportRetrievalGenerations retrievals) {
         this(buildStore, splitPlanner, baseArtifactUri, catalogRegistry,
                 java.util.Optional.empty(),
                 java.util.Optional.of(new FeatureExportBindingResolver(
-                        Objects.requireNonNull(workers), Objects.requireNonNull(modelIdentities))),
+                        Objects.requireNonNull(workers), Objects.requireNonNull(modelIdentities), retrievals)),
                 java.time.Clock.systemUTC());
     }
 
@@ -81,10 +90,20 @@ public final class DurableFeatureExportService {
             org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver generated,
             org.pangrova.coordinator.scheduler.placement.WorkerSelector workers,
             FeatureExportModelIdentity modelIdentities) {
+        this(buildStore, splitPlanner, baseArtifactUri, catalogRegistry, generated, workers, modelIdentities, null);
+    }
+
+    /** Exact published retrieval generations require their owner next to the model registry owner. */
+    public DurableFeatureExportService(CatalogExportBuildStore buildStore,
+            SnapshotGenerationSplitPlanner splitPlanner, String baseArtifactUri, CatalogRegistry catalogRegistry,
+            org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver generated,
+            org.pangrova.coordinator.scheduler.placement.WorkerSelector workers,
+            FeatureExportModelIdentity modelIdentities, FeatureExportRetrievalGenerations retrievals) {
         this(buildStore, splitPlanner, baseArtifactUri, catalogRegistry,
                 java.util.Optional.of(new DurableTabularExportPlanner.GeneratedExportAdmission(
                         Objects.requireNonNull(generated), Objects.requireNonNull(workers))),
-                java.util.Optional.of(new FeatureExportBindingResolver(workers, modelIdentities)),
+                java.util.Optional.of(new FeatureExportBindingResolver(
+                        workers, Objects.requireNonNull(modelIdentities), retrievals)),
                 java.time.Clock.systemUTC());
     }
 
@@ -116,7 +135,16 @@ public final class DurableFeatureExportService {
         var resolver = modelBindings.orElseThrow();
         var scope = new FeatureExportBindingResolver.Scope(session.tenantId(), session.userIdentity(),
                 clock.instant().plus(MODEL_BINDING_BUDGET));
-        return relation -> resolver.resolve(relation.stageGraph(), scope, stagePrefix);
+        return new FeatureExportBindingAdmission() {
+            @Override public FeatureExportBindings resolve(AuthorizedRelation relation) {
+                return resolve(relation, List.of());
+            }
+
+            @Override public FeatureExportBindings resolve(AuthorizedRelation relation,
+                    List<org.pangrova.execution.stage.intent.RetrievalGenerationIntent> frozenRetrievals) {
+                return resolver.resolve(relation.stageGraph(), scope, stagePrefix, frozenRetrievals);
+            }
+        };
     }
 
     static String stagePrefix(FeatureViewId id, long version) {
@@ -128,6 +156,15 @@ public final class DurableFeatureExportService {
             ConnectorSession connectorSession, String requestedBy,
             Function<ConnectorReadSelection, AuthorizedRelation> compile,
             org.pangrova.query.api.session.QuerySession session) {
+        return submitCompiled(feature, sourceSnapshot, connectorSession, requestedBy,
+                read -> new FeatureSourceCompiler.CompiledSource(compile.apply(read), List.of()), session);
+    }
+
+    /** Submits the feature version with the exact retrieval intents frozen by its own compiler. */
+    public CatalogExportRequest submitCompiled(FeatureViewVersion feature, String sourceSnapshot,
+            ConnectorSession connectorSession, String requestedBy,
+            Function<ConnectorReadSelection, FeatureSourceCompiler.CompiledSource> compile,
+            org.pangrova.query.api.session.QuerySession session) {
         Objects.requireNonNull(feature, "feature must not be null");
         var id = feature.id();
         // Preserve previously published Feature View artifact IDs and generation digests.
@@ -135,7 +172,7 @@ public final class DurableFeatureExportService {
         var definition = new DurableTabularExportPlanner.ExportDefinition(
                 id.tenantId(), CatalogExportKind.FEATURE_VIEW, id.catalogName(), id.schemaName(), id.viewName(),
                 feature.version(), feature.sourceTable(), feature.definitionSha256(), artifactId);
-        var prepared = planner.prepare(definition, sourceSnapshot, connectorSession, requestedBy, compile,
+        var prepared = planner.prepareCompiled(definition, sourceSnapshot, connectorSession, requestedBy, compile,
                 admission(artifactId, session));
         buildStore.createCatalogExportJob(prepared.request(), prepared.job(), prepared.dispatch(), prepared.pages());
         return prepared.request();

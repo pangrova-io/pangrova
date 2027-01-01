@@ -730,7 +730,7 @@ final class FeatureExportStageGraph {
         for (var hint : hints) {
             RetrievalDetail matched = null;
             for (var detail : details) {
-                if (detail.matches(hint)) {
+                if (detail.matches(hint, stage)) {
                     matched = detail;
                     break;
                 }
@@ -770,7 +770,8 @@ final class FeatureExportStageGraph {
     private record RetrievalDetail(String planNodeId, CapabilityRef capability, long outputLimit,
             String sourceId, io.substrait.proto.NamedStruct schema, ScoreDirection scoreDirection,
             boolean approximate, boolean mergeOrRerank) {
-        private boolean matches(RetrievalTopKPlanHint hint) {
+        private boolean matches(RetrievalTopKPlanHint hint,
+                AuthorizedStageGraph.SerializedStage stage) {
             if (outputLimit != hint.candidateLimit()
                     || !schema.getStruct().equals(parseSchema(hint.candidateSchema()).getStruct())
                     || scoreDirection != expectedDirection(hint.scoreDirection())) {
@@ -780,7 +781,11 @@ final class FeatureExportStageGraph {
                 return capability.getCapabilityId().equals(
                         BuiltInCapabilityIdentifiers.EXACT_TOP_K_ID);
             }
-            if (!hint.sourceKey().equals(sourceId)) return false;
+            if (sourceId.isBlank() || stage.sources().stream().noneMatch(source ->
+                    source.qualifiedName().equals(sourceId)
+                            || source.relationAuthority().base().toString().equals(sourceId))) {
+                return false;
+            }
             if (hint.kind() == RetrievalKind.FULL_TEXT) {
                 return capability.getCapabilityId().equals(BuiltInCapabilityIdentifiers.BM25_RETRIEVAL_ID);
             }

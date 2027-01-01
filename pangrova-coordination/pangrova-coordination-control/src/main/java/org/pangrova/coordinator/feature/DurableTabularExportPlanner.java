@@ -233,6 +233,18 @@ final class DurableTabularExportPlanner {
             String requestedBy,
             java.util.function.Function<ConnectorReadSelection, AuthorizedRelation> compile,
             FeatureExportBindingAdmission admission) {
+        return prepareCompiled(feature, sourceSnapshot, connectorSession, requestedBy,
+                read -> new FeatureSourceCompiler.CompiledSource(compile.apply(read), List.of()), admission);
+    }
+
+    /** Creates the export with the frozen retrieval intents of its own compiler. */
+    Prepared prepareCompiled(
+            ExportDefinition feature,
+            String sourceSnapshot,
+            ConnectorSession connectorSession,
+            String requestedBy,
+            java.util.function.Function<ConnectorReadSelection, FeatureSourceCompiler.CompiledSource> compile,
+            FeatureExportBindingAdmission admission) {
         Objects.requireNonNull(admission, "admission");
         if (feature.kind() != CatalogExportKind.FEATURE_VIEW
                 || !feature.tenantId().equals(connectorSession.getProperties().get("tenant_id"))
@@ -241,11 +253,12 @@ final class DurableTabularExportPlanner {
         }
         var source = parseSource(feature.sourceTable());
         var selected = splitPlanner.selectProtected(source, sourceSnapshot, connectorSession);
-        var compiled = compile.apply(selected.read());
+        var compiledSource = compile.apply(selected.read());
+        var compiled = compiledSource.relation();
         ProtectedSourceSchemaVerifier.verifySelected(source, selected.read(), compiled);
         return prepare(feature, sourceSnapshot, connectorSession, requestedBy, compiled, List.of(),
                 Optional.of(selected), false, false, Optional.empty(), Optional.empty(), java.util.Set.of(),
-                admission.resolve(compiled));
+                admission.resolve(compiled, compiledSource.frozenRetrievals()));
     }
 
     /** Restricted training path: callers must validate every retained owner before and after preparation. */

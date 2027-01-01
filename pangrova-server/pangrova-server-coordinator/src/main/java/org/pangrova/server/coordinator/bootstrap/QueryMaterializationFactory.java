@@ -157,10 +157,13 @@ final class QueryMaterializationFactory {
                     dependencies.generation().jobs(), sourceValidator,
                     java.util.Optional.ofNullable(generatedReader),
                     java.util.Optional.ofNullable(icebergOssGeneratedSource));
+            var retrievals = org.pangrova.coordinator.feature.FeatureExportRetrievalGenerations.published(
+                    new org.pangrova.generation.publication.read.PublishedGenerationBindingResolver(
+                            dependencies.generation().jobs()));
             exportService = modelIdentities != null
                     ? new DurableFeatureExportService(dependencies.dataCatalogStores().catalogExports(),
                             new SnapshotGenerationSplitPlanner(catalog), dependencies.config().baseIndexPath(),
-                            catalog, generated, workerSelector(), modelIdentities)
+                            catalog, generated, workerSelector(), modelIdentities, retrievals)
                     : new DurableFeatureExportService(dependencies.dataCatalogStores().catalogExports(),
                             new SnapshotGenerationSplitPlanner(catalog), dependencies.config().baseIndexPath(),
                             catalog, generated, workerSelector());
@@ -208,11 +211,15 @@ final class QueryMaterializationFactory {
                 dependencies.generation().publications(), dependencies.generation().jobs(),
                 sourceValidator, java.util.Optional.ofNullable(generatedReader),
                 java.util.Optional.ofNullable(icebergOssGeneratedSource));
+        var retrievals = org.pangrova.coordinator.feature.FeatureExportRetrievalGenerations.published(
+                new org.pangrova.generation.publication.read.PublishedGenerationBindingResolver(
+                        dependencies.generation().jobs()));
         return compiler -> modelIdentities != null
                 ? new TrainingDatasetStatementService(dependencies.dataCatalogStores().features(),
                         lifecycle, dependencies.generation().jobs(), dependencies.accessControl(), compiler,
                         new SnapshotGenerationSplitPlanner(catalog), storage, catalog, dependencies.secretResolver(),
-                        dependencies.paimonSourceAuthority(), generatedResolver, workerSelector(), modelIdentities)
+                        dependencies.paimonSourceAuthority(), generatedResolver, workerSelector(), modelIdentities,
+                        retrievals)
                 : new TrainingDatasetStatementService(dependencies.dataCatalogStores().features(),
                         lifecycle, dependencies.generation().jobs(), dependencies.accessControl(), compiler,
                         new SnapshotGenerationSplitPlanner(catalog), storage, catalog, dependencies.secretResolver(),

@@ -537,30 +537,53 @@ final class QueryExecutionBootstrap {
     private void registerDataCatalogTasks(AtomicReference<QueryDispatcher> queryDispatcherRef) {
         if (featureViewServiceFactory != null) {
             var featureViewService = featureViewServiceFactory.apply(
-                    (sql, actor, selections, metadataOnlyDeployments) -> {
-                    QueryDispatcher dispatcher = queryDispatcherRef.get();
-                    if (dispatcher == null) {
-                        throw new IllegalStateException(
-                                "QueryDispatcher not initialized for authenticated Feature compilation");
-                    }
-                    return dispatcher.compileAuthorizedRelation(sql, actor, selections, metadataOnlyDeployments);
-                });
+                    exportSourceCompiler("Feature compilation", queryDispatcherRef));
             org.pangrova.coordinator.feature.FeatureViewMetadataTasks.register(
                     metadataFactory, featureViewService);
         }
         if (trainingDatasetServiceFactory != null) {
             trainingDatasetService = trainingDatasetServiceFactory.apply(
-                    (sql, actor, selections, metadataOnlyDeployments) -> {
-                    QueryDispatcher dispatcher = queryDispatcherRef.get();
-                    if (dispatcher == null) {
-                        throw new IllegalStateException(
-                                "QueryDispatcher not initialized for Training Dataset compilation");
-                    }
-                    return dispatcher.compileAuthorizedRelation(sql, actor, selections, metadataOnlyDeployments);
-                });
+                    exportSourceCompiler("Training Dataset compilation", queryDispatcherRef));
             org.pangrova.coordinator.feature.TrainingDatasetMetadataTasks.register(
                     metadataFactory, trainingDatasetService);
         }
+    }
+
+    /** The sole authenticated compiler also exposes retrieval intents frozen for an export source. */
+    private static org.pangrova.coordinator.feature.FeatureSourceCompiler exportSourceCompiler(
+            String purpose, AtomicReference<QueryDispatcher> queryDispatcherRef) {
+        return new org.pangrova.coordinator.feature.FeatureSourceCompiler() {
+            private QueryDispatcher dispatcher() {
+                QueryDispatcher dispatcher = queryDispatcherRef.get();
+                if (dispatcher == null) {
+                    throw new IllegalStateException(
+                            "QueryDispatcher not initialized for authenticated " + purpose);
+                }
+                return dispatcher;
+            }
+
+            @Override
+            public org.pangrova.planner.analysis.AuthorizedRelation compile(String sql,
+                    org.pangrova.query.api.session.QuerySession actor,
+                    java.util.Map<org.pangrova.connector.api.metadata.table.QualifiedTableName,
+                            org.pangrova.connector.api.metadata.table.ConnectorReadSelection> selections,
+                    java.util.Map<org.pangrova.connector.api.metadata.table.QualifiedTableName,
+                            org.pangrova.connector.api.metadata.SourceCatalogDeployment> metadataOnlyDeployments) {
+                return dispatcher().compileAuthorizedRelation(sql, actor, selections, metadataOnlyDeployments);
+            }
+
+            @Override
+            public CompiledSource compileForExport(String sql,
+                    org.pangrova.query.api.session.QuerySession actor,
+                    java.util.Map<org.pangrova.connector.api.metadata.table.QualifiedTableName,
+                            org.pangrova.connector.api.metadata.table.ConnectorReadSelection> selections,
+                    java.util.Map<org.pangrova.connector.api.metadata.table.QualifiedTableName,
+                            org.pangrova.connector.api.metadata.SourceCatalogDeployment> metadataOnlyDeployments) {
+                var compiled = dispatcher().compileAuthorizedExportSource(
+                        sql, actor, selections, metadataOnlyDeployments);
+                return new CompiledSource(compiled.relation(), compiled.frozenRetrievals());
+            }
+        };
     }
 
     private void registerCatalogTasks(Map<Class<? extends Statement>, MetadataTask<?>> tasks,

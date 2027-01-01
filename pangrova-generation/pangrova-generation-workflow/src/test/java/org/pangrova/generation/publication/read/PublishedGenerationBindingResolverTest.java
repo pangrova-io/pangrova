@@ -551,6 +551,46 @@ class PublishedGenerationBindingResolverTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("source snapshot");
     }
 
+    @Test
+    void completeTemplateResolvesExactPublishedIdentityWithoutAnyTaskSplitWindow() {
+        var identity = new NativeSourceIdentity("exact-selected-source", "a".repeat(64));
+        var dependencies = GenerationDependencySet.nativeSourceSnapshot(
+                "catalog.schema.table", "snapshot-1", identity);
+        var store = new StoreStub(versionedOutputs(SHA), false, dependencies);
+        store.originalStorage = indexStorage();
+        var resolver = new PublishedGenerationBindingResolver(store);
+        var request = new GenerationResolutionIntent(TENANT, "index-1", "VECTOR_INDEX", "7",
+                "catalog.schema.table", "snapshot-1", GenerationSourceCoverage.COMPLETE_GENERATION,
+                Optional.of(dependencies));
+
+        var complete = resolver.resolveCompleteTemplate(request).orElseThrow();
+        assertThat(complete.sourceObjectCount()).isEqualTo(1);
+        assertThat(complete.template().binding().getArtifactId()).isEqualTo("index-1");
+        assertThat(complete.template().binding().getArtifactType()).isEqualTo("VECTOR_INDEX");
+        assertThat(complete.template().binding().getGeneration()).isEqualTo("7");
+        assertThat(complete.template().binding().getSourceSnapshot()).isEqualTo("snapshot-1");
+        assertThat(complete.template().binding().getOriginalIndexStorage()).isEqualTo(indexStorage());
+        assertThat(store.rangeReads).isZero();
+
+        assertThat(resolver.resolveCompleteTemplate(new GenerationResolutionIntent("other", "index-1",
+                "VECTOR_INDEX", "7", "catalog.schema.table", "snapshot-1",
+                GenerationSourceCoverage.COMPLETE_GENERATION, Optional.of(dependencies)))).isEmpty();
+        assertThat(resolver.resolveCompleteTemplate(new GenerationResolutionIntent(TENANT, "index-2",
+                "VECTOR_INDEX", "7", "catalog.schema.table", "snapshot-1",
+                GenerationSourceCoverage.COMPLETE_GENERATION, Optional.of(dependencies)))).isEmpty();
+        assertThat(resolver.resolveCompleteTemplate(new GenerationResolutionIntent(TENANT, "index-1",
+                "VECTOR_INDEX", "7", "catalog.schema.table", "snapshot-1",
+                GenerationSourceCoverage.COMPLETE_GENERATION, Optional.of(
+                        GenerationDependencySet.nativeSourceSnapshot("catalog.schema.table", "snapshot-1",
+                                new NativeSourceIdentity("other-source", "a".repeat(64))))))).isEmpty();
+        assertThat(resolver.resolveCompleteTemplate(new GenerationResolutionIntent(TENANT, "index-1",
+                "VECTOR_INDEX", "7", "catalog.schema.table", "snapshot-1",
+                GenerationSourceCoverage.QUERY_SOURCE_SUBSET, Optional.of(dependencies)))).isEmpty();
+        assertThat(PublishedGenerationBindingResolver.foreground((tenant, owner, read) -> {
+            throw new AssertionError("Foreground overlay cannot prove a complete export publication");
+        }).resolveCompleteTemplate(request)).isEmpty();
+    }
+
     private static GenerationResolutionIntent intent() {
         return new GenerationResolutionIntent(TENANT, "index-1", "VECTOR_INDEX", "7",
                 "catalog.schema.table", "snapshot-1", GenerationSourceCoverage.COMPLETE_GENERATION, Optional.empty());
