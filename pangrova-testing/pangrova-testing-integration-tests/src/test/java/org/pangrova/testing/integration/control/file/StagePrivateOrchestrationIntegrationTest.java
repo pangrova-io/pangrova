@@ -193,6 +193,8 @@ class StagePrivateOrchestrationIntegrationTest {
                     assertThat(db.role.jobs().runnable(StagePublicationMode.EXACT_VERSIONED, 8)).isEmpty();
                     assertThat(db.role.jobs().runnable(StagePublicationMode.EXACT_VERSIONED, 8, true))
                             .containsExactly(id);
+                    assertThatThrownBy(() -> db.role.jobs().runnable(StagePublicationMode.GOVERNED_CONTENT, 8, true))
+                            .isInstanceOf(IllegalArgumentException.class);
                     assertThat(service.pollOnce()).isZero();
                     assertThat(http.requestCount()).isEqualTo(completedRequests);
                     var reader = ownership.acquire(opened.manifest().executionId()).orElseThrow();

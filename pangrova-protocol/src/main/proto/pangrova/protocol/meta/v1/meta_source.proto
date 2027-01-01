@@ -1768,6 +1768,8 @@ message StageImportPoll {
   bool exact = 1;
   uint64 after = 2;
   uint32 limit = 3;
+  // Extends exact discovery to frozen jobs. The owner must still qualify each operation.
+  bool include_frozen_writes = 4;
 }
 
 message StageImportOwned {

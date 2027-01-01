@@ -518,11 +518,20 @@ impl Pending {
     }
 }
 impl Job {
+    /// Issuance and publication still require their own current, fenced owner.
+    pub fn pollable(&self, include_frozen_writes: bool) -> bool {
+        if self.original.exact {
+            include_frozen_writes || self.progress.lifecycle.binding.is_none()
+        } else {
+            !include_frozen_writes
+        }
+    }
+
+    /// A freeze transfers work to the qualified writer. Keep the index until terminal.
     pub fn pending(&self, revision: u64) -> Option<Pending> {
         (self.progress.intake.is_none()
             && !self.progress.aborted
-            && !self.progress.lifecycle.terminal()
-            && !(self.original.exact && self.progress.lifecycle.binding.is_some()))
+            && !self.progress.lifecycle.terminal())
         .then_some(Pending {
             exact: self.original.exact,
             revision,
@@ -584,6 +593,7 @@ pub enum Work {
     },
     List {
         exact: bool,
+        include_frozen_writes: bool,
         after: u64,
         limit: usize,
     },

@@ -203,10 +203,10 @@ final class MetaStageImportIntents implements StageImportIntents {
         return found.value();
     }
 
-    Page pending(boolean exact, long after, int limit) {
+    Page pending(boolean exact, boolean includeFrozenWrites, long after, int limit) {
         var selected = MetaFileRegistryCall.invoke(runtime, "select Stage imports",
                 (client, actor, deadline, workflow) -> client.stageImports().runnable(
-                        exact, after, limit, deadline, workflow));
+                        exact, includeFrozenWrites, after, limit, deadline, workflow));
         if (selected instanceof Rejected<Page> rejected) throw refusal(rejected.reason());
         if (!(selected instanceof Found<Page> found)) throw denied();
         return found.value();

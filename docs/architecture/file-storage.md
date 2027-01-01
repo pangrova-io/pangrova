@@ -862,7 +862,7 @@ listener starts. The Coordinator checks that registration, its inventory,
 source policy and root before issuing work. There is no Native COPY
 materializer on this host. Ordinary startup leaves the role absent.
 
-The explicit private exact host uses the same Stage job reconciler, current
+The preparation-only exact host uses the same Stage job reconciler, current
 subject/source and table authority, installed filesystem location, Worker
 preparation contract and existing durable original task receipts. It has
 no public resource or child writer, and neither the source provider policy
@@ -871,8 +871,13 @@ selections advance private source work. Once every source has joined, the
 Meta Stage intent freezes the original locators and explicit key generation
 under the same current owner and uncancelled job. A verified freeze retires
 only its HA reconciliation claim; the job remains nonterminal, its roots
-retained, and it is no longer runnable. Recovery verifies that same frozen
-intent with its retained generation without a new storage operation. Early
+retained, and preparation polls omit it. Meta keeps the frozen job in the
+same pending index until publication or abort. A host with an independently
+qualified Native child requests frozen jobs as well as preparation work.
+A queue result identifies a candidate only. Each read or write requires
+the original subject, current owner and applicable role evidence.
+Recovery verifies that same frozen intent with its retained generation
+without a new storage operation. Early
 cancellation follows actual predecessor drain and retains exact roots; a
 frozen cancellation remains held for separate no-child qualification.
 There is no automatically installed exact route, accepted snapshot, public

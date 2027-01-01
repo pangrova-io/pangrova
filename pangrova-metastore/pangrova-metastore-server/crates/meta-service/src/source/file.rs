@@ -166,11 +166,13 @@ fn decode_file_query(
             let bad = || invalid("invalid Stage work selection");
             let work = match v.selection.ok_or_else(bad)? {
                 Selection::Poll(p)
-                    if p.after <= i64::MAX as u64
+                    if (!p.include_frozen_writes || p.exact)
+                        && p.after <= i64::MAX as u64
                         && (1..=MAX_POLL).contains(&(p.limit as usize)) =>
                 {
                     Work::List {
                         exact: p.exact,
+                        include_frozen_writes: p.include_frozen_writes,
                         after: p.after,
                         limit: p.limit as usize,
                     }

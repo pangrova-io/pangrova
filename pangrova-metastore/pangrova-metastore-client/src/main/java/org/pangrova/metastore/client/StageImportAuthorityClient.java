@@ -653,10 +653,12 @@ public final class StageImportAuthorityClient {
     }
 
     /** Bounded queue selection. It confers no permission to inspect a source or perform a HEAD. */
-    public ReadResult<Page> runnable(boolean exact, long after, int limit, Instant deadline,
-            MetaCallDeadline workflow) {
+    public ReadResult<Page> runnable(boolean exact, boolean includeFrozenWrites, long after, int limit,
+            Instant deadline, MetaCallDeadline workflow) {
+        if (includeFrozenWrites && !exact) throw new IllegalArgumentException("Frozen imports require exact mode");
         if (limit < 1 || limit > 8 || after < 0) throw invalid("Invalid Stage queue range");
-        var poll = StageImportPoll.newBuilder().setExact(exact).setAfter(after).setLimit(limit);
+        var poll = StageImportPoll.newBuilder().setExact(exact).setAfter(after).setLimit(limit)
+                .setIncludeFrozenWrites(includeFrozenWrites);
         return page(StageImportWork.newBuilder().setPoll(poll).build(), limit, after, deadline, workflow);
     }
 

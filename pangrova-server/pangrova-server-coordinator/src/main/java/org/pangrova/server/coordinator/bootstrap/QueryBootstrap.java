@@ -694,12 +694,10 @@ final class QueryBootstrap {
     record PublicationServices(
             java.util.Optional<org.pangrova.persistence.query.api.commit.WriteCommitJournal> commits,
             java.util.Optional<org.pangrova.persistence.query.api.lifecycle.ShuffleCleanupIntentStore> shuffle,
-            java.util.Optional<StageImportRuntime.Stores> stage,
             java.util.Optional<GenerationServices> generation) {
         PublicationServices {
             java.util.Objects.requireNonNull(commits, "publication journal");
             java.util.Objects.requireNonNull(shuffle, "shuffle");
-            java.util.Objects.requireNonNull(stage, "stage");
             java.util.Objects.requireNonNull(generation, "generation");
             if (generation.isPresent() && commits.isEmpty()) {
                 throw new IllegalStateException("This publication role requires an explicit commit journal");
@@ -839,18 +837,8 @@ final class QueryBootstrap {
         auditEmitter = runtimeFactory.createAuditEmitter(new MetaSecurityAudit(metaRuntime));
         metaGovernanceAudit = metaRuntime == null ? null
                 : new MetaGovernanceAuditTrail(new MetaSecurityAudit(metaRuntime));
-        var exact = releasePolicies.exactStage();
-        Optional<StageImportRuntime.Stores> stageStores;
-        if (exact.isEmpty()) {
-            stageStores = Optional.of(StageImportRuntime.Stores.governed(fileServices));
-        } else if (exact.get().frozenRead().isEmpty() && exact.get().frozenNativeChild().isEmpty()) {
-            stageStores = Optional.of(StageImportRuntime.Stores.preparation(fileServices));
-        } else {
-            stageStores = publications.flatMap(PublicationServices::stage);
-        }
         stageImports = new StageImportRuntime.Dependencies(
-                stageStores, accessControl, config,
-                workerManager, auditEmitter, coordinationService, fileServices)
+                accessControl, config, workerManager, auditEmitter, coordinationService, fileServices)
                 .open(releasePolicies.exactStage(), secretResolver);
         wireExecutionContext(compiler, createIndexedReads(moduleBootstrap, catalog, skipRatios), catalog);
         var queryManagerResult = runtimeFactory.buildQueryManager(
@@ -863,9 +851,7 @@ final class QueryBootstrap {
         durableRecovery.installShuffleCleanup(queryManager, queryDispatcher);
         taskStatusReceiver = buildTaskStatusReceiver(source);
         if (stageImports != null) {
-            stageImports.start(queryManager, stateJournal, () -> new StageImportRuntime.ChildJournals(
-                    metaQueryJournal.publisher()::stageChild),
-                    remoteTaskDispatcher);
+            stageImports.start(queryManager, () -> originalPublisher()::stageChild, remoteTaskDispatcher);
         }
         if (releasePolicies.retainedRealtimeHistory().isPresent()) {
             if (queryExecutionBootstrap.trainingDatasetService() == null || moduleBootstrap == null

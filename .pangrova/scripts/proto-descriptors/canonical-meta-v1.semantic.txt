@@ -4472,6 +4472,7 @@ file {
     field { name: "exact" number: 1 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "exact" }
     field { name: "after" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "after" }
     field { name: "limit" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "limit" }
+    field { name: "include_frozen_writes" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "includeFrozenWrites" }
   }
   message_type {
     name: "StageImportOwned"

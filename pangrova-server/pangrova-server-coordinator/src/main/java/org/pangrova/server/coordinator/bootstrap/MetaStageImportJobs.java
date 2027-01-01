@@ -7,7 +7,6 @@ import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.metastore.client.StageImportAuthorityClient.Head;
 import org.pangrova.metastore.client.StageImportAuthorityClient.Step;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
-import org.pangrova.persistence.file.api.importing.StageImportStore;
 import org.pangrova.persistence.file.api.importing.StageImportPublication;
 import org.pangrova.persistence.file.api.importing.enums.StageImportTerminal;
 import org.pangrova.persistence.file.api.importing.enums.StoredStageSourcePhase;
@@ -25,14 +24,9 @@ final class MetaStageImportJobs implements StageImportJobStore {
     private static final int PAGE = 8;
     private final MetaStageImportIntents requests;
     private final Delivery publication;
-    private final long[] cursors = new long[StagePublicationMode.values().length];
+    private final long[][] cursors = new long[StagePublicationMode.values().length][2];
 
     /** Only the physical owner may attest child admission, copy progress and post-seal terminal outcomes. */
-    interface Publication extends StageImportStore, Delivery {
-        boolean eligible(UUID id, boolean includeFrozenWrites);
-        Job withPublication(Job sealed);
-    }
-
     interface Delivery extends StageImportPublication {
         Optional<SourcePage> sources(Job sealed, int offset, int limit);
         boolean allowChildSubmission(Job sealed, ExecutionAnchor anchor);
@@ -46,22 +40,17 @@ final class MetaStageImportJobs implements StageImportJobStore {
 
     @Override
     public Job submit(Submission submission, UserIdentity identity) {
-        return complete(requests.submit(submission, identity));
+        return requests.submit(submission, identity);
     }
 
     @Override
     public Optional<Job> find(UUID id, String tenant, String principal) {
-        return requests.find(id, tenant, principal).map(this::complete);
+        return requests.find(id, tenant, principal);
     }
 
     @Override
     public Job cancel(UUID id, String tenant, UserIdentity identity) {
-        return complete(requests.cancel(id, tenant, identity));
-    }
-
-    private Job complete(Job job) {
-        return job.manifest().isPresent() && publication instanceof Publication exact
-                ? checked(job, exact.withPublication(job)) : job;
+        return requests.cancel(id, tenant, identity);
     }
 
     private static Job checked(Job original, Job result) {
@@ -84,18 +73,17 @@ final class MetaStageImportJobs implements StageImportJobStore {
         if (includeFrozenWrites && mode != StagePublicationMode.EXACT_VERSIONED) {
             throw new IllegalArgumentException("Frozen Stage jobs require an exact host");
         }
-        int index = mode.ordinal();
-        var page = requests.pending(mode == StagePublicationMode.EXACT_VERSIONED,
-                        cursors[index], Math.min(limit, PAGE));
-        var eligible = publication instanceof Publication exact
-                ? page.ids().stream().filter(id -> exact.eligible(id, includeFrozenWrites)).toList() : page.ids();
-        cursors[index] = page.next();
-        return eligible;
+        var cursor = cursors[mode.ordinal()];
+        int index = includeFrozenWrites ? 1 : 0;
+        var page = requests.pending(mode == StagePublicationMode.EXACT_VERSIONED, includeFrozenWrites,
+                cursor[index], Math.min(limit, PAGE));
+        cursor[index] = page.next();
+        return page.ids();
     }
 
     @Override
     public Job owned(UUID id, ExecutionAnchor anchor) {
-        return complete(requests.owned(id, anchor).job());
+        return requests.owned(id, anchor).job();
     }
 
     @Override

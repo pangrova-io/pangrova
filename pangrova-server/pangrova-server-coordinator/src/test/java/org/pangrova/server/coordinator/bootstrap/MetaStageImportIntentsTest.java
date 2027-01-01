@@ -61,13 +61,13 @@ final class MetaStageImportIntentsTest {
                 original.selection());
     }
 
-    static void verifyDiscovery(CoordinatorMetaRuntime runtime, MetaStageImportJobs.Publication physical) {
+    static void verifyDiscovery(CoordinatorMetaRuntime runtime) {
         var actor = runtime.sourceActor(Instant.now().plusSeconds(5));
         var o = original();
         var anchor = new ExecutionAnchor(o.executionId(), actor.coordinatorId(), actor.coordinatorIncarnation(),
                 11, Instant.now(), Instant.now().plusSeconds(30));
         var requests = QueryFileServices.fromMeta(runtime).stageImports();
-        var jobs = new MetaStageImportJobs(requests, physical);
+        var jobs = new MetaStageImportJobs(requests, new MetaStagePublication(requests));
         var user = new UserIdentity("alice", java.util.Set.of(), java.util.Map.of("tenant_id", "tenant"),
                 Instant.EPOCH);
         jobs.submit(o, user);

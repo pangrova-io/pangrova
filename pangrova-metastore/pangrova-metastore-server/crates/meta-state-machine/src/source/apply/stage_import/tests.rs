@@ -4,6 +4,10 @@ use meta_protocol::source::publication::SourceCell;
 
 // Same V1 vector as MetaStageImportIntentsTest. It targets a valid empty Lance table.
 fn command() -> Intent {
+    command_for(false)
+}
+
+fn command_for(exact: bool) -> Intent {
     let mut p = vec![1];
     p.extend([1; 16]);
     fn text(p: &mut Vec<u8>, s: &str) {
@@ -26,7 +30,7 @@ fn command() -> Intent {
     text(&mut p, "physical");
     text(&mut p, "blob");
     p.extend([5; 32]);
-    p.extend([0, 1, 0, 1]);
+    p.extend([u8::from(exact), 1, 0, 1]);
     text(&mut p, "p/a");
     text(&mut p, "v1");
     p.extend(9u64.to_be_bytes());
@@ -194,6 +198,59 @@ fn only_ordered_immutable_heads_can_seal_and_cancellation_cannot_publish() {
         panic!("abort")
     };
     assert!(aborted.progress.aborted && aborted.pending(15).is_none());
+}
+
+#[test]
+fn frozen_job_keeps_its_queue_entry_until_writer_reconciliation_finishes() {
+    use crate::source::table::LogicalRow;
+    let Ok(mut job) = step(None, &command_for(true), [7; 32], 0) else {
+        panic!("exact job rejected")
+    };
+    let now = InstantValue {
+        epoch_second: 10,
+        nano: 0,
+    };
+    assert!(job.pollable(false) && job.pollable(true));
+    job.progress.discovered.push(import::Head {
+        version: Some("v1".into()),
+        etag: "etag".into(),
+        size: 9,
+    });
+    job.progress.sealed = Some(now);
+    job.progress.copied = vec![1];
+    job.progress.mark_joined(0).unwrap();
+    let freeze = import::Action::Freeze(Box::new(import::exact::Frozen {
+        job: job.original.import_id,
+        binding: import::Binding {
+            child: "11111111-1111-1111-1111-111111111111".into(),
+            rows: [3; 32],
+            sql: [4; 32],
+            base: 0,
+        },
+        generation: [5; 16],
+        locators: vec!["file-reference".into()],
+    }));
+    assert!(work::advance(&mut job, &freeze, now).is_ok());
+    assert!(work::advance(&mut job, &freeze, now).is_err());
+    let records = work::Row(13, job).records();
+    assert_eq!(records.len(), 2);
+    let (13, SourceCell::StageImport(mut restored)) =
+        SourceCell::decode(&records[0].encode(13).unwrap()).unwrap()
+    else {
+        panic!("frozen row did not survive replay")
+    };
+    assert!(!restored.pollable(false));
+    assert!(restored.pollable(true));
+    let queue = SourceCell::StagePending(restored.pending(13).unwrap());
+    assert_eq!(
+        SourceCell::decode(&records[1].encode(13).unwrap()).unwrap(),
+        (13, queue)
+    );
+    restored.cancelled = true;
+    assert!(restored.pending(14).is_some() && restored.pollable(true));
+    assert!(work::advance(&mut restored, &import::Action::Stop, now).is_ok());
+    assert!(restored.pending(15).is_none());
+    assert_eq!(work::Row(15, restored).records().len(), 1);
 }
 
 #[test]

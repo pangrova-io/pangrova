@@ -3335,16 +3335,18 @@ final class CoordinatorMetaRuntimeTlsTest {
     void privateHostOwnsActualInstalledOssScopeAndNeverRegistersPublicOrChildPorts() throws Exception {
         try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
             fixture.runtime.start(18080);
-            var stores = new StageImportRuntime.Stores(
-                    (authority, destination, keys) -> {
-                        assertThat(destination.orElseThrow().profile().bucket()).isEqualTo("stage-fixture");
-                        assertThat(keys).isPresent();
-                        return stagePort(MetaStageImportJobs.Publication.class, null);
-                    });
-            PrivateExactStageRuntimeTest.verifyPrivateHost(temporary, fixture.runtime, stores);
+            PrivateExactStageRuntimeTest.verifyPrivateHost(temporary, fixture.runtime);
+            assertThat(fixture.sourceAuthority.stagePoll.getIncludeFrozenWrites()).isFalse();
             assertThat(fixture.sourceAuthority.stagePoll.getExact()).isTrue();
             assertThat(fixture.sourceAuthority.stagePoll.getLimit()).isEqualTo(8);
             assertThat(fixture.sourceAuthority.fileCalls).hasValue(1);
+            var requests = QueryFileServices.fromMeta(fixture.runtime).stageImports();
+            assertThat(requests.pending(true, true, 0, 1).ids()).isEmpty();
+            assertThat(fixture.sourceAuthority.stagePoll.getIncludeFrozenWrites()).isTrue();
+            assertThat(fixture.sourceAuthority.stagePoll.getExact()).isTrue();
+            assertThatThrownBy(() -> requests.pending(false, true, 0, 1))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThat(fixture.sourceAuthority.fileCalls).hasValue(2);
         }
     }
 
@@ -3439,12 +3441,8 @@ final class CoordinatorMetaRuntimeTlsTest {
         try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
             fixture.runtime.start(18080);
             fixture.sourceAuthority.stageOriginal = MetaStageImportSubmission.encode(MetaStageImportIntentsTest.original());
-            var physical = stagePort(MetaStageImportJobs.Publication.class, (method, args) -> {
-                if (!"eligible".equals(method)) throw new AssertionError(method);
-                assertThat(args[1]).isEqualTo(false);
-                return true;
-            });
-            MetaStageImportIntentsTest.verifyDiscovery(fixture.runtime, physical);
+            MetaStageImportIntentsTest.verifyDiscovery(fixture.runtime);
+            assertThat(fixture.sourceAuthority.stagePoll.getIncludeFrozenWrites()).isFalse();
             assertSingleFileLookup(fixture.sourceAuthority);
             assertThat(fixture.sourceAuthority.stageRevision).isEqualTo(9);
         }

@@ -311,10 +311,14 @@ pub(super) fn advance(job: &mut Job, action: &Action, now: InstantValue) -> Resu
 fn list(
     selected: &mut Selected<'_, '_>,
     exact: bool,
+    include_frozen_writes: bool,
     after: u64,
     limit: usize,
 ) -> io::Result<Option<FileRegistryObservation>> {
-    if !(1..=MAX_POLL).contains(&limit) || after > i64::MAX as u64 {
+    if include_frozen_writes && !exact
+        || !(1..=MAX_POLL).contains(&limit)
+        || after > i64::MAX as u64
+    {
         return Ok(None);
     }
     let prefix = Pending::prefix(selected.generation, exact).map_err(err)?;
@@ -340,8 +344,9 @@ fn list(
                     return Err(err("changed Stage queue identity"));
                 }
                 result.next = revision;
-                if current_scope(s, &job.original)?
-                    .is_some_and(|(scope, _)| scope == job.stable_scope)
+                if job.pollable(include_frozen_writes)
+                    && current_scope(s, &job.original)?
+                        .is_some_and(|(scope, _)| scope == job.stable_scope)
                 {
                     result.ids.push(entry.id);
                 }
@@ -414,9 +419,16 @@ pub fn read_stage_work(
         Work::Base(c) => capture(&mut selected, c),
         Work::List {
             exact,
+            include_frozen_writes,
             after,
             limit,
-        } => list(&mut selected, *exact, *after, *limit),
+        } => list(
+            &mut selected,
+            *exact,
+            *include_frozen_writes,
+            *after,
+            *limit,
+        ),
         Work::Owned {
             id,
             coordinator,
@@ -540,7 +552,8 @@ pub fn read_stage_work(
             }
             let entries = publication::roster(&mut selected, &job)?;
             let mut observed_projection = None;
-            let child = publication::child_evidence(&mut selected, &job, now, &mut observed_projection)?;
+            let child =
+                publication::child_evidence(&mut selected, &job, now, &mut observed_projection)?;
             let frozen = exact::frozen(&mut selected, &job)?;
             let live = if let Some(read) = &job.progress.frozen_read {
                 let issue = &read.issue;

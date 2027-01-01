@@ -19,7 +19,6 @@ import org.pangrova.persistence.file.api.importing.StageImportJobStore;
 import org.pangrova.observability.noop.NoOpTracingProvider;
 import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
 import org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore;
-import org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.stage.FrozenStageReadAssignment;
@@ -49,7 +48,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class PrivateExactStageRuntimeTest {
     @TempDir Path directory;
 
-    static void verifyPrivateHost(Path directory, CoordinatorMetaRuntime meta, StageImportRuntime.Stores stores)
+    static void verifyPrivateHost(Path directory, CoordinatorMetaRuntime meta)
             throws Exception {
         var files = QueryFileServices.fromMeta(meta);
         var access = files.accessControl(new CoordinatorMetaAccessControl(new CoordinatorMetaCatalogAuthority(meta)));
@@ -63,22 +62,23 @@ class PrivateExactStageRuntimeTest {
                 "file.storage.oss.bucket", "stage-fixture", "file.storage.oss.region", "cn-hangzhou",
                 "file.storage.oss.endpoint", "https://storage.example.test", "file.storage.oss.prefix", "managed",
                 "file.storage.oss.sse", "AES256", "file.storage.oss.path-style-access", "true"));
+        assertThat(StageImportRuntime.exactDestination(file, Optional.empty()).profile().bucket())
+                .isEqualTo("stage-fixture");
         try (var owner = new HighAvailabilityCoordinationService(
                     new InMemoryDistributedLease(), new InMemoryExecutionAnchorStore());
                 var remote = new RemoteTaskDispatcher(CircuitBreakerPolicy.noOp(), new NoOpTracingProvider(),
                         "fixture-internal-secret");
-                var journal = new InMemoryQueryStateJournal();
                 var runtime = StageImportRuntime.createPrivateExact(new StageImportRuntime.Dependencies(
-                        Optional.of(stores),
                         access, config, new WorkerManager(meta.workerRegistry()), new AuditEventEmitter(e -> {}),
                         owner, files),
                         file, keys, new FileSecretProvider(directory))) {
-            runtime.start(null, journal, null, remote);
+            assertThat(runtime.frozenReadRuns()).isEmpty();
+            runtime.start(null, null, remote);
             assertThat(runtime.publicResource()).isNull();
             assertThat(runtime.writeAdmission()).isNull();
             assertThat(runtime.privateResource()).isNotNull();
             assertThat(runtime.privateExactResource()).isNotNull();
-            assertThatThrownBy(() -> runtime.start(null, journal, null, remote)).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> runtime.start(null, null, remote)).isInstanceOf(IllegalStateException.class);
             runtime.poll();
         }
     }
