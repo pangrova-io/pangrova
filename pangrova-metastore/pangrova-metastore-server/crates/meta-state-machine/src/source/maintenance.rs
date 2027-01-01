@@ -2,6 +2,7 @@
 //! All maintenance writes require the live issuing process. A table term and
 //! the selected execution must both belong to that process at the apply cut.
 mod status;
+pub(super) use status::latest as latest_compaction_page;
 mod index_work;
 pub(in crate::source) mod native_retirement;
 mod native_drop_discovery;
@@ -262,6 +263,14 @@ fn expired(
     Ok(p)
 }
 
+pub(super) fn run_id(execution: &str) -> Option<[u8; 16]> {
+    if execution.len() != 36 {
+        return None;
+    }
+    let value = u128::from_str_radix(&execution.replace('-', ""), 16).ok()?.to_be_bytes();
+    (value != [0; 16] && uuid(&value) == execution).then_some(value)
+}
+
 /// The selected run shares the apply batch with retirement. A recovered
 /// execution can still owe publication even after its last task has drained.
 pub(crate) fn permits_retirement(
@@ -271,16 +280,7 @@ pub(crate) fn permits_retirement(
     id: &str,
     mut batch: Option<&mut AtomicBatch>,
 ) -> io::Result<bool> {
-    if id.len() != 36 {
-        return Ok(true);
-    }
-    let Ok(number) = u128::from_str_radix(&id.replace('-', ""), 16) else {
-        return Ok(true);
-    };
-    let run = number.to_be_bytes();
-    if number == 0 || uuid(&run) != id {
-        return Ok(true);
-    }
+    let Some(run) = run_id(id) else { return Ok(true); };
     let key = model::run_key(g, &run).map_err(err)?;
     let raw = view.read(Family::State, &key).map_err(err)?;
     if let Some(batch) = batch.as_deref_mut() {

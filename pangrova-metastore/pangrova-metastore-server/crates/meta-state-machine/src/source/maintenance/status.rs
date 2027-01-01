@@ -92,7 +92,7 @@ pub(super) fn read(
     Ok(Some(out))
 }
 
-fn latest(selected: &mut Selected<'_, '_>, run: &model::Run) -> io::Result<Option<compaction::Page>> {
+pub(in crate::source) fn latest(selected: &mut Selected<'_, '_>, run: &model::Run) -> io::Result<Option<compaction::Page>> {
     let mut id = PageId { table: run.table, run: run.run, epoch: run.epoch, ordinal: 0 };
     let mut last = None;
     let mut previous = None;

@@ -134,9 +134,20 @@ impl PageId {
     pub fn is_planning(identity: &TaskWindowIdentity) -> bool {
         identity.window_id.starts_with(PLANNING_PREFIX)
     }
+    pub fn planning_window(&self) -> Result<TaskWindowIdentity, CodecError> {
+        if self.ordinal != 0 {
+            return Err(CodecError::Inconsistent);
+        }
+        self.window_for(PLANNING_PREFIX, 0)
+    }
+
     pub fn window(&self, n: u64) -> Result<TaskWindowIdentity, CodecError> {
+        self.window_for(WINDOW_PREFIX, n)
+    }
+
+    fn window_for(&self, prefix: &[u8], n: u64) -> Result<TaskWindowIdentity, CodecError> {
         self.require_group(n)?;
-        let mut key = WINDOW_PREFIX.to_vec();
+        let mut key = prefix.to_vec();
         self.append(&mut key)?;
         key.extend(n.to_be_bytes());
         let value = TaskWindowIdentity {

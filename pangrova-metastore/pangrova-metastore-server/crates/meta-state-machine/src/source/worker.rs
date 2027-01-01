@@ -1,6 +1,7 @@
 //! Exact selected original source task admission, for the existing Worker role2
 //! execution authority read. No generic anchor lookup or new dispatch grant.
 use super::*;
+mod compaction;
 mod dispatch;
 pub(crate) use dispatch::require_window_authority;
 use meta_protocol::{
@@ -113,6 +114,9 @@ pub fn read_worker_execution_authority(
         || actual_execution.authority_epoch != intent.original_control_epoch
     {
         return Ok(None);
+    }
+    if let Some(run) = compaction::run_id(intent) {
+        return compaction::read(&mut s, run, source_route, execution_route, intent, transport, now);
     }
     let Some(SourceCell::TaskPlan(plan)) =
         s.source(published::original_task_plan_key(g, &intent.execution).map_err(err)?)?

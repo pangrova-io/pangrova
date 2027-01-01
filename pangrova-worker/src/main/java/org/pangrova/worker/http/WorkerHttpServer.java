@@ -185,6 +185,10 @@ public final class WorkerHttpServer {
         checkNotNull(config, "config must not be null");
         checkNotNull(taskManager, "taskManager must not be null");
         checkNotNull(exchangeTransport, "exchangeTransport must not be null");
+        if ((taskAdmissionAuthority != null || taskManager.metaTaskAdmissionConfigured())
+                && (config.internalAuthSecret() == null || config.internalAuthSecret().isBlank())) {
+            throw new IllegalArgumentException("Meta task admission requires authenticated Worker HTTP");
+        }
         this.datasetControl = datasetControl;
         this.copyStageLeases = copyStageLeases;
         // Jersey owns endpoint routing; the server retains only its destruction capability.

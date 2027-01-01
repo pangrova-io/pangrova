@@ -34,7 +34,7 @@ import java.util.concurrent.ScheduledExecutorService;
 /** Production Worker hard-membership adapter over the sole typed Meta mTLS channel. */
 final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAuthority.TableFree,
         TaskAdmissionAuthority.Embedding, TaskAdmissionAuthority.IcebergCdc,
-        TaskAdmissionAuthority.PaimonRead,
+        TaskAdmissionAuthority.Placement, TaskAdmissionAuthority.PaimonRead,
         TaskAdmissionAuthority.Generation, TaskAdmissionAuthority.DatasetSnapshotScan,TaskAdmissionAuthority.DatasetBlobFlight,TaskAdmissionAuthority.OrdinaryLance,TaskAdmissionAuthority.LanceQuality, TaskAdmissionAuthority.ProtectedLance, TaskAdmissionAuthority.ExternalLance, TaskAdmissionAuthority.Iceberg, TaskAdmissionAuthority.Quality,
         TaskAdmissionAuthority.IcebergWrite, TaskAdmissionAuthority.PaimonWrite,
         TaskAdmissionAuthority.Materialization, TaskAdmissionAuthority.MaterializationReader,

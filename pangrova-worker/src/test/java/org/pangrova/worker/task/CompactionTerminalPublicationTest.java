@@ -48,6 +48,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.pangrova.testing.testkit.TestExchangeTransport;
+import org.pangrova.worker.http.WorkerHttpServer;
 import org.pangrova.worker.execution.CompositeTaskExecutor;
 import org.pangrova.worker.execution.NativeTaskExecutor;
 import org.pangrova.worker.maintenance.WorkerCompactionTaskBackend;
@@ -207,6 +209,61 @@ class CompactionTerminalPublicationTest {
             assertThat(reports).hasSize(3);
         } finally {
             monitor.shutdownNow();
+        }
+    }
+
+    @Test
+    void metaPlacementBeforeFirstIssuanceCannotInstallAnEpochOrAdmitWork() throws Exception {
+        var input = Files.writeString(root.resolve("preflight"), "first");
+        var resources = new QueueStageResources(root, input);
+        var backend = new WorkerCompactionTaskBackend(resources, 1, 1);
+        var executor = new CompositeTaskExecutor(new NativeTaskExecutor(), java.util.List.of(backend));
+        var incarnation = ProcessIncarnationStore.open(root.resolve("preflight-incarnation"));
+        var memory = new MemoryArbitrator(64L * 1024 * 1024, 0, new TenantResourceTracker());
+        var pool = new ResourceManager(memory, new ThreadBudgetTracker(8, 4, 2), new SpillManager());
+        var context = new TaskManagerContext(report -> { throw new AssertionError("unexpected stage report"); },
+                executor, new MemoryRefs(pool), new TransportRefs(null, null, null),
+                Executors.newSingleThreadExecutor());
+        var manager = new TaskManager(context, "placement", incarnation, TaskLifecycleMetrics.disabled());
+        try {
+            var ready = new AtomicBoolean();
+            var stage = queueRequest(work(input), manager.workerExecutionIdentity().toProto());
+            var issued = new AtomicBoolean();
+            var authority = new org.pangrova.worker.task.admission.TaskAdmissionAuthority.Placement() {
+                @Override public boolean admissionOpen() { return ready.get(); }
+
+                @Override public org.pangrova.worker.task.admission.TaskAdmissionProof verify(
+                        org.pangrova.protocol.v2.TaskAdmissionSealRequest seal) {
+                    assertThat(seal).isEqualTo(CanonicalTaskAdmissionSeals.create(stage));
+                    if (!issued.get()) throw new SecurityException("No selection");
+                    return new org.pangrova.worker.task.admission.TaskAdmissionProof(
+                            stage.getAttempt().getControlEpoch(), Instant.ofEpochMilli(stage.getDeadlineEpochMs()));
+                }
+            };
+            manager.configureMetaTaskAdmission(authority);
+            var insecure = new WorkerHttpServer.WorkerHttpConfig(0, "127.0.0.1", 0, " ".repeat(32));
+            assertThatThrownBy(() -> new WorkerHttpServer(insecure, manager, TestExchangeTransport.INSTANCE))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("authenticated Worker HTTP");
+            assertThat(manager.qualifiesCompactionStage(stage)).isFalse();
+            ready.set(true);
+            assertThat(manager.qualifiesCompactionStage(stage)).isTrue();
+            assertThat(manager.qualifiesCompactionStage(request(work(input)))).isFalse();
+            assertThatThrownBy(() -> manager.verifyNetworkAdmission(SubmitTaskRequest.from(stage), authority))
+                    .isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> manager.verifyControlEpochForAdmission(1L))
+                    .isInstanceOf(org.pangrova.worker.exception.ControlEpochFenceException.class);
+            issued.set(true);
+            manager.verifyNetworkAdmission(SubmitTaskRequest.from(stage), authority);
+            manager.verifyControlEpochForAdmission(1L);
+            var next = stage.toBuilder().setAttempt(stage.getAttempt().toBuilder().setControlEpoch(2)).build();
+            assertThat(manager.qualifiesCompactionStage(next)).isFalse();
+            manager.verifyControlEpochForAdmission(1L);
+            ready.set(false);
+            assertThat(manager.qualifiesCompactionStage(stage)).isFalse();
+            assertThat(resources.firstEntered.getCount()).isOne();
+            assertThat(manager.tasks.get(stage.getAttempt().getTaskId())).isNull();
+        } finally {
+            incarnation.closeAfterDrain(manager::close);
         }
     }
 

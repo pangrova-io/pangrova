@@ -365,7 +365,7 @@ fn participant(intent: &WorkerExecutionProofIntent, identity: &WorkerIdentity) -
         .then(|| meta_protocol::source::task::frames::worker_execution_sha256(&worker))
 }
 
-fn ready_worker(
+pub(in crate::source) fn ready_worker(
     selected: &mut Selected<'_, '_>,
     transport: &SourceTransportActor,
     source: &MetaScopeRoute,

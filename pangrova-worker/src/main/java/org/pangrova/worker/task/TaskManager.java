@@ -897,7 +897,20 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
         try {
             org.pangrova.protocol.catalog.CanonicalTaskRequests.validateForAdmission(request);
             verifyWorkerExecutionIdentity(request.getAttempt());
-            verifyControlEpochForAdmission(request.getAttempt().getControlEpoch());
+            var authority = metaTaskAdmissionAuthority;
+            long epoch = request.getAttempt().getControlEpoch();
+            if (epoch <= 0) return false;
+            // Placement precedes the first durable issuance. An enrolled, Ready Worker may report
+            // capabilities before its first selection, but only a verified selection can arm the fence.
+            if (authority instanceof TaskAdmissionAuthority.Placement placement) {
+                if (!placement.admissionOpen()) return false;
+                if (admissionFences.hasObservedControlEpoch()) verifyControlEpochForAdmission(epoch);
+                if (!compactionStageSupported(request)) return false;
+                if (admissionFences.hasObservedControlEpoch()) verifyControlEpochForAdmission(epoch);
+                return placement.admissionOpen() && taskAdmissions.acceptingAdmissions()
+                        && request.getDeadlineEpochMs() > System.currentTimeMillis();
+            }
+            verifyControlEpochForAdmission(epoch);
             return compactionStageSupported(request);
         } catch (RuntimeException unavailable) {
             return false;

@@ -19,6 +19,11 @@ public interface TaskAdmissionAuthority {
      */
     TaskAdmissionProof verify(TaskAdmissionSealRequest seal);
 
+    /** Local Ready signal for pre-enrollment placement only. It cannot establish an epoch or admit work. */
+    interface Placement extends TaskAdmissionAuthority {
+        boolean admissionOpen();
+    }
+
     /** One original exchange task with its own issuing scope and active partition. */
     interface RemoteShuffle extends TaskAdmissionAuthority {
         TaskAdmissionProof verifyRemoteShuffle(TaskAdmissionSealRequest seal, ByteString approval);
