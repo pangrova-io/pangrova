@@ -36,7 +36,7 @@ pub(in crate::source) fn grant(s:&mut Selected<'_, '_>,input:&Submission,read:&A
     {return Ok(None);}
     let held=DatasetOriginal{key:key.clone(),owner:physical.owner.clone(),hold:hold.identity,version:physical.snapshot,
         membership:physical.membership,manifest:physical.manifest,include_members:true,blob_read:None};
-    let Some(original)=super::dataset::exact(s,&table,table_uuid,&input.principal,revision,&row,&held,head,decl,row.expires,now,true)?
+    let Some(original)=super::dataset::exact(s,&table,table_uuid,&input.principal,revision,&row,&held,head,decl,row.expires,now,super::dataset::Projection::ExportMembers)?
         else{return Ok(None)};
     // Exact SDK object records (including a legitimate zero-object snapshot) were read and checked above.
     // Hash only canonical bounded identities; never insert object data or a current replacement into the lease.

@@ -57,6 +57,19 @@ pub(super) fn lookup(selected: &mut Selected<'_, '_>, key: &Key) -> io::Result<O
     }
 }
 
+/// Revalidate an observed Dataset against the job that owns the export at this same cut.
+pub(in crate::source) fn owns_export(
+    selected: &mut Selected<'_, '_>, row: &Row, revision: u64,
+) -> io::Result<bool> {
+    if row.control.job.is_empty() {
+        return Ok(false);
+    }
+    let index = Cell::Job(row.id.clone(), row.control.job.clone());
+    let key = index.key(selected.generation).map_err(err)?;
+    let observed = selected.table_cell::<SourceCell>(key)?;
+    Ok(!selected.exhausted && observed == Some((revision, SourceCell::TrainingDataset(Box::new(index)))))
+}
+
 mod ancestor;
 pub use ancestor::read_original_dataset_ancestor;
 

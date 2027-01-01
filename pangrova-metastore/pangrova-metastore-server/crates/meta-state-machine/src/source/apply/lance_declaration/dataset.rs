@@ -10,30 +10,62 @@ pub(super) fn read(
 ) -> io::Result<Option<Observation>> {
     if q.by_name() && (held.include_members || held.blob_read.is_some())
         || q.original.is_some() || q.maintenance.is_some() { return Ok(None); }
-    let Some((_, dataset)) = super::super::training::lookup(s, &held.key)? else { return Ok(None); };
-    if dataset.control.stage > 1 { return Ok(None); }
+    use super::super::training;
+    let Some((revision, dataset)) = training::lookup(s, &held.key)? else { return Ok(None); };
+    let projection = match dataset.control.stage {
+        0 | 1 => Projection::Dataset,
+        2 | 3 if q.by_name() && !held.include_members && held.blob_read.is_none()
+            && dataset.principal == q.principal && dataset.expires > now
+            && training::owns_export(s, &dataset, revision)?
+            && training::generated::reader_authorized(s, &dataset, now)?
+            && read::semantic::visible_catalog(s, &q.table.tenant, &q.table.catalog)? =>
+        {
+            Projection::ExportDeclaration
+        }
+        _ => return Ok(None),
+    };
     let uuid = current.source.table_uuid().map_err(err)?;
     if !q.by_name() && uuid != q.table_uuid { return Ok(None); }
-    exact(s,&q.table,uuid,&q.principal,q.authorization_revision,&dataset,held,current,declaration,expires,now,false)
+    exact(s,&q.table,uuid,&q.principal,q.authorization_revision,&dataset,held,current,declaration,expires,now,projection)
 }
 
-// This internal selector cannot open the public historical Dataset reader at another lifecycle stage.
-// The only caller requesting an export has independently matched the original job index and stage.
+/// The Coordinator revalidates the original declaration before dispatch and while reading the
+/// published export. Only the independent Generation grant can select the actual SDK members.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Projection {
+    Dataset,
+    ExportDeclaration,
+    ExportMembers,
+}
+
+impl Projection {
+    fn accepts(self, stage: u8, members: bool, pinned: bool) -> bool {
+        match self {
+            Self::Dataset => stage <= 1,
+            Self::ExportDeclaration => matches!(stage, 2 | 3) && !members && pinned,
+            Self::ExportMembers => stage == 2 && members && pinned,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn exact(s:&mut Selected<'_, '_>, table:&meta_protocol::source::acl::TableIdentity,
     table_uuid:[u8;16], principal:&str, authorization_revision:u64,
     dataset:&meta_protocol::source::training::Row, held:&DatasetOriginal,
-    current: published::SourceHead,declaration:Declaration,expires:InstantValue,now:InstantValue, export:bool)
+    current: published::SourceHead,declaration:Declaration,expires:InstantValue,now:InstantValue, projection:Projection)
     ->io::Result<Option<Observation>> {
     if held.key.tenant!=table.tenant || held.version==0 || held.version>current.version || held.version>256
         || current.ordinary.is_none() || current.accepted.is_some() || !s.lance_rules_absent(&current.source)?
-        || export && (dataset.control.stage!=2 || !held.include_members || dataset.holds.iter().any(|h|h.phase!=3))
-        || !export && dataset.control.stage>1
+        || !projection.accepts(dataset.control.stage, held.include_members,
+            dataset.holds.iter().all(|h| h.phase == 3))
     { return Ok(None); }
     let name = format!("{}.{}.{}", table.catalog, table.schema, table.table);
     let Some(physical) = dataset.holds.iter().find(|h| h.source == name && h.identity == held.hold
         && h.phase != 0 && (!held.include_members || h.phase == 3)).and_then(|h| h.lance.as_ref())
     else { return Ok(None); };
+    if projection == Projection::ExportDeclaration && !physical.co_located {
+        return Ok(None);
+    }
     if dataset.id != held.key || dataset.principal != principal || dataset.expires <= now
         || dataset.intent.is_empty() || physical.owner != held.owner
         || physical.physical_id != current.source.table_id || physical.snapshot != held.version
@@ -53,7 +85,7 @@ pub(super) fn exact(s:&mut Selected<'_, '_>, table:&meta_protocol::source::acl::
         || s.acl(AclIdentity::PaimonRead(table.clone(),principal.to_owned()))?.is_some()
         || s.acl(AclIdentity::GeneratedWrite(table.clone(),principal.to_owned()))?.is_some()
         || s.acl(AclIdentity::IcebergRead(table.tenant.clone(),table_uuid,principal.to_owned()))?.is_some()
-        || (held.include_members && !export && !super::super::training::physical_read(s, dataset, now)?)
+        || (held.include_members && projection != Projection::ExportMembers && !super::super::training::physical_read(s, dataset, now)?)
     { return Ok(None); }
     let Some(head) = super::version::committed(s, &current, held.version)? else {
         return Ok(None);
@@ -133,10 +165,28 @@ pub(in crate::source) fn dataset_pin(
         include_members: false, blob_read: None,
     };
     let Some(proof) = exact(s, &table, uuid, &row.principal, revision, row, &original,
-        head, declaration, row.expires, now, false)?
+        head, declaration, row.expires, now, Projection::Dataset)?
     else { return Ok(false) };
     Ok(!s.exhausted && proof.head.version == physical.snapshot
         && proof.head.schema_sha256 == physical.schema && proof.head.accepted.is_none()
         && proof.head.ordinary.as_ref().is_some_and(|root|
             root.transaction.provider == ObjectProvider::S3 && root.manifest.provider == ObjectProvider::S3))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Projection;
+
+    #[test]
+    fn export_declaration_can_never_reveal_the_worker_roster() {
+        for stage in 0..=6 {
+            assert!(!Projection::ExportDeclaration.accepts(stage, true, true));
+            assert!(!Projection::ExportDeclaration.accepts(stage, false, false));
+            assert_eq!(Projection::ExportDeclaration.accepts(stage, false, true), matches!(stage, 2 | 3));
+            assert_eq!(Projection::ExportMembers.accepts(stage, true, true), stage == 2);
+            assert!(!Projection::ExportMembers.accepts(stage, false, true));
+            assert!(!Projection::ExportMembers.accepts(stage, true, false));
+            assert_eq!(Projection::Dataset.accepts(stage, false, true), stage <= 1);
+        }
+    }
 }
