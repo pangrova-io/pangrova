@@ -18,6 +18,8 @@ import java.io.UncheckedIOException;
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
+import java.util.stream.Collector;
+import java.util.stream.Collectors;
 
 /** Deployment-internal audit history, independent of Query's terminal records. */
 final class MetaSecurityAudit implements QueryableAuditEventWriter {
@@ -66,13 +68,17 @@ final class MetaSecurityAudit implements QueryableAuditEventWriter {
     }
 
     @Override public List<AuditEvent> query(AuditEventQuery query) {
+        return collect(query, Collectors.toUnmodifiableList());
+    }
+
+    @Override public <A, R> R collect(AuditEventQuery query, Collector<AuditEvent, A, R> collector) {
         var deadline = MetaCallDeadline.absoluteAfter(BUDGET);
         var workflow = MetaCallDeadline.start(deadline, BUDGET);
         runtime.requireConfirmedReady(workflow);
         var filter = new Filter(query.principal(), query.eventType() == null ? null : query.eventType().name(),
                 query.from(), query.to(), query.limit());
-        var rows = runtime.securityAudit().list(filter, deadline, workflow).stream()
-                .map(MetaSecurityAudit::decode).toList();
+        var rows = runtime.securityAudit().collect(filter, deadline, workflow,
+                Collectors.mapping(MetaSecurityAudit::decode, collector));
         runtime.requireConfirmedReady(workflow);
         return rows;
     }

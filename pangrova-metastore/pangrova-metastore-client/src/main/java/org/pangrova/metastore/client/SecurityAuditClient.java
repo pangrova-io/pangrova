@@ -21,6 +21,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.stream.Collector;
+import java.util.stream.Collectors;
 
 import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
 import static org.pangrova.metastore.client.SourceCatalogIntentCodec.ascii;
@@ -122,6 +124,12 @@ public final class SecurityAuditClient {
 
     /** Returns matching records in descending event time under a fixed first-page revision. */
     public List<Event> list(Filter filter, Instant deadline, MetaCallDeadline workflow) {
+        return collect(filter, deadline, workflow, Collectors.toUnmodifiableList());
+    }
+
+    /** Verify each page, including empty filtered pages, before completing a single ordered reduction. */
+    public <A, R> R collect(Filter filter, Instant deadline, MetaCallDeadline workflow,
+            Collector<Event, A, R> collector) {
         if (filter.limit() <= 0) throw new IllegalArgumentException("Expected a positive audit limit");
         var query = ReadSecurityAuditRequest.newBuilder().setRoute(route)
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline));
@@ -129,10 +137,12 @@ public final class SecurityAuditClient {
         if (filter.type() != null) query.setEventType(filter.type());
         if (filter.from() != null) query.setFrom(MetaWireCodec.encodeInstant(filter.from()));
         if (filter.through() != null) query.setThrough(MetaWireCodec.encodeInstant(filter.through()));
-        var results = new ArrayList<Event>();
+        var state = collector.supplier().get();
+        var add = collector.accumulator();
+        int remaining = filter.limit();
         workflow.limit(deadline);
         do {
-            var request = query.setLimit(Math.min(filter.limit() - results.size(), MAX_PAGE)).build();
+            var request = query.setLimit(Math.min(remaining, MAX_PAGE)).build();
             var response = MetaClient.unary(channel, READ, request, MAX_FRAME, workflow);
             if (response.hasUnavailable()) {
                 var reason = SourceAuthorityChecks.requireReason(response.getUnavailable());
@@ -140,11 +150,16 @@ public final class SecurityAuditClient {
             }
             if (!response.hasPage()) throw invalid(INVALID);
             var page = response.getPage();
-            results.addAll(checked(request, page, workflow));
+            var events = checked(request, page, workflow);
+            for (var event : events) add.accept(state, event);
+            remaining -= events.size();
             if (page.getNext().isEmpty()) break;
             query.setAfter(page.getNext()).setAtRevision(page.getAtRevision());
-        } while (results.size() < filter.limit());
-        return List.copyOf(results);
+        } while (remaining > 0);
+        workflow.requireLive();
+        var result = collector.finisher().apply(state);
+        workflow.requireLive();
+        return result;
     }
 
     static List<Event> checked(ReadSecurityAuditRequest request, SecurityAuditPage page, MetaCallDeadline workflow) {

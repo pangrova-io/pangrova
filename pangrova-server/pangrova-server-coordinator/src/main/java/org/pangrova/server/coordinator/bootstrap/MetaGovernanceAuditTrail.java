@@ -14,12 +14,15 @@ import org.pangrova.security.api.enums.AuditEventType;
 
 import java.io.IOException;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.stream.Collector;
+import java.util.stream.Collectors;
 
 /**
  * Durable governance audit backed by the authoritative Meta security audit owner.
@@ -85,41 +88,51 @@ final class MetaGovernanceAuditTrail implements GovernanceAuditTrail {
     @Override
     public List<GovernanceAuditEntry> getEntriesForResource(String resourcePath) {
         Objects.requireNonNull(resourcePath, "resourcePath must not be null");
-        return query(null, null, null).stream()
-                .filter(entry -> entry.resourcePath().equals(resourcePath)).toList();
+        return query(null, null, null, resourcePath);
     }
 
     @Override
     public List<GovernanceAuditEntry> getEntriesByActor(String actor) {
         Objects.requireNonNull(actor, "actor must not be null");
-        return query(actor, null, null);
+        return query(actor, null, null, null);
     }
 
     @Override
     public List<GovernanceAuditEntry> getEntriesInRange(Instant from, Instant to) {
         Objects.requireNonNull(from, "from must not be null");
         Objects.requireNonNull(to, "to must not be null");
-        var bounded = query(null, from, to.plusMillis(1));
-        return bounded.stream().filter(entry -> entry.timestamp().isBefore(to)).toList();
+        if (!from.isBefore(to)) return List.of();
+        // The security index uses inclusive nanosecond boundaries.
+        return query(null, from, to.minusNanos(1), null);
     }
 
     @Override
     public long entryCount() {
-        return query(null, null, null).size();
+        return collect(null, null, null, Collectors.counting());
     }
 
-    private List<GovernanceAuditEntry> query(String principal, Instant from, Instant to) {
-        var events = writer.query(new AuditEventQuery(principal, null, from, to, Integer.MAX_VALUE));
-        return events.stream().map(MetaGovernanceAuditTrail::decode).flatMap(Optional::stream)
-                .sorted(Comparator.comparing(GovernanceAuditEntry::timestamp).reversed()
-                        .thenComparing(GovernanceAuditEntry::id, Comparator.reverseOrder()))
-                .toList();
+    private List<GovernanceAuditEntry> query(String principal, Instant from, Instant through, String resource) {
+        ArrayList<GovernanceAuditEntry> entries = collect(principal, from, through, Collectors.filtering(
+                entry -> resource == null || resource.equals(entry.resourcePath()),
+                Collectors.toCollection(ArrayList::new)));
+        entries.sort(Comparator.comparing(GovernanceAuditEntry::timestamp).reversed()
+                .thenComparing(GovernanceAuditEntry::id, Comparator.reverseOrder()));
+        return List.copyOf(entries);
+    }
+
+    private <A, R> R collect(String principal, Instant from, Instant through,
+            Collector<GovernanceAuditEntry, A, R> collector) {
+        var query = new AuditEventQuery(principal, null, from, through, Integer.MAX_VALUE);
+        return writer.collect(query, Collectors.flatMapping(event -> decode(event).stream(), collector));
     }
 
     private static Optional<GovernanceAuditEntry> decode(AuditEvent event) {
         Map<String, String> properties = event.properties();
-        if (!properties.containsKey(OPERATION) || !properties.containsKey(RESOURCE)) {
+        if (!properties.containsKey(OPERATION) && !properties.containsKey(RESOURCE)) {
             return Optional.empty();
+        }
+        if (!properties.containsKey(OPERATION) || !properties.containsKey(RESOURCE)) {
+            throw new IllegalStateException("Incomplete governance audit identity in Meta");
         }
         OperationType operationType;
         try {

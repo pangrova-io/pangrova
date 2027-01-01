@@ -15,6 +15,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.stream.Collector;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -67,6 +68,51 @@ class MetaGovernanceAuditTrailTest {
         assertThat(trail.getEntriesInRange(AT, AT.plusSeconds(1))).singleElement()
                 .satisfies(entry -> assertThat(entry.actor()).isEqualTo("alice"));
         assertThat(trail.getEntriesInRange(AT, AT.plusSeconds(2))).hasSize(2);
+    }
+
+    @Test
+    void rangeUsesAnExclusiveNanosecondBoundaryEvenAtTheMaximumInstant() {
+        var writer = new ReplayWriter();
+        var trail = new MetaGovernanceAuditTrail(writer);
+        var included = trail.recordOnce("first", AT, "alice", OperationType.TAG_CHANGE,
+                "orders", Map.of(), Map.of(), "included");
+        var excluded = trail.recordOnce("next", AT.plusNanos(1), "alice", OperationType.TAG_CHANGE,
+                "orders", Map.of(), Map.of(), "excluded");
+        assertThat(trail.getEntriesInRange(AT, AT.plusNanos(1))).containsExactly(included);
+        assertThat(trail.getEntriesInRange(AT, AT)).isEmpty();
+        assertThat(trail.getEntriesInRange(AT, Instant.MAX)).containsExactly(excluded, included);
+    }
+
+    @Test
+    void resourceAndCountDoNotExposeMatchesIfALaterPageFails() {
+        var writer = new ReplayWriter();
+        var original = new MetaGovernanceAuditTrail(writer);
+        original.recordOnce("first", AT, "alice", OperationType.TAG_CHANGE,
+                "orders", Map.of(), Map.of(), "tag");
+        var trail = new MetaGovernanceAuditTrail(new QueryableAuditEventWriter() {
+            @Override public void write(AuditEvent event) { throw new AssertionError(); }
+            @Override public List<AuditEvent> query(AuditEventQuery query) {
+                throw new AssertionError("Must not materialize the entire security history");
+            }
+            @Override public <A, R> R collect(AuditEventQuery query, Collector<AuditEvent, A, R> collector) {
+                var accumulator = collector.supplier().get();
+                collector.accumulator().accept(accumulator, writer.events.get("first"));
+                throw new IllegalStateException("second page unavailable");
+            }
+        });
+        assertThatThrownBy(() -> trail.getEntriesForResource("orders")).hasMessage("second page unavailable");
+        assertThatThrownBy(trail::entryCount).hasMessage("second page unavailable");
+    }
+
+    @Test
+    void incompleteGovernanceIdentityCannotBeMistakenForAnUnrelatedSecurityEvent() {
+        var writer = new ReplayWriter();
+        writer.write(new AuditEvent("bad", AuditEventType.TABLE_ALTERED, AT, "alice",
+                null, null, null, null, null, null, null, List.of(), true, null, 0, 0, 0,
+                Map.of("governance.operation_type", "TAG_CHANGE")));
+        var trail = new MetaGovernanceAuditTrail(writer);
+        assertThatThrownBy(trail::entryCount).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> trail.getEntriesForResource("orders")).isInstanceOf(IllegalStateException.class);
     }
 
     @Test
