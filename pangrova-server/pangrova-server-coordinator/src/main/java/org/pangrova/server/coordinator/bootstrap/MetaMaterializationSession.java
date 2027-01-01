@@ -454,7 +454,7 @@ final class MetaMaterializationSession {
     }
 
     private void prepareInterval(Declaration row, ChangeSetMode mode, Query query) {
-        if (scheduled.isPresent() || row.sources().size() != 1 || row.sources().get(0).logical()
+        if (row.sources().size() != 1 || row.sources().get(0).logical()
                 || preparedInterval != null || dependencyReader != null) throw unavailable();
         // The planned grouping selection comes from the original query, never
         // from the request or a caller label. A keyed definition without
@@ -496,7 +496,12 @@ final class MetaMaterializationSession {
                 Math.incrementExact(row.epoch()),previous.wire().getAttempt().getDefinitionRevision(),row.digest(),mode,active.id(),
                 HexFormat.of().formatHex(before.useSha256().toByteArray()),before.snapshot().orElseThrow(),actual.snapshot().snapshotId(),
                 actual.snapshot().headRevision(),actual.snapshot().headSha256(),grouped);
-        CoordinatorMetaSqlSessionAdmission.attestMaterializationInterval(context,access.runtime(),request,deadline,access.workflow());
+        if (scheduled.isPresent()) {
+            scheduled.orElseThrow().attestInterval(context, access.runtime(), request, deadline, access.workflow());
+        } else {
+            CoordinatorMetaSqlSessionAdmission.attestMaterializationInterval(
+                    context, access.runtime(), request, deadline, access.workflow());
+        }
         var intervalClient=storage.intervals();
         var original=intervalClient.acquire(request,deadline,access.workflow());
         if(!original.role(3).tableUuid().equals(active.physicalTableUuid())
@@ -520,8 +525,12 @@ final class MetaMaterializationSession {
             var selection = new Interval(mode, active.id(), request.beforeRetainedUseSha256(), plan.before(),
                     plan.target(), plan.fingerprint(), request.digest(), admitted.grouped());
             admitted.requireCurrent().run();
-            CoordinatorMetaSqlSessionAdmission.bindMaterializationInterval(
-                    context.session().sqlSessionAdmission().orElseThrow(), request, plan);
+            if (scheduled.isPresent()) {
+                scheduled.orElseThrow().bindInterval(admitted);
+            } else {
+                CoordinatorMetaSqlSessionAdmission.bindMaterializationInterval(
+                        context.session().sqlSessionAdmission().orElseThrow(), request, plan);
+            }
             config.intervalRegistrar().accept(context, admitted);
             preparedInterval = new PreparedInterval(request, selection, refresh);
         }catch(IOException failure){throw failure(failure);}

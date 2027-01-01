@@ -121,7 +121,7 @@ DROP DYNAMIC TABLE iceberg.sales.orders_rollup CASCADE;
   incremental strategy applies to the definition. Append-only, partition
   replacement, affected-key, and snapshot CDC are registered. Partition
   replacement requires a partition-aligned definition and a connector-proven
-  change set. For a manual MetaServer refresh, affected-key and snapshot CDC
+  change set. For manual and scheduled MetaServer refreshes, affected-key and snapshot CDC
   require a single managed Iceberg grouping aggregate, required identifier
   fields and retained native membership at both endpoints.
 - `REFRESH_MODE = CDC` selects snapshot CDC even if the strategy is omitted
@@ -488,7 +488,7 @@ at preparation time, and the connector independently re-proves it over the two
 held endpoints; a connector that cannot prove that membership is refused at
 the interval planner.
 
-For a manual `REFRESH`, the Coordinator verifies the signed field IDs, names
+For manual and scheduled refreshes, the Coordinator verifies the signed field IDs, names
 and types against the source. It verifies output names, order and types against
 the physical base generation using that generation's own field IDs. A
 different source UUID, changed grouping membership, changed read policy, row
@@ -501,8 +501,16 @@ the original query owner. The new head becomes visible only after MetaServer
 accepts the publication. The existing head stays visible on refusal.
 
 This path requires a single direct source, no SQL `WHERE` filter and at least
-one affected key. Scheduled keyed intervals and empty-key base-only execution
-remain unsupported. Neither condition authorizes an append or full refresh.
+one affected key. An unchanged source head or empty key set cannot authorize a
+base-only publication, append or full refresh.
+
+A scheduled refresh binds the original occurrence to the definer, declaration
+incarnation, definition revision, object epoch, active generation and ACL
+revision. The scheduled issuer signs the interval preparation once. The seed,
+Worker read and publication must reference that preparation and the exact
+retained endpoints. MetaServer checks the active maintenance holder and the
+occurrence lease again at commit. This grant cannot issue foreground SQL or
+refresh a different declaration.
 
 
 V228 extends the original retained execution to single-source Iceberg

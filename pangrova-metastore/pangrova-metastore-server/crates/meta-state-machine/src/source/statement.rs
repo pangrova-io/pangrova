@@ -3,6 +3,13 @@
 //! execution owner and current ACL cut, both before dispatch and during Apply.
 use super::*;
 use meta_protocol::command::InstantValue;
+use meta_protocol::source::materialization::{IntervalPreparationIntent, Seed};
+
+/// Only these exact operations may use a scheduled occurrence instead of foreground DDL.
+enum ScheduledWrite<'a> {
+    Prepare(&'a IntervalPreparationIntent),
+    Refresh(&'a Seed),
+}
 
 pub(super) fn authorize(
     selected: &mut Selected<'_, '_>,
@@ -26,7 +33,21 @@ pub(super) fn authorize_refresh(
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<SourceAuthorization>> {
     let r = &refresh.request;
-    authorize_inner(selected, &r.owner, r.acceptance, subject, r.revision, route, now, provider, Some(refresh))
+    authorize_inner(selected, &r.owner, r.acceptance, subject, r.revision, route, now, provider,
+        Some(ScheduledWrite::Refresh(refresh)))
+}
+
+pub(super) fn authorize_interval(
+    selected: &mut Selected<'_, '_>,
+    intent: &IntervalPreparationIntent,
+    subject: SourceSubjectAttestation,
+    route: &MetaScopeRoute,
+    now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<SourceAuthorization>> {
+    let r = &intent.request;
+    authorize_inner(selected, &r.owner, r.acceptance, subject, r.revision, route, now, provider,
+        Some(ScheduledWrite::Prepare(intent)))
 }
 
 fn authorize_inner(
@@ -38,7 +59,7 @@ fn authorize_inner(
     route: &MetaScopeRoute,
     now: InstantValue,
     provider: &rustls::crypto::CryptoProvider,
-    refresh: Option<&meta_protocol::source::materialization::Seed>,
+    scheduled_write: Option<ScheduledWrite<'_>>,
 ) -> io::Result<Option<SourceAuthorization>> {
     let query = &execution.execution_id;
     let Some(owner) = selected.ddl_owner(execution, route, now)? else {
@@ -65,13 +86,30 @@ fn authorize_inner(
     }
     let mut horizon = owner.member_expires_at.min(owner.anchor.anchor.expires_at);
     if let meta_protocol::source::query::QueryOrigin::ScheduledMaterialization(run) = admission.origin {
-        let Some(refresh) = refresh else { return Ok(None); };
+        // One immutable subject is issued for the interval. It also authorizes the
+        // exact seed and freeze, whose persisted preparation is checked by authorize_seed.
+        let (request, digest) = match scheduled_write {
+            Some(ScheduledWrite::Prepare(intent))
+                if intent.base_generation == run.generation
+                    && intent.definition_revision == run.definition_revision =>
+            {
+                (&intent.request, intent.digest().map_err(err)?)
+            }
+            Some(ScheduledWrite::Refresh(seed))
+                if seed.bootstrap_create_sha256.is_none() && seed.mode_change.is_none()
+                    && seed.dependency.is_none()
+                    && seed.interval.as_ref().is_none_or(|v| v.base_generation == run.generation) =>
+            {
+                (&seed.request, seed.subject_statement_sha256().map_err(err)?)
+            }
+            _ => return Ok(None),
+        };
         let Some(current) = selected.scheduled_materialization(run, &admission.owner, Some(execution), now)?
         else { return Ok(None); };
-        if refresh.bootstrap_create_sha256.is_some() || refresh.mode_change.is_some() || current.schedule.lease.is_none() || current.declaration.identity != refresh.request.identity
-            || current.declaration.epoch.checked_add(1) != Some(refresh.request.epoch)
+        if current.schedule.lease.is_none() || current.declaration.identity != request.identity
+            || current.declaration.epoch.checked_add(1) != Some(request.epoch)
             || authorization_revision != run.authorization_revision
-            || refresh.statement_sha256().ok() != Some(subject.statement_sha256)
+            || digest != subject.statement_sha256
             || !journal::permits_active_statement(selected, execution, acceptance_sha256, &admission, now, provider)?
         {
             return Ok(None);

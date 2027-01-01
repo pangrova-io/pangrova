@@ -106,8 +106,18 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
     /** Two original complete physical roles from a single accepted interval DDL. */
     @Override public SelectedSplit prepareIntervalMaterialization(List<SplitSourceDescriptor> sources,QuerySession session){
         var state=states.apply(session.queryId());var owner=session.queryAuthority().orElseThrow();
-        var admitted=session.sqlSessionAdmission().orElseThrow(()->new SecurityException("Missing original interval foreground owner"));
-        admitted.requireQuery(session);var intent=CoordinatorMetaSqlSessionAdmission.requireRefresh(admitted);
+        var authority = session.originalStatementAuthority().orElseThrow();
+        org.pangrova.metastore.client.MaterializationDefinitionClient.Intent intent;
+        if (authority instanceof MetaScheduledMaterializationRun run) {
+            if (state == null || state.scheduledMaterializationRefresh().orElse(null) != run
+                    || session.sqlSessionAdmission().isPresent()) throw new SecurityException("Changed scheduled interval owner");
+            intent = run.refresh();
+        } else {
+            var admitted = session.sqlSessionAdmission().orElseThrow();
+            if (authority != admitted) throw new SecurityException("Changed interval owner");
+            admitted.requireQuery(session);
+            intent = CoordinatorMetaSqlSessionAdmission.requireRefresh(admitted);
+        }
         if(state==null||state.connectorAuthority()!=owner||owner.isClosed()||state.isTerminal()||!state.hasJournalOwnership()
                 ||!state.hasJournalPublisher()||session.internalMaterializationExecution()||session.stageImportWrite().isPresent()
                 ||sources.size()!=2||intent.interval().isEmpty()||!intent.owner().anchor().equals(state.journalGrant())
@@ -120,6 +130,7 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
         var target=selections.stream().filter(selected->selected!=base).findFirst().orElseThrow();
         var context=(MetaMaterializationIntervalPlanning.BaseContext)base.queryPin().orElseThrow();
         var interval=context.interval();var original=interval.original();var spec=intent.interval().orElseThrow();
+        if (authority instanceof MetaScheduledMaterializationRun run) run.requireInterval(intent, interval);
         if(!context.queryId().equals(session.queryId())||target.queryPin().isPresent()||!original.request().matches(intent)
                 ||!interval.plan().fingerprint().equals(spec.exactSdkIntervalSha256())||!intent.scope().tenant().equals(session.tenantId())
                 ||!intent.scope().principal().equals(session.userIdentity().principal()))

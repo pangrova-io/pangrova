@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Hold the three original interval endpoints under the original accepted
-//! foreground DDL before opening any versioned historical SDK object. The
-//! later seed and freeze must consume this exact single pre-freeze cut.
+//! Hold all three endpoints for one accepted REFRESH or leased schedule occurrence.
+//! Seed, freeze and publication must retain the exact original preparation.
 use super::*;
 use meta_protocol::{
     command::InstantValue,
@@ -29,7 +28,7 @@ fn selected_authority(selected:&mut Selected<'_, '_>,intent:&IntervalPreparation
         ||subject.tenant!=request.identity.subject.tenant||subject.query_operation_id!=request.owner.execution_id.as_bytes(){
         return Ok(None)
     }
-    let Some(auth)=statement::authorize(selected,&request.owner,request.acceptance,subject,request.revision,route,now,provider)?
+    let Some(auth)=statement::authorize_interval(selected,intent,subject,route,now,provider)?
         else{return Ok(None)};
     let Some(through)=auth.expires_at else{return Ok(None)};
     if through<=now{return Ok(None)}

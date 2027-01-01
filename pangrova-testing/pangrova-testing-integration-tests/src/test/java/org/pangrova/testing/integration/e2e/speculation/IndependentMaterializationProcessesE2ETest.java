@@ -97,6 +97,40 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void scheduledSnapshotCdcReusesThePublishedEndpointsAfterRestart() throws Exception {
+        try (var storage = new IndependentStageStorage(); var processes = new IndependentLocalProcesses()) {
+            try {
+                IndependentMaterializationFixture.start(processes, storage);
+                processes.command("CREATE TABLE " + SOURCE
+                        + " (id BIGINT, region VARCHAR, amount BIGINT, PRIMARY KEY (id) NOT ENFORCED)", GRPC_TLS);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (1, 'eu', 10), (2, 'us', 7)", GRPC_TLS);
+                processes.query("CREATE DYNAMIC TABLE " + DYNAMIC + " REFRESH_MODE = CDC"
+                        + " AS SELECT region, SUM(amount) AS total FROM " + SOURCE + " GROUP BY region", GRPC_TLS);
+                var initial = List.of(new AggregateRow("eu", 10), new AggregateRow("us", 7));
+                var original = assertAggregatePublished(processes, DYNAMIC, "FULL", null, initial);
+                var base = processes.materializationPhysical(DYNAMIC, original);
+                processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " SET TARGET_LAG = 'PT10S'", GRPC_TLS);
+                processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " SUSPEND", GRPC_TLS);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (3, 'eu', 4), (4, NULL, 9)", GRPC_TLS);
+                processes.restartQueryCoordinator();
+                assertThat(assertAggregatePublished(processes, DYNAMIC, "FULL", null, initial)).isEqualTo(original);
+                processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " RESUME", GRPC_TLS);
+                Awaitility.await("scheduled CDC publishes its original interval").atMost(Duration.ofSeconds(75))
+                        .untilAsserted(() -> assertScheduledPublication(processes, original));
+                var generation = assertAggregatePublished(processes, DYNAMIC, "INCREMENTAL_CDC", base,
+                        List.of(new AggregateRow("eu", 14), new AggregateRow("us", 7), new AggregateRow(null, 9)));
+                assertThat(generation).isNotEqualTo(original);
+                assertThat(processes.materializationPhysical(DYNAMIC, generation).trigger()).isEqualTo("SCHEDULED");
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Scheduled CDC diagnostics at " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    @Test
     void scheduledRefreshAfterRestartPublishesTheFirstCommitOverAnEmptyGeneration() throws Exception {
         try (var storage=new IndependentStageStorage();var processes = new IndependentLocalProcesses()) {
             try {
@@ -208,7 +242,10 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
         assertThat(schedule.hasNextDue()).isTrue();
         assertThat(schedule.hasLastTerminalExecutionId()).isTrue();
         String execution=schedule.getLastTerminalExecutionId();
-        assertThat(execution).startsWith("mat-refresh-");
+        // The occurrence digest determines a version-8 execution UUID. The hash
+        // of that exact execution ID must also be the published generation.
+        assertThat(UUID.fromString(execution).version()).isEqualTo(8);
+        assertThat(UUID.fromString(execution).variant()).isEqualTo(2);
         var digest=ByteBuffer.wrap(Sha256Digests.sha256().digest(execution.getBytes(StandardCharsets.UTF_8)));
         assertThat(new UUID(digest.getLong(),digest.getLong())).isEqualTo(capture.id());
         assertThat(schedule.getConsecutiveFailures()).isZero();

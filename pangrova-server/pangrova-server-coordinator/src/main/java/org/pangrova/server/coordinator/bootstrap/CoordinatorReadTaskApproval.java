@@ -532,10 +532,11 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
                     intent,output,authorization),ReadTaskWindow.Source.emptyFullMaterialization(task,input,intent,output,authorization));
         }
         if(intent.interval().isPresent()){
-            if(scheduled.isPresent()||!(state.requireSelectedReadPlan() instanceof MetaIntervalMaterializationEvidence evidence)
+            if(!(state.requireSelectedReadPlan() instanceof MetaIntervalMaterializationEvidence evidence)
                     ||!evidence.splits().equals(task.getSplitsList())
                     ||!Sha256Digests.sha256Hex(task.getSubstraitPlan().toByteArray()).equals(evidence.planSha256())
                     ||!evidence.interval().original().request().matches(intent))throw new SecurityException("Missing original complete interval stage");
+            scheduled.ifPresent(run -> run.requireInterval(intent, evidence.interval()));
             var original=evidence.interval().original();evidence.interval().requireCurrent().run();
             var signedRoles=org.pangrova.protocol.catalog.MaterializationIntervalTaskContract.roles(task);
             if(evidence.interval().plan().mode()==org.pangrova.connector.api.enums.ChangeSetMode.PARTITION_REPLACE){
@@ -554,10 +555,13 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
             long metadataBytes=refresh.metadata().revision().sizeBytes();
             for(var endpoint:original.endpoints())metadataBytes=Math.addExact(metadataBytes,endpoint.metadata().revision().sizeBytes());
             if(grant.getObjectStoreReadBytes()<=metadataBytes)throw new SecurityException("Original interval metadata exceeds task budget");
-            var admitted=session.orElseThrow();var commitment=state.journalAcceptanceSha256(event);
-            var binding=CoordinatorMetaSqlSessionAdmission.initialQueryEvent(admitted);
-            requireInsertAcceptance(event,state.journalGrant(),binding,intent.scope().tenant(),intent.scope().principal(),
-                    admitted.scopedRequestFingerprint(),commitment);
+            var commitment = state.journalAcceptanceSha256(event);
+            var binding = scheduled.map(MetaScheduledMaterializationRun::binding)
+                    .orElseGet(() -> CoordinatorMetaSqlSessionAdmission.initialQueryEvent(session.orElseThrow()));
+            var scoped = scheduled.map(MetaScheduledMaterializationRun::scopedRequestFingerprint)
+                    .orElseGet(() -> session.orElseThrow().scopedRequestFingerprint());
+            requireInsertAcceptance(event, state.journalGrant(), binding, intent.scope().tenant(),
+                    intent.scope().principal(), scoped, commitment);
             var output=Sha256Digests.sha256Hex(write.writeOutputBinding());
             var authorization=org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.authorizationSha256(approval.receipt());
             return new Selection(commitment,ReadTaskApproval.intervalMaterialization(task,intent,original,output,authorization),

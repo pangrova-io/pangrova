@@ -8,6 +8,15 @@ import org.pangrova.coordinator.materialization.MaterializationDeclarations;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.domain.QualifiedName;
 import org.pangrova.materialization.api.domain.TenantId;
+import org.pangrova.metastore.client.MaterializationAuthorityClient.Name;
+import org.pangrova.metastore.client.MaterializationAuthorityClient.Scope;
+import org.pangrova.metastore.client.MaterializationAuthorityClient.Source;
+import org.pangrova.metastore.client.MaterializationIntervalClient.Request;
+import org.pangrova.metastore.client.MaterializationScheduleReader.Due;
+import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec.ScheduledMaterialization;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec.ScheduledQuality;
 import org.pangrova.parser.api.ast.Query;
 import org.pangrova.parser.api.enums.RefreshMode;
 import org.pangrova.parser.api.enums.IncrementalStrategy;
@@ -50,6 +59,38 @@ class MetaMaterializationIntervalModeTest {
                 Optional.of(refresh), Optional.ofNullable(strategy), 1, false, Instant.EPOCH, Instant.EPOCH,
                 Optional.of(published));
         return MetaMaterializationSession.intervalMode(status);
+    }
+
+    @Test
+    void scheduledIntervalBindsOriginalOccurrencePrincipalGrantDefinitionAndGeneration() {
+        var base = new UUID(5, 9);
+        var due = scheduled("alice", 40, 3, 1, base, 1);
+        var request = new Request(new DdlOwner(new org.pangrova.execution.api.ownership.ExecutionAnchor(
+                due.original().queryId(), "coord", "inc", 3, Instant.ofEpochSecond(41), Instant.ofEpochSecond(200)),
+                "19".repeat(32), 1), "21".repeat(32), new Scope("tenant", "alice", 1, 5),
+                due.name(), "lake-1", 2, new UUID(1, 2), true,
+                new Source(new Name("lake", "raw", "items"), "lake-1", new UUID(3, 4)),
+                2, 3, "26".repeat(32), ChangeSetMode.APPEND_ONLY, base, "31".repeat(32), 17, 23, 8, "51".repeat(32));
+        assertThat(MetaScheduledMaterializationRun.matchesOccurrence(due, request)).isTrue();
+        for (var stale : List.of(
+                scheduled("bob", 40, 3, 1, base, 1),
+                scheduled("alice", 39, 3, 1, base, 1),
+                scheduled("alice", 40, 4, 1, base, 1),
+                scheduled("alice", 40, 3, 2, base, 1),
+                scheduled("alice", 40, 3, 1, new UUID(5, 10), 1),
+                scheduled("alice", 40, 3, 1, base, 2))) {
+            assertThat(MetaScheduledMaterializationRun.matchesOccurrence(stale, request)).isFalse();
+        }
+    }
+
+    private static Due scheduled(String principal, long second, long revision, long epoch, UUID base, long acl) {
+        var incarnation = new UUID(1, 2);
+        var occurrence = Instant.ofEpochSecond(second);
+        var key = SourceIssuerIntentCodec.materializationOccurrenceKey(
+                "tenant", "lake", "sales", "totals", incarnation, occurrence);
+        var run = new ScheduledMaterialization(new ScheduledQuality(4, 2, 7), incarnation, occurrence,
+                key, revision, epoch, base, 5, acl);
+        return new Due("tenant", principal, new Name("lake", "sales", "totals"), "lake-1", 2, true, run, 10_000);
     }
 
     @Test
