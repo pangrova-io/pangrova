@@ -38,7 +38,7 @@ pub(super) fn plan(
     }
     let g = s.generation;
     let op = cmd.command;
-    let Some(policy) = crate::source::apply::native_origin::current_for_table(
+    let Some(policy) = crate::source::apply::native_origin::current_for_append(
         s,
         &op.route,
         op.observed_at,

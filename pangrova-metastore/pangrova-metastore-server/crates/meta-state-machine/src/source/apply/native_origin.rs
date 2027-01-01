@@ -422,13 +422,52 @@ pub(in crate::source) fn current_for_table(s:&mut Selected<'_,'_>,route:&MetaSco
     if let Some(i)=&t.ordinary {
         return scoped(s,route,now,p,&t.tenant,&t.catalog,&t.catalog_incarnation,t.catalog_revision,&t.location,i.metadata.scope_sha256,None);
     }
-    let k=published::source_head_identity_key(s.generation,&t.table_identity(),&t.catalog_incarnation).map_err(err)?;
-    let Some(SourceCell::IcebergHead(h))=s.source(k)? else{return Ok(None);};
-    if h.identity.table!=t.table_identity() || h.identity.table_uuid!=t.table_uuid || h.identity.deployment_incarnation!=t.catalog_incarnation
-         || h.identity.deployment_revision!=t.catalog_revision || h.identity.table_root!=t.location {return Ok(None);}
-    // Only extract the physical identity. The caller still verifies exact original snapshot/hold.
-    current_for_identity(s,route,now,p,&h.identity)
+    let Some(head) = selected_head(s, t)? else { return Ok(None) };
+    // Historical readers independently verify the requested snapshot and hold.
+    current_for_identity(s, route, now, p, &head.identity)
 }
+
+fn selected_head(
+    s: &mut Selected<'_, '_>, table: &ManagedIcebergTable,
+) -> io::Result<Option<Box<meta_protocol::managed::format::IcebergHead>>> {
+    let key = published::source_head_identity_key(
+        s.generation, &table.table_identity(), &table.catalog_incarnation,
+    ).map_err(err)?;
+    let Some(SourceCell::IcebergHead(head)) = s.source(key)? else { return Ok(None) };
+    if head.identity.table != table.table_identity() || head.identity.table_uuid != table.table_uuid
+        || head.identity.deployment_incarnation != table.catalog_incarnation
+        || head.identity.deployment_revision != table.catalog_revision
+        || head.identity.table_root != table.location
+    {
+        return Ok(None);
+    }
+    Ok(Some(head))
+}
+
+/// A positive INSERT consumes a prior accepted head but produces a new
+/// admission. The predecessor proves only its exact immutable membership.
+/// The sole returned writer authority is still the current signed policy.
+pub(in crate::source) fn current_for_append(
+    s: &mut Selected<'_, '_>, route: &MetaScopeRoute, now: InstantValue,
+    crypto: &rustls::crypto::CryptoProvider, table: &ManagedIcebergTable,
+) -> io::Result<Option<NativePolicy>> {
+    if table.ordinary.is_some() {
+        return current_for_table(s, route, now, crypto, table);
+    }
+    let Some(head) = selected_head(s, table)? else { return Ok(None) };
+    let Some(accepted) = &head.accepted else { return Ok(None) };
+    if table.head_revision < 2 || head.head_revision != table.head_revision {
+        return Ok(None);
+    }
+    let Some(current) = current_for_identity(s, route, now, crypto, &head.identity)? else {
+        return Ok(None);
+    };
+    if !historical::matches(s, &current, &accepted.membership.proof_namespace)? || s.exhausted {
+        return Ok(None);
+    }
+    Ok(Some(current))
+}
+
 pub(in crate::source) fn current_for_retained(s:&mut Selected<'_,'_>,route:&MetaScopeRoute,now:InstantValue,p:&rustls::crypto::CryptoProvider,
     t:&meta_protocol::source::materialization::RetainedSourceUse)->io::Result<Option<NativePolicy>>{
     // No lookup of today's head: previous snapshots remain authorized only by the caller's

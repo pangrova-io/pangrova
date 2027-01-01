@@ -92,7 +92,7 @@ pub(in crate::source) fn authorize(
     };
     // SDK originals are durable effects: do not start a slot when this node is not
     // the producer of an actually installed and currently admitted independent proof namespace.
-    let Some(native) = super::native_origin::current_for_table(selected, target, now, provider,&input.table)?
+    let Some(native) = super::native_origin::current_for_append(selected, target, now, provider,&input.table)?
     else {
         return Ok(None);
     };

@@ -66,7 +66,6 @@ record IcebergFirstReadProvisioning(CatalogDescriptor catalog, Map<String, List<
             if (!head.root().equals(original.tableRoot()) || !head.metadata().uri().equals(original.metadataUri())
                     || !head.metadata().revision().equals(original.metadata())
                     || !head.metadata().sha256().equals(original.metadataSha256())
-                    || local != null && !local.dataScope().equals(original.metadata().scopeSha256())
                     || !memberships.add(witness.originalMembershipDigest())) {
                 throw new IOException("Changed or shared original witness for Shuffle input " + table);
             }

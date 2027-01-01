@@ -148,7 +148,7 @@ fn retained_native_route(s:&mut Selected<'_,'_>, ctx:&IcebergInputContext<'_>,re
     ->io::Result<Option<IcebergInput>>{
     if let Some(IcebergInput{provenance:IcebergInputProvenance::OrdinaryFirstWrite(_)|IcebergInputProvenance::OrdinaryPositiveWrite{..},table,..})=&result {
         // Fail before issuing the first Worker task or creating orphan objects when the native producer is unqualified.
-        let Some(policy)=crate::source::apply::native_origin::current_for_table(s,ctx.source_route,ctx.now,ctx.provider,table)? else{return Ok(None);};
+        let Some(policy)=crate::source::apply::native_origin::current_for_append(s,ctx.source_route,ctx.now,ctx.provider,table)? else{return Ok(None);};
         if s.exhausted || policy.body.writer.certificate_sha256!=ctx.transport.certificate_sha256
                 || policy.body.writer.enrollment_revision!=ctx.transport.enrollment_revision {return Ok(None);}
     }

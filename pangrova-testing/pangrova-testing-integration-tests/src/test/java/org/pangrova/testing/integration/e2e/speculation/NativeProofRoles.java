@@ -15,6 +15,7 @@ import javax.net.ssl.TrustManagerFactory;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.s3.object.MinioQualificationGrants;
@@ -174,10 +175,12 @@ final class NativeProofRoles implements AutoCloseable {
     /** Read only the already authorized metadata version, through the same IAM role used by read processes. */
     void requireMetadata(RetainedIcebergOriginalRead original, MetaCallDeadline workflow) throws IOException {
         var ref = original.metadata();
-        data.requireRevisionPath(StorageType.S3, ref);
+        // The allocation binds the warehouse. An SDK receipt binds the exact table under it.
+        StorageObjectScope.object("s3", dataRoot(), original.tableRoot());
+        var table = location(data.profile().name(), original.tableRoot());
+        var path = table.requireRevisionPath(StorageType.S3, ref);
         if (ref.sizeBytes() <= 0 || !ref.matchesLocation(original.metadataUri(), ref.sizeBytes())
-                || !original.tableRoot().startsWith(dataRoot() + "/")
-                || !original.metadataUri().startsWith(original.tableRoot() + "/metadata/")) {
+                || !path.startsWith("metadata/") || !original.metadataUri().equals(original.tableRoot() + "/" + path)) {
             throw new IOException("Original Iceberg metadata differs from its warehouse");
         }
         workflow.limit(original.expiresAt());
