@@ -45,9 +45,14 @@ impl Purpose {
     }
 }
 
-pub(super) fn original_owner(key: &Key) -> Option<String> {
+/// Canonical Dataset version shared by the retained sources and its export artifact.
+pub fn dataset_key_digest(key: &Key) -> Option<String> {
     let bytes = serde_json::to_vec(&(&key.tenant, &key.catalog, &key.schema, &key.dataset, key.version)).ok()?;
-    Some(format!("training-dataset:{}:generation:0:attempt:dataset-v1", hex(&sha256(&bytes))))
+    Some(hex(&sha256(&bytes)))
+}
+
+pub(super) fn original_owner(key: &Key) -> Option<String> {
+    Some(format!("training-dataset:{}:generation:0:attempt:dataset-v1", dataset_key_digest(key)?))
 }
 
 #[derive(Deserialize)]

@@ -7,6 +7,8 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec.SelectedReadReceipts;
 import org.pangrova.protocol.meta.v1.GenerationCursor;
 import org.pangrova.protocol.meta.v1.GenerationIdentity;
 import org.pangrova.protocol.meta.v1.GenerationObservation;
@@ -263,17 +265,72 @@ public final class GenerationClient {
                 || work.publication().isPresent() || work.cancelled().isPresent() || work.failed().isPresent()) {
             throw invalid("Expected a live vector index page lease");
         }
-        return ByteString.copyFrom(encode(out -> {
+        return ByteString.copyFrom(inputLease(work, owner, position, fence, rank));
+    }
+
+    private byte[] inputLease(Work work, DdlOwner owner, int position, long fence, int rank) {
+        var job = work.original();
+        return encode(out -> {
             out.writeByte(5);
             SourceCatalogIntentCodec.writeOwner(out, owner);
             field(out, job.tenant());
             field(out, job.job());
             out.write(hash(new byte[0], job.canonical()));
-            out.write(work.grant().orElseThrow(() -> invalid("Missing index read policy")).digest().toByteArray());
+            out.write(work.grant().orElseThrow(() -> invalid("Missing original input read policy")).digest().toByteArray());
             out.writeShort(position);
             out.writeLong(fence);
             out.writeBoolean(rank >= 0);
             if (rank >= 0) out.writeShort(rank);
+        });
+    }
+
+    /** Prove an SDK-selected subset under the original page lease, without a directory or member listing. */
+    public void verifyDatasetInput(Work work, DdlOwner owner, int position, long fence,
+            TrainingDatasetClient.Hold hold, SelectedReadReceipts selected, Instant end, MetaCallDeadline workflow) {
+        var job = work.original();
+        if (!"EXPORT".equals(job.executionKind()) || !"TABULAR_EXPORT".equals(job.artifactType())
+                || !job.artifact().startsWith("training-dataset/")
+                || !SourceAuthorityChecks.digestMatches(owner.coordinatorCertificate(), certificate)
+                || !job.executionId().equals(owner.anchor().executionId())
+                || position < 0 || position >= work.initial().size() || fence <= 0
+                || work.publication().isPresent() || work.cancelled().isPresent() || work.failed().isPresent()
+                || hold.phase() != TrainingDatasetClient.Phase.PINNED
+                || hold.lance().filter(TrainingDatasetClient.LanceHold::coLocated).isEmpty()
+                || selected.objects().size() > 4096 || selected.objects().size() > selected.completeDataObjects()
+                || selected.objects().isEmpty() != (selected.completeDataObjects() == 0)) {
+            throw invalid("Expected a live ordinary Lance export page");
+        }
+        var selector = encode(out -> {
+            out.writeByte(0xfe);
+            SourceCatalogIntentCodec.frame(out, inputLease(work, owner, position, fence, -1));
+            field(out, hold.source());
+            hold.identity().writeTo(out);
+            out.write(memberDigest(selected.manifest()));
+            out.writeLong(selected.completeDataObjects());
+            out.write(digestBytes(selected.completeMembershipSha256()));
+            out.writeShort(selected.objects().size());
+            for (var member : selected.objects()) out.write(memberDigest(member));
+        });
+        var page = read(ReadGenerationRequest.newBuilder().setDatasetReader(ByteString.copyFrom(selector)), end, workflow);
+        if (page.hasOriginal() || page.hasNext() || page.hasNextPage() || page.hasCompletion()
+                || page.getCandidatesCount() != 0 || page.getApplied().getIndex() < fence
+                || !page.getDatasetPublication().equals(ByteString.copyFrom(hash(new byte[0], selector)))) {
+            throw invalid("Unconfirmed original Dataset export receipts");
+        }
+    }
+
+    private static byte[] memberDigest(ExactReceipt receipt) {
+        var revision = receipt.revision();
+        if (revision.provider() != org.pangrova.common.enums.StorageType.S3) {
+            throw invalid("Expected S3 receipts for an ordinary Lance export");
+        }
+        return hash(new byte[0], encode(out -> {
+            out.writeByte(1);
+            out.write(digestBytes(revision.scopeSha256()));
+            text(out, revision.objectKey(), 8192);
+            text(out, revision.versionId(), 8192);
+            out.writeLong(revision.sizeBytes());
+            out.write(digestBytes(receipt.sha256()));
         }));
     }
 

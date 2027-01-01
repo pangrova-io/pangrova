@@ -264,14 +264,47 @@ fn held_pair(
     Ok(!selected.exhausted && cut.is_some())
 }
 
+/// The export planner contributes the original SELECT set and one ALTER on the
+/// Dataset itself. A lease for only the first of several holds is not sufficient.
+pub(in crate::source) fn selects_originals(row: &Row, artifact: &str, permissions: &[gen::Access]) -> bool {
+    if !row.holds.iter().any(|h| h.lance.as_ref().is_some_and(|l| l.co_located)) {
+        return true;
+    }
+    let Some(digest) = training::history::dataset_key_digest(&row.id) else { return false };
+    if artifact.strip_prefix("training-dataset/") != Some(digest.as_str()) {
+        return false;
+    }
+    let mut target = false;
+    let mut sources = std::collections::BTreeSet::new();
+    for permission in permissions {
+        match permission.privilege.as_str() {
+            "ALTER" if permission.catalog == row.id.catalog && permission.schema == row.id.schema
+                && permission.table == row.id.dataset => target = true,
+            "SELECT" => {
+                sources.insert((permission.catalog.as_str(), permission.schema.as_str(), permission.table.as_str()));
+            }
+            _ => return false,
+        }
+    }
+    target && sources.len() == row.holds.len() && row.holds.iter().all(|hold| {
+        let mut parts = hold.source.split('.');
+        let (Some(c), Some(s), Some(t), None) = (parts.next(), parts.next(), parts.next(), parts.next())
+        else { return false };
+        hold.phase == 3 && sources.contains(&(c, s, t))
+    })
+}
+
 /// The revision-bound reverse index and actual primary must agree; a name prefix is not ownership.
-fn owned_export(selected:&mut Selected<'_, '_>,input:&gen::Submission)->io::Result<Option<(u64,Row)>> {
+pub(in crate::source) fn owned_export(selected:&mut Selected<'_, '_>,input:&gen::Submission)->io::Result<Option<(u64,Row)>> {
     let k=Selection::Job(input.tenant.clone(),input.job.clone()).key(selected.generation).map_err(err)?;
     let Some((revision,cell))=selected.table_cell::<SourceCell>(k)? else{return Ok(None);};
     let SourceCell::TrainingDataset(index)=cell else{return Err(err("wrong Dataset reverse index"));};
     let Cell::Job(id,job)=index.as_ref() else{return Err(err("wrong Dataset job selector"));};
-    let Some((at,row))=lookup(selected,id)? else{return Err(err("dangling Dataset export"));};
-    if at!=revision || id.tenant!=input.tenant || job!=&input.job
+    let Some((at,row))=lookup(selected,id)? else{
+        if selected.exhausted { return Ok(None); }
+        return Err(err("dangling Dataset export"));
+    };
+    if at!=revision || row.id!=*id || id.tenant!=input.tenant || job!=&input.job
         || row.control.job!=input.job || row.principal!=input.principal || !row.revision_indexes().contains(&index) {
         return Err(err("foreign Dataset export index"));
     }
@@ -283,6 +316,7 @@ pub(in crate::source) fn can_fail_unissued(selected:&mut Selected<'_, '_>,input:
     }
     let Some((_,row))=owned_export(selected,input)? else{return Ok(false)};
     Ok(row.control.stage==2 && !row.intent.is_empty() && row.expires>now && row.holds.iter().all(|h| h.phase==3)
+        && selects_originals(&row, &input.artifact, &input.permissions)
         && reader_authorized(selected,&row,now)? && !selected.exhausted)
 }
 
@@ -318,6 +352,7 @@ pub(in crate::source) fn export_dispatch(
         || row.expires <= now
         || until > row.expires
         || row.holds.iter().any(|h| h.phase != 3)
+        || !selects_originals(&row, &input.artifact, &input.permissions)
         || !reader_authorized(selected, &row, now)?
     {
         return Ok(false);

@@ -1,6 +1,10 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.ai.control.feature.DatasetPhysicalLocator;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.coordinator.feature.DatasetSelectedSourceEvidence;
+import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation.ReadCandidate;
+import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.dependency.GenerationDependencySet;
 import org.pangrova.generation.api.enums.GenerationExecutionKind;
@@ -14,9 +18,15 @@ import org.pangrova.generation.publication.enums.GenerationSourceCoverage;
 import org.pangrova.generation.publication.read.PublishedGenerationBindingResolver;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.metastore.client.GeneratedDatasetReader;
+import org.pangrova.metastore.client.GenerationClient;
+import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
+import org.pangrova.metastore.client.TrainingDatasetClient;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore.PublishedInput;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
 import org.pangrova.protocol.v2.ArtifactBinding;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.protocol.v2.OperatorBindingSet;
 
 import java.io.IOException;
@@ -24,6 +34,7 @@ import java.io.UncheckedIOException;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -31,7 +42,7 @@ import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
-/** Reopen only the generated inputs owned by this Dataset export and this leased source window. */
+/** Reopen only the generated and retained inputs owned by this Dataset export and this leased source window. */
 final class MetaDatasetExportDispatch {
     private final CatalogRegistry catalogs;
     private final Supplier<MetaSourceObjects> objects;
@@ -39,6 +50,78 @@ final class MetaDatasetExportDispatch {
     MetaDatasetExportDispatch(CatalogRegistry catalogs, Supplier<MetaSourceObjects> objects) {
         this.catalogs = Objects.requireNonNull(catalogs);
         this.objects = Objects.requireNonNull(objects);
+    }
+
+    static boolean ordinaryS3(DataSplit split) {
+        return split.getOpaqueLocation().startsWith("s3://")
+                && split.getFileDetail().getFileFormat() == FileFormat.FILE_FORMAT_LANCE
+                && split.getFileDetail().getScanPartition().hasAcceptedSnapshot();
+    }
+
+    /** The SDK supplies the projected members. Only the grant for this unissued
+     * page can confirm those exact versions against each held source. */
+    static void verifyOrdinary(CoordinatorMetaRuntime runtime, GenerationClient.Work work, DdlOwner owner,
+            GenerationJob job, List<ReadCandidate> candidates, List<DataSplit> selected,
+            Instant deadline, MetaCallDeadline workflow) {
+        var version = runtime.sourcePublicationAuthority().trainingDatasets()
+                .findJob(job.tenantId(), job.jobId(), deadline, workflow).orElseThrow(MetaDatasetExportDispatch::denied);
+        var row = version.row();
+        var ledger = DatasetLedger.decode(row);
+        var document = MetaTrainingDatasets.Document.decode(row);
+        var original = MetaGenerationJobs.restore(work.original());
+        var export = original.job();
+        if (version.retired() || !row.expires().isAfter(Instant.now()) || row.intent().isEmpty()
+                || !row.principal().equals(original.dispatch().principal())
+                || ledger.phase != DatasetLedger.Phase.EXPORTING || ledger.export == null
+                || !ledger.export.jobId().equals(job.jobId()) || !ledger.export.artifactId().equals(job.artifactId())
+                || !ledger.export.generation().equals(job.stagingGeneration())
+                || !export.artifactId().equals(job.artifactId()) || !export.stagingGeneration().equals(job.stagingGeneration())
+                || !export.dependencySet().sha256().equals(job.dependencySet().sha256())
+                || !export.dependencySet().tabularInputs().orElseThrow().snapshots()
+                        .equals(document.logical().sourceSnapshots())
+                || row.holds().stream().anyMatch(h -> h.phase() != TrainingDatasetClient.Phase.PINNED)) throw denied();
+
+        var pages = original.pages().stream().collect(Collectors.toUnmodifiableMap(
+                org.pangrova.generation.api.page.GenerationPage::pageId, p -> p));
+        Map<String, Set<DataSplit>> frozen = new HashMap<>();
+        var inputs = new HashMap<String, Integer>();
+        for (int i = 0; i < row.holds().size(); i++) {
+            if (inputs.put(row.holds().get(i).source(), i) != null) throw denied();
+        }
+        var jobs = runtime.generationJobs();
+        for (int i = 0; i < candidates.size(); i++) {
+            var candidate = candidates.get(i);
+            var split = candidate.split();
+            if (!ordinaryS3(split)) continue;
+            var lease = candidate.page().orElseThrow(MetaDatasetExportDispatch::denied);
+            var page = pages.get(lease.workUnitId());
+            if (page == null || !ledger.pages.contains(page.pageId())) throw denied();
+            var remaining = frozen.computeIfAbsent(page.pageId(), id -> {
+                var stage = original.dispatch().stageGraph().requireStage(page.stageId());
+                if (!stage.publicationOutput()) throw denied();
+                return GenerationDispatchProtocolValidator.parseSplits(export, page.splits(), stage.sourceKeys()).stream()
+                        .filter(MetaDatasetExportDispatch::ordinaryS3)
+                        .collect(Collectors.toCollection(java.util.HashSet::new));
+            });
+            if (!remaining.remove(split)) throw denied();
+            var index = inputs.get(split.getSourceId());
+            if (index == null) throw denied();
+            var source = document.holds().get(index);
+            DatasetSelectedSourceEvidence.requireSplit(source, split);
+            var hydrated = selected.get(i);
+            var file = hydrated.getFileDetail();
+            var partition = file.getScanPartition();
+            if (!split.equals(hydrated.toBuilder().setFileDetail(file.toBuilder()
+                    .setScanPartition(partition.toBuilder().clearExactReadReceipts())).build())
+                    || !candidate.projection().requireSplit(split)
+                            .equals(partition.getExactReadReceipts().getPhysicalProjectionList())) throw denied();
+            var receipts = NativeDatasetReadReceiptCodec.decodeOriginalSelection(partition);
+            DatasetPhysicalLocator.requireHeldPartition(job.tenantId(), source,
+                    receipts.manifest().revision().scopeSha256(), split);
+            jobs.verifyDatasetInput(work, owner, MetaGenerationJobs.position(work, page.pageId()),
+                    lease.fence(), row.holds().get(index), receipts, deadline, workflow);
+        }
+        if (frozen.values().stream().anyMatch(v -> !v.isEmpty())) throw denied();
     }
 
     Map<PublicationRead, PublishedInput> prepare(
@@ -229,6 +312,6 @@ final class MetaDatasetExportDispatch {
 
     private static IllegalStateException denied() {
         return new IllegalStateException(
-                "Dataset export lacks its original leased generated publication");
+                "Dataset export lacks its original leased publication");
     }
 }

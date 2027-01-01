@@ -63,6 +63,42 @@ fn pin_enters_once_and_requires_its_original_identity() {
 }
 
 #[test]
+fn co_located_export_matches_the_full_selection_and_exact_version() {
+    use super::{generated::selects_originals, training::{history::dataset_key_digest, LanceHold}};
+    use meta_protocol::source::generation::Access;
+    let mut row = create().next;
+    row.holds[0].phase = 3;
+    row.holds[0].lance = Some(LanceHold {
+        co_located: true, owner: "dataset-owner".into(), physical_id: "physical-123".into(),
+        snapshot: 7, membership: [5; 32], manifest: [6; 32], schema: [8; 32],
+    });
+    let mut next = row.holds[0].clone();
+    next.source = "raw.lab.labels".into();
+    next.identity = [9; 32];
+    next.lance.as_mut().unwrap().physical_id = "physical-456".into();
+    row.holds.push(next);
+    let artifact = format!("training-dataset/{}", dataset_key_digest(&row.id).unwrap());
+    let select = |t: &str| Access {
+        catalog: "raw".into(), schema: "lab".into(), table: t.into(), privilege: "SELECT".into(),
+    };
+    let mut reads = [Access {
+        catalog: row.id.catalog.clone(), schema: row.id.schema.clone(),
+        table: row.id.dataset.clone(), privilege: "ALTER".into(),
+    }, select("labels"), select("files")];
+    assert!(selects_originals(&row, &artifact, &reads));
+    assert!(!selects_originals(&row, &artifact, &reads[..2]));
+    assert!(!selects_originals(&row, &artifact, &reads[1..]));
+    reads[2] = select("labels");
+    assert!(!selects_originals(&row, &artifact, &reads));
+    reads[2] = select("files");
+    row.holds[1].phase = 1;
+    assert!(!selects_originals(&row, &artifact, &reads));
+    row.holds[1].phase = 3;
+    row.id.version += 1;
+    assert!(!selects_originals(&row, &artifact, &reads));
+}
+
+#[test]
 fn ordinary_s3_pin_is_atomic_and_never_resolves_an_entered_external_effect() {
     use super::training::{lance_owner_prefix, LanceHold};
     let mut cmd = create();

@@ -15,10 +15,13 @@ pub(super) async fn read(
     let target = route(required(request.route.clone(), "generation route")?)?;
     let absolute = time(required(request.absolute_deadline, "generation deadline")?)?;
     use meta_protocol::source::generation::Position;
+    use meta_protocol::source::generation::dataset::LanceInput;
     use wire::read_generation_request::Selector;
     let query = match required(request.selector.clone(), "generation selection")? {
         Selector::NativeTextReader(bytes)=>Query::NativeIndexReader(Box::new(meta_protocol::source::generation::native_reader::Selection::decode_for(&bytes,true).map_err(|_|invalid("invalid original text index reader"))?)),
         Selector::NativeIndexReader(bytes)=>Query::NativeIndexReader(Box::new(meta_protocol::source::generation::native_reader::Selection::decode(&bytes).map_err(|_|invalid("invalid Native index reader"))?)),
+        Selector::DatasetReader(bytes) if bytes.first() == Some(&LanceInput::TAG) =>
+            Query::DatasetLance(Box::new(LanceInput::decode(&bytes).map_err(|_|invalid("invalid Dataset export input"))?)),
         Selector::DatasetReader(bytes)=>Query::Dataset(Box::new(meta_protocol::source::generation::dataset::Selection::decode(&bytes).map_err(|_|invalid("invalid retained Dataset source"))?)),
         Selector::GeneratedReader(bytes) => Query::Reader(Box::new(meta_protocol::source::generation::reader::Selection::decode(&bytes)
             .map_err(|_| invalid("invalid foreground generated reader"))?)),

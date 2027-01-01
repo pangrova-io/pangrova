@@ -143,7 +143,8 @@ pub fn read_training_dataset(
         _ => false,
     };
     let disposition = match (key,&row) {
-        (Selection::Exact(_),Some((_,record)))=>retention::disposition(&mut selected,record)?,
+        (Selection::Exact(_),Some((revision,record))) if record.control.stage >= 5
+            && owns_export(&mut selected,record,*revision)? => retention::disposition(&mut selected,record)?,
         _=>retention::Export::Waiting,
     };
     let (cancelled_receipt_count,failed_receipt_count,published_export_drained)=match disposition{
@@ -691,7 +692,7 @@ impl Transition<'_> {
         let conflict = || PlanError::Rejected(SourceAuthorityRejection::Conflict);
         let entered_now = advance(old.as_ref(), intent).ok_or_else(conflict)?;
         let revision = self.applied.index;
-        if let Some((_, before)) = &old {
+        if let Some((before_revision, before)) = &old {
             for (prior, member) in before.holds.iter().zip(&intent.next.holds) {
                 if !member.lance.as_ref().is_some_and(|h| h.co_located) {
                     continue;
@@ -721,7 +722,7 @@ impl Transition<'_> {
             let releasing = claiming || intent.next.control.stage == 6
                 || before.control.reservations != intent.next.control.reservations;
             let blocked=if releasing && !before.control.job.is_empty() {
-                match retention::disposition(selected,before)? {
+                !owns_export(selected, before, *before_revision)? || match retention::disposition(selected,before)? {
                     retention::Export::Waiting=>true,
                     // No terminal Native report exists for the failed rank. Its absent objects cannot be counted.
                     retention::Export::Failed(_)=>intent.next.control.stage==6,
@@ -783,6 +784,9 @@ impl Transition<'_> {
             }
         }
         if let Some(input) = &intent.build {
+            if !generated::selects_originals(&intent.next, &input.artifact, &input.permissions) {
+                return Err(PlanError::Denied);
+            }
             changes.extend(generation::create(selected, input, revision)?)
         }
         Ok(Mutation {

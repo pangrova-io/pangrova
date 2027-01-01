@@ -1357,7 +1357,8 @@ final class QueryBootstrap {
         if (training == null) {
             throw new IllegalStateException("Retained materialization has no existing Dataset lifecycle");
         }
-        return training.prepareExportReadReceiptCandidates(job, candidates, nativeReadReceiptPorts);
+        var selected = training.prepareExportReadReceiptCandidates(job, candidates, nativeReadReceiptPorts);
+        return generationJobs.verifyExportReadReceipts(job, candidates, selected);
     }
 
     private java.util.Optional<String> terminalExportInventory(org.pangrova.generation.api.job.GenerationJob job) {

@@ -75,7 +75,10 @@ pub(super) fn exact(s:&mut Selected<'_, '_>, table:&meta_protocol::source::acl::
     else { return Ok(None); };
     let Some(physical) = &member.lance else { return Ok(None); };
     if !projection.accepts_custody(current.source.dataset_uri.starts_with("s3://"),
-            member.phase, physical.co_located, held.include_members) {
+            member.phase, physical.co_located, held.include_members)
+        || physical.co_located && !meta_protocol::source::training::lance::ordinary_lance_owner(
+            dataset, member, &current.source)
+    {
         return Ok(None);
     }
     if dataset.id != held.key || dataset.principal != principal || dataset.expires <= now
@@ -94,6 +97,7 @@ pub(super) fn exact(s:&mut Selected<'_, '_>, table:&meta_protocol::source::acl::
                   .into_iter().zip([&table.catalog,&table.schema,&table.table])
                   .all(|(scope,value)| scope.as_ref().is_none_or(|v| v=="*" || v==value))
         })
+        || s.acl(AclIdentity::LanceProtectedRead(table.clone(), current.source.deployment_incarnation.clone()))?.is_some()
         || s.acl(AclIdentity::PaimonRead(table.clone(),principal.to_owned()))?.is_some()
         || s.acl(AclIdentity::GeneratedWrite(table.clone(),principal.to_owned()))?.is_some()
         || s.acl(AclIdentity::IcebergRead(table.tenant.clone(),table_uuid,principal.to_owned()))?.is_some()
@@ -155,7 +159,6 @@ pub(in crate::source) fn dataset_pin(
         || catalog.require_lance_source(&table, &catalog.incarnation, catalog.revision, &source.dataset_uri).is_err()
         || s.catalog(catalog::catalog_revision_key(g, name, &catalog.incarnation, catalog.revision).map_err(err)?)?
             != Some(CatalogCell::Revision(catalog))
-        || !training::lance::ordinary_lance_owner(row, hold, source)
         || !scalar_read::full_select(s, &row.principal, revision, source)?
     {
         return Ok(false);

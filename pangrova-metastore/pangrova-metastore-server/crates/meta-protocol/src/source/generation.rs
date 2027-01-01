@@ -610,6 +610,7 @@ pub enum Query {
     Reader(Box<reader::Selection>),
     NativeIndexReader(Box<native_reader::Selection>),
     Dataset(Box<dataset::Selection>),
+    DatasetLance(Box<dataset::LanceInput>),
     AppendTarget {
         tenant: String,
         origin: append::Origin,
@@ -648,6 +649,7 @@ impl Query {
             Self::NativeIndexReader(s)=>{s.canonical()?;}
             Self::Reader(s) => {s.validate()?;}
             Self::Dataset(s)=>{s.canonical()?;}
+            Self::DatasetLance(s)=>{s.canonical()?;}
             Self::AppendTarget { tenant, origin } => {
                 append::slot_key(1, tenant, &origin.slot()?)?;
             }

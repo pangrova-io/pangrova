@@ -6,6 +6,79 @@ use crate::{
     source::training::Key,
 };
 
+/// A sealed, unissued generation page may attest an original subset. Neither
+/// the response nor a Dataset declaration read discloses storage capabilities.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LanceInput {
+    pub page: reader::IndexInput,
+    pub source: String,
+    pub hold: Hash,
+    pub manifest: Hash,
+    pub complete: u64,
+    pub membership: Hash,
+    pub data: Vec<Hash>,
+}
+
+impl LanceInput {
+    pub const TAG: u8 = 0xfe;
+    const MAX_SELECTED: usize = 4096;
+
+    pub fn canonical(&self) -> Result<Vec<u8>> {
+        if self.page.rank.is_some() || self.source.split('.').count() != 3
+            || self.source.split('.').any(|s| s.trim().is_empty() || s == "*")
+            || [self.hold, self.manifest, self.membership].contains(&[0; 32])
+            || self.complete > i64::MAX as u64 || self.data.len() as u64 > self.complete
+            || self.data.is_empty() != (self.complete == 0)
+            || self.data.len() > Self::MAX_SELECTED || self.data.contains(&[0; 32])
+            || self.data.iter().collect::<BTreeSet<_>>().len() != self.data.len()
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        let mut out = vec![Self::TAG];
+        framed(&mut out, &self.page.canonical()?)?;
+        text(&mut out, &self.source)?;
+        out.extend(self.hold);
+        out.extend(self.manifest);
+        out.extend(self.complete.to_be_bytes());
+        out.extend(self.membership);
+        out.extend((self.data.len() as u16).to_be_bytes());
+        for digest in &self.data {
+            out.extend(digest);
+        }
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = Cursor::new(bytes);
+        if r.u8()? != Self::TAG {
+            return Err(CodecError::Kind);
+        }
+        let page = read_frame(&mut r, u16::MAX as usize)?;
+        if page.first() != Some(&5) {
+            return Err(CodecError::Kind);
+        }
+        let reader::Selection::IndexInput(page) = reader::Selection::decode(&page)? else {
+            return Err(CodecError::Kind);
+        };
+        let source = string(&mut r)?;
+        let hold = digest(&mut r)?;
+        let manifest = digest(&mut r)?;
+        let complete = r.u64()?;
+        let membership = digest(&mut r)?;
+        let count = usize::from(r.u16()?);
+        if count > Self::MAX_SELECTED {
+            return Err(CodecError::Bounds);
+        }
+        let data = (0..count).map(|_| digest(&mut r)).collect::<Result<Vec<_>>>()?;
+        r.finish()?;
+        let value = Self { page, source, hold, manifest, complete, membership, data };
+        if value.canonical()? != bytes {
+            return Err(CodecError::Inconsistent);
+        }
+        Ok(value)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Publication {
     pub work: GeneratedWork,

@@ -42,12 +42,20 @@ public final class DurableSourceReadPreparation {
         List<DataSplit> plan(GenerationJob job, List<ReadCandidate> candidates);
     }
 
+    /** Present only for a terminal Generation page. A compute stage cannot borrow its reader. */
+    public record ExportPage(String workUnitId, long fence) {
+        public ExportPage {
+            if (workUnitId.isBlank() || fence <= 0) throw new IllegalArgumentException("Missing export lease");
+        }
+    }
+
     /** A bound stage projection and the original immutable scan, within its actual attempt deadline. */
     public record ReadCandidate(DataSplit split, NativeDatasetReadPlanCodec.PhysicalProjection projection,
-            long deadline) {
+            long deadline, Optional<ExportPage> page) {
         public ReadCandidate {
             split = DataSplit.newBuilder(Objects.requireNonNull(split, "split")).build();
             Objects.requireNonNull(projection, "projection");
+            Objects.requireNonNull(page, "page");
             if (deadline <= 0) throw new IllegalArgumentException("Missing original task deadline");
         }
 
@@ -271,9 +279,13 @@ public final class DurableSourceReadPreparation {
             var projection = task.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
                     ? NativeDatasetReadPlanCodec.physicalExportProjection(plan, task.getOperatorBindingsList())
                     : NativeDatasetReadPlanCodec.physicalProjection(plan);
+            var page = task.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
+                    ? Optional.of(new ExportPage(org.pangrova.protocol.catalog.GenerationTaskContract.output(task)
+                            .getWorkUnitId(), task.getAttempt().getFencingToken()))
+                    : Optional.<ExportPage>empty();
             for (var split : retained) {
                 projection.requireSplit(split);
-                candidates.add(new ReadCandidate(split, projection, task.getDeadlineEpochMs()));
+                candidates.add(new ReadCandidate(split, projection, task.getDeadlineEpochMs(), page));
             }
         } catch (com.google.protobuf.InvalidProtocolBufferException | IllegalArgumentException invalid) {
             throw new GenerationSourceUnqualifiedException(

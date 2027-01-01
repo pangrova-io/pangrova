@@ -2,6 +2,8 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.common.json.CanonicalJsonMapper;
+import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation.ReadCandidate;
+import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.enums.GenerationExecutionKind;
 import org.pangrova.generation.api.enums.GenerationGraphPurpose;
@@ -214,6 +216,24 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
             throw new org.pangrova.security.api.exception.AuthorizationDeniedException("Unavailable Generation grant");
         }
         return restore(work.original()).dispatch();
+    }
+
+    List<DataSplit> verifyExportReadReceipts(GenerationJob job, List<ReadCandidate> candidates, List<DataSplit> selected) {
+        if (selected.size() != candidates.size()) throw new IllegalArgumentException("Changed export scan roster");
+        if (candidates.stream().noneMatch(c -> MetaDatasetExportDispatch.ordinaryS3(c.split()))) return selected;
+        var firstExpiry = candidates.stream().mapToLong(ReadCandidate::deadline).min().orElseThrow();
+        var deadline = Instant.ofEpochMilli(Math.min(firstExpiry, MetaCallDeadline.absoluteAfter(BUDGET).toEpochMilli()));
+        var workflow = MetaCallDeadline.start(deadline, BUDGET);
+        var active = runtime.get();
+        active.requireConfirmedReady(workflow);
+        var client = active.generationJobs();
+        var work = client.work(job.tenantId(), job.jobId(), deadline, workflow).orElseThrow();
+        var execution = new GenerationJobKey(job.tenantId(), job.jobId()).executionId();
+        var anchor = active.currentReadOwner(execution, deadline, workflow);
+        var owner = MetaQueryOwner.from(active).requireOwner(anchor, execution, deadline);
+        MetaDatasetExportDispatch.verifyOrdinary(active, work, owner, job, candidates, selected, deadline, workflow);
+        workflow.requireLive();
+        return List.copyOf(selected);
     }
 
     static int position(GenerationClient.Work work, String pageId) {

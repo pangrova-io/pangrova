@@ -9,6 +9,15 @@ pub(in crate::source) fn current(
     input: &Submission,
     now: InstantValue,
 ) -> io::Result<Option<Grant>> {
+    with_candidate(selected, input, now, None)
+}
+
+pub(super) fn with_candidate(
+    selected: &mut Selected<'_, '_>,
+    input: &Submission,
+    now: InstantValue,
+    candidate: Option<&meta_protocol::source::generation::dataset::LanceInput>,
+) -> io::Result<Option<Grant>> {
     let Some(AclCell::AuthorizationRevision(revision)) =
         selected.acl(AclIdentity::AuthorizationRevision)?
     else {
@@ -18,6 +27,8 @@ pub(in crate::source) fn current(
         return Ok(None);
     };
     let mut hashes = Vec::new();
+    let mut matched = false;
+    let mut dataset = None;
     for read in input
         .permissions
         .iter()
@@ -28,7 +39,23 @@ pub(in crate::source) fn current(
             return Ok(None);
         };
         if !iceberg::serving(&c, &input.tenant) {
-            let Some(proof) = super::super::lance_declaration::dataset_export_grant(selected,input,read,&c,revision,now)? else { return Ok(None); };
+            use super::super::training::generated;
+            if dataset.is_none() {
+                let Some((_, row)) = generated::owned_export(selected, input)? else { return Ok(None) };
+                if row.control.stage != 2 || row.expires <= now
+                    || !generated::selects_originals(&row, &input.artifact, &input.permissions)
+                    || !generated::reader_authorized(selected, &row, now)?
+                {
+                    return Ok(None);
+                }
+                dataset = Some(row);
+            }
+            let Some(row) = dataset.as_ref() else { return Ok(None) };
+            let attested = candidate.filter(|v| v.source == format!("{}.{}.{}", read.catalog, read.schema, read.table));
+            let Some(proof) = super::super::lance_declaration::dataset_export_grant(
+                selected,input,read,&c,revision,now,row,attested,
+            )? else { return Ok(None); };
+            matched |= attested.is_some();
             hashes.push(proof);
             continue;
         }
@@ -68,7 +95,7 @@ pub(in crate::source) fn current(
                 .map_err(err)?,
         ));
     }
-    if hashes.is_empty() || selected.exhausted {
+    if hashes.is_empty() || selected.exhausted || candidate.is_some() && !matched {
         return Ok(None);
     }
     Ok(Some(Grant {

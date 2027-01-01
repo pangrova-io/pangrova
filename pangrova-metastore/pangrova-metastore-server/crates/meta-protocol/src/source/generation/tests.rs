@@ -775,6 +775,40 @@ fn generated_vector_needs_both_originals_same_source_and_current_model_signature
 }
 
 #[test]
+fn lance_export_selection_requires_the_original_lease_and_bounded_subset() {
+    let mut proof = dataset::LanceInput {
+        page: reader::IndexInput {
+            owner: DdlExecutionOwner {
+                execution_id: format!("artifact:{}", hex(&execution_digest("tenant", "job"))),
+                owner_id: "coordinator".into(), owner_incarnation: "current".into(),
+                fence: 1, coordinator_certificate_sha256: [2; 32], coordinator_enrollment_revision: 3,
+            },
+            tenant: "tenant".into(), job: "job".into(), original: [1; 32], grant: [2; 32],
+            position: 2, fence: 10, rank: None,
+        },
+        source: "lake.db.records".into(), hold: [3; 32], manifest: [4; 32],
+        complete: 3, membership: [5; 32], data: vec![[6; 32], [7; 32]],
+    };
+    let mut wire = proof.canonical().unwrap();
+    assert_eq!(dataset::LanceInput::decode(&wire).unwrap(), proof);
+    assert!(dataset::Selection::decode(&wire).is_err());
+    assert!(dataset::LanceInput::decode(&wire[..wire.len()-1]).is_err());
+    wire.push(0);
+    assert!(dataset::LanceInput::decode(&wire).is_err());
+    proof.data[0] = [7; 32];
+    assert!(proof.canonical().is_err());
+    proof.data.clear();
+    assert!(proof.canonical().is_err());
+    proof.complete = 0;
+    assert_eq!(dataset::LanceInput::decode(&proof.canonical().unwrap()).unwrap(), proof);
+    proof.page.rank = Some(0);
+    assert!(proof.canonical().is_err());
+    proof.page.rank = None;
+    proof.page.job = "other".into();
+    assert!(proof.canonical().is_err());
+}
+
+#[test]
 fn generated_input_lookup_binds_the_original_index_execution_and_page() {
     let mut request = reader::IndexInput {
         owner: DdlExecutionOwner {

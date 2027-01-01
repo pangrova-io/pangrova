@@ -8,7 +8,7 @@ mod control;
 mod evidence;
 pub(in crate::source) mod grant;
 mod lease;
-pub(in crate::source) use lease::issued_task;
+pub(in crate::source) use lease::{dataset_input, issued_task};
 pub(in crate::source) mod multipart;
 use super::*;
 use meta_protocol::{

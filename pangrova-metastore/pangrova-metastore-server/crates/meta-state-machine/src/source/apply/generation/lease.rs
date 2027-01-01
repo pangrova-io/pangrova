@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
+use meta_protocol::source::generation::{dataset::LanceInput, Observation};
 use meta_protocol::{
     coordinator::CoordinatorPurpose,
     root::directory::EXECUTION_OWNER_SCOPE,
@@ -29,6 +30,20 @@ fn check(
     lease: &meta_protocol::source::generation::lease::Lease,
     route: &MetaScopeRoute,
     now: InstantValue,
+) -> io::Result<Option<Checked>> {
+    check_input(selected, tenant, job, original, lease, route, now, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_input(
+    selected: &mut Selected<'_, '_>,
+    tenant: &str,
+    job: &str,
+    original: [u8; 32],
+    lease: &meta_protocol::source::generation::lease::Lease,
+    route: &MetaScopeRoute,
+    now: InstantValue,
+    candidate: Option<&LanceInput>,
 ) -> io::Result<Option<Checked>> {
     if lease.until <= now || !selected.current_scope_clock(EXECUTION_OWNER_SCOPE, now)? {
         return Ok(None);
@@ -89,7 +104,7 @@ fn check(
             return Ok(None);
         }
     }
-    let Some(grant) = grant::current(selected, &input, now)? else {
+    let Some(grant) = grant::with_candidate(selected, &input, now, candidate)? else {
         return Ok(None);
     };
     if grant.digest().map_err(err)? != lease.grant {
@@ -105,6 +120,44 @@ fn check(
         current.anchor.anchor.acquired_at,
         inputs,
     )))
+}
+
+/// Attest the SDK's selection only before the unique issue, under the same
+/// coordinator lease and full grant that will authorize the actual task.
+pub(in crate::source) fn dataset_input(
+    selected: &mut Selected<'_, '_>,
+    request: &LanceInput,
+    certificate: [u8; 32],
+    route: &MetaScopeRoute,
+    now: InstantValue,
+) -> io::Result<Option<Observation>> {
+    use meta_protocol::source::generation::evidence::{evidence_key, publication_key};
+    let page = &request.page;
+    if page.owner.coordinator_certificate_sha256 != certificate || page.rank.is_some() {
+        return Ok(None);
+    }
+    let g = selected.generation;
+    let key = lease_key(g, &page.tenant, &page.job, page.position).map_err(err)?;
+    let Some(SourceCell::Generation(row)) = selected.source(key)? else { return Ok(None) };
+    let Record::Leased(lease) = &row.record else { return Ok(None) };
+    if lease.owner != page.owner || lease.position != page.position
+        || lease.fence != page.fence || lease.grant != page.grant
+        || row.binding.digest != page.original
+        || selected.source(evidence_key(g, &page.tenant, &page.job, page.position).map_err(err)?)?.is_some()
+        || selected.source(publication_key(g, &page.tenant, &page.job).map_err(err)?)?.is_some()
+    {
+        return Ok(None);
+    }
+    let Some((_, input, binding, _, _)) = check_input(
+        selected, &page.tenant, &page.job, page.original, lease, route, now, Some(request),
+    )? else { return Ok(None) };
+    if selected.exhausted || binding != row.binding || input.execution_kind != "EXPORT" {
+        return Ok(None);
+    }
+    Ok(Some(Observation {
+        dataset_publication: Some(meta_common::digest::sha256(&request.canonical().map_err(err)?).to_vec()),
+        ..Default::default()
+    }))
 }
 
 /// Only the live, unissued page may hydrate its immutable producer. Never grant
