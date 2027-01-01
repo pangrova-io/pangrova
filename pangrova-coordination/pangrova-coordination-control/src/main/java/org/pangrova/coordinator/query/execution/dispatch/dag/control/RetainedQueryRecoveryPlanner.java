@@ -3,6 +3,8 @@ package org.pangrova.coordinator.query.execution.dispatch.dag.control;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.coordinator.query.execution.split.RetainedScanEvidence;
+import org.pangrova.coordinator.query.execution.split.StageSplitSource.ExchangeStage;
+import org.pangrova.coordinator.query.stage.StageDAG;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.query.api.enums.RecoveredTaskDrainOutcome;
@@ -50,9 +52,13 @@ public final class RetainedQueryRecoveryPlanner {
 
     /** Evidence for authorizing exchange consumers, never a new source stage. */
     public record VerifiedInputs(List<org.pangrova.planner.analysis.SplitSourceDescriptor> sources,
-            QuerySession session, String planSha256) {
+            QuerySession session, String planSha256, List<ExchangeStage> producers) {
         public VerifiedInputs {
             sources = List.copyOf(sources);
+            producers = List.copyOf(producers);
+            if (sources.size() > 1 && producers.size() != sources.size()) {
+                throw new SecurityException("Incomplete exchange source mapping");
+            }
         }
     }
 
@@ -227,9 +233,32 @@ public final class RetainedQueryRecoveryPlanner {
 
     private record Original(LiveQueryRecoveryAdmission admission, LiveReadCheckpointJournal.Checkpoint checkpoint,
             LiveQueryRecoveryCheckpoint frozen, Compilation fresh, AuthorizedStageGraph graph,
-            SnapshotReadFence exactInputs, ShuffleExecutionOwner owner) {
+            SnapshotReadFence exactInputs, ShuffleExecutionOwner owner, FragmentedPlan fragments) {
         VerifiedInputs inputs() {
-            return new VerifiedInputs(fresh.compiledPlan().splitSources(), fresh.session(), exactInputs.planSha256());
+            var sources = fresh.compiledPlan().splitSources();
+            if (sources.size() < 2) {
+                return new VerifiedInputs(sources, fresh.session(), exactInputs.planSha256(), List.of());
+            }
+            // Binding follows the retained graph, never the order in which producers happened to finish.
+            var dag = StageDAG.fromFragmentedPlan(fragments);
+            var stages = new HashMap<org.pangrova.connector.api.metadata.SelectedTableRead, ExchangeStage>();
+            for (var node : dag.stages()) {
+                var scans = node.stagePlan().requireLiveFragment().prepareSplitSources();
+                if (dag.edges().getOrDefault(node.stageId(), List.of()).isEmpty()) {
+                    if (scans.descriptors().size() != 1 || stages.size() >= 16
+                            || stages.putIfAbsent(scans.descriptors().get(0).relationAuthority().selected().orElseThrow(),
+                                    ExchangeStage.from(node.stageId(), dag)) != null) {
+                        throw new SecurityException("Incomplete original exchange producer");
+                    }
+                } else if (!scans.descriptors().isEmpty()) {
+                    throw new SecurityException("Original consumer cannot restart a scan");
+                }
+                scans.requireCurrent();
+            }
+            var producers = sources.stream().map(scan -> java.util.Objects.requireNonNull(
+                    stages.remove(scan.relationAuthority().selected().orElseThrow()), "Missing original source")).toList();
+            if (!stages.isEmpty()) throw new SecurityException("Unexpected original producer");
+            return new VerifiedInputs(sources, fresh.session(), exactInputs.planSha256(), producers);
         }
     }
 
@@ -258,6 +287,6 @@ public final class RetainedQueryRecoveryPlanner {
                 StageTerminalPurpose.QUERY_RESULT);
         deployments.values().forEach(RetainedCatalogDeployment::verifyCurrent);
         var owner = new ShuffleExecutionOwner(claim.ownerId(), claim.ownerIncarnation(), claim.fencingToken());
-        return Optional.of(new Original(admission, observed, frozen, fresh, graph, exact, owner));
+        return Optional.of(new Original(admission, observed, frozen, fresh, graph, exact, owner, fragments));
     }
 }

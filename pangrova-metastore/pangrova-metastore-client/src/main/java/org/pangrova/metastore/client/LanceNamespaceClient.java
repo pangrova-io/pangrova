@@ -26,7 +26,7 @@ import static org.pangrova.metastore.client.SourceCatalogIntentCodec.encode;
 import static org.pangrova.metastore.client.SourceCatalogIntentCodec.hash;
 import static org.pangrova.metastore.client.SourceCatalogIntentCodec.text;
 
-/** Schema and table retirement are bound to the original DDL admission and observed identity. */
+/** Namespace changes are bound to the original DDL admission and observed identity. */
 @Internal
 public final class LanceNamespaceClient {
     private static final int MAX_FRAME = 32 * 1024;
@@ -56,25 +56,32 @@ public final class LanceNamespaceClient {
 
     public record Observed(Name name, Purpose purpose, long generation, boolean live, Optional<Binding> table) {
         public Observed {
-            boolean dropTable = purpose == Purpose.DROP_EMPTY_TABLE || purpose == Purpose.DROP_TABLE;
+            boolean tableChange = purpose == Purpose.DROP_EMPTY_TABLE || purpose == Purpose.DROP_TABLE
+                    || purpose == Purpose.RENAME_TABLE;
             if (purpose == Purpose.UNRECOGNIZED || purpose == Purpose.UNSPECIFIED || purpose == Purpose.DESCRIBE_TABLE
-                    || dropTable == name.table().isEmpty()
+                    || tableChange == name.table().isEmpty()
                     || generation < 0 || live && generation == 0
-                    || table.isPresent() && (!live || !dropTable)
+                    || table.isPresent() && (!live || !tableChange)
                     || purpose == Purpose.DROP_EMPTY_TABLE && table.filter(row -> row.version() > 0).isPresent()) {
                 throw invalid(ERROR);
             }
         }
     }
 
-    public record Intent(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256, Observed original) {
+    public record Intent(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256, Observed original,
+            Optional<TableRenameTarget> destination) {
+        public Intent(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256, Observed original) {
+            this(owner, acceptanceSha256, original, Optional.empty());
+        }
+
         public Intent {
             if (original.purpose() == Purpose.CREATE_TABLE
                     || (original.purpose() == Purpose.CREATE_SCHEMA) == original.live()
-                    || (original.purpose() == Purpose.DROP_EMPTY_TABLE || original.purpose() == Purpose.DROP_TABLE)
-                    && original.table().isEmpty()) {
+                    || (original.purpose() == Purpose.RENAME_TABLE) != destination.isPresent()
+                    || !original.name().table().isEmpty() && original.table().isEmpty()) {
                 throw invalid(ERROR);
             }
+            destination.ifPresent(target -> target.requireChange(original.name().schema(), original.name().table()));
         }
 
         private byte[] body() {
@@ -96,14 +103,15 @@ public final class LanceNamespaceClient {
                 } else {
                     var binding = original.table().orElseThrow();
                     // A later first publication must still defeat the original empty-only command.
-                    out.writeByte((binding.version() == 0 ? Purpose.DROP_EMPTY_TABLE : Purpose.DROP_TABLE).getNumber());
+                    var action = destination.isPresent() ? Purpose.RENAME_TABLE
+                            : binding.version() == 0 ? Purpose.DROP_EMPTY_TABLE : Purpose.DROP_TABLE;
+                    out.writeByte(action.getNumber());
                     text(out, name.table(), MAX_NAME);
                     out.write(binding.uuid().toByteArray());
                     out.write(binding.declaration().toByteArray());
-                    if (binding.version() > 0) {
-                        out.writeLong(binding.version());
-                        binding.headSha256().writeTo(out);
-                    }
+                    if (action != Purpose.DROP_EMPTY_TABLE) out.writeLong(binding.version());
+                    if (binding.version() > 0) binding.headSha256().writeTo(out);
+                    if (destination.isPresent()) destination.orElseThrow().writeTo(out, MAX_NAME);
                 }
             });
         }

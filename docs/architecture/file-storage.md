@@ -980,11 +980,14 @@ registration fence, endpoint, inventory digest, range and checksum. Before
 handing out the locator, Meta compares the hold, execution epoch, Worker
 registration and deadline and records a single claim. The Worker and final
 result checks repeat those comparisons. A claimed window blocks replacement
-and retirement until the original Worker closes it. Only the original
-Coordinator may record cancellation before handing out a grant. It uses a
-separate transition from a Worker close. After transport loss
-the authenticated close can match that durable issuance on a restarted
-Coordinator. It cannot grant another read. The audit record survives
+and retirement until the original Worker closes it or the issuing Coordinator
+proves it never handed out the grant. The original claim handler rechecks
+authorization before handing the locator to the transport. If that check
+fails or Meta loses the claim reply, this handler can stop the exact window
+before granting it. The stop fences a late claim and also covers an already
+recorded claim. After handoff, transport loss or restart cannot prove the
+grant was withheld. The authenticated Worker close can still match the
+durable issuance on a restarted Coordinator. It cannot grant another read. The audit record survives
 retirement of the live hold.
 
 The Stage authority resolves the selected revision from the actual successful

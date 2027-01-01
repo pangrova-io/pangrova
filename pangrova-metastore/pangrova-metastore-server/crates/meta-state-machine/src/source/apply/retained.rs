@@ -145,6 +145,71 @@ pub(in crate::source) fn original_custody(
     Ok(at == source.held_at.index && reverse == Some((at, Cell::RetainedHold(Box::new(hold)))))
 }
 
+/// Select the original frozen roles on one cut for both historical reads
+/// and retirement. A released row remains evidence only. For an interval,
+/// release of all three holds and their reverse keys is one atomic operation.
+pub(in crate::source) fn published_sources(
+    selected: &mut Selected<'_, '_>,
+    capture: &meta_protocol::source::materialization::Capture,
+    now: InstantValue,
+) -> io::Result<Option<Vec<RetainedSourceUse>>> {
+    use meta_protocol::source::materialization::retained_interval_roster;
+
+    let (Some(seal), Some(origin)) = (capture.retained_target_sha256, capture.history_origin)
+    else {
+        return Ok(None);
+    };
+    let req = &capture.refresh.request;
+    let interval = capture.refresh.interval.is_some();
+    let mut sources = Vec::with_capacity(if interval { 3 } else { 1 });
+    let mut revision = None;
+    for role in [RetainedRole::Target, RetainedRole::Before, RetainedRole::BasePhysical] {
+        let key = selected_key(selected.generation, &req.owner.execution_id, role)?;
+        let entry = selected.table_cell::<Cell>(key)?;
+        if role != RetainedRole::Target && !interval {
+            if entry.is_some() {
+                return Ok(None);
+            }
+            continue;
+        }
+        let Some((at, Cell::RetainedSource(source))) = entry else {
+            return Ok(None);
+        };
+        if revision.replace(at).is_some_and(|previous| previous != at)
+            || source.role != role
+            || source.owner != req.owner
+            || source.acceptance != req.acceptance
+            || source.subject != req.identity.subject
+            || source.incarnation != req.identity.incarnation
+            || source.definition_revision != origin.definition_revision
+            || source.held_at.index >= capture.applied.index
+            || !source.held_at.at_or_before(capture.applied)
+            || !original_custody(selected, at, &source, capture.published_at, now)?
+        {
+            return Ok(None);
+        }
+        if role == RetainedRole::Target
+            && (source.original_digest().map_err(err)? != seal || !source.matches_refresh(&capture.refresh))
+        {
+            return Ok(None);
+        }
+        sources.push(*source);
+    }
+    if selected.exhausted {
+        return Ok(None);
+    }
+    match (sources.as_slice(), capture.retained_interval_sha256) {
+        ([_], None) if !interval => {}
+        ([target, before, base], Some(expected))
+            if interval
+                && target.released == before.released
+                && target.released == base.released
+                && retained_interval_roster(target, before, base).ok() == Some(expected) => {}
+        _ => return Ok(None),
+    }
+    Ok(Some(sources))
+}
+
 pub(super) fn selected_key(g: u64, execution: &str, role: RetainedRole) -> io::Result<Vec<u8>> {
     let mut key = retained_source_prefix(g, execution).map_err(err)?;
     key.push(role as u8);

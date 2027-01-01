@@ -10,6 +10,7 @@ import org.pangrova.metadata.api.exception.CatalogBackendException;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient;
 import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec;
 import org.pangrova.metastore.client.SourceCatalogAclView.ManagedDdl;
+import org.pangrova.metastore.client.TableRenameTarget;
 import org.pangrova.parser.api.ast.Statement;
 import org.pangrova.parser.api.ast.statement.AlterTableStatement;
 import org.pangrova.parser.api.ast.statement.CreateSchemaStatement;
@@ -53,7 +54,9 @@ record MetaTableLifecycle(CoordinatorMetaCatalogAuthority authority, MetaCatalog
 
     static QualifiedTableName renameTarget(QualifiedTableName source, List<String> parts) {
         var target = org.pangrova.metadata.resolution.QualifiedTableNames.resolveRenameTarget(parts, source);
-        if (reserved(target)) throw new AuthorizationDeniedException("Reserved managed table destination");
+        if (!source.catalog().equals(target.catalog()) || reserved(target)) {
+            throw new AuthorizationDeniedException("Invalid managed table destination");
+        }
         if (target.equals(source)) throw new IllegalArgumentException("Unchanged managed table destination");
         return target;
     }
@@ -148,13 +151,13 @@ record MetaTableLifecycle(CoordinatorMetaCatalogAuthority authority, MetaCatalog
         var catalog = access.catalog(name).orElseThrow();
         projection.requireCurrent(access.tenant(), List.of(catalog));
         var descriptor = projection.getCatalogDescriptor(name).orElseThrow();
-        if (destination == null && catalog.matches(descriptor)
-                && MetaCatalogDeploymentProjection.managedPaimon(descriptor)) {
+        var rename = Optional.ofNullable(destination).map(to -> new TableRenameTarget(to.schema(), to.table()));
+        if (catalog.matches(descriptor) && MetaCatalogDeploymentProjection.managedPaimon(descriptor)) {
             projection.requirePaimonNamespace(descriptor);
             var client = access.runtime().paimonCatalog();
-            var selected = client.selectDrop(binding.owner(), binding.acceptanceSha256(), access.tenant(),
+            var selected = client.selectTableChange(binding.owner(), binding.acceptanceSha256(), access.tenant(),
                     access.principal(), name, catalog.incarnationId(), catalog.revision(), source.schema(),
-                    source.table(), access.revision(), deadline(binding, access), access.workflow());
+                    source.table(), access.revision(), rename, deadline(binding, access), access.workflow());
             access.requireLive();
             if (selected.isEmpty()) {
                 if (ifExists) return;
@@ -164,20 +167,16 @@ record MetaTableLifecycle(CoordinatorMetaCatalogAuthority authority, MetaCatalog
             CoordinatorMetaSqlSessionAdmission.attestPaimon(session.sqlSessionAdmission().orElseThrow(),
                     access.runtime().sourceIssuerAuthority(), intent, access.workflow());
             if (!binding.equals(CoordinatorMetaSqlSessionAdmission.requireDdl(context))) {
-                throw new SecurityException("Paimon DROP admission changed");
+                throw new SecurityException("Paimon table DDL admission changed");
             }
             projection.requireCurrent(access.tenant(), List.of(catalog));
             access.requireLive();
-            if (intent.published().isPresent()) {
-                client.dropPublished(intent, access.workflow());
-            } else {
-                client.dropEmpty(intent, access.workflow());
-            }
+            client.applyTableChange(intent, access.workflow());
             return;
         }
-        if (destination == null && "lance".equals(descriptor.provider()) && catalog.matches(descriptor)
+        if ("lance".equals(descriptor.provider()) && catalog.matches(descriptor)
                 && MetaCatalogDeploymentProjection.supportsNameListing(descriptor)) {
-            new MetaLanceNamespace(projection).dropTable(context, access, source, ifExists);
+            new MetaLanceNamespace(projection).changeTable(context, access, source, rename, ifExists);
             return;
         }
         if (!catalog.matches(descriptor) || !MetaCatalogDeploymentProjection.managedIceberg(descriptor)) {

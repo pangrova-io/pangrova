@@ -31,6 +31,8 @@ pub struct ReadTaskApproval {
     /// Signed stage/partition coordinates, receiver port and exchange-only purpose.
     pub remote_shuffle: Option<([u8; 8], u16, bool)>,
     pub shuffle_native: bool,
+    /// Only exchange-only kind 5 carries additional inputs after the first iceberg selection.
+    pub shuffle_additional_inputs: Vec<meta_protocol::managed::iceberg::IcebergTaskSelection>,
     pub realtime_event: Option<i64>,
     pub iceberg_cdc: bool,
     pub native_ann: Option<meta_protocol::source::generation::ann_task::Task>,
@@ -67,6 +69,26 @@ pub struct ReadTaskApproval {
 }
 
 impl ReadTaskApproval {
+    fn valid_shuffle_inputs(&self) -> bool {
+        let rest = &self.shuffle_additional_inputs;
+        if rest.is_empty() {
+            return !self.shuffle_native || self.iceberg.as_ref().is_some_and(|i| i.data_sha256 != [0; 32]);
+        }
+        let Some(first) = self.iceberg.as_deref() else { return false; };
+        if !self.shuffle_native || !matches!(self.remote_shuffle, Some((_, _, true))) || rest.len() > 15 {
+            return false;
+        }
+        let mut prior = [0; 16];
+        for selection in std::iter::once(first).chain(rest) {
+            if selection.data_sha256 != [0; 32] || selection.table_uuid <= prior
+                || selection.authorization_revision != first.authorization_revision {
+                return false;
+            }
+            prior = selection.table_uuid;
+        }
+        true
+    }
+
     pub fn projected_selection(ice:&meta_protocol::managed::iceberg::IcebergTaskSelection, spatial:bool,
             value:i64,sql:String, index:Option<([u8;16],u32,u64,[u8;32])>)->Option<projected::Projected>{
         let s=projected::Projected{spatial,value,sql,index:index.map(|(index,generation,epoch,ack)|
@@ -89,7 +111,7 @@ impl ReadTaskApproval {
         accepted: &journal::QueryJournalAcceptance,
     ) -> Option<published::DdlExecutionOwner> {
         let old = &accepted.original_owner;
-        if !matches!(self.remote_shuffle, Some((_, _, true)))
+        if !self.valid_shuffle_inputs() || !matches!(self.remote_shuffle, Some((_, _, true)))
             || self.iceberg.is_none()
             || self.generation.is_some() || self.iceberg_cdc || self.realtime_event.is_some()
             || self.native_ann.is_some() || self.indexed.is_some() || self.projected.is_some()
@@ -124,6 +146,7 @@ impl ReadTaskApproval {
         intent: &WorkerExecutionProofIntent,
         accepted: &journal::QueryJournalAcceptance,
     ) -> bool {
+        if !self.valid_shuffle_inputs() { return false; }
         if self.shuffle_native && (self.remote_shuffle.is_none() || self.iceberg.is_none()
             || self.materialization_native || self.materialization.is_some() || self.materialization_full.is_some()
             || self.materialization_empty.is_some() || self.materialization_reader.is_some()) {
@@ -885,19 +908,19 @@ pub fn read_accepted_task_authority(
         {
             return Ok(None);
         }
-        let Some(input) = approval.iceberg.as_ref() else { return Ok(None); };
-        if input.authorization_revision != run.authorization_revision {
-            return Ok(None);
-        }
+        let Some(first) = approval.iceberg.as_deref() else { return Ok(None); };
         // The dedicated refresh writer is revalidated by iceberg::authorized
         // against its exact private candidate and original SQL intent below.
-        if approval.materialization.is_none()
-            && !selection.declaration.identity.sources.iter().filter_map(|source|source.ordinary()).any(|source|
-                source.catalog == input.catalog && source.catalog_incarnation == input.catalog_incarnation
-                && source.schema == input.schema && source.table == input.table
-                && source.table_uuid == input.table_uuid && source.tenant == approval.tenant)
-        {
-            return Ok(None);
+        for input in std::iter::once(first).chain(&approval.shuffle_additional_inputs) {
+            if input.authorization_revision != run.authorization_revision
+                || approval.materialization.is_none()
+                    && !selection.declaration.identity.sources.iter().filter_map(|source|source.ordinary()).any(|source|
+                        source.catalog == input.catalog && source.catalog_incarnation == input.catalog_incarnation
+                        && source.schema == input.schema && source.table == input.table
+                        && source.table_uuid == input.table_uuid && source.tenant == approval.tenant)
+            {
+                return Ok(None);
+            }
         }
         expires_at = expires_at.min(selection.until);
     } else if !foreground_origin(
@@ -1038,7 +1061,15 @@ pub fn read_accepted_task_authority(
     }
     let mut materialization_native_input=None;
     let mut shuffle_iceberg_native_input = None;
-    if let Some(input) = &approval.iceberg {
+    // Do not expose a partial exchange proof. Every input uses this dispatch's
+    // original owner, subject, authorization revision and the same selected view.
+    let more = &approval.shuffle_additional_inputs;
+    let mut exchange = Vec::new();
+    if !more.is_empty() {
+        exchange.extend(b"PSM1");
+        exchange.push((more.len() + 1) as u8);
+    }
+    for input in approval.iceberg.as_deref().into_iter().chain(more) {
         let Some((until, head, native_input)) = iceberg::authorized(
             &mut selected,
             approval,
@@ -1057,10 +1088,22 @@ pub fn read_accepted_task_authority(
         write_head = head;
         if approval.shuffle_native {
             if approval.remote_shuffle.is_none() || write_head.is_some() { return Ok(None); }
-            shuffle_iceberg_native_input = native_input;
+            if more.is_empty() {
+                shuffle_iceberg_native_input = native_input;
+            } else {
+                let Some(proof) = native_input else { return Ok(None); };
+                if proof.is_empty() || exchange.len() + 4 + proof.len() > 64 * 1024 {
+                    return Ok(None);
+                }
+                exchange.extend((proof.len() as u32).to_be_bytes());
+                exchange.extend(proof);
+            }
         } else {
             materialization_native_input=native_input;
         }
+    }
+    if !more.is_empty() {
+        shuffle_iceberg_native_input = Some(exchange);
     }
     if materialization_native_input.is_some()!=approval.materialization_native
         || shuffle_iceberg_native_input.is_some() != approval.shuffle_native {

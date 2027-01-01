@@ -114,7 +114,7 @@ public interface ConnectorSnapshotMetadata {
         }
     }
 
-    /** Fetch the exact v2 initialization under the live query and the original Dataset identity. */
+    /** Fetch the exact initialized or merged base under the live query and original Dataset identity. */
     default Optional<RealtimeHistoryBase> retainedRealtimeHistoryBase(
             ConnectorSession session, SourceTableKey key, RetainedEventDataset dataset) {
         return Optional.empty();

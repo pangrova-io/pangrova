@@ -266,7 +266,7 @@ final class MetaMaterializationIntervalRead {
                 properties,secrets,access,archive,current);
     }
 
-    static void requireFirstSnapshot(IcebergInputReader.Input target, List<String> grouping,
+    static void requireFirstSnapshot(IcebergInputReader.Input target, ChangeSetMode mode, List<String> grouping,
             Map<String,String> properties, SecretResolver secrets, CoordinatorMetaCatalogAuthority.Access access,
             IcebergMembershipArchiveReader archive, Runnable current) throws IOException {
         current.run();
@@ -275,7 +275,7 @@ final class MetaMaterializationIntervalRead {
         var endpoint = intervalEndpoint(reference, root, target.nativeEvidence().orElseThrow(
                 MetaMaterializationIntervalRead::denied), target.snapshot().snapshotId(),
                 properties, secrets, access, archive, current);
-        MetaIcebergOriginals.decoder().requireFirstGroupedSnapshot(target.uuid(), root, endpoint, grouping);
+        MetaIcebergOriginals.decoder().requireFirstSnapshot(target.uuid(), root, endpoint, mode, grouping);
         current.run();
     }
 

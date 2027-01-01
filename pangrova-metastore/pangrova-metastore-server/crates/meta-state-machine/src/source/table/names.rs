@@ -11,7 +11,6 @@ use meta_protocol::{
         acl::ScopePrivileges,
         catalog::{CatalogDescriptor, CatalogState, CatalogType, DeploymentUse},
         lance::namespace::Name,
-        paimon::PaimonCell,
         publication::{source_head_prefix, SourceCell},
     },
 };
@@ -136,6 +135,15 @@ pub(in crate::source) fn visible_names(
                             .map_err(err)?;
                         (&source.table, source.table_uuid().map_err(err)?)
                     }
+                    ("lance", SourceCell::LanceDeclaration(slot)) => {
+                        let meta_protocol::source::lance::Slot::Name(name) = slot.as_ref() else {
+                            return Err(err("unexpected Lance name in catalog"));
+                        };
+                        let bound = crate::source::apply::lance_namespace::binding::bound(selected, name, revision)?;
+                        catalog.require_lance_source(&name.table, &name.incarnation,
+                            bound.head.source.deployment_revision, &bound.head.source.dataset_uri).map_err(err)?;
+                        (&name.table, name.uuid)
+                    }
                     ("lance", SourceCell::External(cell)) => {
                         let meta_protocol::source::external::Cell::Binding(target, id) =
                             cell.as_ref()
@@ -155,14 +163,15 @@ pub(in crate::source) fn visible_names(
                         (&target.table, *id)
                     }
                     ("paimon", SourceCell::Paimon(value)) => {
-                        let PaimonCell::Declaration(declaration) = value.as_ref() else {
-                            return Err(err("unexpected Paimon name binding"));
+                        let Some((declaration, current)) =
+                            super::declaration::bound_name(selected, revision, value)? else {
+                            return Err(err("incomplete Paimon name binding"));
                         };
                         declaration
                             .identity()
                             .require_catalog_projection(ManagedFormat::Paimon, catalog)
                             .map_err(err)?;
-                        (&declaration.table, declaration.uuid)
+                        (current, declaration.uuid)
                     }
                     _ => return Err(err("unexpected declaration in catalog namespace")),
                 };

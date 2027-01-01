@@ -34,14 +34,38 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
 
     @Test
     void originalAppendOnlyRefreshBindsBothSnapshotsAndThePublishedBase() throws Exception {
+        appendOnlyFrom(false);
+    }
+
+    @Test
+    void emptyAppendOnlyDeclarationAdvancesToFirstFullThenRealIncremental() throws Exception {
+        appendOnlyFrom(true);
+    }
+
+    private void appendOnlyFrom(boolean emptyDeclaration) throws Exception {
         try (var storage = new IndependentStageStorage(); var processes = new IndependentLocalProcesses()) {
             try {
                 IndependentMaterializationFixture.start(processes, storage, SOURCE, "id");
                 processes.command("CREATE TABLE " + SOURCE + " (id BIGINT)", GRPC_TLS);
-                processes.command("INSERT INTO " + SOURCE + " VALUES (2), (2), (7)", GRPC_TLS);
+                var append = "INSERT INTO " + SOURCE + " VALUES (2), (2), (7)";
+                if (!emptyDeclaration) processes.command(append, GRPC_TLS);
                 processes.query("CREATE DYNAMIC TABLE " + DYNAMIC
                         + " REFRESH_MODE = INCREMENTAL INCREMENTAL_STRATEGY = APPEND_ONLY AS SELECT id FROM "
                         + SOURCE, GRPC_TLS);
+                if (emptyDeclaration) {
+                    var empty = assertPublished(processes, DYNAMIC, "FULL", null);
+                    var original = processes.materializationRetained(DYNAMIC, empty).selection(1);
+                    assertThat(original.snapshot()).isEmpty();
+                    assertThat(original.headRevision()).isEqualTo(1L);
+                    processes.command(append, GRPC_TLS);
+                    assertThat(processes.publication(DYNAMIC).orElseThrow().active().orElseThrow().id()).isEqualTo(empty);
+                    processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " REFRESH", GRPC_TLS);
+                    var published = processes.publication(DYNAMIC).orElseThrow().active().orElseThrow().id();
+                    assertThat(published).isNotEqualTo(empty);
+                    var selected = processes.materializationRetained(DYNAMIC, published).selection(1);
+                    assertThat(selected.tableUuid()).isEqualTo(original.tableUuid());
+                    assertThat(selected.headRevision()).isEqualTo(2L);
+                }
                 var first = assertPublished(processes, DYNAMIC, "FULL", null, 2L, 2L, 7L);
                 var physical = processes.materializationPhysical(DYNAMIC, first).generation();
                 var prior = processes.materializationRetained(DYNAMIC, first).selection(1);

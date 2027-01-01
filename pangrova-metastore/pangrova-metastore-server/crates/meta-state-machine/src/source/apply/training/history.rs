@@ -103,9 +103,10 @@ pub(super) fn qualified_hold(s: &mut Selected<'_, '_>, row: &Row, acl: &CurrentA
     if current.source.table != t || source(s, &current.source, current.schema, &row.principal, revision, false)?.is_none() {
         return Ok(false);
     }
-    let Some(base) = event_merge::original_base(s, &current)? else { return Ok(false) };
+    let Some(physical) = hold.lance.as_ref() else { return Ok(false) };
+    let Some(base) = event_merge::history_base(s, &current, physical.snapshot, None)? else { return Ok(false) };
     let valid = match row.control.stage {
-        0 => current.version() == 2 && matches_base(row, &base, [0; 32], Purpose::Enroll),
+        0 => current.version() == base.version() && matches_base(row, &base, [0; 32], Purpose::Enroll),
         1 => published_manifest(row).is_some_and(|digest| matches_base(row, &base, digest, Purpose::Stage)),
         _ => false,
     };
@@ -142,7 +143,7 @@ fn source(s: &mut Selected<'_, '_>, src: &published::SourceIdentity, schema: [u8
 }
 
 /// Name-based preflight yields no metadata. Only a live authenticated Dataset
-/// request can reopen its immutable v2 without exposing a newer merged head.
+/// request can reopen its pinned base. A new enrollment selects the current head.
 pub(in crate::source) fn history_metadata(
     s: &mut Selected<'_, '_>, q: &Query, route: &MetaScopeRoute,
     actor: &meta_protocol::source::transport::SourceTransportActor, now: InstantValue,
@@ -170,7 +171,6 @@ pub(in crate::source) fn history_metadata(
             until = until.min(end);
             let Some(declaration) = source(s, src, current.schema, &q.principal, revision, purpose == Purpose::Merge)?
             else { return Ok(None) };
-            let Some(base) = event_merge::original_base(s, &current)? else { return Ok(None) };
             let held = lookup(s, dataset)?;
             if purpose == Purpose::Enroll {
                 let Some(owned) = load_acl(s, &dataset.tenant, &q.principal)? else { return Ok(None) };
@@ -181,7 +181,16 @@ pub(in crate::source) fn history_metadata(
             }
             let replay = purpose == Purpose::Enroll && *manifest != [0; 32];
             if held.is_none() && (purpose != Purpose::Enroll || replay) { return Ok(None); }
-            if purpose == Purpose::Enroll && !replay && current.version() != 2 { return Ok(None); }
+            let version = match held.as_ref() {
+                None => current.version(),
+                Some((_, row)) => {
+                    let [hold] = row.holds.as_slice() else { return Ok(None) };
+                    let Some(lance) = hold.lance.as_ref() else { return Ok(None) };
+                    lance.snapshot
+                }
+            };
+            if purpose == Purpose::Enroll && !replay && current.version() != version { return Ok(None); }
+            let Some(base) = event_merge::history_base(s, &current, version, None)? else { return Ok(None) };
             if let Some((_, row)) = held {
                 let phase = if replay { Purpose::Stage } else { purpose };
                 if row.id != *dataset || row.expires <= now || row.principal != q.principal

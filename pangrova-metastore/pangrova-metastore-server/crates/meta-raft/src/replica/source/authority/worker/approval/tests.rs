@@ -3,6 +3,43 @@
 //! No private material is needed by the verifier.
 use super::*;
 
+#[test]
+fn native_exchange_requires_every_source_in_uuid_order_and_one_acl_cut() {
+    fn source(bytes: &mut Vec<u8>, id: u8, acl: u64) {
+        bytes.extend(3i64.to_be_bytes());
+        bytes.extend(acl.to_be_bytes());
+        bytes.extend(2u64.to_be_bytes());
+        bytes.extend([id; 16]);
+        bytes.extend(4u64.to_be_bytes());
+        bytes.extend([4u8; 32]);
+        bytes.extend([5u8; 32]);
+        for field in ["catalog", "incarnation", "schema", if id == 1 { "a" } else { "b" }] {
+            bytes.extend((field.len() as u32).to_be_bytes());
+            bytes.extend(field.as_bytes());
+        }
+    }
+    let mut raw = vec![7; 32];
+    raw.push(2);
+    source(&mut raw, 1, 17);
+    assert!(native_exchange_inputs(&mut raw.as_slice()).is_none());
+    for (id, revision) in [(1, 17), (0, 17), (2, 18)] {
+        let mut bad = raw.clone();
+        source(&mut bad, id, revision);
+        assert!(native_exchange_inputs(&mut bad.as_slice()).is_none());
+    }
+    source(&mut raw, 128, 17);
+    let mut input = raw.as_slice();
+    let (first, more) = native_exchange_inputs(&mut input).unwrap();
+    assert!(input.is_empty());
+    assert_eq!(first.table, "a");
+    assert_eq!(more.len(), 1);
+    assert_eq!(more[0].table_uuid, [128; 16]);
+    for count in [0, 1, 17] {
+        raw[32] = count;
+        assert!(native_exchange_inputs(&mut raw.as_slice()).is_none());
+    }
+}
+
 fn decode(line: &str) -> Vec<u8> {
     assert!(line.len().is_multiple_of(2));
     (0..line.len())

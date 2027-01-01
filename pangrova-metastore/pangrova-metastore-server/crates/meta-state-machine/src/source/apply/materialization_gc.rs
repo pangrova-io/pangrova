@@ -7,10 +7,10 @@ use meta_protocol::{
     managed::format::ManagedFormat,
     source::{
         materialization::{
-            Deferral, DependencyLink, MaterializationCell as Cell, RetainedRole, SchedulePhase,
+            Deferral, DependencyLink, MaterializationCell as Cell, SchedulePhase,
             capture_key,
             gc::{self, Command, Plan, Record},
-            retained_source_prefix, schedule_key,
+            schedule_key,
         },
         transport::SourceTransportActor,
     },
@@ -162,24 +162,12 @@ fn candidate(
             return Ok(None);
         }
     }
-    // No expiry inference: the original query's retained source is released
-    // only by terminal journal + execution drain, even if the owner is lost.
-    let Some(seal) = capture.retained_target_sha256 else {
+    // Historical reads can inspect an active hold. Collection requires
+    // positive terminal release of every role in the original frozen roster.
+    let Some(sources) = super::retained::published_sources(s, &capture, now)? else {
         return Ok(None);
     };
-    let owner = &capture.refresh.request.owner;
-    let mut key = retained_source_prefix(g, &owner.execution_id).map_err(err)?;
-    key.push(RetainedRole::Target as u8);
-    let Some((_, Cell::RetainedSource(source))) = s.table_cell::<Cell>(key)? else {
-        return Ok(None);
-    };
-    if source.owner != *owner
-        || source.original_digest().map_err(err)? != seal
-        || source.released.as_ref().is_none_or(|terminal| {
-            terminal.execution_id != owner.execution_id || terminal.settled_at > now
-        })
-        || s.get(source.hold().map_err(err)?.key(g).map_err(err)?)?
-            .is_some()
+    if sources.iter().any(|source| source.released.is_none())
         || super::materialization_reader::generation_has_readers(s, id)?
         || super::retained::has_source_holds(s, capture.table_uuid)?
     {

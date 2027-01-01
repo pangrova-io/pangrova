@@ -77,7 +77,9 @@ final class RetainedStageFileRuns {
             requireCurrent.run();
             return joined;
         } finally {
-            active.remove(window.issuance(), run);
+            synchronized (run) {
+                active.remove(window.issuance(), run);
+            }
         }
     }
 
@@ -103,16 +105,31 @@ final class RetainedStageFileRuns {
         if (!run.state().compareAndSet(0, -1) || active.get(window.issuance()) != run) {
             throw new IllegalStateException("Retained FILE original claim is no longer available");
         }
-        journal.claim(peer, window);
-        // No grant has left this method. A local cancellation here is a proved pre-storage stop.
-        if (active.get(window.issuance()) != run) {
-            journal.stopBeforeGrant(peer, window);
-            throw new IllegalStateException("Retained FILE dispatch exited before claim");
+        // Only this invocation won the local claim. Even a lost Meta reply precedes the first
+        // possible grant to the Worker. A transport failure after return has no such guarantee.
+        try {
+            journal.claim(peer, window);
+            run.requireCurrent().run();
+            var assignment = run.issued().assignment();
+            var grant = new RetainedStageFileExchange.Opened(window, assignment.seal().toByteArray(),
+                    assignment.identity(), run.reference().uri(), run.reference().mimeType());
+            synchronized (run) {
+                if (active.get(window.issuance()) != run) {
+                    throw new IllegalStateException("Retained FILE dispatch exited before claim");
+                }
+                run.state().set(1);
+                return grant;
+            }
+        } catch (RuntimeException | Error failure) {
+            if (run.state().get() == -1) {
+                try {
+                    journal.stopBeforeGrant(peer, window);
+                } catch (RuntimeException | Error pending) {
+                    if (pending != failure) failure.addSuppressed(pending);
+                }
+            }
+            throw failure;
         }
-        run.state().set(1);
-        var assignment = run.issued().assignment();
-        return new RetainedStageFileExchange.Opened(window, assignment.seal().toByteArray(), assignment.identity(),
-                run.reference().uri(), run.reference().mimeType());
     }
 
     private RetainedStageFileExchange.Acknowledged check(

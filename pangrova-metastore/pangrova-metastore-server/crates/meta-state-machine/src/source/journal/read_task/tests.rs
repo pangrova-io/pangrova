@@ -119,6 +119,7 @@ fn accepted_read() -> (ReadTaskApproval, QueryJournalAcceptance) {
         indexed:None,
         remote_shuffle: None,
         shuffle_native: false,
+        shuffle_additional_inputs: Vec::new(),
         lance_ordinary: None,
         materialization: None,
         quality: None,
@@ -196,6 +197,22 @@ fn only_the_original_exchange_consumer_can_request_a_successor_check() {
     }));
     let native = ReadTaskApproval { shuffle_native: true, ..approval.clone() };
     assert!(native.exchange_successor(&next, &accepted).is_some());
+    let mut exchange = native.clone();
+    let first = exchange.iceberg.as_deref_mut().unwrap();
+    first.data_sha256 = [0; 32];
+    let mut second = first.clone();
+    second.table_uuid = [8; 16];
+    second.table = "another".into();
+    assert!(exchange.exchange_successor(&next, &accepted).is_none());
+    exchange.shuffle_additional_inputs.push(second);
+    assert!(exchange.exchange_successor(&next, &accepted).is_some());
+    assert!(ReadTaskApproval { remote_shuffle: Some(([0; 8], 9001, false)), ..exchange.clone() }
+        .exchange_successor(&next, &accepted).is_none());
+    exchange.shuffle_additional_inputs[0].authorization_revision += 1;
+    assert!(exchange.exchange_successor(&next, &accepted).is_none());
+    exchange.shuffle_additional_inputs[0].authorization_revision -= 1;
+    exchange.shuffle_additional_inputs[0].table_uuid = [3; 16];
+    assert!(exchange.exchange_successor(&next, &accepted).is_none());
     assert!(ReadTaskApproval { materialization_native: true, ..native.clone() }
         .exchange_successor(&next, &accepted).is_none());
     assert!(ReadTaskApproval { remote_shuffle: Some(([0; 8], 9001, false)), ..native }

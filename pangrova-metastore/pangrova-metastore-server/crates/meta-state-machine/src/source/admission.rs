@@ -697,6 +697,18 @@ pub fn qualify_source_transport(
             };
             auth
         }
+        SourceIntent::PaimonRename(i) => {
+            let Some((auth, _)) =
+                apply::paimon::retirement::authorize(
+                    &mut selected,
+                    apply::paimon::retirement::Retirement::Rename(i),
+                    target, now, provider,
+                )?
+            else {
+                no!()
+            };
+            auth
+        }
         SourceIntent::PaimonDropPublished(i) => {
             let Some((auth, _)) =
                 apply::paimon::retirement::authorize(

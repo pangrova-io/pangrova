@@ -123,6 +123,9 @@ pub enum Change {
     Create,
     Drop,
     DropEmpty { table: String, uuid: [u8; 16], declaration: Hash },
+    Rename { table: String, uuid: [u8; 16], declaration: Hash, version: u64,
+        head: Option<Hash>, schema: String, target: String },
+    DropPublished { table: String, uuid: [u8; 16], declaration: Hash, version: u64, head: Hash },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -175,15 +178,43 @@ impl Intent {
         match &self.change {
             Change::Create => p.push(1),
             Change::Drop => p.push(2),
-            Change::DropEmpty {table, uuid, declaration} => {
+            Change::DropEmpty {table, uuid, declaration}
+            | Change::DropPublished {table, uuid, declaration, ..}
+            | Change::Rename {table, uuid, declaration, ..} => {
                 if *uuid == [0; 16] || crate::managed::iceberg::VisibleNames::reserved_table(table) {
                     return Err(CodecError::Inconsistent);
                 }
                 require_hash(declaration)?;
-                p.push(3);
+                p.push(match &self.change {
+                    Change::DropEmpty { .. } => 3,
+                    Change::DropPublished { .. } => 6,
+                    Change::Rename { .. } => 7,
+                    _ => return Err(CodecError::Kind),
+                });
                 field(p, table)?;
                 p.extend(uuid);
                 p.extend(declaration);
+                if let Change::DropPublished { version, head, .. } = &self.change {
+                    revision(*version)?;
+                    require_hash(head)?;
+                    p.extend(version.to_be_bytes());
+                    p.extend(head);
+                }
+                if let Change::Rename { version, head, schema, target, .. } = &self.change {
+                    if *version > i64::MAX as u64 || (*version > 0) != head.is_some()
+                        || schema != &self.name.schema || target == table
+                        || crate::managed::iceberg::VisibleNames::reserved_table(target)
+                    {
+                        return Err(CodecError::Inconsistent);
+                    }
+                    p.extend(version.to_be_bytes());
+                    if let Some(digest) = head {
+                        require_hash(digest)?;
+                        p.extend(digest);
+                    }
+                    field(p, schema)?;
+                    field(p, target)?;
+                }
             }
         }
         Ok(())
@@ -205,6 +236,22 @@ impl Intent {
                     table: read_field(r)?,
                     uuid: crate::source::session::id(r)?,
                     declaration: hash(r)?,
+                },
+                7 => {
+                    let table = read_field(r)?;
+                    let uuid = crate::source::session::id(r)?;
+                    let declaration = hash(r)?;
+                    let version = r.u64()?;
+                    let head = if version > 0 { Some(hash(r)?) } else { None };
+                    Change::Rename { table, uuid, declaration, version, head,
+                        schema: read_field(r)?, target: read_field(r)? }
+                }
+                6 => Change::DropPublished {
+                    table: read_field(r)?,
+                    uuid: crate::source::session::id(r)?,
+                    declaration: hash(r)?,
+                    version: r.u64()?,
+                    head: hash(r)?,
                 },
                 _ => return Err(CodecError::NonCanonical),
             },
@@ -253,6 +300,8 @@ pub struct Lookup {
 pub enum Purpose {
     CreateSchema,
     DropSchema,
+    RenameTable,
+    DropEmptyTable,
     DropTable,
     CreateTable,
     DescribeTable,
@@ -270,6 +319,18 @@ pub struct Binding {
     pub uuid: [u8; 16],
     pub declaration: Hash,
     pub version: u64,
+    pub head_sha256: Option<Hash>,
+}
+
+/// This commitment is opaque to the SQL client. It covers the exact publication,
+/// its original apply revision, storage scope, row count and immutable members.
+pub fn head_sha256(head: &SourceHead, published: u64) -> Result<Hash, CodecError> {
+    revision(published)?;
+    revision(head.version)?;
+    let mut p = b"PANGROVA-META-LANCE-DROP-HEAD-V17\0".to_vec();
+    p.extend(published.to_be_bytes());
+    head.append(&mut p)?;
+    Ok(Sha256::digest(p).into())
 }
 
 /// Only the column declaration is returned. The handle, storage location and properties stay private.

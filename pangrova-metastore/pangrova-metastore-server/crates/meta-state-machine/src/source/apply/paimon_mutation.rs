@@ -191,7 +191,7 @@ pub(in crate::source) fn writer(
     let Some(head) = parent.publication.as_ref() else {
         return Ok(None);
     };
-    let table = &parent.declaration.table;
+    let table = &parent.current_name;
     if !binding
         .matches_parent(&parent, &t.tenant, &scope.principal, q.acceptance_sha256)
         .map_err(err)?

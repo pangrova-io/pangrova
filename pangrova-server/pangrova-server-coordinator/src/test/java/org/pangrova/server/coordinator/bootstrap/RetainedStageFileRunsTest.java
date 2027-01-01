@@ -194,6 +194,8 @@ class RetainedStageFileRunsTest {
                 .isInstanceOf(IllegalArgumentException.class);
         recoveredClose.calls().execute(peer, window).read(RetainedStageFileExchange.Acknowledged.class).require(window);
         cancellationBeforeGrantIsNotAWorkerClose(issued, pointer, peer, window);
+        failureBeforeGrantStopsOnlyTheOriginalClaim(issued, pointer, peer, window, true);
+        failureBeforeGrantStopsOnlyTheOriginalClaim(issued, pointer, peer, window, false);
         // Exercise the real HTTPS listener and strictly bounded frame, with test-enrolled peers only.
         try (var ca = new TestTlsAuthority(directory)) {
             var tls = TestHttpsEndpoint.serverContext(ca.root(), ca.issue("coordinator", "localhost", false));
@@ -229,6 +231,48 @@ class RetainedStageFileRunsTest {
             }
         }
 
+    }
+
+    private static void failureBeforeGrantStopsOnlyTheOriginalClaim(RetainedStageFileIssuer.Issued issued,
+            ExactManagedFileReference reference, IssuedCompactionStages.Peer peer,
+            RetainedStageFileWindow window, boolean lostClaimReply) {
+        var claimed = new AtomicBoolean();
+        var stopped = new AtomicBoolean();
+        var interrupted = new IllegalStateException(lostClaimReply ? "Lost claim reply" : "Revoked after claim");
+        var pending = new IllegalStateException("Stop not confirmed");
+        var runs = new RetainedStageFileRuns(1, new RetainedStageFileRuns.Journal() {
+            @Override
+            public void claim(IssuedCompactionStages.Peer caller, RetainedStageFileWindow requested) {
+                assertThat(claimed.compareAndSet(false, true)).isTrue();
+                if (lostClaimReply) throw interrupted;
+            }
+
+            @Override
+            public void stopBeforeGrant(IssuedCompactionStages.Peer caller, RetainedStageFileWindow requested) {
+                assertThat(caller).isEqualTo(peer);
+                assertThat(requested).isEqualTo(window);
+                assertThat(stopped.compareAndSet(false, true)).isTrue();
+                if (lostClaimReply) throw pending;
+            }
+
+            @Override
+            public void close(IssuedCompactionStages.Peer caller, RetainedStageFileWindow requested) {
+                throw new AssertionError("No grant was handed to the Worker");
+            }
+        });
+        var claim = endpoint(runs.endpoints(), RetainedStageFileExchange.CLAIM);
+        assertThatThrownBy(() -> runs.dispatch(() -> issued, reference, ignored -> {
+            if (claimed.get()) throw interrupted;
+        }, ignored -> {
+            try {
+                claim.calls().execute(peer, window);
+                throw new AssertionError("The caller must not receive a grant");
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
+        })).isSameAs(interrupted);
+        assertThat(stopped).isTrue();
+        if (lostClaimReply) assertThat(interrupted.getSuppressed()).containsExactly(pending);
     }
 
     private static void cancellationBeforeGrantIsNotAWorkerClose(RetainedStageFileIssuer.Issued issued,

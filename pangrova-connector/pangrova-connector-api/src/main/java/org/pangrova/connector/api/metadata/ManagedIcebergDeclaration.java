@@ -178,9 +178,9 @@ public interface ManagedIcebergDeclaration {
         throw new UnsupportedOperationException("Original native Iceberg interval planning is not installed");
     }
 
-    /** Require the first direct append and a complete, uniquely identified grouped source. */
-    void requireFirstGroupedSnapshot(UUID tableUuid, String tableRoot, IntervalEndpoint target,
-            List<String> groupingColumns) throws IOException;
+    /** Verify the first direct append and its exact closure. Grouped modes also require unique source identities. */
+    void requireFirstSnapshot(UUID tableUuid, String tableRoot, IntervalEndpoint target,
+            org.pangrova.connector.api.enums.ChangeSetMode mode, List<String> groupingColumns) throws IOException;
 
     /** Exact connector-proven grouping membership over the same two retained archives as the file delta. */
     default org.pangrova.connector.api.materialization.AffectedKeyMembership planMaterializationGroupedMembership(

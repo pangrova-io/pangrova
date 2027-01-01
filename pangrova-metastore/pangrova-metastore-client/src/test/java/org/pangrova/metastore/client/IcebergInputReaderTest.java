@@ -107,7 +107,7 @@ class IcebergInputReaderTest {
                 .setDatasetManifestSha256(DIGEST).setOriginalReadId("query-7").setAcceptanceSha256(DIGEST);
         var pinned = request.toBuilder().setTableUuid(value.getTableUuid()).setSnapshot(value.getSnapshot())
                 .setDatasetSnapshot(scope).build();
-        var proof = datasetProof();
+        var proof = nativeProof(request.getRoute().getScopeId(), "56".repeat(32));
         var hash = java.security.MessageDigest.getInstance("SHA-256");
         hash.update("PANGROVA-META-NATIVE-FORMAT-MEMBERSHIP-V1\0".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
         value.setSelection(pinned).setNativeMembershipEvidence(proof)
@@ -126,10 +126,10 @@ class IcebergInputReaderTest {
                 value.clone().setMembershipSha256(DIGEST).build(), deadline));
     }
 
-    private ByteString datasetProof() {
+    static ByteString nativeProof(ByteString scope, String stableTable) {
         var nativeOwner = new ImmutableRootRef.ManagedFormatOwner(
-                new ImmutableRootRef.ScopeId(request.getRoute().getScopeId().toByteArray()),
-                ImmutableRootRef.NativeFormat.ICEBERG, "56".repeat(32));
+                new ImmutableRootRef.ScopeId(scope.toByteArray()),
+                ImmutableRootRef.NativeFormat.ICEBERG, stableTable);
         var proofScope = "45".repeat(32);
         var policy = "11".repeat(32);
         var accepted = "23".repeat(32);

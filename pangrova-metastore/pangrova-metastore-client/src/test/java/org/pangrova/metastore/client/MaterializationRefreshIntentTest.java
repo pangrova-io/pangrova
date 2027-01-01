@@ -91,14 +91,22 @@ class MaterializationRefreshIntentTest {
 
     @Test
     void firstSnapshotIsSignedAndBoundToExactlyOneFirstAppend() {
-        var mode = org.pangrova.connector.api.enums.ChangeSetMode.AFFECTED_KEY;
+        requireFirstAppend(org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY, "01");
+        requireFirstAppend(org.pangrova.connector.api.enums.ChangeSetMode.AFFECTED_KEY, "03");
+        requireFirstAppend(org.pangrova.connector.api.enums.ChangeSetMode.CDC, "04");
+        assertThatThrownBy(() -> new MaterializationDefinitionClient.FirstSnapshot(
+                org.pangrova.connector.api.enums.ChangeSetMode.PARTITION_REPLACE, new UUID(7, 9),
+                "53".repeat(32), 73L, "54".repeat(32))).isInstanceOf(StatusRuntimeException.class);
+    }
+
+    private void requireFirstAppend(org.pangrova.connector.api.enums.ChangeSetMode mode, String tag) {
         var original = seed(refresh(2, List.of(2L)));
         var first = new MaterializationDefinitionClient.FirstSnapshot(mode, new UUID(7, 9),
                 "53".repeat(32), 73L, "54".repeat(32));
         var selected = firstSnapshot(original, first);
         String wire = HexFormat.of().formatHex(selected.seedBody());
         assertThat(wire).isEqualTo(HexFormat.of().formatHex(original.seedBody())
-                + "740300000000000000070000000000000009" + "53".repeat(32)
+                + "74" + tag + "00000000000000070000000000000009" + "53".repeat(32)
                 + "0000000000000049" + "54".repeat(32));
         var committed = selected.withMetadata(metadata());
         assertThat(committed.firstSnapshot()).contains(first);

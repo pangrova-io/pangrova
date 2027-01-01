@@ -5,13 +5,14 @@ use super::*;
 use crate::source::table::declaration;
 use meta_protocol::source::{
     catalog::CatalogDescriptor,
-    paimon::retirement::{DropEmpty, DropPublished},
+    paimon::retirement::{DropEmpty, DropPublished, Rename},
 };
 
 #[derive(Clone, Copy)]
 pub(in crate::source) enum Retirement<'a> {
     Empty(&'a DropEmpty),
     Published(&'a DropPublished),
+    Rename(&'a Rename),
 }
 
 impl<'a> Retirement<'a> {
@@ -19,6 +20,7 @@ impl<'a> Retirement<'a> {
         match self {
             Self::Empty(i) => i,
             Self::Published(i) => &i.target,
+            Self::Rename(i) => &i.target,
         }
     }
 }
@@ -35,6 +37,7 @@ pub(in crate::source) fn authorize(
         match request {
             Retirement::Empty(i) => statement::TableIntent::DropEmpty(i),
             Retirement::Published(i) => statement::TableIntent::DropPublished(i),
+            Retirement::Rename(i) => statement::TableIntent::Rename(i),
         },
         route,
         now,
@@ -82,21 +85,56 @@ impl Transition<'_> {
         )?
         .ok_or_else(conflict)?;
         if current.declaration.uuid != intent.uuid
-            || current.declaration_sha256 != intent.declaration_sha256
+            || current.ddl_digest().map_err(err)? != intent.declaration_sha256
             || current.schema_revision != intent.schema_revision
         {
             return Err(conflict());
         }
-        // The selected schema, reservations, pointer and accepted version are compared at
-        // commit. Only the live name and the permanent retirement marker change.
-        let name = PaimonCell::Declaration(current.declaration.clone());
-        let (retired, outcome) = match request {
+        let d = &current.declaration;
+        let before = match current.binding_revision {
+            None => vec![PaimonCell::Declaration(d.clone())],
+            Some(_) => vec![
+                PaimonCell::Binding(d.clone(), intent.table.clone()),
+                PaimonCell::CurrentName(d.clone(), intent.table.clone()),
+            ],
+        };
+        let mut claims = Vec::new();
+        let (after, outcome) = match request {
+            Retirement::Rename(i) => {
+                match &i.head {
+                    None if declaration::unpublished(selected, &intent.uuid)? => {}
+                    Some(expected) if expected.applied < self.applied.index
+                        && declaration::drop_head(selected, &current)?.as_ref() == Some(expected) => {}
+                    _ => return Err(conflict()),
+                }
+                // Rebinding must never rewrite a schema, native root, old grant or accepted head.
+                // A retained name proves history only. It cannot authorize a present-day lookup.
+                let to = &i.destination;
+                let mut rows = vec![
+                    PaimonCell::Binding(d.clone(), to.clone()),
+                    PaimonCell::CurrentName(d.clone(), to.clone()),
+                ];
+                if to != &d.table {
+                    let historical = PaimonCell::HistoricalName(d.clone(), to.clone());
+                    let key = historical.key(selected.generation).map_err(err)?;
+                    match selected.table_cell::<SourceCell>(key)? {
+                        Some((at, SourceCell::Paimon(cell)))
+                            if at < self.applied.index && *cell == historical => {}
+                        None if !selected.exhausted => {
+                            claim_read_slots(selected, d, to, self.applied.index, &mut claims)?;
+                            rows.push(historical);
+                        }
+                        _ => return Err(conflict()),
+                    }
+                }
+                (rows, SourceOutcome::PaimonRename(i.statement_sha256().map_err(err)?))
+            }
             Retirement::Empty(i) => {
                 if !declaration::unpublished(selected, &intent.uuid)? {
                     return Err(conflict());
                 }
                 (
-                    PaimonCell::Retired(current.declaration, current.schema_revision),
+                    vec![PaimonCell::Retired(current.declaration, current.schema_revision)],
                     SourceOutcome::PaimonDropEmpty(i.statement_sha256().map_err(err)?),
                 )
             }
@@ -106,15 +144,16 @@ impl Transition<'_> {
                     return Err(conflict());
                 }
                 (
-                    PaimonCell::RetiredPublished(current.declaration, current.schema_revision, head),
+                    vec![PaimonCell::RetiredPublished(current.declaration, current.schema_revision, head)],
                     SourceOutcome::PaimonDropPublished(i.statement_sha256().map_err(err)?),
                 )
             }
         };
-        let row = |cell| DeclarationRow(vec![SourceCell::Paimon(Box::new(cell))]);
-        let changes = selected
-            .plan_row(Some(&row(name)), Some(&row(retired)), self.applied.index)?
+        let row = |cells: Vec<PaimonCell>| DeclarationRow(cells.into_iter().map(|cell| SourceCell::Paimon(Box::new(cell))).collect());
+        let mut changes = selected
+            .plan_row(Some(&row(before)), Some(&row(after)), self.applied.index)?
             .ok_or_else(conflict)?;
+        changes.extend(claims);
         Ok(Mutation {
             changes,
             receipt: SourceAuthorityReceipt {

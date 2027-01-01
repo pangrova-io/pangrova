@@ -382,14 +382,18 @@ reading the original committed interval. A changed authorization revision,
 stream epoch, checkpoint, target or definition prevents disclosure. Offset
 progress alone cannot establish an event batch.
 
-A retained Dataset compiles against its original v2 Lance declaration.
+A retained Dataset compiles against the Lance declaration at its pinned
+version. A new enrollment selects the current initialized v2 or merged v3
+head. A v3 selection requires the adopted merge receipt and its exact data,
+transaction and manifest versions. The declared snapshot must match this
+selection. An existing v2 hold continues to select the original initialization
+after a merge.
 The Coordinator verifies the admitted query, source, permission revision
 and exact manifest before and after compilation. The declaration has no
 physical scan owner, estimated event count or invented field IDs. Only the
 original query can use it, and the column set comes from the authorized
 declaration. An ordinary SELECT cannot consume this approval. Execution
 still needs the separately frozen event stage and its retained membership.
-A later v3 publication cannot replace the original v2 declaration.
 
 The first retained-base merge on S3 accepts an empty v2 base and one
 nonempty committed fragment. It binds the original dataset pin, checkpoint,

@@ -19,16 +19,32 @@ import static org.pangrova.metastore.client.SourceCatalogIntentCodec.encode;
 import static org.pangrova.metastore.client.SourceCatalogIntentCodec.hash;
 import static org.pangrova.metastore.client.SourceCatalogIntentCodec.text;
 
-/** One selected SQL DROP. The original UUID and observed schema bind the authorized statement. */
+/** One selected SQL DROP or RENAME. The original UUID and observed schema bind the authorized statement. */
 @Internal
-public record PaimonTableRetirement(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256,
+public record PaimonTableChange(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256,
         String tenant, String actor, long authorizationRevision, String catalog, String schema, String table,
         String incarnation, long catalogRevision, UUID uuid, String declarationSha256, long schemaRevision,
-        Optional<PublishedHead> published, Instant deadline) {
-    private static final byte[] OPERATION = ascii("PANGROVA-META-ORIGINAL-PAIMON-DROP-EMPTY-OP-V17\0");
-    private static final byte[] STATEMENT = ascii("PANGROVA-META-ORIGINAL-PAIMON-DROP-EMPTY-DDL-V17\0");
-    private static final byte[] PUBLISHED_OP = ascii("PANGROVA-META-ORIGINAL-PAIMON-DROP-PUBLISHED-OP-V17\0");
-    private static final byte[] PUBLISHED_DDL = ascii("PANGROVA-META-ORIGINAL-PAIMON-DROP-PUBLISHED-DDL-V17\0");
+        Optional<PublishedHead> published, Optional<TableRenameTarget> destination, Instant deadline) {
+    private enum Action {
+        DROP_EMPTY("DROP-EMPTY", SourceIntentKind.SOURCE_INTENT_KIND_PAIMON_DROP_EMPTY_VALUE),
+        DROP_PUBLISHED("DROP-PUBLISHED", SourceIntentKind.SOURCE_INTENT_KIND_PAIMON_DROP_PUBLISHED_VALUE),
+        RENAME("RENAME", SourceIntentKind.SOURCE_INTENT_KIND_PAIMON_RENAME_VALUE);
+
+        private final byte[] operation;
+        private final byte[] statement;
+        private final int kind;
+
+        Action(String domain, int kind) {
+            this.operation = ascii("PANGROVA-META-ORIGINAL-PAIMON-" + domain + "-OP-V17\0");
+            this.statement = ascii("PANGROVA-META-ORIGINAL-PAIMON-" + domain + "-DDL-V17\0");
+            this.kind = kind;
+        }
+    }
+
+    private Action action() {
+        if (destination.isPresent()) return Action.RENAME;
+        return published.isPresent() ? Action.DROP_PUBLISHED : Action.DROP_EMPTY;
+    }
 
     /** Exact publication selected in the same read view as the name and immutable declaration. */
     public record PublishedHead(long appliedRevision, long snapshotId, UUID reference, String publicationSha256) {
@@ -41,15 +57,16 @@ public record PaimonTableRetirement(SourceCatalogIntentCodec.DdlOwner owner, Str
         }
     }
 
-    public PaimonTableRetirement {
+    public PaimonTableChange {
         Objects.requireNonNull(owner);
+        destination.ifPresent(target -> target.requireChange(schema, table));
         Objects.requireNonNull(deadline);
         digestBytes(acceptanceSha256);
         digestBytes(declarationSha256);
         if (authorizationRevision <= 0 || catalogRevision <= 0 || schemaRevision <= 0
                 || published.filter(head -> head.appliedRevision() <= schemaRevision).isPresent()
                 || uuid.equals(new UUID(0, 0)) || deadline.isAfter(owner.anchor().expiresAt())) {
-            throw new IllegalArgumentException("Invalid Paimon retirement identity");
+            throw new IllegalArgumentException("Invalid Paimon table identity");
         }
     }
 
@@ -69,6 +86,7 @@ public record PaimonTableRetirement(SourceCatalogIntentCodec.DdlOwner owner, Str
             out.writeLong(uuid.getLeastSignificantBits());
             out.write(digestBytes(declarationSha256));
             out.writeLong(schemaRevision);
+            if (destination.isPresent()) out.writeBoolean(published.isPresent());
             if (published.isPresent()) {
                 var head = published.orElseThrow();
                 out.writeLong(head.appliedRevision());
@@ -77,21 +95,33 @@ public record PaimonTableRetirement(SourceCatalogIntentCodec.DdlOwner owner, Str
                 out.writeLong(head.reference().getLeastSignificantBits());
                 out.write(digestBytes(head.publicationSha256()));
             }
+            if (destination.isPresent()) destination.orElseThrow().writeTo(out, 1024);
         });
     }
 
     public String statementSha256() {
-        return HexFormat.of().formatHex(hash(published.isPresent() ? PUBLISHED_DDL : STATEMENT, body()));
+        return HexFormat.of().formatHex(hash(action().statement, body()));
     }
 
     SourceAuthorityMutationRequest request(ReadRoute route) {
-        var operation = ByteString.copyFrom(hash(published.isPresent() ? PUBLISHED_OP : OPERATION,
+        var operation = ByteString.copyFrom(hash(action().operation,
                 encode(out -> text(out, owner.anchor().executionId(), 128))));
-        int kind = published.isPresent() ? SourceIntentKind.SOURCE_INTENT_KIND_PAIMON_DROP_PUBLISHED_VALUE
-                : SourceIntentKind.SOURCE_INTENT_KIND_PAIMON_DROP_EMPTY_VALUE;
-        var command = SourcePublicationIntentCodec.command(kind, operation, body(), deadline);
+        var command = SourcePublicationIntentCodec.command(action().kind, operation, body(), deadline);
         var request = SourceAuthorityChecks.original(route, operation, command.intentSha256(), deadline);
-        return published.isPresent() ? request.setPaimonDropPublished(command.envelope()).build()
-                : request.setPaimonDropEmpty(command.envelope()).build();
+        return switch (action()) {
+            case DROP_EMPTY -> request.setPaimonDropEmpty(command.envelope()).build();
+            case DROP_PUBLISHED -> request.setPaimonDropPublished(command.envelope()).build();
+            case RENAME -> request.setPaimonRename(command.envelope()).build();
+        };
+    }
+
+    boolean matches(org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt receipt) {
+        var digest = switch (action()) {
+            case DROP_EMPTY -> receipt.getPaimonDropEmptySha256();
+            case DROP_PUBLISHED -> receipt.getPaimonDropPublishedSha256();
+            case RENAME -> receipt.getPaimonRenameSha256();
+        };
+        return receipt.getAppliedRevision() > published.map(PublishedHead::appliedRevision).orElse(schemaRevision)
+                && SourceAuthorityChecks.digestMatches(statementSha256(), digest);
     }
 }

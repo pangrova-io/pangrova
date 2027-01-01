@@ -47,6 +47,30 @@ public interface StageSplitSource {
         return prepareSelected(source, session);
     }
 
+    /** Frozen dependency graph for a remote producer. A consumer needs every leaf in its ancestry. */
+    record ExchangeStage(int producer, Map<Integer, List<Integer>> dependencies) {
+        public static ExchangeStage from(int id, org.pangrova.coordinator.query.stage.StageDAG dag) {
+            var dependencies = dag.stages().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                    node -> node.stageId(), node -> dag.edges().getOrDefault(node.stageId(), List.of())));
+            return new ExchangeStage(id, dependencies);
+        }
+
+        public ExchangeStage {
+            dependencies = dependencies.entrySet().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                    Map.Entry::getKey, edge -> List.copyOf(edge.getValue())));
+            long roots = dependencies.values().stream().filter(List::isEmpty).count();
+            if (roots < 1 || roots > 16 || producer < 0 || !List.of().equals(dependencies.get(producer))) {
+                throw new SecurityException("Expected one bounded remote source per producer");
+            }
+        }
+    }
+
+    /** Use the real DAG, including single-partition leaves. No dynamic pruning enters the signed input. */
+    default SelectedSplit prepareRemoteExchange(SplitSourceDescriptor source, QuerySession session,
+            java.util.Optional<org.pangrova.planner.analysis.ScanPredicates> predicates, ExchangeStage stage) {
+        throw new SecurityException("Remote exchange requires a frozen source graph");
+    }
+
     /** Reopen all original physical members before allocating an exchange scan to producers. */
     default SelectedSplit prepareExchange(SplitSourceDescriptor source, QuerySession session,
             java.util.Optional<org.pangrova.planner.analysis.ScanPredicates> predicates) {

@@ -28,6 +28,50 @@ fn registration_row(declaration: &PaimonDeclaration, schema: &[u8], reference: P
     Ok(DeclarationRow(cells.into_iter().map(|cell| SourceCell::Paimon(Box::new(cell))).collect()))
 }
 
+/// Spend the destination's own signed read slots with its first binding. A
+/// rename never copies the old name's grants or resets a previously claimed slot.
+fn claim_read_slots(
+    selected: &mut Selected<'_, '_>,
+    d: &PaimonDeclaration,
+    name: &meta_protocol::source::acl::TableIdentity,
+    revision: u64,
+    changes: &mut Vec<Change>,
+) -> Result<(), PlanError> {
+    // Even a different first occupant consumes this signed slot. Reusing the
+    // name or changing the schema must not move an old raw read permission.
+    use meta_protocol::source::acl::{AclCell, AclIdentity};
+    let id = AclIdentity::PaimonRead(name.clone(), d.incarnation.clone());
+    if let Some(AclCell::PaimonRead(mut policy)) = selected.acl(id.clone())? {
+        if policy.claimed.is_none() {
+            policy.claimed = Some((d.uuid, d.schema_sha256));
+            changes.push(Change::Put(
+                id.key(selected.generation).map_err(err)?,
+                AclCell::PaimonRead(policy).encode(revision).map_err(err)?,
+            ));
+        }
+    }
+    // The same first-occupant claim binds every signed restricted policy for
+    // this exact table/incarnation, so a later table can never inherit one.
+    let Some(restricted) = selected.claimable_paimon_restricted_reads(name, &d.incarnation)? else {
+        return Err(PlanError::Denied);
+    };
+    for (restricted_id, mut policy) in restricted {
+        if policy.claimed.is_none() {
+            policy.claimed = Some((d.uuid, d.schema_sha256));
+            changes.push(Change::Put(
+                restricted_id.key(selected.generation).map_err(err)?,
+                AclCell::PaimonRestrictedRead(Box::new(policy))
+                    .encode(revision)
+                    .map_err(err)?,
+            ));
+        }
+    }
+    if selected.exhausted {
+        return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
+    }
+    Ok(())
+}
+
 pub(in crate::source) fn authorize(
     selected: &mut Selected<'_, '_>,
     intent: &CreateIntent,
@@ -197,35 +241,7 @@ impl Transition<'_> {
             changes.push(Change::Put(id.key(selected.generation).map_err(err)?,
                     meta_protocol::source::acl::AclCell::PrivatePaimon(Box::new(policy)).encode(self.applied.index).map_err(err)?));
         }
-        // Even a different first occupant consumes this signed slot. Reusing the
-        // name or changing the schema must not move an old raw read permission.
-        use meta_protocol::source::acl::{AclCell, AclIdentity};
-        let id = AclIdentity::PaimonRead(d.table.clone(), d.incarnation.clone());
-        if let Some(AclCell::PaimonRead(mut policy)) = selected.acl(id.clone())? {
-            if policy.claimed.is_none() {
-                policy.claimed = Some((d.uuid, d.schema_sha256));
-                changes.push(Change::Put(
-                    id.key(selected.generation).map_err(err)?,
-                    AclCell::PaimonRead(policy).encode(self.applied.index).map_err(err)?,
-                ));
-            }
-        }
-        // The same first-occupant claim binds every signed restricted policy for
-        // this exact table/incarnation, so a later table can never inherit one.
-        let Some(restricted) = selected.claimable_paimon_restricted_reads(&d.table, &d.incarnation)? else {
-            return Err(PlanError::Denied);
-        };
-        for (restricted_id, mut policy) in restricted {
-            if policy.claimed.is_none() {
-                policy.claimed = Some((d.uuid, d.schema_sha256));
-                changes.push(Change::Put(
-                    restricted_id.key(selected.generation).map_err(err)?,
-                    AclCell::PaimonRestrictedRead(Box::new(policy))
-                        .encode(self.applied.index)
-                        .map_err(err)?,
-                ));
-            }
-        }
+        claim_read_slots(selected, d, &d.table, self.applied.index, &mut changes)?;
         Ok(Mutation {
             changes,
             receipt: SourceAuthorityReceipt {

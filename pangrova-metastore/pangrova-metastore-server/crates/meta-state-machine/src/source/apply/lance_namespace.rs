@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The same authorized read cut binds a Lance schema, its incarnation and any selected name.
+pub(in crate::source) mod binding;
 use super::*;
 use meta_protocol::{
     command::InstantValue,
@@ -58,9 +59,10 @@ fn may_change(
     };
     Ok(match purpose {
         Purpose::CreateSchema => check(None, "CREATE_SCHEMA") && check(Some(&name.schema), "CREATE_SCHEMA"),
+        Purpose::RenameTable => check(Some(&name.schema), "RENAME_TABLE") && check(Some(&name.schema), "CREATE_TABLE"),
         Purpose::DropSchema => check(Some(&name.schema), "DROP_SCHEMA"),
         Purpose::CreateTable => check(Some(&name.schema), "CREATE_TABLE"),
-        Purpose::DropTable => check(Some(&name.schema), "DROP"),
+        Purpose::DropEmptyTable | Purpose::DropTable => check(Some(&name.schema), "DROP"),
         Purpose::DescribeTable => false, // The read below uses the exact table, never a DDL grant.
     })
 }
@@ -73,9 +75,11 @@ pub(in crate::source) fn authorize(
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<SourceAuthorization>> {
     let purpose = match &intent.change {
+        Action::Rename { .. } => Purpose::RenameTable,
         Action::Create => Purpose::CreateSchema,
         Action::Drop => Purpose::DropSchema,
-        Action::DropEmpty { .. } => Purpose::DropTable,
+        Action::DropEmpty { .. } => Purpose::DropEmptyTable,
+        Action::DropPublished { .. } => Purpose::DropTable,
     };
     let query = intent.owner.execution_id.as_bytes();
     let Some(subject) = selected.subject(query)? else { return Ok(None) };
@@ -92,6 +96,59 @@ pub(in crate::source) fn authorize(
 
 fn conflict() -> PlanError {
     PlanError::Rejected(SourceAuthorityRejection::Conflict)
+}
+
+/// Re-read the same physical reservation, coverage and published version at
+/// statement selection and at commit. No DROP operation reads provider objects.
+fn published_digest(
+    selected: &mut Selected<'_, '_>,
+    d: &lance::Declaration,
+    created: u64,
+    head: &published::SourceHead,
+    at: u64,
+) -> io::Result<Option<[u8; 32]>> {
+    use lance::retention::{Coverage, Live, Origin};
+    if d.event_table() || d.source != head.source || d.schema_sha256 != head.schema_sha256
+        || head.version == 0 || head.version.checked_add(1) != Some(head.head_revision)
+        || at <= created
+    {
+        return Ok(None);
+    }
+    let g = selected.generation;
+    let uuid = d.source.table_uuid().map_err(err)?;
+    let root = Slot::Physical(d.source.clone());
+    if selected.table_cell::<SourceCell>(root.key(g).map_err(err)?)?
+        != Some((created, SourceCell::LanceDeclaration(Box::new(root)))) {
+        return Ok(None);
+    }
+    let key = Coverage::key_for(g, uuid).map_err(err)?;
+    let Some((revision, SourceCell::BlobRetentionCoverage(c))) = selected.table_cell::<SourceCell>(key)?
+        else { return Ok(None) };
+    if c.declared_revision != created || c.declaration != d.declaration_sha256
+        || c.table != uuid || c.allocated != c.accepted {
+        return Ok(None);
+    }
+    if let Some(root) = &head.accepted {
+        let key = Origin::key_for(g, uuid, head.version).map_err(err)?;
+        let Some((original, SourceCell::BlobRetentionOrigin(o))) = selected.table_cell::<SourceCell>(key)?
+            else { return Ok(None) };
+        let key = Live::key_for(g, uuid, head.version).map_err(err)?;
+        let Some((active, SourceCell::BlobRetentionLive(live))) = selected.table_cell::<SourceCell>(key)?
+            else { return Ok(None) };
+        let key = published::original_reservation_key(g, &root.membership_id).map_err(err)?;
+        let Some(SourceCell::Reservation(r)) = selected.source(key)? else { return Ok(None) };
+        if revision != at || original != at || active != at || c.accepted != head.version
+            || r.source != d.source || r.candidate != *root || !live.matches(&o, &r).map_err(err)?
+        {
+            return Ok(None);
+        }
+    } else if c.accepted != 0 || revision != created
+        || lance_declaration::version::committed(selected, head, head.version)?.as_ref() != Some(head)
+    {
+        return Ok(None);
+    }
+    let digest = lance::namespace::head_sha256(head, at).map_err(err)?;
+    Ok((!selected.exhausted).then_some(digest))
 }
 
 impl Transition<'_> {
@@ -146,27 +203,28 @@ impl Transition<'_> {
                 let after = Namespace {name: name.clone(), generation: self.applied.index, live: !live};
                 selected.plan_row(before.as_deref(), Some(&after), self.applied.index)?.ok_or_else(conflict)?
             }
-            Action::DropEmpty {table, uuid, declaration} => {
+            Action::DropEmpty {table, uuid, declaration}
+            | Action::DropPublished {table, uuid, declaration, ..}
+            | Action::Rename {table, uuid, declaration, ..} => {
                 if !live { return Err(conflict()) }
                 let key = lance::declaration_key(selected.generation, *uuid).map_err(err)?;
                 let Some((created, SourceCell::LanceDeclaration(row))) = selected.table_cell::<SourceCell>(key)? else {
                     return Err(conflict());
                 };
                 let Slot::Document(d) = row.as_ref() else { return Err(conflict()) };
-                if d.event_table() || Name::for_source(&d.source) != *name || d.source.table.table != *table
+                let logical = meta_protocol::source::acl::TableIdentity {
+                    tenant: name.tenant.clone(), catalog: name.catalog.clone(),
+                    schema: name.schema.clone(), table: table.clone(),
+                };
+                let original = binding::select(selected, &logical, &name.incarnation)?.ok_or_else(conflict)?;
+                if original.current.name.uuid != *uuid || original.current.head.source != d.source
                     || d.source.deployment_revision != intent.catalog_revision
-                    || d.declaration_sha256 != *declaration || d.source.table_uuid().map_err(err)? != *uuid
+                    || original.declaration(d)? != *declaration
+                    || before.as_ref().is_none_or(|parent| parent.generation > created)
                 {
                     return Err(conflict());
                 }
-                // A write allocation, a different head, a replaced physical root or a
-                // foreign inventory must not be mistaken for an unused declaration.
-                if before.as_ref().is_none_or(|parent| parent.generation > created) {
-                    return Err(conflict());
-                }
-                let original = lance_declaration::Initial::new(d, created)?;
-                selected.plan_row(Some(&original), Some(&original.retired()), self.applied.index)?
-                    .ok_or_else(conflict)?
+                original.change(selected, d, created, &intent.change, self.applied.index)?
             }
         };
         Ok(Mutation {
@@ -198,11 +256,12 @@ pub fn read_lance_namespace(
 ) -> io::Result<Option<Observed>> {
     let q = &request.selected;
     let describe = request.change == Purpose::DescribeTable;
+    let table_ddl = matches!(request.change, Purpose::DropTable | Purpose::DropEmptyTable | Purpose::RenameTable);
     if !q.by_name() || q.maintenance.is_some() || q.compaction_candidate || q.official_btree.is_some()
         || q.blob_audit.is_some() || q.custody_counts || q.append.is_some() || q.reader.is_some()
         || q.original.is_some() || q.dataset.is_some() || q.protected.is_some() || q.scalar.is_some()
         || q.quality.is_some()
-        || (request.change == Purpose::DropTable || describe) == q.table.table.is_empty()
+        || (table_ddl || describe) == q.table.table.is_empty()
     {
         return Ok(None);
     }
@@ -252,12 +311,18 @@ pub fn read_lance_namespace(
         if !live { return Ok(None); }
         let key = published::source_head_identity_key(generation, &q.table, &name.incarnation).map_err(err)?;
         let Some(value) = selected.source(key)? else { return Ok(None) };
-        let (source, schema) = match &value {
-            SourceCell::Head(h) if !selected.pending_event(h)? => (&h.source, h.schema_sha256),
-            SourceCell::EventHead(h) => (&h.source, h.schema),
+        let bound;
+        let (source, schema, logical) = match &value {
+            SourceCell::Head(h) if !selected.pending_event(h)? => (&h.source, h.schema_sha256, &h.source.table),
+            SourceCell::EventHead(h) => (&h.source, h.schema, &h.source.table),
+            SourceCell::LanceDeclaration(_) => {
+                let Some(row) = binding::select(&mut selected, &q.table, &name.incarnation)? else {return Ok(None)};
+                bound = row.current;
+                (&bound.head.source, bound.head.schema_sha256, &bound.name.table)
+            }
             _ => return Ok(None),
         };
-        if source.table != q.table || catalog.require_lance_source(
+        if logical != &q.table || catalog.require_lance_source(
             &source.table, &source.deployment_incarnation, source.deployment_revision, &source.dataset_uri,
         ).is_err() { return Ok(None); }
         let key = lance::declaration_key(generation, source.table_uuid().map_err(err)?).map_err(err)?;
@@ -271,21 +336,31 @@ pub fn read_lance_namespace(
         }
         description = Some(lance::namespace::Description::project(d).map_err(err)?);
     }
-    if request.change == Purpose::DropTable && live {
-        let key = published::source_head_identity_key(generation, &q.table, &name.incarnation).map_err(err)?;
-        if let Some(value) = selected.source(key)? {
-            let SourceCell::Head(head) = value else { return Ok(None) };
-            if head.source.table != q.table || head.source.deployment_revision != q.catalog_revision
+    if table_ddl && live {
+        if let Some(original) = binding::select(&mut selected, &q.table, &name.incarnation)? {
+            let head = &original.current.head;
+            let at = original.current.published;
+            if head.source.deployment_revision != q.catalog_revision
                 || head.source.deployment_incarnation != name.incarnation
             {
                 return Ok(None);
             }
             let uuid = head.source.table_uuid().map_err(err)?;
             let key = lance::declaration_key(generation, uuid).map_err(err)?;
-            let Some(SourceCell::LanceDeclaration(row)) = selected.source(key)? else { return Ok(None) };
+            let Some((created, SourceCell::LanceDeclaration(row))) = selected.table_cell::<SourceCell>(key)?
+                else { return Ok(None) };
             let Slot::Document(d) = row.as_ref() else { return Ok(None) };
-            if d.source != head.source { return Ok(None) }
-            table = Some(Binding {uuid, declaration: d.declaration_sha256, version: head.version});
+            if d.source != head.source || d.event_table()
+                || namespace.as_ref().is_none_or(|ns| ns.generation > created)
+            {
+                return Ok(None);
+            }
+            let head_sha256 = if request.change != Purpose::DropEmptyTable && head.version != 0 {
+                let Some(digest) = published_digest(&mut selected, d, created, head, at)?
+                    else { return Ok(None) };
+                Some(digest)
+            } else { None };
+            table = Some(Binding {uuid, declaration: original.declaration(d)?, version: head.version, head_sha256});
         }
     }
     Ok((!selected.exhausted).then_some(Observed {

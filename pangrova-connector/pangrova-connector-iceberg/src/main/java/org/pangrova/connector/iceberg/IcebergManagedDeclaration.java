@@ -467,9 +467,9 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
     }
 
     @Override
-    public void requireFirstGroupedSnapshot(UUID tableUuid, String tableRoot, IntervalEndpoint target,
-            List<String> groupingColumns) throws IOException {
-        IcebergNativeMaterializationGrouped.requireFirstSnapshot(tableUuid, tableRoot, target, groupingColumns);
+    public void requireFirstSnapshot(UUID tableUuid, String tableRoot, IntervalEndpoint target,
+            org.pangrova.connector.api.enums.ChangeSetMode mode, List<String> groupingColumns) throws IOException {
+        IcebergNativeMaterializationGrouped.requireFirstSnapshot(tableUuid, tableRoot, target, mode, groupingColumns);
     }
 
     @Override

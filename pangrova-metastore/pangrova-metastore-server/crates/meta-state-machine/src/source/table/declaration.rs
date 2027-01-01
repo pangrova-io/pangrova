@@ -10,7 +10,7 @@ use meta_protocol::{
     source::{
         acl::{AclCell, AclIdentity, ScopePrivileges, TableIdentity},
         catalog::{catalog_current_key, CatalogCell, CatalogDescriptor},
-        paimon::{evolution_key, PaimonCell},
+        paimon::{evolution_key, retirement, PaimonCell, PaimonDeclaration},
         publication::{source_head_identity_key, SourceCell},
     },
 };
@@ -173,9 +173,12 @@ fn authorized_at(
             catalog.incarnation.clone(),
             subject.principal.clone(),
         );
-        let restricted = selected.acl(restricted_id)?;
-        if let Some(AclCell::PaimonRestrictedRead(p)) = restricted {
+        // A→B→A has the same UUID and schema, but a new binding. A first-occupant
+        // signature consumed by a prior binding cannot authorize the new one.
+        let restricted = selected.acl_record(restricted_id)?;
+        if let Some((claimed_at, AclCell::PaimonRestrictedRead(p))) = restricted {
             if (value.publication.is_none() && purpose != PaimonSchemaPurpose::Read)
+                || value.binding_revision.is_some_and(|at| at != claimed_at)
                 || p.table != target
                 || p.claimed != Some((value.declaration.uuid, value.schema_sha256))
                 || p.catalog_revision != catalog.revision
@@ -195,12 +198,13 @@ fn authorized_at(
             value.raw_read = true;
         } else {
             let id = AclIdentity::PaimonRead(target.clone(), catalog.incarnation.clone());
-            let Some(AclCell::PaimonRead(p)) = selected.acl(id)? else {
+            let Some((claimed_at, AclCell::PaimonRead(p))) = selected.acl_record(id)? else {
                 return Ok(None);
             };
             // Only a current foreground READ may observe an authentically unpublished declaration.
             // Dataset and retained page requests still require a real, accepted publication.
             if (value.publication.is_none() && purpose != PaimonSchemaPurpose::Read)
+                || value.binding_revision.is_some_and(|at| at != claimed_at)
                 || p.table != target
                 || p.claimed != Some((value.declaration.uuid, value.schema_sha256))
                 || p.catalog_revision != catalog.revision
@@ -277,6 +281,39 @@ pub(in crate::source) fn drop_head(
     }))
 }
 
+/// The name range and point lookup use the same reverse proof. The declared name
+/// is immutable even after moving across schemas or moving back to that name.
+pub(super) fn bound_name<'a>(
+    selected: &mut Selected<'_, '_>,
+    at: u64,
+    cell: &'a PaimonCell,
+) -> io::Result<Option<(&'a PaimonDeclaration, &'a TableIdentity)>> {
+    let (declaration, name, renamed) = match cell {
+        PaimonCell::Declaration(d) => (d, &d.table, false),
+        PaimonCell::Binding(d, name) => (d, name, true),
+        _ => return Err(err("invalid Paimon name binding")),
+    };
+    if declaration.table.tenant != name.tenant || declaration.table.catalog != name.catalog {
+        return Err(err("Paimon name outside its original tenant or catalog"));
+    }
+    let g = selected.generation;
+    let reverse = selected.table_cell::<SourceCell>(
+        retirement::current_name_key(g, declaration.uuid).map_err(err)?)?;
+    if selected.exhausted { return Ok(None); }
+    match reverse {
+        None if !renamed => {}
+        Some((revision, SourceCell::Paimon(peer))) if renamed && revision == at
+            && matches!(peer.as_ref(), PaimonCell::CurrentName(d, n) if d == declaration && n == name) => {}
+        _ => return Err(err("Paimon name and UUID bindings disagree")),
+    }
+    if selected.table_cell::<SourceCell>(
+        retirement::retired_key(g, declaration.uuid).map_err(err)?)?.is_some() {
+        return Err(err("retired Paimon identity remains bound"));
+    }
+    if selected.exhausted { return Ok(None); }
+    Ok(Some((declaration, name)))
+}
+
 /// After the caller verifies privileges in this cut, resolve the exact name
 /// and the original UUID and root indexes at one creation revision.
 pub(in crate::source) fn resolve(
@@ -304,32 +341,35 @@ fn resolve_at(
     }
     let generation = selected.generation;
     let key = source_head_identity_key(generation, table, &catalog.incarnation).map_err(err)?;
-    let Some((created, SourceCell::Paimon(value))) = selected.table_cell::<SourceCell>(key)? else {
+    let Some((bound_at, SourceCell::Paimon(value))) = selected.table_cell::<SourceCell>(key)? else {
         return Ok(None);
     };
-    let PaimonCell::Declaration(declaration) = *value else {
-        return Err(err("invalid Paimon name binding"));
+    let Some((bound, name)) = bound_name(selected, bound_at, &value)? else {
+        return Ok(None);
     };
-    let identity = declaration.identity();
-    if declaration.table != *table
-        || match held {
-            None => identity.require_catalog_projection(ManagedFormat::Paimon, catalog).is_err(),
-            Some(owner) => owner.uuid != declaration.uuid || identity
-                .require_private_paimon_projection(catalog, &owner.historical).is_err(),
-        }
-    {
+    if name != table { return Ok(None); }
+    let renamed = matches!(value.as_ref(), PaimonCell::Binding(..));
+    let identity = bound.identity();
+    let projection = match held {
+        None => identity.require_catalog_projection(ManagedFormat::Paimon, catalog),
+        Some(owner) if !renamed && owner.uuid == bound.uuid =>
+            identity.require_private_paimon_projection(catalog, &owner.historical),
+        Some(_) => return Ok(None),
+    };
+    if projection.is_err() {
         return Ok(None);
     }
-    let schema_key = declaration.schema_key(generation).map_err(err)?;
-    let Some((version, SourceCell::Paimon(initial))) =
+    let schema_key = bound.schema_key(generation).map_err(err)?;
+    let Some((created, SourceCell::Paimon(initial))) =
         selected.table_cell::<SourceCell>(schema_key)?
     else {
         return Ok(None);
     };
-    let PaimonCell::Schema(original, body, reference_revision) = *initial else {
+    let PaimonCell::Schema(declaration, body, reference_revision) = *initial else {
         return Err(err("invalid Paimon schema binding"));
     };
-    if original != declaration || version != created {
+    let valid_revision = if renamed { created < bound_at } else { created == bound_at };
+    if declaration.as_ref() != bound || !valid_revision {
         return Err(err("Paimon schema does not match its original declaration"));
     }
     for reservation in NativeNameIndex::for_head(&identity, ManagedFormat::Paimon).map_err(err)? {
@@ -369,6 +409,8 @@ fn resolve_at(
             ),
         };
     Ok(Some(ManagedPaimonSchemaRead {
+        current_name: table.clone(),
+        binding_revision: renamed.then_some(bound_at),
         drop_head: None,
         raw_read: false,
         read_policy: None,

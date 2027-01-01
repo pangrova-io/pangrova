@@ -326,13 +326,15 @@ pub(super) async fn namespace(
     let change = match request.purpose {
         1 => Purpose::CreateSchema,
         2 => Purpose::DropSchema,
-        3 => Purpose::DropTable,
+        3 => Purpose::DropEmptyTable,
         4 => Purpose::CreateTable,
         5 => Purpose::DescribeTable,
+        6 => Purpose::DropTable,
+        7 => Purpose::RenameTable,
         _ => return Err(invalid("unknown Lance namespace purpose")),
     };
     if original.compaction_candidate.is_some() || original.quality_selection.is_some() || original.ordinary_scalar_selection.is_some() || original.original_blob_reader.is_some() || original.protected_selection.is_some() || original.original_blob_version_audit.is_some() { return Err(invalid("protected SQL is not a namespace authority")); }
-    let (target, absolute, selected) = selection(original, None, !matches!(change, Purpose::DropTable | Purpose::DescribeTable))?;
+    let (target, absolute, selected) = selection(original, None, !matches!(change, Purpose::DropEmptyTable | Purpose::DropTable | Purpose::DescribeTable | Purpose::RenameTable))?;
     if !selected.by_name() { return Err(invalid("expected a Lance name lookup")); }
     let result = async {
         let d = ReadDeadline::for_request(service.clock.as_ref(), absolute)?;
@@ -349,6 +351,7 @@ pub(super) async fn namespace(
             }),
             table: value.table.map(|t| wire::lance_namespace_observation::Table {
                 uuid: t.uuid.to_vec(), version: t.version, declaration_sha256: t.declaration.to_vec(),
+                head_sha256: t.head_sha256.map_or_else(Vec::new, |h| h.to_vec()),
             }),
             applied: Some(wire_log(v.applied)),
             observed_at: Some(wire_time(v.observed)),

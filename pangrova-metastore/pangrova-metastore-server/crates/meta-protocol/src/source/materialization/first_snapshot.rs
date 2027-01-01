@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! A grouped refresh over the first positive native snapshot. There is no
+//! A refresh over the first positive native snapshot. There is no
 //! before-snapshot to open. Keep the exact prior declaration and use the
 //! ordinary one-input writer, with actual FULL history and a distinct seed.
 use super::*;
@@ -37,7 +37,8 @@ impl FirstSnapshot {
     }
 
     fn validate(&self, request: &Request, heads: &[u64], exclusive: bool) -> Result<(), CodecError> {
-        if !exclusive || !self.kind.grouped() || request.epoch < 2 || request.initial_lag_ms.is_some() || heads != [2]
+        if !exclusive || !(self.kind == IntervalKind::AppendOnly || self.kind.grouped())
+            || request.epoch < 2 || request.initial_lag_ms.is_some() || heads != [2]
             || request.identity.sources.len() != 1 || request.identity.sources[0].ordinary().is_none()
             || self.base_generation == [0; 16] || self.base_generation == refresh::execution_generation(&request.owner.execution_id)
             || self.target_snapshot == 0 || self.target_snapshot > i64::MAX as u64

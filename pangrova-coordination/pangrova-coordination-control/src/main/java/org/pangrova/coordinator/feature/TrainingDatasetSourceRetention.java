@@ -521,14 +521,16 @@ final class TrainingDatasetSourceRetention {
     private HistoryContext historyContext(SourceSelector selector, String owner, ConnectorSession connector,
             RetainedCatalogDeployment deployment, ConnectorSnapshotMetadata.RetainedEventDataset dataset) {
         var name = selector.name();
-        if (!"2".equals(selector.snapshot())) {
-            throw new IllegalArgumentException("Retained event history requires its original v2 initialization");
+        if (!"2".equals(selector.snapshot()) && !"3".equals(selector.snapshot())) {
+            throw new IllegalArgumentException("Expected the initialized or merged event history base");
         }
         var metadata = deployment.queryCatalog(connector).metadata();
         var key = new SourceTableKey(dataset.tenant(), new SchemaTableName(name.schema(), name.table()));
         var base = metadata.retainedRealtimeHistoryBase(connector, key, dataset)
                 .orElseThrow(() -> new IllegalStateException("Source does not provide retained event history metadata"));
-        if (!base.publication().tenant().equals(key.tenant()) || base.publication().version() != 2
+        if (!base.publication().tenant().equals(key.tenant())
+                || !Long.toString(base.publication().version()).equals(selector.snapshot())
+                || base.selection().snapshotId().orElseThrow() != base.publication().version()
                 || !base.publication().deployment().equals(deployment.descriptor().sourceDeclaration().deployment())) {
             throw new SecurityException("Retained event history publication differs from the requested deployment");
         }

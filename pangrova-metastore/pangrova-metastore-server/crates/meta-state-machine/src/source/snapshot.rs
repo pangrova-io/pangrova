@@ -663,14 +663,11 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     }
                 }
                 AclCell::LanceProtectedRead(p) => {
-                    use meta_protocol::source::lance::{declaration_key,Slot};
                     use meta_protocol::root::genesis::{RootGenesisCommitment,ROOT_GENESIS_KEY};
                     let marker=RootGenesisCommitment::decode(&crate::preimage::need(self.view,Family::HardState,ROOT_GENESIS_KEY)?).map_err(err)?;
                     p.verify(self.provider,marker.operator_signer_sha256).map_err(err)?;
                     let AclCell::AuthorizationRevision(current)=self.acl(AclIdentity::AuthorizationRevision)? else{return Err(err("missing protected Lance ACL revision"));};
-                    let key=declaration_key(self.generation,p.source.table_uuid().map_err(err)?).map_err(err)?;
-                    let SourceCell::LanceDeclaration(d)=self.source(key)? else{return Err(err("missing original protected Lance declaration"));};
-                    let Slot::Document(d)=*d else{return Err(err("wrong protected Lance declaration kind"));};
+                    let (_,d) = self.historical_declaration(p.source.table_uuid().map_err(err)?, record.revision)?;
                     if current<=p.expected_authorization_revision || d.source!=p.source || d.schema_sha256!=p.schema_sha256
                         || d.declaration_sha256!=p.declaration_sha256 {return Err(err("protected Lance ACL differs from its immutable declaration"));}
                     let uuid=p.source.table_uuid().map_err(err)?;
@@ -740,37 +737,13 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     }
                 }
                 AclCell::IcebergRead(_) | AclCell::PaimonRead(_) | AclCell::PaimonRestrictedRead(_) => {
-                    if let AclCell::PaimonRead(p) = cell {
-                        if let Some((uuid, digest)) = p.claimed {
-                            let key = meta_protocol::source::paimon::schema_key(self.generation, uuid)
-                                .map_err(err)?;
-                            let SourceCell::Paimon(bound) = self.source(key)? else {
-                                return Err(err("missing original Paimon read claim"));
-                            };
-                            let meta_protocol::source::paimon::PaimonCell::Schema(d, _, _) = *bound else {
-                                return Err(err("missing claimed Paimon declaration"));
-                            };
-                            if d.uuid != uuid || d.schema_sha256 != digest || d.table != p.table
-                                || d.incarnation != p.catalog_incarnation {
-                                return Err(err("Paimon read claim differs from the first occupant"));
-                            }
-                        }
-                    }
-                    if let AclCell::PaimonRestrictedRead(p) = cell {
-                        if let Some((uuid, digest)) = p.claimed {
-                            let key = meta_protocol::source::paimon::schema_key(self.generation, uuid)
-                                .map_err(err)?;
-                            let SourceCell::Paimon(bound) = self.source(key)? else {
-                                return Err(err("missing original restricted Paimon read claim"));
-                            };
-                            let meta_protocol::source::paimon::PaimonCell::Schema(d, _, _) = *bound else {
-                                return Err(err("missing claimed restricted Paimon declaration"));
-                            };
-                            if d.uuid != uuid || d.schema_sha256 != digest || d.table != p.table
-                                || d.incarnation != p.catalog_incarnation {
-                                return Err(err("restricted Paimon read claim differs from the first occupant"));
-                            }
-                        }
+                    let claim = match cell {
+                        AclCell::PaimonRead(p) => p.claimed.map(|v| (&p.table, &p.catalog_incarnation, v)),
+                        AclCell::PaimonRestrictedRead(p) => p.claimed.map(|v| (&p.table, &p.catalog_incarnation, v)),
+                        _ => None,
+                    };
+                    if let Some((name, incarnation, (uuid, digest))) = claim {
+                        self.check_paimon_read_claim(record.revision, name, incarnation, uuid, digest)?;
                     }
                     let (tenant, principal, revision, roles) = match &cell {
                         AclCell::IcebergRead(p) => (&p.table.tenant, &p.principal, p.authorization_revision, &p.direct_roles),
@@ -1627,34 +1600,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 }
             }
             SourceRelativeValue::Source(SourceCell::Head(h)) => {
-                self.catalog_revision(&h.source)?;
-                if let Some(root) = &h.ordinary {
-                    let key=meta_protocol::source::ordinary::publication_key(self.generation,&root.execution).map_err(err)?;
-                    let matches = match self.optional_related(key)? {
-                        Some(SourceRelativeValue::Source(SourceCell::LancePublication(row))) =>
-                            row.source==h.source && row.root().map_err(err)?==**root
-                            && row.original.version+1==h.version && row.original.rows==h.rows
-                            && row.original.query.expected_head_revision.checked_add(1)==Some(h.head_revision),
-                        None => self.native_projection(h.source.table_uuid().map_err(err)?, &root.execution, record.revision)?.1 == *h,
-                        _ => false,
-                    };
-                    if !matches { return Err(err("Lance publication differs from selected head")); }
-                }
-                if let Some(root) = &h.accepted {
-                    let SourceCell::Reservation(r) = self.source(
-                        source::original_reservation_key(self.generation, &root.membership_id)
-                            .map_err(err)?,
-                    )?
-                    else {
-                        return Err(err("source head missing original accepted reservation"));
-                    };
-                    if r.state != WriteState::Accepted
-                        || !same_source(&r.source, &h.source)
-                        || &r.candidate != root
-                    {
-                        return Err(err("source head differs from original accepted root"));
-                    }
-                }
+                self.check_lance_head(h, record.revision)?;
             }
             SourceRelativeValue::Source(SourceCell::Allocated(a)) => {
                 self.catalog_revision(&a.source)?;
@@ -2164,11 +2110,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             }
             SourceRelativeValue::Source(SourceCell::Reservation(r)) => {
                 self.catalog_revision(&r.source)?;
-                let SourceCell::Head(h) =
-                    self.source(source::source_head_key(self.generation, &r.source).map_err(err)?)?
-                else {
-                    return Err(err("source reservation missing original table head"));
-                };
+                let h = self.lance_history_head(&r.source, record.revision)?;
                 let SourceCell::Journal(j) = self.source(
                     source::original_journal_key(self.generation, &r.execution_id).map_err(err)?,
                 )?
@@ -3309,6 +3251,15 @@ impl SourceSnapshotProof {
                     .or_default()
                     .include(&slot.issue)
                     .map_err(err)?;
+            }
+            SourceRelativeValue::Source(SourceCell::LanceDeclaration(slot)) => {
+                if let meta_protocol::source::lance::Slot::Bound(current) = slot.as_ref() {
+                    let src = &current.head.source;
+                    if !self.lance_identities.insert(src.table_uuid().map_err(err)?)
+                        || !self.lance_roots.insert(src.table_root_sha256().map_err(err)?) {
+                        return Err(err("duplicate Lance binding or storage root"));
+                    }
+                }
             }
             SourceRelativeValue::Source(
                 cell @ (SourceCell::Head(_) | SourceCell::EventHead(_)),

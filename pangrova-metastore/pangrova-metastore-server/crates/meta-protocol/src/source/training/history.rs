@@ -173,8 +173,8 @@ pub fn retains(row: &Row, q: &Selection, purpose: Purpose) -> bool {
 /// Before publication, the metadata planner needs the declared source to acquire
 /// its first pin. No stage, DATA read or merge may use this pre-pin check.
 pub fn matches_base(row: &Row, base: &crate::source::event::Head, manifest: Hash, purpose: Purpose) -> bool {
-    base.version() == 2 && matches_source(row, &base.source, base.membership, base.manifest.content_sha256,
-        base.schema, manifest, purpose, purpose == Purpose::Enroll, |_| true)
+    matches_source(row, &base.source, base.membership, base.manifest.content_sha256,
+        base.schema, manifest, purpose, purpose == Purpose::Enroll, |h| h.base.version == base.version())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -190,7 +190,7 @@ fn matches_source(row: &Row, source: &crate::source::publication::SourceIdentity
         || original_owner(&row.id).as_ref() != Some(&lance.owner)
         || lance.physical_id != source.table_id || lance.membership != membership
         || lance.manifest != manifest || lance.schema != schema
-        || lance.snapshot != 2
+        || !matches!(lance.snapshot, 2 | 3) || purpose == Purpose::Merge && lance.snapshot != 2
     { return false; }
     let identity = format!("lance-v1:{}:{}", hex(&membership), hex(&manifest));
     if !published(row, &dataset_manifest, &identity, purpose) { return false; }

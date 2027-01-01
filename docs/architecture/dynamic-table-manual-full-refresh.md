@@ -143,15 +143,17 @@ INSERT. A first commit or table replacement that changes either selection
 rejects the refresh. Once the selected read is bound, later appends cannot
 enter that generation. The Worker commits an empty candidate with a real
 manifest, and subsequent rows become visible only after another refresh.
-An empty declaration has no incremental snapshot boundary. For affected-key
-and snapshot CDC groups, a first direct append to the same table and original
+An empty declaration has no incremental snapshot boundary. For append-only
+identity projections, affected-key groups and snapshot CDC groups, a first
+direct append to the same table and original
 declaration supplies the first positive snapshot. MetaServer verifies the
 previous published generation, retained source, original append receipt,
 table identity and current head. The connector reopens that exact snapshot,
-checks its parentless first append and verifies required, unique identifiers
-across all original rows under the same read budget as later intervals.
-The Worker computes the original typed
-aggregate over that single snapshot. History records this calculation as
+checks its parentless first append and verifies the complete archive.
+An append-only projection preserves duplicate rows. Grouped strategies also
+verify required, unique identifiers across all original rows under the same
+read budget as later intervals. The Worker computes the original projection
+or aggregate over that single snapshot. History records this calculation as
 `FULL`. A second append before the first refresh, a different table or a
 missing original receipt fails this check. Subsequent changes require the
 normal signed interval and two positive endpoints.
@@ -567,7 +569,10 @@ page selectors and reject a response for the other purpose.
 MetaServer checks the original capture, tenant, table UUID, deployment, head,
 maintenance term and authorization revision when granting a removal. Active
 readers, reverse dependencies, retained references, an unsettled refresh or
-missing terminal evidence block collection. The Coordinator also derives the
+missing terminal evidence block collection. For an incremental refresh,
+the target, previous snapshot and physical base must match the frozen roster.
+All three must share one terminal release receipt and revision, with every
+reverse hold removed. The Coordinator also derives the
 expected private root from the serving catalog, tenant and original execution.
 It accepts only the signed metadata URI and exact S3 version within that root.
 

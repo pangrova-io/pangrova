@@ -44,5 +44,11 @@ class MetaEventHistoryPinTest {
         assertFalse(MetaEventHistoryPin.sameOriginal(base, observed.clone()
                 .setManifest(manifest.toBuilder().setVersionId("new")).build()));
         assertFalse(MetaEventHistoryPin.sameOriginal(base, observed.clone().setMergedData(manifest).build()));
+        var data = manifest.toBuilder().setObjectKey("private/data/part.lance").setVersionId("v3-data").build();
+        var merged = base.toBuilder().setRows(7).setMergedData(data).build();
+        assertTrue(MetaEventHistoryPin.sameOriginal(merged, observed.clone().setRows(7).setMergedData(data).build()));
+        assertFalse(MetaEventHistoryPin.sameOriginal(merged, merged.toBuilder().setRows(8).build()));
+        assertFalse(MetaEventHistoryPin.sameOriginal(merged, merged.toBuilder()
+                .setMergedData(data.toBuilder().setVersionId("replacement")).build()));
     }
 }

@@ -424,6 +424,14 @@ public final class WorkerExecutionAuthorityClient {
         var shuffleInput = v.getShuffleIcebergNativeInput();
         if (nativeShuffle != !shuffleInput.isEmpty() || shuffleInput.size() > 64 * 1024
                 || nativeShuffle && (!remote || nativeInput)) throw denied();
+        if (nativeShuffle) {
+            try {
+                ShuffleNativeEvidence.require(approval, worker.getWorkerId(), shuffleInput);
+            } catch (java.io.IOException | IllegalArgumentException invalid) {
+                throw denied();
+            }
+            workflow.requireLive();
+        }
         var nativeEvidence=v.getMaterializationNativeInput();
         if(nativeInput!=!nativeEvidence.isEmpty()||nativeEvidence.size()>64*1024)throw denied();
         if (sealOnly) {

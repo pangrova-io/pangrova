@@ -516,7 +516,7 @@ mod tests {
         original.request.epoch = 2;
         let full = original.operation_id().unwrap();
         let now = InstantValue { epoch_second: 110, nano: 0 };
-        for kind in [IntervalKind::AffectedKey, IntervalKind::Cdc] {
+        for kind in [IntervalKind::AppendOnly, IntervalKind::AffectedKey, IntervalKind::Cdc] {
             let mut next = original.clone();
             next.first_snapshot = Some(FirstSnapshot {
                 kind,
@@ -550,7 +550,7 @@ mod tests {
             stale.source_heads = vec![3];
             assert!(stale.operation_id().is_err());
             let mut wrong = next.clone();
-            wrong.first_snapshot.as_mut().unwrap().kind = IntervalKind::AppendOnly;
+            wrong.first_snapshot.as_mut().unwrap().kind = IntervalKind::PartitionReplace;
             assert!(wrong.operation_id().is_err());
             let mut changed = next.clone();
             changed.first_snapshot.as_mut().unwrap().before_retained_use_sha256 = [0x43; 32];

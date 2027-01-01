@@ -18,7 +18,7 @@ import java.util.HexFormat;
 import java.util.Optional;
 import java.util.Set;
 
-/** A retained event query can compile the original v2 declaration. No ordinary scan is authorized. */
+/** Compile only the event declaration at the Dataset's pinned version. This does not grant a scan. */
 final class MetaEventHistoryPin implements HistoryPin {
     private final CoordinatorMetaRuntime runtime;
     private final ConnectorQueryAuthority owner;
@@ -41,8 +41,9 @@ final class MetaEventHistoryPin implements HistoryPin {
         var name = new QualifiedTableName(base.deployment().catalog(), table.schema(), table.table());
         var identity = new TableIdentity("LANCE", base.tableId(), base.datasetUri(),
                 HexFormat.of().formatHex(base.schemaSha256()));
-        if (owner.isClosed() || base.version() != 2 || row.getRows() != 0 || row.hasMergedData()
-                || binding.snapshotId().orElseThrow() != 2 || binding.physicalOwner().isPresent()
+        if (owner.isClosed() || base.version() != (row.hasMergedData() ? 3 : 2)
+                || row.getRows() < 0 || row.hasMergedData() != (row.getRows() > 0)
+                || binding.snapshotId().orElseThrow() != base.version() || binding.physicalOwner().isPresent()
                 || !binding.statistics().equals(TableStatistics.UNKNOWN) || binding.statisticsVersion().isPresent()
                 || !identity.equals(binding.handle().tableIdentity().orElseThrow())
                 || !binding.sourceIdentity().equals("lance-v1:" + base.membershipId() + ":"

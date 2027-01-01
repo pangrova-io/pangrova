@@ -174,6 +174,9 @@ fn schema(p: &mut Vec<u8>, body: &[u8], digest: Hash) -> Result<(), CodecError> 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PaimonCell {
     Declaration(Box<PaimonDeclaration>),
+    Binding(Box<PaimonDeclaration>, TableIdentity),
+    CurrentName(Box<PaimonDeclaration>, TableIdentity),
+    HistoricalName(Box<PaimonDeclaration>, TableIdentity),
     Schema(Box<PaimonDeclaration>, Vec<u8>, PaimonReferenceRevision),
     Retired(Box<PaimonDeclaration>, u64),
     RetiredPublished(Box<PaimonDeclaration>, u64, retirement::PublishedHead),
@@ -183,6 +186,9 @@ impl PaimonCell {
     pub fn key(&self, g: u64) -> Result<Vec<u8>, CodecError> {
         match self {
             Self::Declaration(d) => d.name_key(g),
+            Self::Binding(d, name) => source_head_identity_key(g, name, &d.incarnation),
+            Self::CurrentName(d, _) => retirement::current_name_key(g, d.uuid),
+            Self::HistoricalName(d, name) => retirement::historical_name_key(g, d.uuid, name),
             Self::Schema(d, _, _) => d.schema_key(g),
             Self::Retired(d, _) | Self::RetiredPublished(d, _, _) => retirement::retired_key(g, d.uuid),
             Self::Reservation(i) => native_name_index_key(g, i),
@@ -190,6 +196,12 @@ impl PaimonCell {
     }
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         match self {
+            Self::Binding(d, n) | Self::CurrentName(d, n) | Self::HistoricalName(d, n) => {
+                retirement::validate_name(&d.table, n)?;
+                p.push(match self { Self::Binding(..) => 7, Self::CurrentName(..) => 8, _ => 9 });
+                d.append(p)?;
+                n.append(p)
+            }
             Self::Declaration(d) => {
                 p.push(1);
                 d.append(p)
@@ -230,6 +242,16 @@ impl PaimonCell {
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         match r.u8()? {
             1 => Ok(Self::Declaration(Box::new(PaimonDeclaration::read(r)?))),
+            tag @ 7..=9 => {
+                let d = Box::new(PaimonDeclaration::read(r)?);
+                let n = TableIdentity::read(r)?;
+                retirement::validate_name(&d.table, &n)?;
+                Ok(match tag {
+                    7 => Self::Binding(d, n),
+                    8 => Self::CurrentName(d, n),
+                    _ => Self::HistoricalName(d, n),
+                })
+            }
             4 => {
                 let declaration = Box::new(PaimonDeclaration::read(r)?);
                 let reference = PaimonReferenceRevision(

@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 pub mod dataset_blob;
 pub mod dataset_flight;
 pub mod namespace;
+pub mod binding;
 pub mod retention;
 pub mod reader;
 pub mod official_btree;
@@ -106,16 +107,27 @@ pub fn declaration_key(g: u64, id: [u8; 16]) -> Result<Vec<u8>, CodecError> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Slot {
     Document(Declaration),
+    Name(Box<binding::Name>),
+    Bound(Box<binding::Current>),
     Physical(SourceIdentity),
     /// Historical proof only. Live readers and writers require Document and the current name.
     RetiredEmpty { original: Declaration, created: u64 },
+    RetiredPublished {
+        original: Declaration,
+        created: u64,
+        published: u64,
+        head: Box<SourceHead>,
+    },
 }
 impl Slot {
     pub fn key(&self, g: u64) -> Result<Vec<u8>, CodecError> {
         match self {
-            Self::Document(d) | Self::RetiredEmpty { original: d, .. } => {
+            Self::Document(d) | Self::RetiredEmpty { original: d, .. }
+            | Self::RetiredPublished { original: d, .. } => {
                 declaration_key(g, d.source.table_uuid()?)
             }
+            Self::Name(v) => v.key(g),
+            Self::Bound(v) => binding::current_key(g, v.head.source.table_uuid()?),
             Self::Physical(s) => {
                 let mut key = generation_prefix(g)?;
                 key.extend([TAG, 2]);
@@ -131,9 +143,32 @@ impl Slot {
                 p.push(1);
                 d.append(p)
             }
+            Self::Name(v) => {
+                p.push(5);
+                v.append(p)
+            }
+            Self::Bound(v) => {
+                p.push(6);
+                v.append(p)
+            }
             Self::Physical(s) => {
                 p.push(2);
                 s.append(p)
+            }
+            Self::RetiredPublished { original, created, published, head } => {
+                revision(*created)?;
+                revision(*published)?;
+                if created >= published || original.event_table() || head.version == 0
+                    || original.source != head.source || original.schema_sha256 != head.schema_sha256
+                    || head.version.checked_add(1) != Some(head.head_revision)
+                {
+                    return Err(CodecError::Inconsistent);
+                }
+                p.push(4);
+                p.extend(created.to_be_bytes());
+                p.extend(published.to_be_bytes());
+                original.append(p)?;
+                head.append(p)
             }
             Self::RetiredEmpty { original, created } => {
                 revision(*created)?;
@@ -150,6 +185,14 @@ impl Slot {
         match r.u8()? {
             1 => Ok(Self::Document(Declaration::read(r)?)),
             2 => Ok(Self::Physical(SourceIdentity::read(r)?)),
+            5 => Ok(Self::Name(Box::new(binding::Name::read(r)?))),
+            6 => Ok(Self::Bound(Box::new(binding::Current::read(r)?))),
+            4 => Ok(Self::RetiredPublished {
+                created: r.u64()?,
+                published: r.u64()?,
+                original: Declaration::read(r)?,
+                head: Box::new(SourceHead::read(r)?),
+            }),
             3 => Ok(Self::RetiredEmpty {
                 created: r.u64()?,
                 original: Declaration::read(r)?,

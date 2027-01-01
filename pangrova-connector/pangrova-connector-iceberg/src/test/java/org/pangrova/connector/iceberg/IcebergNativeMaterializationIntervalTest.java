@@ -69,6 +69,15 @@ class IcebergNativeMaterializationIntervalTest {
             var second=write(table,"next","us",2,3);table.newFastAppend().appendFile(second).commit();
             var third=write(table,"third","eu",4);table.newFastAppend().appendFile(third).commit();
             var target=endpoint(table);var uuid=UUID.fromString(table.operations().current().uuid());
+            var sdk = java.util.ServiceLoader.load(ManagedIcebergDeclaration.class).findFirst().orElseThrow();
+            sdk.requireFirstSnapshot(uuid, table.location(), before, ChangeSetMode.APPEND_ONLY, List.of());
+            assertThatThrownBy(() -> sdk.requireFirstSnapshot(uuid, table.location(), target,
+                    ChangeSetMode.APPEND_ONLY, List.of())).isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("first direct append");
+            assertThatThrownBy(() -> sdk.requireFirstSnapshot(uuid, table.location(), before,
+                    ChangeSetMode.APPEND_ONLY, List.of("region"))).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> sdk.requireFirstSnapshot(uuid, table.location(), before,
+                    ChangeSetMode.CDC, List.of())).isInstanceOf(IllegalArgumentException.class);
             var delta=IcebergNativeMaterializationInterval.plan(uuid,table.location(),SOURCE,before,target,ChangeSetMode.APPEND_ONLY);
             assertThat(delta.beforeFiles()).extracting(MetadataReceipt::uri).containsExactly(first.location());
             assertThat(delta.targetFiles()).extracting(MetadataReceipt::uri).containsExactlyInAnyOrder(first.location(),second.location(),third.location());
@@ -197,7 +206,7 @@ class IcebergNativeMaterializationIntervalTest {
             var original = endpoint(table);
             var uuid = UUID.fromString(table.operations().current().uuid());
             assertThatThrownBy(() -> IcebergNativeMaterializationGrouped.requireFirstSnapshot(
-                    uuid, table.location(), original, List.of("region")))
+                    uuid, table.location(), original, ChangeSetMode.CDC, List.of("region")))
                     .isInstanceOf(org.pangrova.connector.api.exception.MaterializationSourceException.class)
                     .hasMessageContaining("not unique");
         }
@@ -216,8 +225,8 @@ class IcebergNativeMaterializationIntervalTest {
             var target = endpoint(table);
             var uuid = UUID.fromString(table.operations().current().uuid());
             var sdk = java.util.ServiceLoader.load(ManagedIcebergDeclaration.class).findFirst().orElseThrow();
-            sdk.requireFirstGroupedSnapshot(uuid, table.location(), before, List.of("region"));
-            assertThatThrownBy(() -> sdk.requireFirstGroupedSnapshot(uuid, table.location(), target, List.of("region")))
+            sdk.requireFirstSnapshot(uuid, table.location(), before, ChangeSetMode.CDC, List.of("region"));
+            assertThatThrownBy(() -> sdk.requireFirstSnapshot(uuid, table.location(), target, ChangeSetMode.CDC, List.of("region")))
                     .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("first direct append");
             var proven = sdk.planMaterializationGroupedMembership(uuid, table.location(), SOURCE, before, target,
                     ChangeSetMode.CDC, List.of("region"));

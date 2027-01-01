@@ -70,14 +70,7 @@ impl SourceSnapshotContext<'_, '_> {
         {
             return Err(err("wrong held Blob native receipt"));
         }
-        let SourceCell::LanceDeclaration(doc) =
-            self.source(lance::declaration_key(g, i.uuid).map_err(err)?)?
-        else {
-            return Err(err("missing held declaration"));
-        };
-        let lance::Slot::Document(decl) = *doc else {
-            return Err(err("invalid held declaration"));
-        };
+        let (_, decl) = self.historical_declaration(i.uuid, at)?;
         if decl.source != reservation.source
             || decl.declaration_sha256 != pin.declaration
             || decl.schema_sha256 != pin.schema

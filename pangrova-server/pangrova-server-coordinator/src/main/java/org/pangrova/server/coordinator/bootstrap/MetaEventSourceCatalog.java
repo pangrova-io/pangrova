@@ -182,7 +182,7 @@ final class MetaEventSourceCatalog extends MetaNativeSourceCatalog
         var row = runtime.streamDefinitions().eventPostings().historyBase(call, request,
                 admission.owner(), admission.acceptance(), dataset);
         var base = MetaRealtimeEventPublication.accepted(descriptor, key.tenant(), row);
-        if (base.version() != 2 || row.getRows() != 0) throw denied();
+        if (row.hasMergedData()) member(row, row.getMergedData(), "data/");
         var declaration = new SourceTableState(key, base.tableId(), base.datasetUri(), base.generation(),
                 1, 0, 0, base.schemaSha256(), row.getCurrentEventStep().toByteArray());
         var selected = MetaLanceCreation.installed(plugins, format -> {

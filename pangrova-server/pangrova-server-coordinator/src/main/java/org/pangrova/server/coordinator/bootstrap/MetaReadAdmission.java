@@ -48,7 +48,7 @@ final class MetaReadAdmission {
                 || !event.acceptance().principal().equals(security.getPrincipal())) throw denied();
         var subject = new SourceIssuerIntentCodec.Owner(security.getTenantId(), security.getPrincipal());
         if (org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(task)) {
-            requireFingerprint(event, subject, MetaShuffleReadEvidence.require(state.requireSelectedReadPlan()).session());
+            requireFingerprint(event, subject, MetaShuffleReadSet.session(state.requireSelectedReadPlan()));
         } else if (task.getSplitsCount() == 0) {
             requireFingerprint(event, subject, Optional.empty());
         } else if (state.requireSelectedReadPlan() instanceof MetaNativeAnnStage.Evidence ann) {
@@ -77,14 +77,14 @@ final class MetaReadAdmission {
         return event;
     }
 
-    static MetaShuffleReadEvidence requireJoinedConsumer(QueryStateMachine state, CoordinatorTaskTracker tracker,
+    static MetaShuffleReadSet.Inputs requireJoinedConsumer(QueryStateMachine state, CoordinatorTaskTracker tracker,
             SubmitTaskRequest request) {
         requireTask(state, tracker, request);
         var task = request.taskRequest();
         if (!org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(task)
                 || task.getExchangeInputsCount() == 0 || task.getSplitsCount() != 0
                 || !state.hasJoinedTerminal()) throw denied();
-        var evidence = MetaShuffleReadEvidence.require(state.joinedReadPlan());
+        var evidence = MetaShuffleReadSet.require(state.joinedReadPlan(), task);
         if (evidence.session().isPresent()) throw denied();
         return evidence;
     }

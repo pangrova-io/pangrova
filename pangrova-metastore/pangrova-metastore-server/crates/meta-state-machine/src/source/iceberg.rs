@@ -1102,11 +1102,12 @@ pub(crate) fn read(
             read.paimon_schema = Some(schema);
             read.present = true;
         }
-        ManagedIcebergCatalogQuery::PaimonDrop { namespace, table, authorization_revision, include_published } => {
+        ManagedIcebergCatalogQuery::PaimonDrop { namespace, table, authorization_revision, include_published, rename_table } => {
             use super::table::declaration;
             use meta_protocol::source::{acl::TableIdentity, publication::source_head_identity_key};
             if !declaration::drop_scope(&descriptor, tenant)
-                || !permitted(Some(namespace), "DROP")
+                || (*rename_table && !*include_published)
+                || !permitted(Some(namespace), if *rename_table { "RENAME_TABLE" } else { "DROP" })
                 || namespace == VisibleNames::RESERVED || VisibleNames::reserved_table(table)
                 || selected.acl(AclIdentity::AuthorizationRevision)?
                     != Some(AclCell::AuthorizationRevision(*authorization_revision))

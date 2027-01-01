@@ -286,6 +286,7 @@ pub(super) fn receipt(
         }),
         SourceOutcome::PaimonDropEmpty(d) => O::PaimonDropEmptySha256(d.to_vec()),
         SourceOutcome::PaimonDropPublished(d) => O::PaimonDropPublishedSha256(d.to_vec()),
+        SourceOutcome::PaimonRename(d) => O::PaimonRenameSha256(d.to_vec()),
         SourceOutcome::PaimonAddColumn(d) => {
             O::PaimonAddColumn(wire::SourcePaimonAddColumnOutcome {
                 evolution_sha256: d.to_vec(),

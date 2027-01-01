@@ -51,6 +51,7 @@ public final class LanceDeclarationClient {
     private static final byte[] STATEMENT = ascii("PANGROVA-META-ORIGINAL-LANCE-CREATE-DDL-V17\0");
     private static final byte[] OPERATION = ascii("PANGROVA-META-ORIGINAL-LANCE-CREATE-OP-V17\0");
     private static final byte[] PHYSICAL = ascii("PANGROVA-META-LANCE-PHYSICAL-ID-V17\0");
+    private static final byte[] NAME_BINDING = ascii("PANGROVA-LANCE-NAME-BINDING-V17\0");
     private static final long VERSION_MASK = 0xf000L;
     private static final long VERSION_EIGHT = 0x8000L;
     private static final long VARIANT_PAYLOAD = 0x3fff_ffff_ffff_ffffL;
@@ -264,12 +265,14 @@ public final class LanceDeclarationClient {
             index = Optional.of(new LanceScalarRead.Btree(field, members));
         }
         var authorized = index;
+        var nameBinding = scalarBinding(row);
+        var declaration = scalarDeclarationDigest(row, nameBinding);
         var raw=ByteString.copyFrom(encode(out->{
             out.writeInt(btree ? 0x4c425031 : 0x4c535031);SourcePublicationIntentCodec.writeSourceIdentity(out,physical);
             SourceCatalogIntentCodec.frame(out,queryId.getBytes(java.nio.charset.StandardCharsets.UTF_8));
             SourceCatalogIntentCodec.frame(out,name.principal().getBytes(java.nio.charset.StandardCharsets.UTF_8));
             for(long n:new long[]{name.authorizationRevision(),row.getVersion(),row.getHeadRevision(),row.getRowCount()})out.writeLong(n);
-            for(var h:java.util.List.of(source.getOrdinaryScalarSelection().getOriginalAcceptanceSha256(),row.getDeclarationSha256(),
+            for(var h:java.util.List.of(source.getOrdinaryScalarSelection().getOriginalAcceptanceSha256(),declaration,
                     row.getSchemaSha256(),row.getCommitFingerprint(),row.getHeadPayloadSha256()))out.write(digestBytes(digest(h)));
             out.writeByte(btree ? 2 : 1);out.write(digestBytes(physical.exactStorageScopeSha256()));
             SourceCatalogIntentCodec.frame(out,row.getManifest().getObjectKey().getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -285,7 +288,32 @@ public final class LanceDeclarationClient {
         }));
         if(raw.size()>8192 || !raw.equals(choice.getOrdinaryPin()))throw invalid(ERROR);
         return new LanceScalarRead.Ordinary(physical,uuid,row.getHeadRevision(),row.getVersion(),row.getRowCount(),fingerprint,
-                digest(row.getSchemaSha256()),row.getDeclaration(),manifest,raw,index);
+                digest(row.getSchemaSha256()),row.getDeclaration(),manifest,raw,index,nameBinding);
+    }
+
+    static Optional<LanceScalarRead.NameBinding> scalarBinding(LanceDeclarationObservation row) {
+        if (!row.hasNameBinding()) return Optional.empty();
+        var binding = row.getNameBinding();
+        if (binding.getOriginalTable().isBlank() || binding.getCurrentTable().isBlank()
+                || !binding.getCurrentTable().equals(row.getSelection().getTable())
+                || !binding.getTableUuid().equals(row.getTableUuid()) || binding.getTableUuid().size() != 16
+                || !binding.getDeclarationSha256().equals(row.getDeclarationSha256())
+                || binding.getDeclarationSha256().size() != 32 || binding.getAppliedRevision() <= 0
+                || Long.compareUnsigned(binding.getAppliedRevision(), row.getApplied().getIndex()) > 0
+                || !binding.getUnknownFields().asMap().isEmpty()) throw invalid(ERROR);
+        return Optional.of(new LanceScalarRead.NameBinding(binding.getOriginalTable(),
+                binding.getAppliedRevision(), digest(row.getHeadPayloadSha256())));
+    }
+
+    /** The pin must expire even when a subsequent rename restores the same spelling. */
+    static ByteString scalarDeclarationDigest(LanceDeclarationObservation row,
+            Optional<LanceScalarRead.NameBinding> binding) {
+        if (binding.isEmpty()) return row.getDeclarationSha256();
+        return ByteString.copyFrom(hash(NAME_BINDING, encode(out -> {
+            row.getDeclarationSha256().writeTo(out);
+            text(out, row.getSelection().getTable(), MAX_NAME);
+            out.writeLong(binding.orElseThrow().appliedRevision());
+        })));
     }
 
     /** The original SQL-specific view. It cannot yield raw members, an object reader, unfiltered statistics or a Blob receipt. */
@@ -313,7 +341,8 @@ public final class LanceDeclarationClient {
         workflow.limit(deadline);var response=MetaClient.unary(channel,method,original,MAX_FRAME,workflow);
         if(response.hasUnavailable())throw new IllegalStateException("Protected Lance selection refused "+SourceAuthorityChecks.requireReason(response.getUnavailable()));
         var row=response.getObservation();
-        if(!response.hasObservation() || !row.getSelection().equals(original) || row.hasOrdinaryScalarPlan() || row.hasOriginalSqlBlobRelease() || row.hasOriginalSqlBlobField() || row.hasOriginalBlobVersionAudit() || !row.hasProtectedPolicy()
+        if(!response.hasObservation() || !row.getSelection().equals(original) || row.hasNameBinding()
+                || row.hasOrdinaryScalarPlan() || row.hasOriginalSqlBlobRelease() || row.hasOriginalSqlBlobField() || row.hasOriginalBlobVersionAudit() || !row.hasProtectedPolicy()
                 || row.getVersion()<=0 || version!=0 && row.getVersion()!=version || row.getHeadRevision()<=0 || row.getRowCount()!=0 || row.hasBlobHead() || !row.hasManifest()
                 || row.getDataFilesCount()!=0 || row.hasMaintenance() || !row.getCommitFingerprint().isEmpty() || !row.getHeadPayloadSha256().isEmpty()
                 || row.getTableUuid().size()!=16 || row.getDeclaration().isEmpty() || row.getDeclaration().size()>MAX_DOCUMENT)throw invalid(ERROR);
@@ -1127,7 +1156,7 @@ public final class LanceDeclarationClient {
                     + SourceAuthorityChecks.requireReason(response.getUnavailable()));
         }
         var row = response.getObservation();
-        if (!response.hasObservation() || !row.getSelection().equals(request)
+        if (!response.hasObservation() || !row.getSelection().equals(request) || row.hasNameBinding()
                 || request.getCompactionCandidate() != row.hasCompactionMembers()
                 || request.hasCompactionCandidate() && !request.getCompactionCandidate()
                 || request.hasOriginalOssBtreeDdl() != (row.getOriginalOssBtreeDataSha256().size()==32)

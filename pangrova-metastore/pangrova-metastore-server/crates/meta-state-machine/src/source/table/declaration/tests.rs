@@ -123,8 +123,8 @@ fn require_empty_foreground(schema: &ManagedPaimonSchemaRead) {
 #[test]
 fn paimon_schema_requires_a_complete_creation_cut_and_the_exact_purpose() {
     // Five ACL records, its revision, declaration + schema, two name reservations,
-    // evolution, and the real publication head (absence of the last is not implicit).
-    const COMPLETE: usize = 12;
+    // UUID name and retirement checks, evolution, and the real publication head.
+    const COMPLETE: usize = 14;
     let (path, db, limits) = source_test_db("paimon-schema");
     let (mut catalog, head, _) = lance_fixture();
     catalog.provider = "paimon".into();

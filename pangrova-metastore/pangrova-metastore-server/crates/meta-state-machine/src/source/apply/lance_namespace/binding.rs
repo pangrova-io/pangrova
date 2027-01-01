@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Exact, same-view logical name and original UUID. A move changes neither
+//! the immutable declaration nor the revision of the selected publication.
+use super::*;
+use meta_protocol::source::{
+    acl::TableIdentity,
+    lance::binding::{current_key, Current, Name as Target},
+};
+
+pub(in crate::source) fn bound(
+    selected: &mut Selected<'_, '_>,
+    name: &Target,
+    revision: u64,
+) -> io::Result<Current> {
+    let key = current_key(selected.generation, name.uuid).map_err(err)?;
+    let Some((at, SourceCell::LanceDeclaration(cell))) = selected.table_cell::<SourceCell>(key)?
+        else { return Err(err("missing reverse Lance name")) };
+    let Slot::Bound(current) = *cell else { return Err(err("invalid reverse Lance name")) };
+    if current.name != *name || at != revision || current.published >= at {
+        return Err(err("Lance name and reverse identity differ"));
+    }
+    Ok(*current)
+}
+
+pub(in crate::source) struct SelectedHead {
+    pub current: Current,
+    pub revision: Option<u64>,
+}
+
+impl SelectedHead {
+    pub(super) fn declaration(&self, d: &lance::Declaration) -> io::Result<[u8; 32]> {
+        match self.revision {
+            Some(at) => self.current.commitment(d.declaration_sha256, at).map_err(err),
+            None => Ok(d.declaration_sha256),
+        }
+    }
+
+    pub(super) fn change(
+        self,
+        selected: &mut Selected<'_, '_>,
+        d: &lance::Declaration,
+        created: u64,
+        action: &Action,
+        applied: u64,
+    ) -> Result<Vec<Change>, PlanError> {
+        let g = selected.generation;
+        let Current { name, published, head } = self.current;
+        let old = name.key(g).map_err(err)?;
+        let reverse = current_key(g, name.uuid).map_err(err)?;
+        if applied <= self.revision.unwrap_or(published) || created > published || d.event_table() {
+            return Err(conflict());
+        }
+        let digest = if head.version == 0 {
+            let root = Slot::Physical(d.source.clone());
+            let coverage = lance::retention::Coverage::at_creation(d, created).map_err(err)?;
+            if published != created || head != d.initial()
+                || selected.table_cell::<SourceCell>(root.key(g).map_err(err)?)?
+                    != Some((created, SourceCell::LanceDeclaration(Box::new(root))))
+                || selected.table_cell::<SourceCell>(coverage.key(g).map_err(err)?)?
+                    != Some((created, SourceCell::BlobRetentionCoverage(coverage))) {
+                return Err(conflict());
+            }
+            None
+        } else {
+            Some(published_digest(selected, d, created, &head, published)?.ok_or_else(conflict)?)
+        };
+        let mut changes = vec![Change::Delete(old)];
+        let put = |slot: Slot| -> io::Result<Change> {
+            let cell = SourceCell::LanceDeclaration(Box::new(slot));
+            Ok(Change::Put(cell.key(g).map_err(err)?, cell.encode(applied).map_err(err)?))
+        };
+        match action {
+            Action::Rename { version, head: expected, schema, target, .. } => {
+                if head.version != *version || *expected != digest || schema != &name.table.schema
+                    || target == &name.table.table {
+                    return Err(conflict());
+                }
+                let mut next = name.clone();
+                next.table.table.clone_from(target);
+                if selected.source(next.key(g).map_err(err)?)?.is_some()
+                    || selected.acl(AclIdentity::LanceProtectedRead(name.table, name.incarnation))?.is_some()
+                    || selected.acl(AclIdentity::LanceProtectedRead(next.table.clone(), next.incarnation.clone()))?.is_some()
+                {
+                    return Err(conflict());
+                }
+                changes.push(put(Slot::Name(Box::new(next.clone())))?);
+                changes.push(put(Slot::Bound(Box::new(Current { name: next, published, head })))?);
+            }
+            Action::DropPublished { version, head: expected, .. }
+                if *version == head.version && Some(*expected) == digest => {
+                changes.push(put(Slot::RetiredPublished {
+                    original: d.clone(), created, published, head: Box::new(head),
+                })?);
+            }
+            Action::DropEmpty { .. } if digest.is_none() => {
+                // Empty retirement keeps the three original reservations aligned.
+                let original = lance_declaration::Initial::new(d, created)?;
+                use crate::source::table::LogicalRow;
+                changes.extend(original.retired().records().into_iter().map(|cell| {
+                    Ok::<_, io::Error>(Change::Put(cell.key(g).map_err(err)?, cell.encode(applied).map_err(err)?))
+                }).collect::<io::Result<Vec<_>>>()?);
+            }
+            _ => return Err(conflict()),
+        }
+        if self.revision.is_some() && !matches!(action, Action::Rename { .. }) {
+            changes.push(Change::Delete(reverse));
+        }
+        if selected.exhausted { return Err(conflict()); }
+        Ok(changes)
+    }
+}
+
+pub(in crate::source) fn select(
+    s: &mut Selected<'_, '_>,
+    table: &TableIdentity,
+    incarnation: &str,
+) -> io::Result<Option<SelectedHead>> {
+    let g = s.generation;
+    let key = published::source_head_identity_key(g, table, incarnation).map_err(err)?;
+    let Some((at, row)) = s.table_cell::<SourceCell>(key)? else { return Ok(None) };
+    let (current, revision) = match row {
+        SourceCell::Head(head) if head.source.table == *table
+            && head.source.deployment_incarnation == incarnation => {
+            let uuid = head.source.table_uuid().map_err(err)?;
+            if s.source(current_key(g, uuid).map_err(err)?)?.is_some() {
+                return Err(err("duplicate active Lance identity"));
+            }
+            let name = Target {table: table.clone(), incarnation: incarnation.into(), uuid};
+            (Current {name, published: at, head}, None)
+        }
+        SourceCell::LanceDeclaration(slot) => {
+            let Slot::Name(name) = *slot else { return Err(err("invalid Lance name binding")) };
+            if name.table != *table || name.incarnation != incarnation {
+                return Err(err("Lance lookup returned a foreign identity"));
+            }
+            (bound(s, &name, at)?, Some(at))
+        }
+        _ => return Ok(None),
+    };
+    Ok((!s.exhausted).then_some(SelectedHead { current, revision }))
+}

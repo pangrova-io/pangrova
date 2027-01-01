@@ -22,13 +22,21 @@ final class IcebergNativeMaterializationGrouped {
     private record Opened(BaseTable table, IcebergArchiveClosureFileIO io) {}
 
     static void requireFirstSnapshot(UUID tableUuid, String root, IntervalEndpoint target,
-            List<String> groupingColumns) throws IOException {
+            ChangeSetMode mode, List<String> groupingColumns) throws IOException {
+        boolean append = mode == ChangeSetMode.APPEND_ONLY;
+        if ((!append && mode != ChangeSetMode.AFFECTED_KEY && mode != ChangeSetMode.CDC)
+                || groupingColumns == null || append != groupingColumns.isEmpty()) {
+            throw new IllegalArgumentException("First append strategy and grouping columns disagree");
+        }
         var opened = open(tableUuid, root, target);
         var first = opened.table().currentSnapshot();
         if (first.parentId() != null || first.sequenceNumber() != 1
                 || !org.apache.iceberg.DataOperations.APPEND.equals(first.operation())) {
             throw new IllegalArgumentException("Expected the first direct append to an empty declaration");
         }
+        // open() already requires every SDK leaf to match the original archive. An
+        // append-only projection preserves bag semantics, including duplicate rows.
+        if (append) return;
         try {
             IcebergAffectedKeyProof.requireIdentifiedRows(opened.table(), target.snapshot(), List.copyOf(groupingColumns));
             opened.io().requireComplete();

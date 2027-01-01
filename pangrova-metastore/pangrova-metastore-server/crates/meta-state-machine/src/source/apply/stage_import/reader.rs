@@ -62,17 +62,9 @@ fn plan(
     // can only relay the original mTLS Worker's close. Neither transition confers read rights.
     if matches!(q.action, Action::Close | Action::StopBeforeGrant) {
         let Some(mut a) = old else { return Ok(None) };
-        let exit = if matches!(q.action, Action::Close) {
-            Phase::Closed
-        } else {
-            if !original_owner(q, &a.pin) {
-                return Ok(None);
-            }
-            Phase::StoppedBeforeGrant
-        };
-        if !a.outstanding() && a.phase != exit {
+        let Some(exit) = exit_phase(&q.action, a.phase, original_owner(q, &a.pin)) else {
             return Ok(None);
-        }
+        };
         let changed = a.phase != exit;
         a.phase = exit;
         return Ok(Some((enrolled, a, changed)));
@@ -131,6 +123,20 @@ fn plan(
         audit,
         changed,
     )))
+}
+
+// An unresolved CLAIM can commit on either side of the local pre-grant stop. If the
+// stop commits first, its terminal phase prevents the late CLAIM from entering.
+fn exit_phase(action: &Action, current: Phase, original_owner: bool) -> Option<Phase> {
+    match (action, current) {
+        (Action::Close, Phase::Claimed | Phase::Closed) => Some(Phase::Closed),
+        (Action::StopBeforeGrant, Phase::Issued | Phase::Claimed | Phase::StoppedBeforeGrant)
+            if original_owner =>
+        {
+            Some(Phase::StoppedBeforeGrant)
+        }
+        _ => None,
+    }
 }
 
 fn original_owner(q: &Command, pin: &import::retained::Pin) -> bool {
@@ -250,5 +256,25 @@ impl Transition<'_> {
                 outcome: SourceOutcome::StageImport(request.digest().map_err(err)?),
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_issuing_process_can_stop_on_either_side_of_an_uncertain_claim() {
+        for phase in [Phase::Issued, Phase::Claimed, Phase::StoppedBeforeGrant] {
+            assert_eq!(
+                exit_phase(&Action::StopBeforeGrant, phase, true),
+                Some(Phase::StoppedBeforeGrant)
+            );
+            assert_eq!(exit_phase(&Action::StopBeforeGrant, phase, false), None);
+        }
+        assert_eq!(exit_phase(&Action::StopBeforeGrant, Phase::Closed, true), None);
+        assert_eq!(exit_phase(&Action::Close, Phase::Issued, true), None);
+        assert_eq!(exit_phase(&Action::Close, Phase::StoppedBeforeGrant, false), None);
+        assert_eq!(exit_phase(&Action::Close, Phase::Claimed, false), Some(Phase::Closed));
     }
 }

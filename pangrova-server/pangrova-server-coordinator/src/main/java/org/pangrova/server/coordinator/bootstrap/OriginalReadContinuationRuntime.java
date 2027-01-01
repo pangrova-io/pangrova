@@ -85,14 +85,16 @@ record OriginalReadContinuationRuntime(QueryManager manager, QueryDispatcher dis
 
     private ReadContinuationOutcome attach(ExecutionAnchor claim, QueryManager.OrdinaryQueryRetry retry,
             RetainedQueryRecoveryPlanner.VerifiedInputs inputs, QueryManager.RecoveredReadDispatch dispatch) {
-        if (inputs.sources().size() != 1 || inputs.session().sqlSessionAdmission().isPresent()
+        if (inputs.sources().isEmpty() || inputs.sources().size() > 16
+                || inputs.session().sqlSessionAdmission().isPresent()
                 || !claim.executionId().equals(inputs.session().queryId())) return ReadContinuationOutcome.UNSUPPORTED;
-        var source = inputs.sources().get(0);
-        var selected = source.relationAuthority().selected().orElseThrow();
-        var verified = splits.prepareExchange(source, inputs.session(), nativeProofReader);
-        var evidence = new MetaShuffleReadEvidence(selected, verified.target(), verified.input(), inputs.planSha256(),
-                verified.splits().stream().map(org.pangrova.coordinator.query.execution.split.QuerySplit::data).toList(),
-                Optional.empty());
+        var evidence = MetaShuffleReadSet.recovered(inputs.producers(), inputs.sources().stream().map(source -> {
+            var selected = source.relationAuthority().selected().orElseThrow();
+            var verified = splits.prepareExchange(source, inputs.session(), nativeProofReader);
+            return new MetaShuffleReadEvidence(selected, verified.target(), verified.input(), inputs.planSha256(),
+                    verified.splits().stream().map(org.pangrova.coordinator.query.execution.split.QuerySplit::data).toList(),
+                    Optional.empty());
+        }).toList());
         var issued = manager.continueRecoveredRead(claim, retry, (state, committed, result) -> {
             state.bindJoinedReadPlan(evidence);
             return dispatch.dispatch(state, committed, result);

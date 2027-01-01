@@ -341,6 +341,7 @@ pub enum ManagedIcebergCatalogQuery {
     },
     PaimonDrop {
         include_published: bool,
+        rename_table: bool,
         namespace: String,
         table: String,
         authorization_revision: u64,
@@ -415,7 +416,9 @@ impl ManagedPaimonReadPolicy {
 /// may include an immutable SDK request page. It does not grant external I/O.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagedPaimonSchemaRead {
-    /// DROP-only compare target. No read permit, credentials or immutable object keys.
+    pub current_name: crate::source::acl::TableIdentity,
+    pub binding_revision: Option<u64>,
+    /// DDL-only compare target. No read permit, credentials or immutable object keys.
     pub drop_head: Option<crate::source::paimon::retirement::PublishedHead>,
     pub raw_read: bool,
     pub read_policy: Option<ManagedPaimonReadPolicy>,
@@ -432,6 +435,18 @@ pub struct ManagedPaimonSchemaRead {
 }
 
 impl ManagedPaimonSchemaRead {
+    /// Never let an A→B→A rebind satisfy a DDL proposal observed before the first rename.
+    pub fn ddl_digest(&self) -> Result<[u8; 32], CodecError> {
+        use sha2::{Digest, Sha256};
+        let Some(at) = self.binding_revision else { return Ok(self.declaration_sha256); };
+        revision(at)?;
+        let mut p = b"PANGROVA-META-PAIMON-NAME-CAS-V17\0".to_vec();
+        p.extend(self.declaration_sha256);
+        p.extend(at.to_be_bytes());
+        self.current_name.append(&mut p)?;
+        Ok(Sha256::digest(p).into())
+    }
+
     pub fn head_revision(&self) -> u64 {
         self.publication
             .as_ref()
@@ -450,6 +465,16 @@ impl ManagedPaimonSchemaRead {
         revision(self.authorization_revision)?;
         revision(self.schema_revision)?;
         let original = &self.declaration;
+        require_name(&self.current_name.schema)?;
+        require_name(&self.current_name.table)?;
+        if self.current_name.catalog != original.table.catalog
+            || self.current_name.tenant != original.table.tenant
+            || self.binding_revision.is_none() && self.current_name != original.table
+            || VisibleNames::reserved_table(&self.current_name.table)
+            || self.current_name.schema == VisibleNames::RESERVED {
+            return Err(CodecError::Inconsistent);
+        }
+        self.ddl_digest()?;
         require_name(&original.table.schema)?;
         require_name(&original.table.table)?;
         if self.reference_revision.sequence()?.is_none()
@@ -544,9 +569,9 @@ impl ManagedIcebergCatalogRead {
                 return Err(CodecError::Inconsistent);
             }
             if schema.drop_head.is_some() {
-                let name = &schema.declaration.table;
+                let name = &schema.current_name;
                 if !matches!(selected, Some((tenant, ManagedIcebergCatalogQuery::PaimonDrop {
-                    namespace, table, authorization_revision, include_published: true,
+                    namespace, table, authorization_revision, include_published: true, ..
                 })) if tenant == name.tenant && namespace == &name.schema && table == &name.table
                     && *authorization_revision == schema.authorization_revision)
                 {
@@ -554,7 +579,7 @@ impl ManagedIcebergCatalogRead {
                 }
             }
             if schema.raw_read && schema.publication.is_none() {
-                let name = &schema.declaration.table;
+                let name = &schema.current_name;
                 if !matches!(selected, Some((tenant, ManagedIcebergCatalogQuery::PaimonSchema {
                     namespace, table, purpose: PaimonSchemaPurpose::Read,
                 })) if tenant == name.tenant && namespace == &name.schema && table == &name.table)

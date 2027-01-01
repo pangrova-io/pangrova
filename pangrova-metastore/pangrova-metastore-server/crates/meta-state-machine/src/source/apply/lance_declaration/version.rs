@@ -137,7 +137,7 @@ pub(in crate::source::apply) fn committed_data(
     resolve(s, current, version, false)
 }
 
-pub(super) fn committed(
+pub(in crate::source::apply) fn committed(
     s: &mut Selected<'_, '_>,
     current: &published::SourceHead,
     version: u64,

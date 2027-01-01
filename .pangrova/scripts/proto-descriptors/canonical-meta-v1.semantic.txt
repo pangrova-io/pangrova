@@ -3097,6 +3097,7 @@ file {
     field { name: "paimon_add_column" number: 40 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "paimonAddColumn" }
     field { name: "paimon_drop_empty" number: 90 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "paimonDropEmpty" }
     field { name: "paimon_drop_published" number: 91 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "paimonDropPublished" }
+    field { name: "paimon_rename" number: 92 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "paimonRename" }
     field { name: "privilege" number: 31 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "privilege" }
     field { name: "embedding" number: 39 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "embedding" }
     field { name: "ai_model" number: 88 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "aiModel" }
@@ -3553,6 +3554,7 @@ file {
     field { name: "paimon_add_column" number: 43 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourcePaimonAddColumnOutcome" oneof_index: 0 json_name: "paimonAddColumn" }
     field { name: "paimon_drop_empty_sha256" number: 93 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "paimonDropEmptySha256" }
     field { name: "paimon_drop_published_sha256" number: 94 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "paimonDropPublishedSha256" }
+    field { name: "paimon_rename_sha256" number: 95 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "paimonRenameSha256" }
     field { name: "privilege" number: 34 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourcePrivilegeOutcome" oneof_index: 0 json_name: "privilege" }
     field { name: "index" number: 38 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceIndexOutcome" oneof_index: 0 json_name: "index" }
     field { name: "embedding" number: 42 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceEmbeddingOutcome" oneof_index: 0 json_name: "embedding" }
@@ -4132,6 +4134,7 @@ file {
     field { name: "table" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "table" }
     field { name: "authorization_revision" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "authorizationRevision" }
     field { name: "include_published" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "includePublished" }
+    field { name: "rename_table" number: 5 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "renameTable" }
   }
   message_type {
     name: "ManagedPaimonDropHead"
@@ -6325,6 +6328,7 @@ file {
   }
   message_type {
     name: "LanceDeclarationObservation"
+    field { name: "name_binding" number: 33 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceDeclarationObservation.NameBinding" json_name: "nameBinding" }
     field { name: "selection" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadLanceDeclarationRequest" json_name: "selection" }
     field { name: "applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
     field { name: "observed_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
@@ -6356,6 +6360,14 @@ file {
     field { name: "original_oss_btree_data_sha256" number: 30 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalOssBtreeDataSha256" }
     field { name: "original_quality_pin_sha256" number: 31 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalQualityPinSha256" }
     field { name: "compaction_members" number: 32 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "compactionMembers" proto3_optional: true }
+    nested_type {
+      name: "NameBinding"
+      field { name: "original_table" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "originalTable" }
+      field { name: "current_table" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "currentTable" }
+      field { name: "table_uuid" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tableUuid" }
+      field { name: "declaration_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "declarationSha256" }
+      field { name: "applied_revision" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "appliedRevision" }
+    }
     oneof_decl { name: "_protected_policy" }
     oneof_decl { name: "_compaction_members" }
   }
@@ -6458,6 +6470,7 @@ file {
       value { name: "CREATE_TABLE" number: 4 }
       value { name: "DESCRIBE_TABLE" number: 5 }
       value { name: "DROP_TABLE" number: 6 }
+      value { name: "RENAME_TABLE" number: 7 }
     }
   }
   message_type {
@@ -6665,6 +6678,7 @@ file {
     value { name: "SOURCE_INTENT_KIND_PAIMON_ADD_COLUMN" number: 59 }
     value { name: "SOURCE_INTENT_KIND_PAIMON_DROP_EMPTY" number: 110 }
     value { name: "SOURCE_INTENT_KIND_PAIMON_DROP_PUBLISHED" number: 111 }
+    value { name: "SOURCE_INTENT_KIND_PAIMON_RENAME" number: 112 }
     value { name: "SOURCE_INTENT_KIND_PRIVILEGE" number: 50 }
     value { name: "SOURCE_INTENT_KIND_EMBEDDING" number: 58 }
     value { name: "SOURCE_INTENT_KIND_AI_MODEL" number: 108 }

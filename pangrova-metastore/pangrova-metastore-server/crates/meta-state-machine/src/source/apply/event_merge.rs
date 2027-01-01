@@ -20,11 +20,14 @@ pub(super) struct Evidence {
     pub rows: u64,
 }
 
-/// Resolve the initial accepted head independently of a later merge. Callers
-/// enforce the exact Dataset pin and revision of the selected catalog.
-pub(in crate::source) fn original_base(
+/// A previous pin always names its own version. A v3 reader must also see the
+/// adopted merge which produced every object in the current head. For a CDC
+/// read the selected stage must be newer than the one consumed by that merge.
+pub(in crate::source) fn history_base(
     selected: &mut Selected<'_, '_>,
     current: &Head,
+    version: u64,
+    stage: Option<&Selection>,
 ) -> io::Result<Option<Head>> {
     let key = publication::creation_key(selected.generation, &current.source).map_err(err)?;
     let Some(SourceCell::EventPublication(publication::Row::Creation(intent))) =
@@ -35,13 +38,38 @@ pub(in crate::source) fn original_base(
     let Some(base) = intent.head().map_err(err)? else {
         return Ok(None);
     };
-    Ok((base.version() == 2
-        && current.source == base.source
-        && current.schema == base.schema
-        && current.store_incarnation == base.store_incarnation
-        && (current.version() != 2 || current == &base)
-        && !selected.exhausted)
-        .then_some(base))
+    if base.version() != 2
+        || current.source != base.source
+        || current.schema != base.schema
+        || current.store_incarnation != base.store_incarnation
+        || current.version() == 2 && current != &base
+        || selected.exhausted
+    {
+        return Ok(None);
+    }
+    if version == 2 {
+        return Ok(Some(base));
+    }
+    if version != 3 || current.version() != 3 {
+        return Ok(None);
+    }
+    let key = merge::Command::key_for(selected.generation, &current.source).map_err(err)?;
+    let Some(SourceCell::EventPublication(publication::Row::Merge(original))) = selected.source(key)?
+    else {
+        return Ok(None);
+    };
+    let prior = original.command.selection();
+    if !original.command.adopted()
+        || stage.is_some_and(|q| {
+            prior.fingerprint == q.fingerprint
+                || prior.checkpoint == q.checkpoint && prior.ordinal >= q.ordinal
+        })
+        || original.command.head(&base, current.rows).map_err(err)? != *current
+        || selected.exhausted
+    {
+        return Ok(None);
+    }
+    Ok(Some(current.clone()))
 }
 
 pub(super) fn retained(
@@ -126,32 +154,11 @@ pub(super) fn retained(
     let Some(SourceCell::EventHead(current)) = selected.source(key)? else {
         return Ok(None);
     };
-    let Some(base) = original_base(selected, &current)? else {
+    if advancing && (current.version() != 2 || plan.version != 2) {
         return Ok(None);
-    };
-    // An older pin keeps its own v2 receipts even after adoption. A new v3
-    // read may select only a later commit that was itself staged against v3.
-    let base = match plan.version {
-        2 if current.version() == 2 => base,
-        2 if current.version() == 3 && !advancing => base,
-        3 if current.version() == 3 && !advancing => {
-            let key = merge::Command::key_for(g, &q.source).map_err(err)?;
-            let Some(SourceCell::EventPublication(publication::Row::Merge(original))) =
-                selected.source(key)?
-            else {
-                return Ok(None);
-            };
-            let prior = original.command.selection();
-            if !original.command.adopted()
-                || prior.fingerprint == q.fingerprint
-                || prior.checkpoint == q.checkpoint && prior.ordinal >= q.ordinal
-                || original.command.head(&base, current.rows).map_err(err)? != *current
-            {
-                return Ok(None);
-            }
-            *current.clone()
-        }
-        _ => return Ok(None),
+    }
+    let Some(base) = history_base(selected, &current, plan.version, Some(q))? else {
+        return Ok(None);
     };
     if !declaration.event_table()
         || declaration.source != q.source

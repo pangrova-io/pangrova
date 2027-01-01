@@ -126,6 +126,30 @@ final class SourceCatalogAclViewTest {
     }
 
     @Test
+    void renameRequiresSchemaCoverageOnEachSideIndependentOfCreateAndDrop() {
+        for (String provider : List.of("lance", "paimon", "iceberg")) {
+            var roster = List.of(new Catalog("lake", "inc", 1, "aa".repeat(32), provider, "CONNECTOR",
+                    "ACTIVE", "SERVING", List.of("tenant-a")));
+            var acl = observation(List.of(), List.of(), List.of(
+                    grant(1, "RENAME_TABLE", "SCHEMA", "lake", "raw", null, null),
+                    grant(2, "RENAME_TABLE", "TABLE", "lake", "other", "new_name", null),
+                    grant(3, "CREATE_TABLE", "SCHEMA", "lake", "other", null, null)), roster);
+            assertTrue(acl.canManage(ManagedDdl.RENAME_TABLE, "lake", "raw"));
+            assertFalse(acl.canManage(ManagedDdl.DROP, "lake", "raw"));
+            assertFalse(acl.canManage(ManagedDdl.CREATE_TABLE, "lake", "raw"));
+            assertFalse(acl.canManage(ManagedDdl.RENAME_TABLE, "lake", "other"));
+            assertTrue(acl.canManage(ManagedDdl.CREATE_TABLE, "lake", "other"));
+            var named = observation(List.of(), List.of(),
+                    List.of(grant(1, "SELECT", "TABLE", "lake", "other", "new_name", null)), roster);
+            assertTrue(named.canSelectTable("lake", "other", "new_name"));
+            assertFalse(named.canSelectAllTables("lake", "other"));
+            var scoped = observation(List.of(), List.of(),
+                    List.of(grant(1, "SELECT", "SCHEMA", "lake", "other", null, null)), roster);
+            assertTrue(scoped.canSelectAllTables("lake", "other"));
+        }
+    }
+
+    @Test
     void managedInsertRequiresSchemaCoverageAndCurrentTenantVisibility() {
         var roster = List.of(catalog("lake", List.of("tenant-a")));
         var grants = List.of(grant(1, "INSERT", "TABLE", "lake", "raw", "*", null));

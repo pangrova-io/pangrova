@@ -210,7 +210,8 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
     public record FirstSnapshot(org.pangrova.connector.api.enums.ChangeSetMode mode, UUID baseGeneration,
             String beforeRetainedUseSha256, long targetSnapshot, String targetHeadSha256) {
         public FirstSnapshot {
-            if ((mode != org.pangrova.connector.api.enums.ChangeSetMode.AFFECTED_KEY
+            if ((mode != org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY
+                    && mode != org.pangrova.connector.api.enums.ChangeSetMode.AFFECTED_KEY
                     && mode != org.pangrova.connector.api.enums.ChangeSetMode.CDC)
                     || baseGeneration == null || baseGeneration.equals(new UUID(0, 0)) || targetSnapshot <= 0) {
                 throw invalid(INVALID);

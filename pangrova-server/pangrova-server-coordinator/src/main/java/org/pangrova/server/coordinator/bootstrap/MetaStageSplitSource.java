@@ -254,6 +254,12 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
         return prepareSelected(source, session, predicates, Optional.empty(), true);
     }
 
+    @Override
+    public SelectedSplit prepareRemoteExchange(SplitSourceDescriptor source, QuerySession session,
+            Optional<org.pangrova.planner.analysis.ScanPredicates> predicates, ExchangeStage producer) {
+        return prepareSelected(source, session, predicates, Optional.empty(), true, Optional.of(producer));
+    }
+
     @Override public SelectedSplit preparePaimonDelete(SplitSourceDescriptor source,QuerySession session) {
         var selected=source.relationAuthority().selected().orElseThrow();
         var owner=session.queryAuthority().orElseThrow();
@@ -271,6 +277,12 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
 
     private SelectedSplit prepareSelected(SplitSourceDescriptor source,QuerySession session,
             Optional<org.pangrova.planner.analysis.ScanPredicates> predicates,Optional<MetaPaimonInsert> mutationWriter, boolean exchange) {
+        return prepareSelected(source, session, predicates, mutationWriter, exchange, Optional.empty());
+    }
+
+    private SelectedSplit prepareSelected(SplitSourceDescriptor source, QuerySession session,
+            Optional<org.pangrova.planner.analysis.ScanPredicates> predicates,
+            Optional<MetaPaimonInsert> mutationWriter, boolean exchange, Optional<ExchangeStage> producer) {
         var state = states.apply(session.queryId());
         var owner = session.queryAuthority().orElseThrow();
         var selected = source.relationAuthority().selected().orElseThrow();
@@ -482,13 +494,19 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
                         throw new SecurityException("Lost original exchange query");
                     }
                     if (stage.input().nativeEvidence().isEmpty()) {
+                        if (producer.isPresent() && producer.orElseThrow().dependencies().values().stream()
+                                .filter(List::isEmpty).count() != 1) {
+                            throw new SecurityException("Multiple exchange roots require independent native rosters");
+                        }
                         if (stage.splits().size() != 1) throw new SecurityException("Invalid signed exchange source");
                         state.bindSelectedReadPlan(owner, new MetaIcebergReadEvidence(selected, stage.target(), stage.input(),
                                 Sha256Digests.sha256Hex(bytes), stage.splits().get(0).data(), revision, Optional.empty()));
                         return;
                     }
-                    state.bindSelectedReadPlan(owner, new MetaShuffleReadEvidence(selected, stage.target(), stage.input(),
-                            Sha256Digests.sha256Hex(bytes), stage.splits().stream().map(QuerySplit::data).toList(), revision));
+                    var evidence = new MetaShuffleReadEvidence(selected, stage.target(), stage.input(),
+                            Sha256Digests.sha256Hex(bytes), stage.splits().stream().map(QuerySplit::data).toList(), revision);
+                    state.bindSelectedReadPlan(owner, producer.isPresent()
+                            ? MetaShuffleReadSet.producer(producer.orElseThrow(), evidence) : evidence);
                 });
             }
             var prepared = iceberg.prepare(source, session, manual, predicate);

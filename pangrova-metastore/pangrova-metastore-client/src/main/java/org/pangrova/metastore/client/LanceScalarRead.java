@@ -12,6 +12,15 @@ public final class LanceScalarRead {
     private LanceScalarRead() {}
     public sealed interface Decision permits ProtectedRequired,Ordinary {}
     public record ProtectedRequired(String policySha256) implements Decision {}
+    /** Only the format decoder uses the original table. SQL and authorization use the selected current name. */
+    public record NameBinding(String originalTable, long appliedRevision, String originalPayloadSha256) {
+        public NameBinding {
+            if (originalTable.isBlank() || appliedRevision <= 0) {
+                throw new IllegalArgumentException("Missing Lance source binding");
+            }
+            SourceCatalogIntentCodec.digestBytes(originalPayloadSha256);
+        }
+    }
     /** Original index members are scoped to this SQL owner and the same authorized published head. */
     public record Btree(int fieldId, LanceDeclarationClient.Source members) {
         public Btree {
@@ -31,10 +40,11 @@ public final class LanceScalarRead {
     }
     public record Ordinary(SourcePublicationIntentCodec.SourceIdentity source,UUID uuid,long headRevision,long version,
             long rows,String fingerprint,String schemaSha256,ByteString document,ExactReceipt manifest,ByteString pin,
-            Optional<Btree> btree) implements Decision {
+            Optional<Btree> btree, Optional<NameBinding> nameBinding) implements Decision {
         public Ordinary(SourcePublicationIntentCodec.SourceIdentity source,UUID uuid,long headRevision,long version,
                 long rows,String fingerprint,String schemaSha256,ByteString document,ExactReceipt manifest,ByteString pin) {
-            this(source,uuid,headRevision,version,rows,fingerprint,schemaSha256,document,manifest,pin,Optional.empty());
+            this(source,uuid,headRevision,version,rows,fingerprint,schemaSha256,document,manifest,pin,
+                    Optional.empty(),Optional.empty());
         }
         public Ordinary {
             if (!source.datasetUri().startsWith(btree.isPresent() ? "oss://" : "s3://")) {

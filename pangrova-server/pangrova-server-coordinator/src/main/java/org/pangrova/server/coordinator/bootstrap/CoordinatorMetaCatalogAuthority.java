@@ -521,6 +521,10 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
                     && acl.canAlterTable(catalog, schema, table));
         }
 
+        boolean canSelectAllTables(String catalog, String schema) {
+            return evaluate(acl -> acl.canSelectAllTables(catalog, schema));
+        }
+
         @Override
         public boolean canSelectTable(String catalog, String schema, String table) {
             return evaluate(acl -> catalog != null && schema != null && table != null

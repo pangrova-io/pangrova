@@ -36,7 +36,7 @@ fn authenticated_request_is_specific_to_dataset_version_and_operation() {
     assert_eq!(Purpose::original(&k, &blank, Purpose::Merge.fingerprint(&k, &blank)), None);
 }
 
-fn enrolled() -> (Row, Selection) {
+fn enrolled(version: u64) -> (Row, Selection) {
     let id = "aaaaaaaa-bbbb-4ccc-8ddd-ffffffffffff";
     let q = Selection {
         source: SourceIdentity {
@@ -57,7 +57,7 @@ fn enrolled() -> (Row, Selection) {
     };
     let name = "lake.db.events";
     let source = Source {
-        id:name.into(), snapshot:"2".into(), format:"LANCE".into(), uuid:id.into(),
+        id:name.into(), snapshot:version.to_string(), format:"LANCE".into(), uuid:id.into(),
         location:q.source.dataset_uri.clone(), schema_fingerprint:hex(&q.schema),
     };
     let member = DocumentHold {
@@ -66,14 +66,14 @@ fn enrolled() -> (Row, Selection) {
     };
     let plan = json!({"source_event_history":{
         "sourceId": name, "exactScopeSha256": hex(&q.source.exact_storage_scope_sha256),
-        "base":{"version":2,"membershipId":hex(&q.membership),"manifestSha256":hex(&q.manifest),"schemaSha256":hex(&q.schema)},
+        "base":{"version":version,"membershipId":hex(&q.membership),"manifestSha256":hex(&q.manifest),"schemaSha256":hex(&q.schema)},
         "commitFingerprint":hex(&q.fingerprint), "stream":"orders",
         "checkpoint":"stream:02020202-0202-0202-0202-020202020202",
         "source":{"provider":"kafka","incarnation":"original"}
     }}).to_string();
     let k = json!({"tenantId":"team","catalogName":"lab","schemaName":"metrics","datasetName":"daily"});
     let document = json!({
-        "logical":{"id":k,"version":1,"ownerPrincipal":"alice","sourceSnapshots":{"lake.db.events":"2"},
+        "logical":{"id":k,"version":1,"ownerPrincipal":"alice","sourceSnapshots":{"lake.db.events":version.to_string()},
             "definitionJson":plan,"definitionSha256":hex(&sha256(plan.as_bytes()))},
         "definition":{"key":{"id":k,"version":1},"pinOwner":q.pin,"source":member.source,"strategy":"SNAPSHOT",
             "sourceCatalogSha256":member.catalog_sha256,"privateSingletonQualification":false,"publicSourceVector":false},
@@ -88,7 +88,7 @@ fn enrolled() -> (Row, Selection) {
         holds:vec![Hold {
             source:name.into(), phase:3, identity:sha256(&serde_json::to_vec(&member).unwrap()),
             paimon:None, ordinary:None, iceberg:None,
-            lance:Some(LanceHold {owner:q.pin.clone(),physical_id:id.into(),snapshot:2,membership:q.membership,
+            lance:Some(LanceHold {owner:q.pin.clone(),physical_id:id.into(),snapshot:version,membership:q.membership,
                 manifest:q.manifest,schema:q.schema}),
         }],
         control:Control {stage:1,records:serde_json::to_vec(&records).unwrap(),..Control::default()},
@@ -98,7 +98,7 @@ fn enrolled() -> (Row, Selection) {
 
 #[test]
 fn enrollment_is_not_a_readable_release_and_replacements_never_inherit_the_pin() {
-    let (mut row, q) = enrolled();
+    let (mut row, q) = enrolled(2);
     assert!(is_history(&row));
     assert_eq!(published_manifest(&row), Some(q.dataset_manifest));
     assert!(retains(&row, &q, Purpose::Merge));
@@ -123,4 +123,40 @@ fn enrollment_is_not_a_readable_release_and_replacements_never_inherit_the_pin()
     assert!(!retains(&row, &enroll, Purpose::Stage));
     row.holds[0].identity[0] ^= 1;
     assert!(!retains(&row, &enroll, Purpose::Enroll));
+}
+
+#[test]
+fn a_merged_base_allows_its_own_stage_but_not_a_second_merge_or_version_alias() {
+    let (mut row, q) = enrolled(3);
+    assert!(retains(&row, &q, Purpose::Stage));
+    assert!(!retains(&row, &q, Purpose::Merge));
+    let (v2, _) = enrolled(2);
+    let (other, _) = enrolled(4);
+    assert!(!retains(&other, &q, Purpose::Stage));
+
+    use crate::object::{ImmutableObjectRef, ObjectProvider};
+    let object = |key: &str, digest| ImmutableObjectRef {
+        object_key: q.source.source_object_key(key).unwrap(),
+        provider: ObjectProvider::S3,
+        version_id: "original".into(),
+        scope_sha256: q.source.exact_storage_scope_sha256,
+        content_sha256: digest,
+        size_bytes: 128,
+    };
+    let mut head = crate::source::event::Head {
+        source: q.source.clone(),
+        store_incarnation: "store".into(),
+        membership: q.membership,
+        schema: q.schema,
+        manifest: object(&format!("_pangrova/prepared/{}.manifest", hex(&q.membership)), q.manifest),
+        transaction: object("_transactions/2-12345678-1234-5678-9abc-def123456789.txn", [7; 32]),
+        rows: 1,
+        data: Some(object("data/original.lance", [8; 32])),
+    };
+    assert!(matches_base(&row, &head, q.dataset_manifest, Purpose::Stage));
+    assert!(!matches_base(&v2, &head, q.dataset_manifest, Purpose::Stage));
+    head.manifest.content_sha256 = [42; 32];
+    assert!(!matches_base(&row, &head, q.dataset_manifest, Purpose::Stage));
+    row.holds[0].lance.as_mut().unwrap().snapshot = 2;
+    assert!(!retains(&row, &q, Purpose::Stage));
 }

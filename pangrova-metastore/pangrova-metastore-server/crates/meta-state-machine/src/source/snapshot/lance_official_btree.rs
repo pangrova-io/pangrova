@@ -163,15 +163,8 @@ impl SourceSnapshotContext<'_, '_> {
         else {
             return Err(err("B-tree issuance requires its immutable catalog"));
         };
-        let Some(decl) = self.optional_record(lance::declaration_key(g, id).map_err(err)?)? else {
-            return Err(err("missing original B-tree declaration"));
-        };
-        let SourceRelativeValue::Source(SourceCell::LanceDeclaration(d)) = decl.value else {
-            return Err(err("wrong B-tree declaration kind"));
-        };
-        if decl.revision > ar
-            || !matches!(d.as_ref(),lance::Slot::Document(d) if d.source==*src && d.schema_sha256==row.schema)
-        {
+        let (_, d) = self.historical_declaration(id, ar)?;
+        if d.source != *src || d.schema_sha256 != row.schema {
             return Err(err("different B-tree declaration/schema"));
         }
         let mut members: Vec<ImmutableObjectRef> = Vec::new();
@@ -295,17 +288,29 @@ impl SourceSnapshotContext<'_, '_> {
             let expected = ledger
                 .published_head()
                 .ok_or_else(|| err("missing B-tree published source"))?;
-            let current = self
-                .optional_record(source::source_head_key(g, src).map_err(err)?)?
-                .ok_or_else(|| err("missing B-tree current head"))?;
-            let SourceRelativeValue::Source(SourceCell::Head(h)) = current.value else {
-                return Err(err("wrong B-tree parent type"));
+            let key = lance::declaration_key(g, id).map_err(err)?;
+            let (at, h) = match self.source(key)? {
+                SourceCell::LanceDeclaration(slot) if matches!(*slot, lance::Slot::RetiredPublished { .. }) => {
+                    let lance::Slot::RetiredPublished { published: at, head, .. } = *slot else {
+                        return Err(err("wrong retired B-tree head"));
+                    };
+                    (at, *head)
+                }
+                _ => if let Some(bound) = self.current_binding(src)? {
+                    (bound.published, bound.head)
+                } else {
+                    let current = self.optional_record(source::source_head_key(g, src).map_err(err)?)?
+                        .ok_or_else(|| err("missing B-tree current head"))?;
+                    let SourceRelativeValue::Source(SourceCell::Head(h)) = current.value else {
+                        return Err(err("wrong B-tree parent type"));
+                    };
+                    (current.revision, h)
+                }
             };
             if h.source != expected.source
                 || h.version < expected.version
-                || current.revision < published.index
-                || (h.version == expected.version
-                    && (current.revision != published.index || h != expected))
+                || at < published.index
+                || (h.version == expected.version && (at != published.index || h != expected))
             {
                 return Err(err("B-tree publication not linked to original table"));
             }

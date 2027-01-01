@@ -549,6 +549,12 @@ public class QueryStateMachine {
         org.pangrova.connector.api.metadata.SelectedTableRead selection();
     }
 
+    /** Only distinct producer stages in one frozen exchange graph may extend their source roster. */
+    @org.pangrova.common.api.annotation.Internal
+    public interface ExchangeReadPlan extends SelectedReadPlan {
+        ExchangeReadPlan include(ExchangeReadPlan producer);
+    }
+
     private SelectedReadPlan selectedReadPlan;
 
     /** A Dataset-owned Flight task has no SQL scan split. Do not synthesize a SelectedTableRead. */
@@ -604,16 +610,22 @@ public class QueryStateMachine {
         return emptyMaterializationPlan;
     }
 
-    /** Admit the final protected stage only once, before task approval. */
+    /** Bind each protected producer once under its original admission, before task approval. */
     public synchronized void bindSelectedReadPlan(
             org.pangrova.connector.api.query.ConnectorQueryAuthority owner, SelectedReadPlan plan) {
-        if (connectorAuthority == null || connectorAuthority != owner || datasetFlightPlan!=null || selectedReadPlan != null || emptyMaterializationPlan!=null
+        if (connectorAuthority == null || connectorAuthority != owner || datasetFlightPlan!=null || emptyMaterializationPlan!=null
                 || !isOwnedBy(plan.selection().principal()) || !plan.selection().tenant().equals(getTenantId())
                 || connectorAdmissionClosed() || journalGrant == null || !hasJournalOwnership()
                 || !connectorAuthority.queryId().equals(journalGrant.executionId())) {
             throw new SecurityException("Selected read requires the original live query owner");
         }
-        selectedReadPlan = plan;
+        if (selectedReadPlan == null) {
+            selectedReadPlan = plan;
+        } else if (selectedReadPlan instanceof ExchangeReadPlan exchange && plan instanceof ExchangeReadPlan producer) {
+            selectedReadPlan = exchange.include(producer);
+        } else {
+            throw new SecurityException("Selected read is already bound");
+        }
     }
 
     /** Reacquire the plan only while its original grant is retained by this query. */

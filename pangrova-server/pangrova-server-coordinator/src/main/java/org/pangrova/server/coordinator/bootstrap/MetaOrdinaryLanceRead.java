@@ -79,7 +79,9 @@ final class MetaOrdinaryLanceRead {
         var r=a.runtime().sourcePublicationAuthority().lanceDeclarations().scalarPlanning(a.runtime().sourceActor(a.deadline()),
                 n,issuer.queryId(),acceptance,version,a.deadline(),a.workflow());
         if(r instanceof org.pangrova.metastore.client.LanceScalarRead.Ordinary plain
-                && !OrdinaryPublicationStorage.declarationScope(descriptor,plain.source().datasetUri()).equals(plain.source().exactStorageScopeSha256()))throw denied();
+                && (!OrdinaryPublicationStorage.declarationScope(descriptor,plain.source().datasetUri())
+                        .equals(plain.source().exactStorageScopeSha256())
+                || plain.nameBinding().isPresent() && !a.canSelectAllTables(key.catalog(),key.schema())))throw denied();
         projection.requireCurrent(a.tenant(),List.of(catalog));a.requireLive();return r;
     }
     Selection select(Access a,QualifiedTableName key,CatalogSnapshot catalog,ConnectorQueryAuthority issuer,String acceptance,
@@ -87,11 +89,22 @@ final class MetaOrdinaryLanceRead {
         var source=original.source();
         var deployment=new SourceCatalogDeployment(catalog.name(),catalog.incarnationId(),catalog.revision());
         Runnable current=()->{if(!original.equals(decision(a,key,original.version(),catalog,issuer,acceptance)))throw denied();};
-        var physical=physical(a,issuer,acceptance,original,deployment,current);
-        var table=new SourceTableKey(a.tenant(),new SchemaTableName(key.schema(),key.table()));
+        if (!key.catalog().equals(source.catalog()) || !a.tenant().equals(source.tenant())
+                || !key.schema().equals(source.schema()) || !key.table().equals(source.table())) throw denied();
+        var visible = new SchemaTableName(key.schema(), key.table());
+        var originalTable = original.nameBinding().map(binding -> binding.originalTable()).orElse(key.table());
+        var table=new SourceTableKey(a.tenant(),new SchemaTableName(key.schema(),originalTable));
         var declaration=new SourceTableState(table,source.tableId(),source.datasetUri(),source.generation(),1,0,0,
                 HexFormat.of().parseHex(original.schemaSha256()),original.document().toByteArray());
-        var shape=MetaLanceCreation.installed(plugins,format->format.restore(key.catalog(),declaration));
+        var shape=MetaLanceCreation.installed(plugins,format-> {
+            if (original.nameBinding().isPresent()) {
+                var head = format.project(key.catalog(), declaration, original.version(), original.rows());
+                if (!original.nameBinding().orElseThrow().originalPayloadSha256()
+                        .equals(Sha256Digests.sha256Hex(head.payload()))) throw denied();
+            }
+            return format.restore(key.catalog(),declaration);
+        });
+        var physical=physical(a,issuer,acceptance,original,deployment,current);
         if(!shape.table().equals(table.table()) || shape.typedColumns().size()!=physical.fields().size())throw denied();
         var seen=new java.util.HashSet<String>();
         var columns=shape.typedColumns().stream().map(c->{
@@ -101,7 +114,7 @@ final class MetaOrdinaryLanceRead {
             })throw denied();
             return new ConnectorTableMetadata.Column(c.name(),c.type(),java.util.OptionalInt.of(id),c.parameterizedType(),c.writeDefault());
         }).toList();
-        var metadata=new ConnectorTableMetadata(shape.table(),shape.columns(),columns,shape.properties(),shape.identity());
+        var metadata=new ConnectorTableMetadata(visible,shape.columns(),columns,shape.properties(),shape.identity());
         var id=new TableIdentity("LANCE",source.tableId(),source.datasetUri(),original.schemaSha256());
         var schema=new org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity(id,source.tableId(),metadata.typedColumns(),
                 org.pangrova.connector.api.enums.FieldIdStability.SELECTED_SOURCE);

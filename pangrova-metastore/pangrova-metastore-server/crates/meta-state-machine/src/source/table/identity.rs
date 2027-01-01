@@ -114,12 +114,17 @@ fn lookup(
         }
         "lance" => {
             let key = published::source_head_identity_key(g, name, incarnation).map_err(err)?;
-            let source = match selected.source(key)? {
-                Some(SourceCell::Head(head)) if !selected.pending_event(&head)? => head.source,
-                Some(SourceCell::EventHead(head)) => head.source,
+            let (source, renamed) = match selected.source(key)? {
+                Some(SourceCell::Head(head)) if !selected.pending_event(&head)? => (head.source, false),
+                Some(SourceCell::EventHead(head)) => (head.source, false),
+                Some(SourceCell::LanceDeclaration(_)) => {
+                    let Some(bound) = crate::source::apply::lance_namespace::binding::select(selected, name, incarnation)?
+                        else { return Ok(None) };
+                    (bound.current.head.source, true)
+                }
                 _ => return Ok(None),
             };
-            if source.table != *name
+            if !renamed && source.table != *name
                 || source.deployment_incarnation != incarnation
                 || catalog
                     .require_lance_source(

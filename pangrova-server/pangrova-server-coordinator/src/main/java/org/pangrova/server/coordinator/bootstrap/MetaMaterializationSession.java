@@ -519,14 +519,15 @@ final class MetaMaterializationSession {
             // An empty declaration is evidence of no prior rows, not a readable historical table.
             // The first APPEND is the sole input. Meta must match the original declaration and
             // its committed child again at admission, freeze and publication.
-            if (!keyed || before.headRevision() != 1 || actual.snapshot().headRevision() != 2
+            if ((!keyed && mode != ChangeSetMode.APPEND_ONLY) || before.headRevision() != 1
+                    || actual.snapshot().headRevision() != 2
                     || previous.baseGeneration().isPresent() || previous.sources().size() != 1
                     || !before.root().equals(actual.table().location()) || !before.tableUuid().equals(actual.uuid())
                     || actual.nativeEvidence().isEmpty() || actual.membershipSha256().isEmpty()
                     || actual.rowFilter().isPresent() || actual.columns().isEmpty()
                     || actual.columns().stream().anyMatch(c -> !c.readable() || c.requiresMask())) throw unavailable();
             try {
-                MetaMaterializationIntervalRead.requireFirstSnapshot(actual, grouping, descriptor.properties(),
+                MetaMaterializationIntervalRead.requireFirstSnapshot(actual, mode, grouping, descriptor.properties(),
                         config.secrets(), access, archive, this::requireCurrent);
             } catch (IOException failed) {
                 throw failure(failed);
@@ -600,7 +601,8 @@ final class MetaMaterializationSession {
         var source = source(query);
         var intervalRequest = preparedInterval == null ? null : preparedInterval.request();
         if (firstSnapshot != null && (epoch < 2 || bootstrap.isPresent() || intervalRequest != null
-                || modeChange != null || dependencyReader != null || source.grouped().isEmpty()
+                || modeChange != null || dependencyReader != null
+                || (firstSnapshot.mode() == ChangeSetMode.APPEND_ONLY) != source.grouped().isEmpty()
                 || source.head() != 2 || source.originalSource().nativeEvidence().isEmpty()
                 || source.originalSource().snapshot().snapshotId() != firstSnapshot.targetSnapshot()
                 || !source.originalSource().snapshot().headSha256().equals(firstSnapshot.targetHeadSha256()))) throw denied();

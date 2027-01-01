@@ -163,6 +163,7 @@ pub fn source_dispatch_time_mut(command: &mut SourceAuthorityCommand) -> Option<
             | SourceIntent::Cdc(_)
             | SourceIntent::PaimonDropEmpty(_)
             | SourceIntent::PaimonDropPublished(_)
+            | SourceIntent::PaimonRename(_)
             | SourceIntent::PaimonAddColumn(_)
             | SourceIntent::PaimonCreate(_)
             | SourceIntent::Privilege(_)

@@ -199,6 +199,7 @@ pub(super) enum TableIntent<'a> {
     Create(&'a meta_protocol::source::paimon::CreateIntent),
     DropEmpty(&'a meta_protocol::source::paimon::retirement::DropEmpty),
     DropPublished(&'a meta_protocol::source::paimon::retirement::DropPublished),
+    Rename(&'a meta_protocol::source::paimon::retirement::Rename),
     Add(&'a meta_protocol::source::paimon::AddColumnIntent),
 }
 
@@ -215,6 +216,10 @@ pub(super) fn admit_table(
         meta_protocol::source::catalog::CatalogDescriptor,
     )>,
 > {
+    let destination = match &intent {
+        TableIntent::Rename(i) => Some(&i.destination),
+        _ => None,
+    };
     let (table, owner, actor, acceptance, digest, privilege) = match intent {
         TableIntent::Lance(i) => (
             &i.declaration.source.table,
@@ -231,6 +236,14 @@ pub(super) fn admit_table(
             i.acceptance_sha256,
             i.statement_sha256().ok(),
             "CREATE_TABLE",
+        ),
+        TableIntent::Rename(i) => (
+            &i.target.table,
+            &i.target.owner,
+            &i.target.actor,
+            i.target.acceptance_sha256,
+            i.statement_sha256().ok(),
+            "RENAME_TABLE",
         ),
         TableIntent::DropPublished(i) => (
             &i.target.table,
@@ -291,6 +304,14 @@ pub(super) fn admit_table(
     let Ok(privileges) = view.scope_privileges(&subject.principal, &subject.tenant) else {
         return Ok(None);
     };
+    if let Some(to) = destination {
+        if to.catalog != table.catalog || to.tenant != table.tenant
+            || !iceberg::covers_tables(&privileges, &table.catalog, Some(&to.schema), "RENAME_TABLE")
+            || !iceberg::covers_tables(&privileges, &table.catalog, Some(&to.schema), "CREATE_TABLE")
+        {
+            return Ok(None);
+        }
+    }
     if !iceberg::covers_tables(&privileges, &table.catalog, Some(&table.schema), privilege) {
         return Ok(None);
     }

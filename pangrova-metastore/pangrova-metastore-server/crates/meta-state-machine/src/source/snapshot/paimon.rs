@@ -4,7 +4,10 @@
 use super::{err, SourceCell, SourceRelativeValue, SourceSnapshotContext};
 use meta_protocol::{
     managed::format::{ManagedFormat, NativeNameIndex},
-    source::paimon::{self, PaimonCell},
+    source::{
+        acl::TableIdentity,
+        paimon::{self, retirement, PaimonCell, PaimonDeclaration},
+    },
 };
 use std::io;
 
@@ -83,11 +86,12 @@ impl SourceSnapshotContext<'_, '_> {
             return Err(err("wrong Paimon reader schema"));
         };
         let PaimonCell::Schema(d, _, _) = *peer else { return Err(err("invalid Paimon reader declaration")); };
-        if schema.revision >= version.revision || d.table != i.table || d.incarnation != i.incarnation
+        if schema.revision >= version.revision || d.incarnation != i.incarnation
             || d.commitment().map_err(err)? != pin.declaration_sha256 || d.uuid != i.uuid
             || d.catalog_revision != i.catalog_revision {
             return Err(err("Paimon reader declaration changed identity"));
         }
+        self.require_paimon_name(&d, schema.revision, &i.table, at)?;
         if let Some(marker) = self.optional_record(paimon::retirement::retired_key(g, i.uuid).map_err(err)?)? {
             if marker.revision <= at || !matches!(marker.value,
                 SourceRelativeValue::Source(SourceCell::Paimon(retired))
@@ -97,10 +101,7 @@ impl SourceSnapshotContext<'_, '_> {
                 return Err(err("Paimon reader was not held before retirement"));
             }
         } else {
-            let active = self.paimon_peer(schema.revision, d.name_key(g).map_err(err)?)?;
-            if !matches!(active.as_ref(), PaimonCell::Declaration(current) if current == &d) {
-                return Err(err("unretired Paimon reader lost its name"));
-            }
+            self.check_active_paimon_name(&d, schema.revision)?;
         }
         if d.schema_sha256 != pin.schema_sha256 {
             let key = meta_protocol::source::paimon::evolution_key(g, i.uuid).map_err(err)?;
@@ -147,6 +148,53 @@ impl SourceSnapshotContext<'_, '_> {
         Ok(())
     }
 
+    /// A retained reader or publication belongs to the original UUID. Reusing a
+    /// spelling for another UUID neither creates nor invalidates its historical proof.
+    fn require_paimon_name(
+        &mut self, d: &PaimonDeclaration, created: u64, name: &TableIdentity, before: u64,
+    ) -> io::Result<()> {
+        if d.table.tenant != name.tenant || d.table.catalog != name.catalog || created >= before {
+            return Err(err("Paimon name outside its original catalog or lifetime"));
+        }
+        if &d.table == name { return Ok(()); }
+        let key = retirement::historical_name_key(self.generation, d.uuid, name).map_err(err)?;
+        let row = self.optional_record(key)?.ok_or_else(|| err("missing Paimon name history"))?;
+        if row.revision <= created || row.revision >= before || !matches!(row.value,
+            SourceRelativeValue::Source(SourceCell::Paimon(peer))
+                if matches!(peer.as_ref(), PaimonCell::HistoricalName(original, n)
+                    if original.as_ref() == d && n == name))
+        {
+            return Err(err("Paimon name history differs from original operation"));
+        }
+        Ok(())
+    }
+
+    fn check_active_paimon_name(&mut self, d: &PaimonDeclaration, created: u64) -> io::Result<()> {
+        let g = self.generation;
+        let reverse = retirement::current_name_key(g, d.uuid).map_err(err)?;
+        let Some(row) = self.optional_record(reverse)? else {
+            let name = self.paimon_peer(created, d.name_key(g).map_err(err)?)?;
+            if !matches!(name.as_ref(), PaimonCell::Declaration(original) if original.as_ref() == d) {
+                return Err(err("Paimon schema lost its original name"));
+            }
+            return Ok(());
+        };
+        let SourceRelativeValue::Source(SourceCell::Paimon(peer)) = row.value else {
+            return Err(err("wrong Paimon current name record"));
+        };
+        let PaimonCell::CurrentName(original, name) = *peer else {
+            return Err(err("invalid Paimon reverse name"));
+        };
+        if original.as_ref() != d || row.revision <= created {
+            return Err(err("Paimon reverse name differs from its immutable schema"));
+        }
+        let expected = PaimonCell::Binding(original, name);
+        if *self.paimon_peer(row.revision, expected.key(g).map_err(err)?)? != expected {
+            return Err(err("Paimon current name has no same-revision forward binding"));
+        }
+        Ok(())
+    }
+
     fn paimon_peer(&mut self, at: u64, key: Vec<u8>) -> io::Result<Box<PaimonCell>> {
         let row = self
             .optional_record(key)?
@@ -161,9 +209,54 @@ impl SourceSnapshotContext<'_, '_> {
     pub(super) fn check_paimon(&mut self, at: u64, cell: &PaimonCell) -> io::Result<()> {
         match cell {
             PaimonCell::Declaration(d) => {
+                if self.optional_record(retirement::current_name_key(self.generation, d.uuid).map_err(err)?)?.is_some() {
+                    return Err(err("Paimon original and renamed bindings coexist"));
+                }
                 let schema = self.paimon_peer(at, d.schema_key(self.generation).map_err(err)?)?;
                 if !matches!(schema.as_ref(), PaimonCell::Schema(peer, _, _) if peer == d) {
                     return Err(err("Paimon schema differs from declaration"));
+                }
+            }
+            PaimonCell::Binding(d, name) | PaimonCell::CurrentName(d, name)
+            | PaimonCell::HistoricalName(d, name) => {
+                let g = self.generation;
+                let schema = self.optional_record(d.schema_key(g).map_err(err)?)?
+                    .ok_or_else(|| err("missing Paimon name's original schema"))?;
+                if schema.revision >= at || d.table.tenant != name.tenant || d.table.catalog != name.catalog
+                    || !matches!(schema.value, SourceRelativeValue::Source(SourceCell::Paimon(peer))
+                        if matches!(peer.as_ref(), PaimonCell::Schema(original, _, _) if original == d))
+                {
+                    return Err(err("Paimon name differs from its original scope or UUID"));
+                }
+                let marker = self.optional_record(retirement::retired_key(g, d.uuid).map_err(err)?)?;
+                if matches!(cell, PaimonCell::HistoricalName(..)) {
+                    if &d.table == name || marker.as_ref().is_some_and(|m| m.revision <= at) {
+                        return Err(err("invalid historical Paimon name or retirement order"));
+                    }
+                    if marker.is_none() {
+                        let current = self.optional_record(retirement::current_name_key(g, d.uuid).map_err(err)?)?
+                            .ok_or_else(|| err("missing Paimon name after rename"))?;
+                        if current.revision < at || !matches!(current.value,
+                            SourceRelativeValue::Source(SourceCell::Paimon(peer))
+                                if matches!(peer.as_ref(), PaimonCell::CurrentName(active, current_name)
+                                    if active == d && (current.revision > at || current_name == name)))
+                        {
+                            return Err(err("Paimon history has no current binding"));
+                        }
+                    }
+                } else {
+                    if marker.is_some() { return Err(err("retired Paimon UUID still has a live binding")); }
+                    let peer = if matches!(cell, PaimonCell::Binding(..)) {
+                        PaimonCell::CurrentName(d.clone(), name.clone())
+                    } else {
+                        PaimonCell::Binding(d.clone(), name.clone())
+                    };
+                    if *self.paimon_peer(at, peer.key(g).map_err(err)?)? != peer {
+                        return Err(err("Paimon forward and reverse names disagree"));
+                    }
+                    // A first rename writes its history and both bindings in the same batch.
+                    self.require_paimon_name(d, schema.revision, name, at.checked_add(1)
+                        .ok_or_else(|| err("Paimon name revision overflow"))?)?;
                 }
             }
             PaimonCell::Schema(d, _, _) => {
@@ -184,10 +277,8 @@ impl SourceSnapshotContext<'_, '_> {
                     {
                         return Err(err("Paimon schema differs from its retired declaration"));
                     }
-                } else if *self.paimon_peer(at, d.name_key(self.generation).map_err(err)?)?
-                    != PaimonCell::Declaration(d.clone())
-                {
-                    return Err(err("Paimon schema has no matching declaration"));
+                } else {
+                    self.check_active_paimon_name(d, at)?;
                 }
             }
             PaimonCell::Reservation(index) => {
@@ -229,10 +320,15 @@ impl SourceSnapshotContext<'_, '_> {
                     }
                     _ => return Err(err("retired Paimon publication evidence differs")),
                 }
+                if self.optional_record(retirement::current_name_key(self.generation, d.uuid).map_err(err)?)?.is_some() {
+                    return Err(err("retired Paimon declaration still has a reverse binding"));
+                }
                 if let Some(name) = self.optional_record(d.name_key(self.generation).map_err(err)?)? {
-                    if name.revision <= at || !matches!(name.value,
+                    // The old name can be reused after RENAME, before the original UUID's DROP.
+                    if name.revision <= original.revision || !matches!(name.value,
                         SourceRelativeValue::Source(SourceCell::Paimon(peer))
-                            if matches!(peer.as_ref(), PaimonCell::Declaration(next) if next.uuid != d.uuid && next.root != d.root))
+                            if matches!(peer.as_ref(), PaimonCell::Declaration(next)
+                                | PaimonCell::Binding(next, _) if next.uuid != d.uuid && next.root != d.root))
                     {
                         return Err(err("retired Paimon declaration is still bound"));
                     }
@@ -289,13 +385,17 @@ impl SourceSnapshotContext<'_, '_> {
             || d.uuid != t.table_uuid
             || d.table.tenant != t.tenant
             || d.table.catalog != t.catalog
-            || d.table.schema != t.schema
-            || d.table.table != t.table
             || d.incarnation != t.catalog_incarnation
             || d.catalog_revision != q.scope.catalog_revision
         {
             return Err(err("Paimon publication belongs to another table"));
         }
+        self.require_paimon_name(&d, schema.revision, &TableIdentity {
+            tenant: t.tenant.clone(),
+            catalog: t.catalog.clone(),
+            schema: t.schema.clone(),
+            table: t.table.clone(),
+        }, cell.slot.as_ref().map_or(at, |slot| slot.reserved.index))?;
         let mut revision = schema.revision;
         if let Some(next) = self.optional_record(evolution_key(g, t.table_uuid).map_err(err)?)? {
             if next.revision < at {

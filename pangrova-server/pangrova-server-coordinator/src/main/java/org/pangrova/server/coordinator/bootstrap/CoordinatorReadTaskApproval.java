@@ -363,14 +363,14 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
             return materializationReader(state, request, seal);
         }
         if (org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(task)) {
-            MetaShuffleReadEvidence evidence;
+            MetaShuffleReadSet.Inputs evidence;
             String commitment;
             if (state != null && state.hasJoinedTerminal()) {
                 evidence = MetaReadAdmission.requireJoinedConsumer(state, tasks, request);
                 commitment = state.joinedAcceptanceSha256();
             } else {
                 var admission = MetaReadAdmission.require(state, tasks, request);
-                evidence = MetaShuffleReadEvidence.require(state.requireSelectedReadPlan());
+                evidence = MetaShuffleReadSet.require(state.requireSelectedReadPlan(), task);
                 commitment = state.journalAcceptanceSha256(admission);
             }
             if (!embedding.isEmpty()

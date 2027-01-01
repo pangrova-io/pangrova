@@ -2,7 +2,7 @@
 //! Recovery keeps an original count/sample's exact version and owner edges.
 use super::*;
 use meta_protocol::{journal::{acceptance::{query_acceptance_key,QueryJournalRecord},provider::MAX_JOURNAL_EVENT_BYTES},
-    source::{ordinary,lance::{self,Slot,quality_read::{Cell,Original}}},state::{authoritative_anchor_key,AnchorState}};
+    source::{ordinary,lance::{self,quality_read::{Cell,Original}}},state::{authoritative_anchor_key,AnchorState}};
 
 impl SourceSnapshotContext<'_, '_>{
     pub(super) fn check_lance_quality_reader(&mut self,at:u64,cell:&Cell)->io::Result<()>{
@@ -15,8 +15,7 @@ impl SourceSnapshotContext<'_, '_>{
         }
         self.catalog_revision(src)?;
         let id=src.table_uuid().map_err(err)?;
-        let SourceCell::LanceDeclaration(d)=self.source(lance::declaration_key(g,id).map_err(err)?)? else{return Err(err("missing Lance quality declaration"));};
-        let Slot::Document(decl)=*d else{return Err(err("invalid Lance quality declaration kind"));};
+        let (_,decl)=self.historical_declaration(id,at)?;
         let head=if let lance::quality_read::Basis::Blob{commitment}=p.original.basis {
             let SourceCell::Reservation(r)=self.source(source::original_reservation_key(g,&p.original.fingerprint).map_err(err)?)?
                 else{return Err(err("missing quality Blob reservation"));};

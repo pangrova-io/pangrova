@@ -185,6 +185,82 @@ impl DropPublished {
     }
 }
 
+/// Reverse and historical indexes belong to one immutable UUID. Reusing a name never
+/// transfers a historical publication or an outstanding pin to a successor.
+pub fn current_name_key(g: u64, uuid: [u8; 16]) -> Result<Vec<u8>, CodecError> {
+    let mut k = schema_key(g, uuid)?;
+    k.push(2);
+    Ok(k)
+}
+pub fn historical_name_key(g: u64, uuid: [u8; 16], name: &TableIdentity) -> Result<Vec<u8>, CodecError> {
+    let mut k = schema_key(g, uuid)?;
+    k.push(3);
+    let mut canonical = Vec::new();
+    name.append(&mut canonical)?;
+    k.extend(Sha256::digest(canonical));
+    Ok(k)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Rename {
+    pub target: DropEmpty,
+    pub head: Option<PublishedHead>,
+    pub destination: TableIdentity,
+}
+impl Rename {
+    pub fn operation_id(&self) -> Result<Vec<u8>, CodecError> {
+        let mut bytes = b"PANGROVA-META-ORIGINAL-PAIMON-RENAME-OP-V17\0".to_vec();
+        let id = self.target.owner.execution_id.as_bytes();
+        opaque(id)?;
+        framed(&mut bytes, id)?;
+        Ok(Sha256::digest(bytes).to_vec())
+    }
+    pub fn statement_sha256(&self) -> Result<Hash, CodecError> {
+        let mut bytes = b"PANGROVA-META-ORIGINAL-PAIMON-RENAME-DDL-V17\0".to_vec();
+        self.append(&mut bytes)?;
+        Ok(Sha256::digest(bytes).into())
+    }
+    pub(crate) fn transport_subject(&self) -> (RootActorRole, Hash, Option<u64>) {
+        self.target.transport_subject()
+    }
+    pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+        self.target.append(p)?;
+        let to = &self.destination;
+        validate_name(&self.target.table, to)?;
+        if to == &self.target.table { return Err(CodecError::Inconsistent); }
+        p.push(u8::from(self.head.is_some()));
+        if let Some(head) = &self.head { head.append(p, self.target.schema_revision)?; }
+        framed(p, to.schema.as_bytes())?;
+        framed(p, to.table.as_bytes())
+    }
+    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        let target = DropEmpty::read(r)?;
+        let head = match r.u8()? {
+            0 => None,
+            1 => Some(PublishedHead::read(r, target.schema_revision)?),
+            _ => return Err(CodecError::NonCanonical),
+        };
+        let destination = TableIdentity {
+            schema: String::from_utf8(read_frame(r, 1024)?).map_err(|_| CodecError::Utf8)?,
+            table: String::from_utf8(read_frame(r, 1024)?).map_err(|_| CodecError::Utf8)?,
+            ..target.table.clone()
+        };
+        let value = Self { target, head, destination };
+        value.append(&mut Vec::new())?;
+        Ok(value)
+    }
+}
+
+pub(super) fn validate_name(original: &TableIdentity, name: &TableIdentity) -> Result<(), CodecError> {
+    use crate::managed::iceberg::VisibleNames;
+    if original.tenant != name.tenant || original.catalog != name.catalog
+        || name.schema == VisibleNames::RESERVED || VisibleNames::reserved_table(&name.table)
+        || name.schema.len() > 1024 || name.table.len() > 1024 {
+        return Err(CodecError::Inconsistent);
+    }
+    name.append(&mut Vec::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

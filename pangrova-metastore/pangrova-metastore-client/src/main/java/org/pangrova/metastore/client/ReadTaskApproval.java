@@ -198,6 +198,43 @@ public final class ReadTaskApproval {
         return nativeSource(target, input, task, prefix, first);
     }
 
+    /** Original positive source cut used only for downstream exchange consumers. */
+    public record ShuffleInput(IcebergInputReader.Target target, IcebergInputReader.Input input,
+            org.pangrova.protocol.v2.DataSplit original) {}
+
+    /** Every original is signed independently in unsigned table UUID order under one query identity. */
+    public static ByteString nativeShuffleConsumer(TaskRequest task, java.util.List<ShuffleInput> inputs,
+            ByteString caller, int port) {
+        var sources = java.util.List.copyOf(inputs);
+        if (sources.size() < 2 || sources.size() > 16 || task.getSplitsCount() != 0
+                || task.getExchangeInputsCount() == 0) {
+            throw new SecurityException("Missing original exchange input set");
+        }
+        var prefix = org.pangrova.protocol.catalog.RemoteShuffleAdmission.nativeConsumerSelection(
+                task, sources.size(), caller, port);
+        return ByteString.copyFrom(SourceCatalogIntentCodec.encode(out -> {
+            prefix.writeTo(out);
+            String previous = "";
+            var names = new java.util.HashSet<String>();
+            var roots = new java.util.HashSet<String>();
+            var memberships = new java.util.HashSet<String>();
+            long revision = sources.get(0).target().authorizationRevision();
+            for (var source : sources) {
+                var input = source.input();
+                String uuid = input.uuid().toString();
+                if (previous.compareTo(uuid) >= 0 || source.target().authorizationRevision() != revision
+                        || !names.add(source.original().getSourceId()) || !roots.add(input.table().location())
+                        || !memberships.add(input.membershipSha256().orElseThrow())
+                        || input.snapshot().snapshotId() <= 0) {
+                    throw new SecurityException("Changed exchange source set");
+                }
+                previous = uuid;
+                out.writeLong(input.snapshot().snapshotId());
+                nativeSource(source.target(), input, task, ByteString.EMPTY, source.original()).writeTo(out);
+            }
+        }));
+    }
+
     private static ByteString selected(IcebergInputReader.Target target, IcebergInputReader.Input input,
             TaskRequest task, ByteString prefix) {
         return selected(target, input, task, prefix, task.getSplits(0));

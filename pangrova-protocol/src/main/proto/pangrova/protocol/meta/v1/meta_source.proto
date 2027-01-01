@@ -299,6 +299,7 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_PAIMON_ADD_COLUMN = 59;
   SOURCE_INTENT_KIND_PAIMON_DROP_EMPTY = 110;
   SOURCE_INTENT_KIND_PAIMON_DROP_PUBLISHED = 111;
+  SOURCE_INTENT_KIND_PAIMON_RENAME = 112;
   SOURCE_INTENT_KIND_PRIVILEGE = 50;
   SOURCE_INTENT_KIND_EMBEDDING = 58;
   SOURCE_INTENT_KIND_AI_MODEL = 108;
@@ -374,6 +375,7 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope paimon_add_column = 40;
     IntentEnvelope paimon_drop_empty = 90;
     IntentEnvelope paimon_drop_published = 91;
+    IntentEnvelope paimon_rename = 92;
     IntentEnvelope privilege = 31;
     IntentEnvelope embedding = 39;
     IntentEnvelope ai_model = 88;
@@ -794,6 +796,7 @@ message SourceAuthorityMutationReceipt {
     SourcePaimonAddColumnOutcome paimon_add_column = 43;
     bytes paimon_drop_empty_sha256 = 93;
     bytes paimon_drop_published_sha256 = 94;
+    bytes paimon_rename_sha256 = 95;
     SourcePrivilegeOutcome privilege = 34;
     SourceIndexOutcome index = 38;
     SourceEmbeddingOutcome embedding = 42;
@@ -1423,6 +1426,7 @@ message ManagedPaimonDropQuery {
   string table = 2;
   uint64 authorization_revision = 3;
   bool include_published = 4;
+  bool rename_table = 5;
 }
 
 message ManagedPaimonDropHead {
@@ -1436,6 +1440,7 @@ message ManagedPaimonDropObservation {
   string namespace = 1;
   string table = 2;
   bytes table_uuid = 3;
+  // After a rename the DDL precondition also binds the logical name and binding revision.
   bytes declaration_sha256 = 4;
   uint64 schema_revision = 5;
   uint64 authorization_revision = 6;
@@ -3515,6 +3520,15 @@ message ReadLanceMaintenanceSourceRequest {
   bytes security_sha256 = 7;
 }
 message LanceDeclarationObservation {
+  // Present after a rename. The original declaration and native root remain immutable.
+  message NameBinding {
+    string original_table = 1;
+    string current_table = 2;
+    bytes table_uuid = 3;
+    bytes declaration_sha256 = 4;
+    uint64 applied_revision = 5;
+  }
+  NameBinding name_binding = 33;
   ReadLanceDeclarationRequest selection = 1;
   RaftLogId applied = 2;
   AnchorInstant observed_at = 3;
@@ -3644,6 +3658,7 @@ message ReadLanceNamespaceRequest {
     DESCRIBE_TABLE = 5;
     // Resolve one exact DROP precondition, including an already published table.
     DROP_TABLE = 6;
+    RENAME_TABLE = 7;
   }
   Purpose purpose = 2;
 }
@@ -3653,9 +3668,10 @@ message LanceNamespaceObservation {
   bool live = 3;
   message Table {
     bytes uuid = 1;
+    // After a rename the DDL precondition binds the original declaration, current name and binding revision.
     bytes declaration_sha256 = 2;
     uint64 version = 3;
-    // Only for DROP_TABLE when version is positive. Never expose a writable physical handle.
+    // Only for DROP_TABLE or RENAME_TABLE when version is positive. Never expose a writable physical handle.
     bytes head_sha256 = 4;
   }
   Table table = 4;

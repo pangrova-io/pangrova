@@ -55,7 +55,7 @@ public final class RealtimeEventPostingClient {
         return true;
     }
 
-    /** Reopen only the admitted Dataset's original initialized base and physical declaration. */
+    /** Reopen only the admitted Dataset's initialized or merged base and physical declaration. */
     public RealtimeEventPublicationObservation historyBase(Call call, ReadRealtimeEventPublicationRequest selection,
             DdlOwner owner, String acceptanceSha256, RetainedEventDataset dataset) {
         if (!dataset.tenant().equals(selection.getTenant())) throw invalid(ERROR);
@@ -76,7 +76,9 @@ public final class RealtimeEventPostingClient {
                 || row.getTableUuid().size() != 16 || row.getTableId().isBlank() || row.getGeneration() <= 0
                 || !row.getUri().startsWith("s3://") || row.getScopeSha256().size() != 32
                 || row.getMembership().size() != 32 || row.getSchemaSha256().size() != 32
-                || row.getStore().isBlank() || row.getRows() != 0 || row.hasMergedData()
+                || row.getStore().isBlank() || row.getRows() < 0 || row.hasMergedData() != (row.getRows() > 0)
+                || row.hasMergedData() && (row.getMergedData().getVersionId().isBlank()
+                        || row.getMergedData().getSizeBytes() <= 0 || row.getMergedData().getSha256().size() != 32)
                 || !row.hasManifest() || !row.hasTransaction() || row.getStagesCount() != 0
                 || !row.getSeal().isEmpty()) throw invalid(ERROR);
         return row;

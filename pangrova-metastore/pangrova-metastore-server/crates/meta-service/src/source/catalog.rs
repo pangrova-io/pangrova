@@ -292,6 +292,7 @@ pub(super) async fn read_managed_iceberg(
         }
         Query::PaimonDrop(v) => Q::PaimonDrop {
             include_published: v.include_published,
+            rename_table: v.rename_table,
             namespace: namespace(v.namespace)?,
             table: namespace(v.table)?,
             authorization_revision: revision(Some(v.authorization_revision))?,
@@ -432,6 +433,10 @@ pub(super) async fn read_managed_iceberg(
             )
             .await?;
         let value = &v.value;
+        let ddl_digest = if drop_projection {
+            value.paimon_schema.as_ref().map(|schema| schema.ddl_digest())
+                .transpose().map_err(|_| ReadFailure::Unavailable)?
+        } else { None };
         let namespaces = value
             .namespaces
             .iter()
@@ -499,7 +504,7 @@ pub(super) async fn read_managed_iceberg(
                 present: value.present,
                 visible_namespaces,
                 visible_tables,
-                paimon_drop: value.paimon_schema.as_ref().filter(|_| drop_projection).map(|schema| {
+                paimon_drop: value.paimon_schema.as_ref().zip(ddl_digest).map(|(schema, digest)| {
                     let d = &schema.declaration;
                     wire::ManagedPaimonDropObservation {
                         published: schema.drop_head.as_ref().map(|head| wire::ManagedPaimonDropHead {
@@ -508,10 +513,10 @@ pub(super) async fn read_managed_iceberg(
                             published_reference: head.reference.0.to_vec(),
                             publication_sha256: head.digest.to_vec(),
                         }),
-                        namespace: d.table.schema.clone(),
-                        table: d.table.table.clone(),
+                        namespace: schema.current_name.schema.clone(),
+                        table: schema.current_name.table.clone(),
                         table_uuid: d.uuid.to_vec(),
-                        declaration_sha256: schema.declaration_sha256.to_vec(),
+                        declaration_sha256: digest.to_vec(),
                         schema_revision: schema.schema_revision,
                         authorization_revision: schema.authorization_revision,
                     }
@@ -529,8 +534,8 @@ pub(super) async fn read_managed_iceberg(
                                 mask: c.mask.clone(),
                             }).collect(),
                         }),
-                        namespace: d.table.schema.clone(),
-                        table: d.table.table.clone(),
+                        namespace: schema.current_name.schema.clone(),
+                        table: schema.current_name.table.clone(),
                         table_uuid: d.uuid.to_vec(),
                         root: d.root.clone(),
                         storage_namespace_sha256: d.storage_namespace_sha256.to_vec(),

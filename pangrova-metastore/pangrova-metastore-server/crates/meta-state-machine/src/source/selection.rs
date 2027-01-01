@@ -10,12 +10,16 @@ mod quality;
 mod semantic;
 
 pub(super) fn checked_acl(raw: &[u8], id: AclIdentity, previous: u64) -> io::Result<AclCell> {
+    checked_acl_record(raw, id, previous).map(|(_, cell)| cell)
+}
+
+fn checked_acl_record(raw: &[u8], id: AclIdentity, previous: u64) -> io::Result<(u64, AclCell)> {
     let (revision, cell) = AclCell::decode(raw).map_err(err)?;
     prior(revision, previous)?;
     if cell.identity() != id {
         return Err(err("selected ACL key/body mismatch"));
     }
-    Ok(cell)
+    Ok((revision, cell))
 }
 
 mod lance_genesis;
@@ -142,13 +146,17 @@ impl<'a, 'b> Selected<'a, 'b> {
         Ok((!self.exhausted).then_some(effective))
     }
     pub(super) fn acl(&mut self, id: AclIdentity) -> io::Result<Option<AclCell>> {
+        Ok(self.acl_record(id)?.map(|(_, cell)| cell))
+    }
+
+    pub(super) fn acl_record(&mut self, id: AclIdentity) -> io::Result<Option<(u64, AclCell)>> {
         let Some(raw) = self.get(id.key(self.generation).map_err(err)?)? else {
             return Ok(None);
         };
-        checked_acl(&raw, id, self.previous).map(Some)
+        checked_acl_record(&raw, id, self.previous).map(Some)
     }
     /// Bounded enumeration of unclaimed restricted Paimon read cells for one
-    /// exact table and incarnation so a single CREATE can bind the first
+    /// exact table and incarnation so CREATE or RENAME can bind the first
     /// occupant without changing every principal's signed obligation.
     pub(super) fn claimable_paimon_restricted_reads(
         &mut self,

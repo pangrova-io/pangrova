@@ -698,7 +698,8 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED, "Missing native Shuffle proof");
         }
         proof.requireFresh();
-        // Empty producers and exchange-only consumers never access source objects.
+        // Meta has verified the complete signed input set, including the membership of every upstream source.
+        // Empty producers and exchange-only consumers have no local source files to reopen through the SDK.
         if (task.getSplitsCount() == 0) return;
         if (!(materializationReadVerifier instanceof org.pangrova.worker.task.admission.ShuffleNativeReadVerifier verifier)) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED, "Missing native proof reader");

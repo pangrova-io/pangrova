@@ -171,6 +171,7 @@ impl SignedReadTaskApproval {
         let mut lance_ordinary = None;
         let mut remote_shuffle = None;
         let mut shuffle_native = false;
+        let mut shuffle_additional_inputs = Vec::new();
         let mut generation = None;
         let (iceberg, quality) = if self.is_generation() {
             input = input.strip_prefix(Self::GENERATION)?;
@@ -188,11 +189,18 @@ impl SignedReadTaskApproval {
             // Signed independently of the coordinates. A recovery owner can
             // consume approved exchange inputs, never open another scan.
             let kind = input.split_off(..1)?[0];
-            if kind > 3 { return None; }
+            if kind > 3 && kind != 5 { return None; }
             let exchange = kind & 1 != 0;
-            shuffle_native = kind & 2 != 0;
+            shuffle_native = kind & 2 != 0 || kind == 5;
             remote_shuffle = Some((partition, port, exchange));
-            (Some(Box::new(iceberg_selection(&mut input, false)?)), None)
+            let selection = if kind == 5 {
+                let (first, rest) = native_exchange_inputs(&mut input)?;
+                shuffle_additional_inputs = rest;
+                first
+            } else {
+                iceberg_selection(&mut input, false)?
+            };
+            (Some(Box::new(selection)), None)
         } else if self.is_lance_quality(){
             use meta_protocol::{source::lance::quality_read,task::window::QualityReadStage,managed::iceberg::QualityTaskApproval};
             input=input.strip_prefix(Self::QUALITY_LANCE)?;
@@ -623,6 +631,7 @@ impl SignedReadTaskApproval {
             indexed,
             remote_shuffle,
             shuffle_native,
+            shuffle_additional_inputs,
             lance_ordinary,
             ordinary_scalar,protected_lance,lance_quality,dataset_snapshot,dataset_flight,
             realtime_event,
@@ -795,6 +804,38 @@ fn iceberg_selection(
     // original seal. Both the plan hash and the seal are covered by the signature.
     digest(input)?;
     let data_sha256 = digest(input)?;
+    iceberg_source(input, insert, data_sha256)
+}
+
+/// A multi-input exchange binds one plan and the complete UUID-ordered vector of
+/// native snapshots. It has no scan split and cannot authorize a producer.
+fn native_exchange_inputs(
+    input: &mut &[u8],
+) -> Option<(meta_protocol::managed::iceberg::IcebergTaskSelection,
+             Vec<meta_protocol::managed::iceberg::IcebergTaskSelection>)> {
+    digest(input)?;
+    let count = usize::from(*input.split_off_first()?);
+    if !(2..=16).contains(&count) { return None; }
+    let first = iceberg_source(input, false, [0; 32])?;
+    if first.table_uuid == [0; 16] { return None; }
+    let mut last = first.table_uuid;
+    let mut rest = Vec::with_capacity(count - 1);
+    for _ in 1..count {
+        let next = iceberg_source(input, false, [0; 32])?;
+        if next.table_uuid <= last || next.authorization_revision != first.authorization_revision {
+            return None;
+        }
+        last = next.table_uuid;
+        rest.push(next);
+    }
+    Some((first, rest))
+}
+
+fn iceberg_source(
+    input: &mut &[u8],
+    insert: bool,
+    data_sha256: [u8; 32],
+) -> Option<meta_protocol::managed::iceberg::IcebergTaskSelection> {
     let snapshot_id = if insert && input.starts_with(&(-1i64).to_be_bytes()) {
         input.split_off(..8)?;
         0

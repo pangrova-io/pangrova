@@ -21,6 +21,7 @@ import org.pangrova.protocol.v2.TaskRequest;
 import java.nio.ByteBuffer;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Set;
 
 /** A managed read partition, with every network endpoint and capability inside the signed canonical request. */
 @Internal
@@ -28,6 +29,9 @@ public final class RemoteShuffleAdmission {
     private static final ByteString MARKER = SubmitTaskRequest.REMOTE_SHUFFLE_PREFIX;
     private static final int COORDINATES = 2 * Integer.BYTES;
     private static final int DIGEST = 32;
+    private static final int KIND = MARKER.size() + COORDINATES + DIGEST + Short.BYTES;
+    private static final byte NATIVE_CONSUMER = 5;
+    private static final int MAX_SOURCES = 16;
 
     private RemoteShuffleAdmission() {}
 
@@ -64,9 +68,27 @@ public final class RemoteShuffleAdmission {
 
     /** The signed task kind separates native membership from the single-file metadata roster. */
     public static boolean nativeInput(ByteString approval) {
-        int kind = MARKER.size() + COORDINATES + DIGEST + Short.BYTES;
-        return approval.startsWith(MARKER) && approval.size() > kind
-                && (approval.byteAt(kind) == 2 || approval.byteAt(kind) == 3);
+        return approval.startsWith(MARKER) && approval.size() > KIND
+                && (approval.byteAt(KIND) == 2 || approval.byteAt(KIND) == 3 || approval.byteAt(KIND) == NATIVE_CONSUMER);
+    }
+
+    /** Exchange-only stages have one signed set of upstream snapshots and no local partition. */
+    public static ByteString nativeConsumerSelection(TaskRequest task, int count, ByteString caller, int port) {
+        if (count < 2 || count > MAX_SOURCES || caller.size() != DIGEST || port < 1 || port > 65535
+                || inputKind(task) != 1) throw denied();
+        return prefix(task, true).concat(caller)
+                .concat(ByteString.copyFrom(ByteBuffer.allocate(Short.BYTES + 1).putShort((short) port)
+                        .put(NATIVE_CONSUMER).array()))
+                .concat(task.getSubstraitPlanChecksum().getDigest()).concat(ByteString.copyFrom(new byte[]{(byte) count}));
+    }
+
+    /** Decode all source commitments. The Worker separately checks the Meta reply for the same seal and approval. */
+    public static RemoteShuffleSources nativeSources(ByteString approval) {
+        if (!nativeInput(approval) || approval.size() > SubmitTaskRequest.MAX_READ_APPROVAL_BYTES) throw denied();
+        var data = approval.asReadOnlyByteBuffer();
+        if (data.remaining() < KIND + 1 + DIGEST) throw denied();
+        data.position(KIND + 1 + DIGEST);
+        return RemoteShuffleSources.decode(data, approval.byteAt(KIND) == NATIVE_CONSUMER, MAX_SOURCES);
     }
 
     public static ByteString nativeSelection(TaskRequest task, DataSplit original, ByteString caller, int port) {
@@ -140,7 +162,10 @@ public final class RemoteShuffleAdmission {
         int offset = prefix.size() + DIGEST + Short.BYTES;
         if (approval.size() > SubmitTaskRequest.MAX_READ_APPROVAL_BYTES
                 || approval.size() <= offset + 1 + 2 * DIGEST + Long.BYTES || !approval.startsWith(prefix)) throw denied();
-        if (approval.byteAt(offset) != inputKind(task) + (nativeInput ? 2 : 0)) throw denied();
+        if (approval.byteAt(offset) == NATIVE_CONSUMER) {
+            if (inputKind(task) != 1) throw denied();
+        } else if (approval.byteAt(offset) != inputKind(task) + (nativeInput ? 2 : 0)) throw denied();
+        if (nativeInput) nativeSources(approval).require(task);
         var source = approval.substring(offset + 1);
         var plan = task.getSubstraitPlanChecksum().getDigest();
         if (!source.startsWith(plan)
@@ -169,6 +194,8 @@ public final class RemoteShuffleAdmission {
                 || !task.getSecurity().getPolicyContextHash().matches("[a-f0-9]{64}")
                 || !task.getSecurity().getPolicyContextHash().equals(
                         options.getSessionPropertiesMap().get("pangrova.policy_context_hash"))) throw denied();
+        if (!org.pangrova.protocol.checksum.ProtocolChecksums.sha256(task.getSubstraitPlan())
+                .equals(task.getSubstraitPlanChecksum())) throw denied();
         var plan = ManagedReadPlan.parse(task.getSubstraitPlan());
         if (plan.getRelationsCount() != 1 || !plan.getRelations(0).hasRoot()) throw denied();
         var root = plan.getRelations(0).getRoot().getInput();
@@ -218,7 +245,15 @@ public final class RemoteShuffleAdmission {
         if (cursor != count) throw denied();
     }
 
-    private static void sources(TaskRequest task, Rel root, boolean nativeInput) {
+    /** The same physical exchange inputs verified at Worker admission, including intermediate stages. */
+    public static Set<Integer> upstreamStages(TaskRequest task) {
+        var plan = ManagedReadPlan.parse(task.getSubstraitPlan());
+        if (plan.getRelationsCount() != 1 || !plan.getRelations(0).hasRoot()) throw denied();
+        return sources(task, plan.getRelations(0).getRoot().getInput(), true);
+    }
+
+    private static Set<Integer> sources(TaskRequest task, Rel root, boolean nativeInput) {
+        var upstream = new java.util.HashSet<Integer>();
         var inputs = new HashMap<String, ExchangeInputBinding>();
         for (var input : task.getExchangeInputsList()) {
             var source = input.getExternal();
@@ -248,12 +283,14 @@ public final class RemoteShuffleAdmission {
                         || detail.getUpstreamStageId() < 0 || detail.getUpstreamStageId() == detail.getDownstreamStageId()
                         || detail.getBatchSerde() != BatchSerde.BATCH_SERDE_ARROW_BATCH
                         || !detail.getRequireComplete()) throw denied();
+                upstream.add(detail.getUpstreamStageId());
             } else if (!(rel.hasAggregate() || rel.hasProject() || rel.hasFilter() || rel.hasSort()
                     || rel.hasFetch() || rel.hasJoin() || rel == root && rel.hasExchange())) {
                 throw denied();
             }
         }
         if (!inputs.isEmpty() || scans != (leaf ? 1 : 0)) throw denied();
+        return Set.copyOf(upstream);
     }
 
     private static org.pangrova.protocol.v2.ExchangeInputDetail detail(Rel relation) {

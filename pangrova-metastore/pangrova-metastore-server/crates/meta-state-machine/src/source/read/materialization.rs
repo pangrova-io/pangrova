@@ -242,7 +242,7 @@ fn physical(selected:&mut Selected<'_, '_>,query:&PublicationQuery,acl:&ScopePri
 /// current physical publication this never authorizes reopening old native data.
 fn retained(selected:&mut Selected<'_, '_>,query:&PublicationQuery,acl:&ScopePrivileges<'_>,now:InstantValue,through:InstantValue)
     ->io::Result<Option<PublicationRead>>{
-    use meta_protocol::source::materialization::{capture_key,head_key,retained_source_prefix,Attempt,RetainedObservation,RetainedRole};
+    use meta_protocol::source::materialization::{capture_key,head_key,Attempt,RetainedObservation};
     let Some(wanted)=&query.retained else{return Ok(None)};
     let g=selected.generation;
     let Some(CatalogCell::Current(catalog))=selected.catalog(catalog::catalog_current_key(g,&wanted.name.catalog).map_err(err)?)? else{return Ok(None)};
@@ -253,41 +253,13 @@ fn retained(selected:&mut Selected<'_, '_>,query:&PublicationQuery,acl:&ScopePri
     let Some((cut,Cell::Capture(capture)))=selected.table_cell(capture_key(g,&wanted.generation).map_err(err)?)? else{return Ok(None)};
     if cut>at||capture.applied.index!=cut||capture.refresh.generation()!=wanted.generation
         || capture.declaration.identity!=row.identity||capture.refresh.request.identity!=row.identity {return Ok(None)}
-    let Some(seal)=capture.retained_target_sha256 else{return Ok(None)};
-    let Some(origin)=capture.history_origin else{return Ok(None)};
     let attempt=Attempt::selected_origin(&capture.refresh,capture.accepted_at,Some(capture.published_at),capture.history_origin);
     if selected.table_cell::<Cell>(attempt.key(g).map_err(err)?)?!=Some((cut,Cell::Attempt(Box::new(attempt.clone())))){return Ok(None)}
     let interval = capture.refresh.interval.as_ref();
-    let mut sources = Vec::with_capacity(if interval.is_some() { 3 } else { 1 });
-    let mut source_revision = None;
-    for role in [RetainedRole::Target,RetainedRole::Before,RetainedRole::BasePhysical] {
-        let mut key=retained_source_prefix(g,&capture.refresh.request.owner.execution_id).map_err(err)?;key.push(role as u8);
-        let entry=selected.table_cell::<Cell>(key)?;
-        if role != RetainedRole::Target && interval.is_none() {
-            if entry.is_some() { return Ok(None); }
-            continue;
-        }
-        let Some((at,Cell::RetainedSource(source)))=entry else{return Ok(None)};
-        let req=&capture.refresh.request;
-        // Release and the three reverse-index deletions share one committed revision.
-        if source_revision.replace(at).is_some_and(|revision| revision != at)
-            || source.role != role || source.owner != req.owner || source.acceptance != req.acceptance
-            || source.subject != req.identity.subject || source.incarnation != req.identity.incarnation
-            || source.definition_revision != origin.definition_revision
-            || source.held_at.index >= cut || !source.held_at.at_or_before(capture.applied)
-        {
-            return Ok(None);
-        }
-        if role == RetainedRole::Target
-            && (source.original_digest().map_err(err)? != seal || !source.matches_refresh(&capture.refresh))
-        {
-            return Ok(None);
-        }
-        if !crate::source::apply::retained::original_custody(selected, at, &source, capture.published_at, now)? {
-            return Ok(None);
-        }
-        sources.push(*source);
-    }
+    let Some(sources) = crate::source::apply::retained::published_sources(selected, &capture, now)?
+    else {
+        return Ok(None);
+    };
     if interval.is_some() && !published_interval_matches(selected, &capture, &sources)? {
         return Ok(None);
     }

@@ -519,13 +519,15 @@ public final class PaimonCatalogClient {
     }
 
     /** Read the name and current publication together. Only authorized absence can satisfy IF EXISTS. */
-    public Optional<PaimonTableRetirement> selectDrop(SourceCatalogIntentCodec.DdlOwner owner, String acceptance,
+    public Optional<PaimonTableChange> selectTableChange(SourceCatalogIntentCodec.DdlOwner owner, String acceptance,
             String tenant, String actor, String catalog, String incarnation, long catalogRevision,
-            String schema, String table, long authorizationRevision, Instant deadline, MetaCallDeadline workflow) {
+            String schema, String table, long authorizationRevision, Optional<TableRenameTarget> destination,
+            Instant deadline, MetaCallDeadline workflow) {
         if (!certificate.equals(owner.coordinatorCertificate())) throw Status.PERMISSION_DENIED.asRuntimeException();
         workflow.limit(deadline);
         var selector = ManagedPaimonDropQuery.newBuilder().setNamespace(schema).setTable(table)
-                .setAuthorizationRevision(authorizationRevision).setIncludePublished(true);
+                .setAuthorizationRevision(authorizationRevision).setIncludePublished(true)
+                .setRenameTable(destination.isPresent());
         var request = ReadManagedIcebergCatalogRequest.newBuilder().setRoute(route)
                 .setTenant(tenant).setPrincipal(actor).setCatalog(catalog)
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).setPaimonDrop(selector).build();
@@ -534,9 +536,9 @@ public final class PaimonCatalogClient {
         var response = MetaClient.unary(channel, method, request, MAX_FRAME, workflow);
         if (response.hasUnavailable()) {
             if (response.getUnavailable().getReason() == Reason.PERMISSION_DENIED) {
-                throw new SecurityException("Paimon DROP is not authorized");
+                throw new SecurityException("Paimon table DDL is not authorized");
             }
-            throw new IllegalStateException("Paimon DROP identity unavailable");
+            throw new IllegalStateException("Paimon table DDL identity unavailable");
         }
         var expires = ManagedCatalogObservation.requirePaimonDrop(route, response, catalog, incarnation,
                 catalogRevision, deadline);
@@ -548,52 +550,37 @@ public final class PaimonCatalogClient {
                 || row.getTableUuid().size() != 2 * Long.BYTES || authorizationRevision != row.getAuthorizationRevision()
                 || row.getSchemaRevision() <= 0
                 || Long.compareUnsigned(row.getSchemaRevision(), value.getApplied().getIndex()) > 0) {
-            throw invalid("Paimon DROP observation differs from the selected table");
+            throw invalid("Paimon table DDL observation differs from the selected table");
         }
-        Optional<PaimonTableRetirement.PublishedHead> published = Optional.empty();
+        Optional<PaimonTableChange.PublishedHead> published = Optional.empty();
         if (row.hasPublished()) {
             var head = row.getPublished();
             if (head.getPublishedReference().size() != 2 * Long.BYTES
                     || Long.compareUnsigned(head.getAppliedRevision(), value.getApplied().getIndex()) > 0) {
-                throw invalid("Paimon DROP publication differs from the selected read view");
+                throw invalid("Paimon table DDL publication differs from the selected read view");
             }
             var reference = head.getPublishedReference().asReadOnlyByteBuffer();
-            published = Optional.of(new PaimonTableRetirement.PublishedHead(head.getAppliedRevision(),
+            published = Optional.of(new PaimonTableChange.PublishedHead(head.getAppliedRevision(),
                     head.getSnapshotId(), new UUID(reference.getLong(), reference.getLong()),
                     SourceAuthorityChecks.digest(head.getPublicationSha256())));
         }
         var id = row.getTableUuid().asReadOnlyByteBuffer();
-        return Optional.of(new PaimonTableRetirement(owner, acceptance, tenant, actor, authorizationRevision,
+        return Optional.of(new PaimonTableChange(owner, acceptance, tenant, actor, authorizationRevision,
                 catalog, schema, table, incarnation, catalogRevision, new UUID(id.getLong(), id.getLong()),
-                SourceAuthorityChecks.digest(row.getDeclarationSha256()), row.getSchemaRevision(), published, expires));
+                SourceAuthorityChecks.digest(row.getDeclarationSha256()), row.getSchemaRevision(), published,
+                destination, expires));
     }
 
-    public long dropEmpty(PaimonTableRetirement intent, MetaCallDeadline workflow) {
-        if (intent.published().isPresent()) throw invalid("Expected an unpublished Paimon table");
-        return retire(intent, workflow);
-    }
-
-    public long dropPublished(PaimonTableRetirement intent, MetaCallDeadline workflow) {
-        if (intent.published().isEmpty()) throw invalid("Missing Paimon publication for DROP");
-        return retire(intent, workflow);
-    }
-
-    /** Commit the original name removal once. An unknown response may only resolve that original. */
-    private long retire(PaimonTableRetirement intent, MetaCallDeadline workflow) {
+    /** Commit one signed binding change. An unknown response may only resolve that original. */
+    public long applyTableChange(PaimonTableChange intent, MetaCallDeadline workflow) {
         if (!certificate.equals(intent.owner().coordinatorCertificate())) throw Status.PERMISSION_DENIED.asRuntimeException();
         workflow.limit(intent.deadline());
         var request = intent.request(route);
         try {
             var row = SourceMutation.submit(channel, request, intent.deadline(), workflow, MAX_FRAME);
             SourceAuthorityChecks.requireReceipt(request, row);
-            boolean published = intent.published().isPresent();
-            long selectedRevision = intent.published().map(PaimonTableRetirement.PublishedHead::appliedRevision)
-                    .orElse(intent.schemaRevision());
-            if (!(published ? row.hasPaimonDropPublishedSha256() : row.hasPaimonDropEmptySha256())
-                    || !SourceAuthorityChecks.digestMatches(intent.statementSha256(),
-                    published ? row.getPaimonDropPublishedSha256() : row.getPaimonDropEmptySha256())
-                    || row.getAppliedRevision() <= selectedRevision) {
-                throw invalid("Paimon receipt does not bind the original DROP");
+            if (!intent.matches(row)) {
+                throw invalid("Paimon receipt does not bind the original table change");
             }
             return row.getAppliedRevision();
         } catch (SourceMutation.Declined declined) {

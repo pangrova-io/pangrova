@@ -349,10 +349,11 @@ public final class SourceCatalogAclView {
                     && (c.provider().equals("iceberg")
                             || c.provider().equals("lance")
                                     && (action == ManagedDdl.CREATE_TABLE || action == ManagedDdl.CREATE_SCHEMA
-                                        || action == ManagedDdl.DROP_SCHEMA || action == ManagedDdl.DROP)
+                                        || action == ManagedDdl.DROP_SCHEMA || action == ManagedDdl.DROP
+                                        || action == ManagedDdl.RENAME_TABLE)
                             || c.provider().equals("paimon")
                                     && (action == ManagedDdl.CREATE_TABLE || action == ManagedDdl.ALTER
-                                        || action == ManagedDdl.DROP))).isPresent();
+                                        || action == ManagedDdl.DROP || action == ManagedDdl.RENAME_TABLE))).isPresent();
         }
 
         /** A name-only grant cannot follow replacement of an Iceberg table UUID. */
@@ -476,6 +477,11 @@ public final class SourceCatalogAclView {
 
         public boolean canSelectTable(String catalog, String schema, String table) {
             return schema != null && table != null && authorized(Privilege.SELECT, catalog, schema, table);
+        }
+
+        /** A table-name grant cannot authorize the new occupant of a reused name. */
+        public boolean canSelectAllTables(String catalog, String schema) {
+            return schema != null && authorizedScope("SELECT", catalog, schema, null);
         }
 
         /** Server-side single-target decision must not contradict its own verified grant snapshot. */

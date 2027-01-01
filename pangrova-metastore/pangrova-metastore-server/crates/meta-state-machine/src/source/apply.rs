@@ -268,6 +268,9 @@ impl Transition<'_> {
             SourceIntent::PaimonDropEmpty(i) => self.paimon_retire(
                 selected, paimon::retirement::Retirement::Empty(i),
             ),
+            SourceIntent::PaimonRename(i) => self.paimon_retire(
+                selected, paimon::retirement::Retirement::Rename(i),
+            ),
             SourceIntent::PaimonDropPublished(i) => self.paimon_retire(
                 selected, paimon::retirement::Retirement::Published(i),
             ),
