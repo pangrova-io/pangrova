@@ -1,12 +1,19 @@
 package org.pangrova.protocol.catalog;
 
 import com.google.protobuf.ByteString;
+import io.substrait.proto.Expression;
+import io.substrait.proto.FilterRel;
+import io.substrait.proto.FunctionArgument;
 import io.substrait.proto.Plan;
 import io.substrait.proto.Rel;
 import io.substrait.proto.SetRel;
+import io.substrait.proto.SimpleExtensionDeclaration;
+import io.substrait.proto.SimpleExtensionURN;
+import io.substrait.proto.Type;
 import org.junit.jupiter.api.Test;
-import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.enums.ChangeSetMode;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
@@ -17,8 +24,11 @@ import org.pangrova.protocol.v2.TaskRequest;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -28,6 +38,62 @@ class MaterializationIntervalTaskContractTest {
     private static final UUID GENERATION=new UUID(3,4);
     private static final String BASE="__pangrova_mat_"+GENERATION.toString().replace("-","");
     private static final ByteString DIGEST=ProtocolChecksums.sha256(new byte[]{1}).getDigest();
+    private static final Type BOOLEAN=Type.newBuilder().setBool(Type.Boolean.newBuilder()
+            .setNullability(Type.Nullability.NULLABILITY_NULLABLE)).build();
+    private static final int AND=1,OR=2,NOT=3,IS_NULL=4,IS_NOT_NULL=5,EQUAL=6;
+    private static final Map<Integer,Extension> EXTENSIONS=Map.of(
+            AND,new Extension("extension:io.substrait:functions_boolean","and:"),
+            OR,new Extension("extension:io.substrait:functions_boolean","or:"),
+            NOT,new Extension("extension:io.substrait:functions_boolean","not:"),
+            IS_NULL,new Extension("extension:io.substrait:functions_comparison","is_null:i64"),
+            IS_NOT_NULL,new Extension("extension:io.substrait:functions_comparison","is_not_null:i64"),
+            EQUAL,new Extension("extension:io.substrait:functions_comparison","equal:i64_i64"));
+    private record Extension(String urn,String name){}
+
+    private static final class Expressions {
+        private final Set<Integer> used=new LinkedHashSet<>();
+
+        Expression field(int ordinal){return Expression.newBuilder()
+                .setSelection(Expression.FieldReference.newBuilder().setRootReference(Expression.FieldReference.RootReference.getDefaultInstance())
+                        .setDirectReference(Expression.ReferenceSegment.newBuilder().setStructField(
+                                Expression.ReferenceSegment.StructField.newBuilder().setField(ordinal)))).build();}
+        Expression literal(long value){return Expression.newBuilder().setLiteral(Expression.Literal.newBuilder().setI64(value)).build();}
+        Expression call(int anchor,Expression... args){
+            used.add(anchor);
+            var b=Expression.ScalarFunction.newBuilder().setFunctionReference(anchor).setOutputType(BOOLEAN);
+            for(var arg:args)b.addArguments(FunctionArgument.newBuilder().setValue(arg));
+            return Expression.newBuilder().setScalarFunction(b).build();
+        }
+        Expression affected(List<List<String>> keys){
+            var terms=new ArrayList<Expression>();
+            for(var key:keys){
+                if(key.size()!=1)throw new IllegalArgumentException("one column test fixture");
+                String value=key.get(0);
+                terms.add(value==null?call(IS_NULL,field(0))
+                        :call(AND,call(IS_NOT_NULL,field(0)),call(EQUAL,field(0),literal(Long.parseLong(value)))));
+            }
+            if(terms.size()==1)return terms.get(0);
+            return call(OR,terms.toArray(Expression[]::new));
+        }
+        void addExtensions(Plan.Builder plan){
+            var urns=new ArrayList<String>();
+            if(used.stream().anyMatch(anchor->EXTENSIONS.get(anchor).urn().contains("functions_boolean"))){
+                urns.add("extension:io.substrait:functions_boolean");
+            }
+            if(used.stream().anyMatch(anchor->EXTENSIONS.get(anchor).urn().contains("functions_comparison"))){
+                urns.add("extension:io.substrait:functions_comparison");
+            }
+            for(int i=0;i<urns.size();i++)plan.addExtensionUrns(SimpleExtensionURN.newBuilder()
+                    .setExtensionUrnAnchor(i+1).setUrn(urns.get(i)));
+            for(var anchor:used){
+                var extension=EXTENSIONS.get(anchor);
+                int urn=urns.indexOf(extension.urn())+1;
+                plan.addExtensions(SimpleExtensionDeclaration.newBuilder().setExtensionFunction(
+                        SimpleExtensionDeclaration.ExtensionFunction.newBuilder().setFunctionAnchor(anchor)
+                                .setExtensionUrnReference(urn).setName(extension.name())));
+            }
+        }
+    }
 
     @Test void originalTwoRoleTaskCannotFallBackToSingleSourceAuthority()throws Exception{
         var task=task();var approval=approval(task);
@@ -35,8 +101,11 @@ class MaterializationIntervalTaskContractTest {
         assertThat(selected.baseGeneration()).isEqualTo(GENERATION);
         assertThat(MaterializationTaskContract.selected(task,approval).tableUuid()).isEqualTo(new UUID(31,41));
         assertThat(SubmitTaskRequest.decode(SubmitTaskRequest.from(task).encode(approval)).taskApproval()).isEqualTo(approval);
-        assertThat(MaterializationIntervalTaskContract.roles(task).base()).hasSize(1);
-        assertThat(MaterializationIntervalTaskContract.roles(task).target()).hasSize(1);
+        var roles=MaterializationIntervalTaskContract.roles(task);
+        assertThat(roles.base()).hasSize(1);
+        assertThat(roles.target()).hasSize(1);
+        assertThat(roles.partitionFilter()).isEmpty();
+        assertThat(roles.keyedFilter()).isEmpty();
         assertThatThrownBy(()->MaterializationTaskContract.nativePrefix(task)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(()->MaterializationTaskContract.dependencyPrefix(task)).isInstanceOf(IllegalArgumentException.class);
         for(var changed:List.of(task.toBuilder().clearSplits().addSplits(task.getSplits(1)).addSplits(task.getSplits(0)).build(),
@@ -44,52 +113,65 @@ class MaterializationIntervalTaskContractTest {
             assertThatThrownBy(()->MaterializationTaskContract.require(changed,approval)).isInstanceOf(IllegalArgumentException.class);
         }
     }
+
     @Test void exactPartitionReplacementDoesNotAliasAppendAuthority()throws Exception{
         var original=task();
         var next=MaterializationPartitionComplementTest.plan(Plan.parseFrom(original.getSubstraitPlan()).toBuilder());
         var set=next.getRelationsBuilder(0).getRootBuilder().getInputBuilder().getSetBuilder();
         var base=set.getInputs(0);
-        set.setInputs(0,Rel.newBuilder().setFilter(io.substrait.proto.FilterRel.newBuilder().setInput(base)
+        set.setInputs(0,Rel.newBuilder().setFilter(FilterRel.newBuilder().setInput(base)
                 .setCondition(MaterializationPartitionComplementTest.complement())));
-        var bytes=next.build().toByteString();
-        var partitioned=original.toBuilder().setSubstraitPlan(bytes).setSubstraitPlanChecksum(ProtocolChecksums.sha256(bytes)).build();
+        var partitioned=withPlan(original,next.build());
         var qualified=MaterializationIntervalTaskContract.selected(partitioned,approval(partitioned,2));
-        assertThat(qualified.mode()).isEqualTo(org.pangrova.connector.api.enums.ChangeSetMode.PARTITION_REPLACE);
+        assertThat(qualified.mode()).isEqualTo(ChangeSetMode.PARTITION_REPLACE);
+        assertThat(MaterializationIntervalTaskContract.roles(partitioned).partitionFilter()).isPresent();
+        assertThat(MaterializationIntervalTaskContract.roles(partitioned).keyedFilter()).isEmpty();
         assertThatThrownBy(()->MaterializationIntervalTaskContract.selected(partitioned,approval(partitioned,1))).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(()->MaterializationIntervalTaskContract.selected(original,approval(original,2))).isInstanceOf(IllegalArgumentException.class);
     }
-    @Test void keyedAndCdcApprovalTagsPreserveExactModeAndRejectUnknownOrUnfilteredTasks()throws Exception{
-        var original=task();
-        var next=MaterializationPartitionComplementTest.plan(Plan.parseFrom(original.getSubstraitPlan()).toBuilder());
-        var set=next.getRelationsBuilder(0).getRootBuilder().getInputBuilder().getSetBuilder();
-        var base=set.getInputs(0);
-        set.setInputs(0,Rel.newBuilder().setFilter(io.substrait.proto.FilterRel.newBuilder().setInput(base)
-                .setCondition(MaterializationPartitionComplementTest.complement())));
-        var bytes=next.build().toByteString();
-        var filtered=original.toBuilder().setSubstraitPlan(bytes).setSubstraitPlanChecksum(ProtocolChecksums.sha256(bytes)).build();
-        for(var mode:List.of(3,4)){
-            var selected=MaterializationIntervalTaskContract.selected(filtered,approval(filtered,mode));
-            assertThat(selected.mode()).isEqualTo(mode==3
-                    ?org.pangrova.connector.api.enums.ChangeSetMode.AFFECTED_KEY
-                    :org.pangrova.connector.api.enums.ChangeSetMode.CDC);
-            assertThat(selected.grouped()).isEqualTo(grouped(filtered,mode));
+
+    @Test void keyedAndCdcDualPredicatesBindExactMembershipAndRejectForeignOrMalformedPlans()throws Exception{
+        var keys=java.util.Arrays.asList(java.util.Collections.<String>singletonList(null),List.<String>of("17"));
+        var keyed=keyedTask(keys);
+        var roles=MaterializationIntervalTaskContract.roles(keyed);
+        assertThat(roles.keyedFilter()).isPresent();
+        assertThat(roles.partitionFilter()).isEmpty();
+        for(var mode:List.of(ChangeSetMode.AFFECTED_KEY,ChangeSetMode.CDC)){
+            var selected=MaterializationIntervalTaskContract.selected(keyed,approval(keyed,mode,keys));
+            assertThat(selected.mode()).isEqualTo(mode);
+            assertThat(selected.grouped()).isEqualTo(grouped(keyed,mode,keys));
+            MaterializationIntervalTaskContract.requireKeyedPlan(roles,mode,grouped(keyed,mode,keys));
         }
-        assertThat(MaterializationIntervalTaskContract.selected(original,approval(original,1)).grouped()).isNull();
-        // A keyed kind without its exact grouped section, or with another
-        // kind's membership, is never accepted as this interval.
-        for(var mode:List.of(3,4)){
-            assertThatThrownBy(()->MaterializationIntervalTaskContract.selected(filtered,approval(filtered,mode,false)))
+        for(var mode:List.of(ChangeSetMode.AFFECTED_KEY,ChangeSetMode.CDC)){
+            assertThatThrownBy(()->MaterializationIntervalTaskContract.selected(keyed,approval(keyed,mode,keys,false,mode)))
                     .isInstanceOf(IllegalArgumentException.class);
-            var foreign=mode==3?4:3;
-            assertThatThrownBy(()->MaterializationIntervalTaskContract.selected(filtered,approval(filtered,mode,true,foreign)))
+            var foreign=mode==ChangeSetMode.AFFECTED_KEY?ChangeSetMode.CDC:ChangeSetMode.AFFECTED_KEY;
+            assertThatThrownBy(()->MaterializationIntervalTaskContract.selected(keyed,approval(keyed,mode,keys,true,foreign)))
                     .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(()->MaterializationIntervalTaskContract.selected(keyed,
+                    approval(keyed,mode,List.of(List.of("99"))))).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(()->MaterializationIntervalTaskContract.selected(keyed,
+                    approval(keyed,mode,List.of(List.of("17"),List.of("23"))))).isInstanceOf(IllegalArgumentException.class);
         }
-        for(var invalid:List.of(0,5,255))
-            assertThatThrownBy(()->MaterializationIntervalTaskContract.selected(filtered,approval(filtered,invalid)))
-                    .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(()->MaterializationIntervalTaskContract.selected(original,approval(original,3)))
+        // An unfiltered two-read plan is not a keyed interval.
+        assertThatThrownBy(()->MaterializationIntervalTaskContract.selected(task(),approval(task(),3,keys)))
                 .isInstanceOf(IllegalArgumentException.class);
+        // A target filter without the base complement is refused.
+        var swapped=withoutBaseFilter(keyed);
+        assertThatThrownBy(()->MaterializationIntervalTaskContract.selected(swapped,approval(swapped,3,keys)))
+                .isInstanceOf(IllegalArgumentException.class);
+        // Both predicates must be the exact membership and its complement.
+        var same=withConditions(keyed,keys,true,true);
+        assertThatThrownBy(()->MaterializationIntervalTaskContract.selected(same,approval(same,3,keys)))
+                .isInstanceOf(IllegalArgumentException.class);
+        var wider=replaceTarget(keyed,List.<List<String>>of(List.of("17")));
+        assertThatThrownBy(()->MaterializationIntervalTaskContract.selected(wider,approval(wider,3,keys)))
+                .isInstanceOf(IllegalArgumentException.class);
+        for(var invalid:List.of(0,5,255))
+            assertThatThrownBy(()->MaterializationIntervalTaskContract.selected(keyed,approval(keyed,invalid,keys)))
+                    .isInstanceOf(IllegalArgumentException.class);
     }
+
     private static TaskRequest task()throws IOException{
         var original=IcebergWriteTaskContractTest.task(1);var target=IcebergReadTaskContractTest.split("target");
         String source="warehouse.__pangrova_materializations."+BASE;String root="s3://bucket/warehouse/base";
@@ -113,18 +195,104 @@ class MaterializationIntervalTaskContractTest {
                 +MaterializationTaskContract.candidate(original.getAttempt().getQueryOrJobId())).getOutputBindingBuilder().getConnectorBuilder().setCatalog(target.getCatalog());
         return task.build();
     }
-    private static ByteString approval(TaskRequest task)throws IOException{return approval(task,1);}
-    private static ByteString approval(TaskRequest task,int mode)throws IOException{return approval(task,mode,true,mode);}
-    private static ByteString approval(TaskRequest task,int mode,boolean withGrouped)throws IOException{
-        return approval(task,mode,withGrouped,mode);
+
+    private static TaskRequest keyedTask(List<List<String>> keys)throws IOException{
+        var original=task();
+        var plan=Plan.parseFrom(original.getSubstraitPlan()).toBuilder();
+        var set=plan.getRelationsBuilder(0).getRootBuilder().getInputBuilder().getSetBuilder();
+        var baseRead=set.getInputs(0).getRead();
+        var targetRead=set.getInputs(1).getRead();
+        var expressions=new Expressions();
+        var target=expressions.affected(keys);
+        var base=expressions.call(NOT,target);
+        expressions.addExtensions(plan);
+        set.setInputs(0,Rel.newBuilder().setFilter(FilterRel.newBuilder()
+                        .setInput(Rel.newBuilder().setRead(baseRead)).setCondition(base)))
+                .setInputs(1,Rel.newBuilder().setFilter(FilterRel.newBuilder()
+                        .setInput(Rel.newBuilder().setRead(targetRead)).setCondition(target)));
+        return withTaskPlan(original,plan.build());
     }
-    private static ByteString approval(TaskRequest task,int mode,boolean withGrouped,int groupedMode)throws IOException{
+
+    private static TaskRequest withoutBaseFilter(TaskRequest keyed)throws IOException{
+        var plan=Plan.parseFrom(keyed.getSubstraitPlan());
+        var set=plan.getRelations(0).getRoot().getInput().getSet();
+        var baseRead=set.getInputs(0).getFilter().getInput().getRead();
+        var targetFilter=set.getInputs(1).getFilter();
+        var b=plan.toBuilder();
+        var out=b.getRelationsBuilder(0).getRootBuilder().getInputBuilder().getSetBuilder();
+        out.setInputs(0,Rel.newBuilder().setRead(baseRead)).setInputs(1,set.getInputs(1));
+        return withTaskPlan(keyed,b.build());
+    }
+
+    private static TaskRequest withConditions(TaskRequest keyed,List<List<String>> keys,boolean baseAffected,boolean targetAffected)throws IOException{
+        var plan=Plan.parseFrom(keyed.getSubstraitPlan());
+        var set=plan.getRelations(0).getRoot().getInput().getSet();
+        var baseRead=set.getInputs(0).getFilter().getInput().getRead();
+        var targetRead=set.getInputs(1).getFilter().getInput().getRead();
+        var b=Plan.newBuilder();
+        var expressions=new Expressions();
+        var affected=expressions.affected(keys);
+        var base=baseAffected?affected:expressions.call(NOT,affected);
+        var target=targetAffected?affected:expressions.call(NOT,affected);
+        expressions.addExtensions(b);
+        b.addRelations(Plan.parseFrom(keyed.getSubstraitPlan()).getRelations(0).toBuilder()
+                .setRoot(plan.getRelations(0).getRoot().toBuilder().setInput(Rel.newBuilder().setSet(
+                        SetRel.newBuilder().setOp(SetRel.SetOp.SET_OP_UNION_ALL)
+                                .addInputs(Rel.newBuilder().setFilter(FilterRel.newBuilder()
+                                        .setInput(Rel.newBuilder().setRead(baseRead)).setCondition(base)))
+                                .addInputs(Rel.newBuilder().setFilter(FilterRel.newBuilder()
+                                        .setInput(Rel.newBuilder().setRead(targetRead)).setCondition(target)))))));
+        return withTaskPlan(keyed,b.build());
+    }
+
+    private static TaskRequest replaceTarget(TaskRequest keyed,List<List<String>> planKeys)throws IOException{
+        var plan=Plan.parseFrom(keyed.getSubstraitPlan());
+        var set=plan.getRelations(0).getRoot().getInput().getSet();
+        var baseRead=set.getInputs(0).getFilter().getInput().getRead();
+        var targetRead=set.getInputs(1).getFilter().getInput().getRead();
+        var b=Plan.newBuilder();b.addRelations(plan.getRelations(0));
+        var expressions=new Expressions();
+        var target=expressions.affected(planKeys);
+        var base=expressions.call(NOT,target);
+        expressions.addExtensions(b);
+        var out=b.getRelationsBuilder(0).getRootBuilder().getInputBuilder().getSetBuilder();
+        out.setInputs(0,Rel.newBuilder().setFilter(FilterRel.newBuilder()
+                        .setInput(Rel.newBuilder().setRead(baseRead)).setCondition(base)))
+                .setInputs(1,Rel.newBuilder().setFilter(FilterRel.newBuilder()
+                        .setInput(Rel.newBuilder().setRead(targetRead)).setCondition(target)));
+        return withTaskPlan(keyed,b.build());
+    }
+
+    private static TaskRequest withPlan(TaskRequest original,Plan plan){
+        return withTaskPlan(original,plan);
+    }
+
+    private static TaskRequest withTaskPlan(TaskRequest original,Plan plan){
+        var bytes=plan.toByteString();
+        return original.toBuilder().setSubstraitPlan(bytes).setSubstraitPlanChecksum(ProtocolChecksums.sha256(bytes)).build();
+    }
+
+    private static ByteString approval(TaskRequest task)throws IOException{return approval(task,1,null);}
+    private static ByteString approval(TaskRequest task,int mode)throws IOException{return approval(task,mode,null);}
+    private static ByteString approval(TaskRequest task,ChangeSetMode mode,List<List<String>> keys)throws IOException{
+        return approval(task,tag(mode),keys);
+    }
+    private static ByteString approval(TaskRequest task,ChangeSetMode mode,List<List<String>> keys,boolean withGrouped,ChangeSetMode grouped)throws IOException{
+        return approval(task,tag(mode),keys,withGrouped,tag(grouped));
+    }
+    private static ByteString approval(TaskRequest task,int mode,List<List<String>> keys)throws IOException{
+        return approval(task,mode,keys,true,mode);
+    }
+    private static int tag(ChangeSetMode mode){
+        return switch(mode){case APPEND_ONLY->1;case PARTITION_REPLACE->2;case AFFECTED_KEY->3;case CDC->4;};
+    }
+    private static ByteString approval(TaskRequest task,int mode,List<List<String>> keys,boolean withGrouped,int groupedMode)throws IOException{
         var bytes=new ByteArrayOutputStream();var out=new DataOutputStream(bytes);
         MaterializationIntervalTaskContract.prefix(task).writeTo(out);out.writeLong(2);out.writeLong(1);
         DIGEST.writeTo(out);out.writeLong(9);out.writeLong(8);DIGEST.writeTo(out);DIGEST.writeTo(out);
         out.writeByte(mode);
         if(withGrouped){
-            var grouped=grouped(task,groupedMode);
+            var grouped=grouped(task,modeOf(groupedMode),keys==null?List.of(List.of("17")):keys);
             if(grouped!=null)grouped.write(out);
         }
         out.writeLong(3);out.writeLong(4);out.writeLong(91-1);
@@ -135,17 +303,16 @@ class MaterializationIntervalTaskContractTest {
         DIGEST.writeTo(out);text(out,task.getSecurity().getTenantId());text(out,task.getSecurity().getPrincipal());
         DIGEST.writeTo(out);text(out,"original-test-signature-tail");return ByteString.copyFrom(bytes.toByteArray());
     }
-    private static MaterializationGroupedMembership grouped(TaskRequest task,int mode)throws IOException{
-        var kind=switch(mode){
-            case 3->org.pangrova.connector.api.enums.ChangeSetMode.AFFECTED_KEY;
-            case 4->org.pangrova.connector.api.enums.ChangeSetMode.CDC;
-            default->null;
-        };
-        if(kind==null)return null;
-        return MaterializationGroupedMembership.create(kind,GENERATION,90,91,task.getSecurity().getTenantId(),
-                "warehouse","raw","events",new UUID(12,22),
-                List.of(new MaterializationGroupedMembership.Field(7,"city",MaterializationGroupedMembership.Scalar.STRING)),
-                List.of(java.util.Collections.singletonList("eu")));
+    private static ChangeSetMode modeOf(int mode){
+        return switch(mode){case 1->ChangeSetMode.APPEND_ONLY;case 2->ChangeSetMode.PARTITION_REPLACE;
+            case 3->ChangeSetMode.AFFECTED_KEY;case 4->ChangeSetMode.CDC;default->null;};
+    }
+    private static MaterializationGroupedMembership grouped(TaskRequest task,ChangeSetMode mode,List<List<String>> keys){
+        if(mode!=ChangeSetMode.AFFECTED_KEY&&mode!=ChangeSetMode.CDC)return null;
+        return MaterializationGroupedMembership.create(mode,GENERATION,90,91,task.getSecurity().getTenantId(),"warehouse","raw","events",
+                new UUID(12,22),
+                List.of(new MaterializationGroupedMembership.Field(1,"id",MaterializationGroupedMembership.Scalar.LONG)),
+                keys);
     }
     private static void endpoint(DataOutputStream out,long a,long b,long snapshot,String schema,String table)throws IOException{
         out.writeLong(a);out.writeLong(b);out.writeLong(3);out.writeLong(snapshot);DIGEST.writeTo(out);DIGEST.writeTo(out);

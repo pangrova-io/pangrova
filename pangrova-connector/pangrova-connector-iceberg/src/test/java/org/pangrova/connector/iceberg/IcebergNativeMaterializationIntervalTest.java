@@ -22,8 +22,21 @@ import org.pangrova.connector.api.materialization.PartitionValue;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataObject;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
+import org.pangrova.connector.api.metadata.ManagedIcebergDeclaration;
 import org.pangrova.connector.api.metadata.ManagedIcebergDeclaration.IntervalEndpoint;
 import org.pangrova.connector.api.metadata.ManagedIcebergDeclaration.NativeReadMembers;
+import org.pangrova.protocol.catalog.MaterializationAffectedKeyPredicate;
+import org.pangrova.protocol.catalog.MaterializationGroupedMembership;
+import org.pangrova.protocol.catalog.MaterializationIntervalFingerprint;
+import io.substrait.proto.Expression;
+import io.substrait.proto.FunctionArgument;
+import io.substrait.proto.NamedStruct;
+import io.substrait.proto.Plan;
+import io.substrait.proto.SimpleExtensionDeclaration;
+import io.substrait.proto.SimpleExtensionURN;
+import io.substrait.proto.Type;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 
 import java.io.IOException;
 import java.net.URI;
@@ -171,6 +184,102 @@ class IcebergNativeMaterializationIntervalTest {
             assertThatThrownBy(() -> IcebergNativeMaterializationGrouped.plan(UUID.randomUUID(), table.location(),
                     SOURCE, before, target, ChangeSetMode.AFFECTED_KEY, List.of("region")))
                     .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
+    void keyedMembershipDrivesExactDualPredicateContractAndFingerprint() throws Exception {
+        try (var catalog = catalog()) {
+            var table = identifiedTable(catalog);
+            var first = writeIdentified(table, "keyed-first-" + System.nanoTime(), 1, "eu", "a");
+            table.newFastAppend().appendFile(first).commit();
+            var before = endpoint(table);
+            var moved = writeIdentified(table, "keyed-moved-" + System.nanoTime(), 1, "ap", "c");
+            var added = writeIdentified(table, "keyed-added-" + System.nanoTime(), 3, "zz", "d");
+            table.newOverwrite().deleteFile(first).addFile(moved).addFile(added).commit();
+            var target = endpoint(table);
+            var uuid = UUID.fromString(table.operations().current().uuid());
+            var sdk = java.util.ServiceLoader.load(ManagedIcebergDeclaration.class).findFirst().orElseThrow();
+            var proven = sdk.planMaterializationGroupedMembership(uuid, table.location(), SOURCE, before, target,
+                    ChangeSetMode.CDC, List.of("region"));
+            assertThat(proven.keys()).extracting(key -> key.values().get(0).canonical())
+                    .containsExactly("ap", "eu", "zz");
+            var membership = MaterializationGroupedMembership.create(ChangeSetMode.CDC, new UUID(5, 9),
+                    before.snapshot(), target.snapshot(), "tenant-a", "lake", "sales", "orders", uuid, proven);
+            var schema = NamedStruct.newBuilder().addNames("region").setStruct(Type.Struct.newBuilder()
+                    .addTypes(Type.newBuilder().setString(Type.String.newBuilder()
+                            .setNullability(Type.Nullability.NULLABILITY_NULLABLE)))).build();
+            var expressions = new PredicateExpressions();
+            var targetCondition = expressions.affected(List.of("ap", "eu", "zz"));
+            var baseCondition = expressions.call(PredicateExpressions.NOT, targetCondition);
+            MaterializationAffectedKeyPredicate.require(ChangeSetMode.CDC, expressions.plan(),
+                    baseCondition, targetCondition, schema, membership);
+            // A foreign key or a non-complement base copy cannot claim this membership.
+            assertThatThrownBy(() -> MaterializationAffectedKeyPredicate.require(ChangeSetMode.CDC, expressions.plan(),
+                    expressions.call(PredicateExpressions.NOT, expressions.affected(List.of("ap", "eu"))),
+                    expressions.affected(List.of("ap", "eu")), schema, membership))
+                    .isInstanceOf(IllegalArgumentException.class);
+            var fingerprint = MaterializationIntervalFingerprint.keyed(ChangeSetMode.CDC, uuid, table.location(),
+                    before.snapshot(), target.snapshot(), "11".repeat(32), "22".repeat(32),
+                    "33".repeat(32), "44".repeat(32), membership.sha256Hex());
+            assertThat(fingerprint).matches("[0-9a-f]{64}").isNotEqualTo(membership.sha256Hex());
+            assertThat(MaterializationIntervalFingerprint.keyed(ChangeSetMode.AFFECTED_KEY, uuid, table.location(),
+                    before.snapshot(), target.snapshot(), "11".repeat(32), "22".repeat(32),
+                    "33".repeat(32), "44".repeat(32), membership.sha256Hex())).isNotEqualTo(fingerprint);
+        }
+    }
+
+    private static final class PredicateExpressions {
+        static final int AND = 1, OR = 2, NOT = 3, IS_NULL = 4, IS_NOT_NULL = 5, EQUAL = 6;
+        private final java.util.Set<Integer> used = new LinkedHashSet<>();
+
+        Expression affected(List<String> values) {
+            var terms = new ArrayList<Expression>();
+            for (var value : values) {
+                terms.add(call(AND, call(IS_NOT_NULL, field(0)),
+                        call(EQUAL, field(0), Expression.newBuilder().setLiteral(
+                                Expression.Literal.newBuilder().setString(value)).build())));
+            }
+            return terms.size() == 1 ? terms.get(0) : call(OR, terms.toArray(Expression[]::new));
+        }
+
+        Expression call(int anchor, Expression... args) {
+            used.add(anchor);
+            var builder = Expression.ScalarFunction.newBuilder().setFunctionReference(anchor).setOutputType(
+                    Type.newBuilder().setBool(Type.Boolean.newBuilder()
+                            .setNullability(Type.Nullability.NULLABILITY_NULLABLE)));
+            for (var arg : args) builder.addArguments(FunctionArgument.newBuilder().setValue(arg));
+            return Expression.newBuilder().setScalarFunction(builder).build();
+        }
+
+        Expression field(int ordinal) {
+            return Expression.newBuilder().setSelection(Expression.FieldReference.newBuilder()
+                    .setRootReference(Expression.FieldReference.RootReference.getDefaultInstance())
+                    .setDirectReference(Expression.ReferenceSegment.newBuilder().setStructField(
+                            Expression.ReferenceSegment.StructField.newBuilder().setField(ordinal)))).build();
+        }
+
+        Plan plan() {
+            var builder = Plan.newBuilder();
+            builder.addExtensionUrns(SimpleExtensionURN.newBuilder().setExtensionUrnAnchor(1)
+                    .setUrn("extension:io.substrait:functions_boolean"));
+            builder.addExtensionUrns(SimpleExtensionURN.newBuilder().setExtensionUrnAnchor(2)
+                    .setUrn("extension:io.substrait:functions_comparison"));
+            for (var anchor : used) {
+                var name = switch (anchor) {
+                    case AND -> "and:";
+                    case OR -> "or:";
+                    case NOT -> "not:";
+                    case IS_NULL -> "is_null:str";
+                    case IS_NOT_NULL -> "is_not_null:str";
+                    case EQUAL -> "equal:str_str";
+                    default -> throw new IllegalArgumentException();
+                };
+                builder.addExtensions(SimpleExtensionDeclaration.newBuilder().setExtensionFunction(
+                        SimpleExtensionDeclaration.ExtensionFunction.newBuilder().setFunctionAnchor(anchor)
+                                .setExtensionUrnReference(anchor <= NOT ? 1 : 2).setName(name)));
+            }
+            return builder.build();
         }
     }
 

@@ -143,9 +143,27 @@ final class WorkerMaterializationReadVerifier implements MaterializationReadVeri
                             signed.baseGeneration(),signed.beforeSnapshot(),evidence.target().snapshot(),
                             task.getSecurity().getTenantId(),signed.catalog(),evidence.target().schema(),
                             evidence.target().table(),evidence.target().uuid(),proven);
-                    if(!expected.equals(signed.grouped()))throw denied();
-                    // Exact keyed base-copy roles are still unimplemented here.
-                    throw denied();
+                    requireKeyedIntervalContract(signed,roles,evidence,expected);
+                    var baseFiles=base.selected(roles.base());var targetFiles=target.selected(roles.target());
+                    if(baseFiles.isEmpty()||targetFiles.isEmpty()
+                            ||java.util.Set.copyOf(baseFiles).size()!=baseFiles.size()
+                            ||java.util.Set.copyOf(targetFiles).size()!=targetFiles.size())throw denied();
+                    var baseFields=sdk.verifyNativeReadRoster(evidence.base().uuid(),evidence.base().root(),
+                            evidence.base().snapshot(),base.endpoint().primary(),base.endpoint().original(),baseFiles);
+                    var targetFields=sdk.verifyNativeReadRoster(evidence.target().uuid(),evidence.target().root(),
+                            evidence.target().snapshot(),target.endpoint().primary(),target.endpoint().original(),targetFiles);
+                    var baseDeclaration=sdk.bind(new SchemaTableName(evidence.base().schema(),evidence.base().table()),
+                            evidence.base().uuid(),evidence.base().root(),evidence.base().snapshot(),baseFields,
+                            base.endpoint().primary());
+                    var targetDeclaration=sdk.bind(new SchemaTableName(evidence.target().schema(),evidence.target().table()),
+                            evidence.target().uuid(),evidence.target().root(),evidence.target().snapshot(),targetFields,
+                            target.endpoint().primary());
+                    var output=task.getExecutionOptions().getWrite().getOutputBinding().getConnector()
+                            .getOutputHandle().getWriteColumnNamesList();
+                    if(!baseDeclaration.declaration().requireExactDeclaration().columns().equals(output)
+                            ||!targetDeclaration.declaration().requireExactDeclaration().columns().equals(output))throw denied();
+                    guard.run();
+                    return;
                 }
                 var actual=sdk.planMaterializationInterval(evidence.target().uuid(),evidence.target().root(),
                         new org.pangrova.connector.api.materialization.SourceRef("iceberg",evidence.target().catalog(),evidence.target().schema(),evidence.target().table()),
@@ -376,6 +394,31 @@ final class WorkerMaterializationReadVerifier implements MaterializationReadVeri
             }
             if(expected==null||!expected.equals(values))throw denied();
         }
+    }
+
+    /** Roles, exact dual predicates and the keyed SDK commitment over the
+     * original endpoints are re-proved before any roster or data is accepted. */
+    static void requireKeyedIntervalContract(
+            org.pangrova.protocol.catalog.MaterializationIntervalTaskContract.Selected signed,
+            org.pangrova.protocol.catalog.MaterializationIntervalTaskContract.Roles roles,
+            org.pangrova.metastore.client.MaterializationIntervalNativeEvidence evidence,
+            org.pangrova.protocol.catalog.MaterializationGroupedMembership expected) {
+        if (signed.grouped() == null || expected == null || !expected.equals(signed.grouped())
+                || roles.partitionFilter().isPresent() || roles.keyedFilter().isEmpty()) throw denied();
+        org.pangrova.protocol.catalog.MaterializationIntervalTaskContract.requireKeyedPlan(
+                roles, signed.mode(), expected);
+        var fingerprint=org.pangrova.protocol.catalog.MaterializationIntervalFingerprint.keyed(
+                signed.mode(),evidence.target().uuid(),evidence.target().root(),
+                evidence.before().snapshot(),evidence.target().snapshot(),
+                hex(evidence.before().head()),hex(evidence.before().membershipSha256()),
+                hex(evidence.target().head()),hex(evidence.target().membershipSha256()),
+                expected.sha256Hex());
+        if(!fingerprint.equals(java.util.HexFormat.of().formatHex(signed.interval().toByteArray()))
+                ||fingerprint.equals(expected.sha256Hex()))throw denied();
+    }
+
+    private static String hex(com.google.protobuf.ByteString value) {
+        return java.util.HexFormat.of().formatHex(value.toByteArray());
     }
 
     private static SecurityException denied() {

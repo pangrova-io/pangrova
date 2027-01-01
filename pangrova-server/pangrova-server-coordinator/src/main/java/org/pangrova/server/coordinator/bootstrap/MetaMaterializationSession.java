@@ -448,9 +448,8 @@ final class MetaMaterializationSession {
         // directly exposed grouping columns fails closed here.
         var grouping=MetaMaterializationIntervalRead.groupingColumns(query);
         MetaMaterializationIntervalRead.requireQualifiedMode(mode,grouping);
-        // The preparation body is signed before the retained endpoints exist,
-        // so a keyed kind needs a grouped owner it can present now.
-        MetaMaterializationIntervalRead.requirePreparableMode(mode);
+        boolean keyed=mode==org.pangrova.connector.api.enums.ChangeSetMode.AFFECTED_KEY
+                ||mode==org.pangrova.connector.api.enums.ChangeSetMode.CDC;
         var active=row.active().orElseThrow(MetaMaterializationSession::denied);
         var storage=access.runtime().materializationAuthority();
         // This historical observation provides only identity of the old source
@@ -466,18 +465,27 @@ final class MetaMaterializationSession {
         var actual=source.originalSource();
         if(!previous.incarnation().equals(row.incarnation())||!before.source().equals(row.sources().get(0).name())
                 ||!before.tableUuid().equals(row.sources().get(0).tableUuid())||!source.source().equals(row.sources().get(0))
-                ||before.snapshot().isEmpty()||actual.nativeEvidence().isEmpty()||actual.snapshot().snapshotId()<=0
+                ||before.snapshot().isEmpty()||(!keyed&&actual.nativeEvidence().isEmpty())||actual.snapshot().snapshotId()<=0
                 ||before.snapshot().orElseThrow()==actual.snapshot().snapshotId()||before.headRevision()>=actual.snapshot().headRevision())
             throw unavailable();
-        var request=new org.pangrova.metastore.client.MaterializationIntervalClient.Request(binding.owner(),binding.acceptanceSha256(),scope,
-                row.name(),row.catalogIncarnation(),row.catalogRevision(),row.incarnation(),row.dynamicTable(),source.source(),
-                Math.incrementExact(row.epoch()),previous.wire().getAttempt().getDefinitionRevision(),row.digest(),mode,active.id(),
-                HexFormat.of().formatHex(before.useSha256().toByteArray()),before.snapshot().orElseThrow(),actual.snapshot().snapshotId(),
-                actual.snapshot().headRevision(),actual.snapshot().headSha256());
         var archive=config.intervalProofReader().orElseThrow(MetaMaterializations::unavailable).archive();
         var catalog=access.catalog(source.source().name().catalog()).orElseThrow(MetaMaterializationSession::denied);
         var descriptor=config.projection().getCatalogDescriptor(catalog.name()).filter(catalog::matches)
                 .filter(MetaCatalogDeploymentProjection::managedIceberg).orElseThrow(MetaMaterializationSession::denied);
+        org.pangrova.protocol.catalog.MaterializationGroupedMembership grouped=null;
+        if(keyed){
+            try{
+                grouped=MetaMaterializationIntervalRead.prepareGrouped(mode,active.id(),scope,
+                        row.catalogIncarnation(),row.catalogRevision(),source.source().name(),source.source().tableUuid(),
+                        before,before.snapshot().orElseThrow(),actual,actual.snapshot().snapshotId(),actual.snapshot().headRevision(),
+                        grouping,descriptor.properties(),config.secrets(),access,archive,deadline,this::requireCurrent);
+            }catch(IOException failed){throw failure(failed);}
+        }
+        var request=new org.pangrova.metastore.client.MaterializationIntervalClient.Request(binding.owner(),binding.acceptanceSha256(),scope,
+                row.name(),row.catalogIncarnation(),row.catalogRevision(),row.incarnation(),row.dynamicTable(),source.source(),
+                Math.incrementExact(row.epoch()),previous.wire().getAttempt().getDefinitionRevision(),row.digest(),mode,active.id(),
+                HexFormat.of().formatHex(before.useSha256().toByteArray()),before.snapshot().orElseThrow(),actual.snapshot().snapshotId(),
+                actual.snapshot().headRevision(),actual.snapshot().headSha256(),grouped);
         CoordinatorMetaSqlSessionAdmission.attestMaterializationInterval(context,access.runtime(),request,deadline,access.workflow());
         var intervalClient=storage.intervals();
         var original=intervalClient.acquire(request,deadline,access.workflow());
@@ -490,7 +498,13 @@ final class MetaMaterializationSession {
                     descriptor.properties(),config.secrets(),access,archive,deadline,this::requireCurrent,grouping);
             var plan=admitted.plan();
             if(plan.mode()!=mode)throw unavailable();
-            MetaMaterializationIntervalRead.requireInstallableRoles(mode);
+            if(keyed){
+                // The original SQL definition is still bounded to direct
+                // projection/where shapes. Keyed derived target query planning is
+                // not installed, so SQL keyed/CDC stays fail-closed even though
+                // the exact membership and role contract are qualified.
+                throw unavailable();
+            }
             if(mode==org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY){
                 if(plan.added().isEmpty()||!plan.removed().isEmpty())throw unavailable();
             }else{

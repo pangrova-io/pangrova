@@ -1,6 +1,7 @@
 package org.pangrova.protocol.catalog;
 
 import com.google.protobuf.ByteString;
+import io.substrait.proto.Expression;
 import io.substrait.proto.SetRel;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
@@ -24,8 +25,15 @@ public final class MaterializationIntervalTaskContract {
 
     public record PartitionFilter(io.substrait.proto.Plan plan,io.substrait.proto.NamedStruct schema,
             io.substrait.proto.Expression condition){}
-    public record Roles(List<DataSplit> base,List<DataSplit> target,java.util.Optional<PartitionFilter> partitionFilter){
+    /** Keyed/CDC dual predicates over the signed exact grouped membership. */
+    public record KeyedFilter(io.substrait.proto.Plan plan,io.substrait.proto.NamedStruct schema,
+            io.substrait.proto.Expression baseCondition,io.substrait.proto.Expression targetCondition){}
+    public record Roles(List<DataSplit> base,List<DataSplit> target,java.util.Optional<PartitionFilter> partitionFilter,
+            java.util.Optional<KeyedFilter> keyedFilter){
         public Roles{base=List.copyOf(base);target=List.copyOf(target);}
+        public Roles(List<DataSplit> base,List<DataSplit> target,java.util.Optional<PartitionFilter> partitionFilter){
+            this(base,target,partitionFilter,java.util.Optional.empty());
+        }
     }
 
     /** Shape only; the independent original SDK verifies base closure and actual delta. */
@@ -64,25 +72,38 @@ public final class MaterializationIntervalTaskContract {
         if(!root.getInput().hasSet()||set.getOp()!=SetRel.SetOp.SET_OP_UNION_ALL||set.getInputsCount()!=2
                 ||set.getCommon().hasEmit()||set.hasAdvancedExtension())throw denied();
         var baseRel=set.getInputs(0);var targetRel=set.getInputs(1);
-        io.substrait.proto.Expression condition=null;
+        Expression baseCondition=null;
         if(baseRel.hasFilter()){
             var filter=baseRel.getFilter();
             if(filter.hasAdvancedExtension()||filter.getCommon().hasEmit()||!filter.hasCondition()
                     ||!filter.getUnknownFields().asMap().isEmpty())throw denied();
-            condition=filter.getCondition();baseRel=filter.getInput();
+            baseCondition=filter.getCondition();baseRel=filter.getInput();
         }
-        if(!baseRel.hasRead()||!targetRel.hasRead())throw denied();
-        var baseRead=baseRel.getRead();var targetRead=targetRel.getRead();
+        if(!baseRel.hasRead())throw denied();
+        var baseRead=baseRel.getRead();
         if(baseRead.hasFilter()){
-            if(condition!=null)throw denied();
-            condition=baseRead.getFilter();
+            if(baseCondition!=null)throw denied();
+            baseCondition=baseRead.getFilter();
         }
-        if(!baseRead.getUnknownFields().asMap().isEmpty()||!targetRead.getUnknownFields().asMap().isEmpty())throw denied();
+        if(!baseRead.getUnknownFields().asMap().isEmpty())throw denied();
+        Expression targetCondition=null;
+        if(targetRel.hasFilter()){
+            var filter=targetRel.getFilter();
+            if(filter.hasAdvancedExtension()||filter.getCommon().hasEmit()||!filter.hasCondition()
+                    ||!filter.getUnknownFields().asMap().isEmpty())throw denied();
+            targetCondition=filter.getCondition();targetRel=filter.getInput();
+        }
+        if(!targetRel.hasRead())throw denied();
+        var targetRead=targetRel.getRead();
+        if(!targetRead.getUnknownFields().asMap().isEmpty())throw denied();
+        if(targetCondition!=null&&baseCondition==null)throw denied();
         ManagedReadPlan.requireNamedTable(baseRead.toBuilder().clearFilter().build(),baseId);
         ManagedReadPlan.requireNamedTable(targetRead,targetId);
-        if(condition==null){
-            if(plan.getExtensionsCount()!=0||plan.getExtensionUrnsCount()!=0)throw denied();
-        }else MaterializationPartitionComplement.functions(plan);
+        if(targetCondition==null){
+            if(baseCondition==null){
+                if(plan.getExtensionsCount()!=0||plan.getExtensionUrnsCount()!=0)throw denied();
+            }else MaterializationPartitionComplement.functions(plan);
+        }
         var write=task.getExecutionOptions().getWrite();var binding=write.getOutputBinding().getConnector();
         var names=binding.getOutputHandle().getWriteColumnNamesList();
         if(names.isEmpty()||!names.equals(root.getNamesList())||!names.equals(baseRead.getBaseSchema().getNamesList())
@@ -91,8 +112,24 @@ public final class MaterializationIntervalTaskContract {
                 ||!baseRead.getBaseSchema().equals(targetRead.getBaseSchema())||!binding.getCatalog().equals(catalog)
                 ||!String.join(".",catalog.getCatalogName(),BASE_SCHEMA,MaterializationTaskContract.candidate(task.getAttempt().getQueryOrJobId()))
                         .equals(write.getTargetTable()))throw denied();
-        return new Roles(base,target,java.util.Optional.ofNullable(condition)
-                .map(predicate->new PartitionFilter(plan,baseRead.getBaseSchema(),predicate)));
+        var partitionFilter=targetCondition==null
+                ?java.util.Optional.ofNullable(baseCondition).map(predicate->new PartitionFilter(plan,baseRead.getBaseSchema(),predicate))
+                :java.util.Optional.<PartitionFilter>empty();
+        var keyedFilter=targetCondition==null
+                ?java.util.Optional.<KeyedFilter>empty()
+                :java.util.Optional.of(new KeyedFilter(plan,baseRead.getBaseSchema(),baseCondition,targetCondition));
+        return new Roles(base,target,partitionFilter,keyedFilter);
+    }
+
+    /** Independent predicate recheck for coordinator approval and Worker evidence. */
+    public static void requireKeyedPlan(Roles roles,org.pangrova.connector.api.enums.ChangeSetMode mode,
+            MaterializationGroupedMembership grouped){
+        if(mode!=org.pangrova.connector.api.enums.ChangeSetMode.AFFECTED_KEY
+                &&mode!=org.pangrova.connector.api.enums.ChangeSetMode.CDC)throw denied();
+        var keyed=roles.keyedFilter().orElseThrow(MaterializationIntervalTaskContract::denied);
+        if(roles.partitionFilter().isPresent()||grouped==null)throw denied();
+        MaterializationAffectedKeyPredicate.require(mode,keyed.plan(),keyed.baseCondition(),keyed.targetCondition(),
+                keyed.schema(),grouped);
     }
 
     private static boolean sameRole(List<DataSplit> splits){
@@ -140,7 +177,6 @@ public final class MaterializationIntervalTaskContract {
                 case 4->org.pangrova.connector.api.enums.ChangeSetMode.CDC;
                 default->throw denied();
             };
-            if((mode==org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY)==roles.partitionFilter().isPresent())throw denied();
             // Grouped evidence is signed only for keyed/CDC and sits directly
             // after the original kind tag, so append/partition bytes never move.
             var grouped=MaterializationGroupedMembership.grouped(mode)?MaterializationGroupedMembership.read(b):null;
@@ -156,7 +192,13 @@ public final class MaterializationIntervalTaskContract {
                     ||!output.equals(ProtocolChecksums.sha256(actualOutput.toByteString()).getDigest())
                     ||!LiteralInsertTask.text(b).equals(task.getSecurity().getTenantId())
                     ||!LiteralInsertTask.text(b).equals(task.getSecurity().getPrincipal())||b.remaining()<=32)throw denied();
-            if(grouped!=null){
+            if(mode==org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY){
+                if(roles.partitionFilter().isPresent()||roles.keyedFilter().isPresent()||grouped!=null)throw denied();
+            }else if(mode==org.pangrova.connector.api.enums.ChangeSetMode.PARTITION_REPLACE){
+                if(roles.partitionFilter().isEmpty()||roles.keyedFilter().isPresent()||grouped!=null)throw denied();
+            }else{
+                if(roles.partitionFilter().isPresent()||roles.keyedFilter().isEmpty()||grouped==null)throw denied();
+                requireKeyedPlan(roles,mode,grouped);
                 String tenant=task.getSecurity().getTenantId();
                 try{
                     // The Meta-owned commitment binds kind, endpoints, source and

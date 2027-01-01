@@ -285,9 +285,15 @@ public final class ReadTaskApproval {
         var roles=org.pangrova.protocol.catalog.MaterializationIntervalTaskContract.roles(task);
         var base=original.role(3);var target=original.role(1);
         var deploy=roles.base().get(0).getCatalog();var write=task.getExecutionOptions().getWrite();
+        if(interval.grouped()!=null){
+            if(interval.mode()!=request.mode()||roles.partitionFilter().isPresent())throw new SecurityException("Foreign interval writer");
+            org.pangrova.protocol.catalog.MaterializationIntervalTaskContract.requireKeyedPlan(roles,interval.mode(),interval.grouped());
+        }else if((interval.mode()==org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY)!=roles.partitionFilter().isEmpty()
+                ||roles.keyedFilter().isPresent()){
+            throw new SecurityException("Foreign interval writer");
+        }
         if(!(intent.operation() instanceof MaterializationDefinitionClient.Refresh refresh)||!request.matches(intent)
                 ||interval.mode()!=request.mode()
-                ||(interval.mode()==org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY)==roles.partitionFilter().isPresent()
                 ||!request.owner().anchor().executionId().equals(task.getAttempt().getQueryOrJobId())
                 ||!request.scope().tenant().equals(task.getSecurity().getTenantId())||!request.scope().principal().equals(task.getSecurity().getPrincipal())
                 ||!request.name().catalog().equals(deploy.getCatalogName())||!request.catalogIncarnation().equals(deploy.getCatalogIncarnationId())

@@ -540,10 +540,17 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
             var signedRoles=org.pangrova.protocol.catalog.MaterializationIntervalTaskContract.roles(task);
             if(evidence.interval().plan().mode()==org.pangrova.connector.api.enums.ChangeSetMode.PARTITION_REPLACE){
                 var predicate=signedRoles.partitionFilter().orElseThrow();
+                if(signedRoles.keyedFilter().isPresent())throw new SecurityException("Changed original interval plan");
                 var partition=org.pangrova.protocol.catalog.MaterializationPartitionComplement.requirePartition(
                         evidence.interval().plan().changedPartitions(),predicate.schema().getNamesList());
                 org.pangrova.protocol.catalog.MaterializationPartitionComplement.require(predicate.plan(),predicate.condition(),predicate.schema(),partition);
-            }else if(signedRoles.partitionFilter().isPresent())throw new SecurityException("Changed original APPEND plan");
+            }else if(evidence.interval().plan().mode()==org.pangrova.connector.api.enums.ChangeSetMode.AFFECTED_KEY
+                    ||evidence.interval().plan().mode()==org.pangrova.connector.api.enums.ChangeSetMode.CDC){
+                if(signedRoles.partitionFilter().isPresent())throw new SecurityException("Changed original keyed interval plan");
+                org.pangrova.protocol.catalog.MaterializationIntervalTaskContract.requireKeyedPlan(
+                        signedRoles,evidence.interval().plan().mode(),evidence.interval().grouped());
+            }else if(signedRoles.partitionFilter().isPresent()||signedRoles.keyedFilter().isPresent())
+                throw new SecurityException("Changed original APPEND plan");
             long metadataBytes=refresh.metadata().revision().sizeBytes();
             for(var endpoint:original.endpoints())metadataBytes=Math.addExact(metadataBytes,endpoint.metadata().revision().sizeBytes());
             if(grant.getObjectStoreReadBytes()<=metadataBytes)throw new SecurityException("Original interval metadata exceeds task budget");
