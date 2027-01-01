@@ -56,7 +56,10 @@ class MetaOrdinaryDefinitionTest extends ContainerTestBase {
             var empty = new LanceOutputHandle(table, new NativeWriteAllocation(table.datasetUri(),
                     NativeWriteOperation.CREATE, 0, fence, UUID.randomUUID().toString(),
                     "_pangrova/write-staging/original", UUID.randomUUID().toString(), List.of("id")),
-                    "INSERT", null, null, null, null).nativeDatasetFileSource().orElseThrow();
+                    "INSERT", null, null, null,
+                    new org.pangrova.connector.api.metadata.NativeDatasetFileLimits(
+                            64L * 1024 * 1024, 1024 * 1024, 4L * 1024 * 1024))
+                    .nativeDatasetFileSource().orElseThrow();
             var owner = live.acquireQuery(UUID.randomUUID().toString(), Duration.ofMinutes(1));
             var declared = live.define(owner, deployment, empty);
             assertThat(declared.key()).isEqualTo(empty.key());

@@ -2435,7 +2435,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 + "\"max_key_bytes\":16384,\"max_value_bytes\":" + valueCap + "},"
                 + "\"artifact\":{\"stage_records\":64,\"stage_bytes\":16777216,\"artifact_files\":64,"
                 + "\"artifact_bytes\":" + (4L * groupBytes) + ",\"max_inactive_records\":" + groupRecords + ",\"max_inactive_bytes\":" + (2L * groupBytes) + ","
-                + "\"gc_records\":64,\"gc_bytes\":16777216,\"uniqueness_records\":" + groupRecords + ",\"uniqueness_bytes\":134217728}},"
+                + "\"gc_records\":64,\"gc_bytes\":16777216,\"uniqueness_records\":" + groupRecords + ",\"uniqueness_bytes\":" + (2L * groupBytes) + "}},"
                 + "\"raft\":{\"election_min_ms\":150,\"election_max_ms\":300,\"heartbeat_ms\":5,"
                 + "\"heartbeat_min_ms\":1,\"install_snapshot_timeout_ms\":10000,\"max_payload_entries\":1,"
                 + "\"max_append_entries\":1,\"replication_lag_threshold\":64,\"snapshot_logs_since_last\":64,"

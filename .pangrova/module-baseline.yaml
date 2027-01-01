@@ -3858,6 +3858,7 @@ artifacts:
         - pangrova-connector-api
         - pangrova-filesystem-api
         - pangrova-generation-api
+        - pangrova-metastore-client
         - pangrova-protocol
         - pangrova-security-access
         - pangrova-server-bootstrap

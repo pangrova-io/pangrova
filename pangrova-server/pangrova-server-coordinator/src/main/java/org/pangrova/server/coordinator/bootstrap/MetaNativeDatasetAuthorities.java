@@ -51,9 +51,14 @@ final class MetaNativeDatasetAuthorities {
                          Predicate<RetainedIcebergSnapshot> equality,
                          Predicate<RetainedIcebergSnapshot> mixed) {}
 
+    private Optional<CatalogDescriptor> descriptorDuringInstall(String name) {
+        var published = projection.getCatalogDescriptor(name);
+        return published.isPresent() ? published : projection.getPreparedCatalogDescriptor(name);
+    }
+
     /** One exact currently published Meta deployment; no archived catalog declaration is accepted. */
     private CatalogDescriptor requireDeployment(SourceCatalogDeployment deployment) {
-        var descriptor = projection.getCatalogDescriptor(deployment.catalog())
+        var descriptor = descriptorDuringInstall(deployment.catalog())
                 .filter(value -> deployment.incarnation().equals(value.incarnationId())
                         && deployment.revision() == value.revision())
                 .orElseThrow(() -> new CatalogBackendException("Meta source deployment is unavailable"));
@@ -66,7 +71,7 @@ final class MetaNativeDatasetAuthorities {
 
     /** Connector-boundary source authority exists only for the currently installed managed deployment. */
     Optional<ManagedSourceCatalog> sourceCatalog(CatalogDescriptor descriptor, EligibleReads eligible) {
-        if (!projection.getCatalogDescriptor(descriptor.name()).filter(descriptor::equals).isPresent()
+        if (!descriptorDuringInstall(descriptor.name()).filter(descriptor::equals).isPresent()
                 || !MetaCatalogDeploymentProjection.supportsNameListing(descriptor)
                 || descriptor.properties().containsKey("external_read_root")) {
             return Optional.empty();
@@ -92,7 +97,7 @@ final class MetaNativeDatasetAuthorities {
     NativeDatasetControlPlane controlPlane(CatalogDescriptor descriptor,
             WorkerNativeDatasetControl.Dependencies dependencies, NativeDatasetControlClient client,
             Optional<WorkerRealtimeEventPublisher> realtimeEvents) {
-        projection.getCatalogDescriptor(descriptor.name()).filter(descriptor::equals)
+        descriptorDuringInstall(descriptor.name()).filter(descriptor::equals)
                 .orElseThrow(() -> new CatalogBackendException("Meta Native control catalog is unavailable"));
         return new MetaNativeDatasetControl(descriptor, dependencies, client, realtimeEvents);
     }

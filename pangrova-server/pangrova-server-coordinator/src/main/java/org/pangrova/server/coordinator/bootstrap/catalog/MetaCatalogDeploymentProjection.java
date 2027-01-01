@@ -70,6 +70,7 @@ public final class MetaCatalogDeploymentProjection implements CatalogDeploymentR
 
     private final AtomicReference<Roster> current = new AtomicReference<>(new Roster(false, Map.of()));
     private final Map<CatalogDeploymentIdentity, Entry> history = new ConcurrentHashMap<>();
+    private final AtomicReference<Map<String, Entry>> prepared = new AtomicReference<>(Map.of());
 
     /** A complete roster replaces every current cell when the original MarkReady is confirmed. */
     CatalogPublication prepare(List<Entry> verifiedDescriptors, int maximumCatalogs) {
@@ -120,7 +121,23 @@ public final class MetaCatalogDeploymentProjection implements CatalogDeploymentR
         prior.forEach((name, entry) -> {
             if (!entry.equals(selected.get(name))) history.putIfAbsent(entry.descriptor().identity(), entry);
         });
-        return CatalogPublication.replace(current, expected, new Roster(true, Collections.unmodifiableMap(selected)));
+        var roster = Collections.unmodifiableMap(selected);
+        // Verified descriptors are visible only to the in-flight local handle installation; runtime
+        // authority checks still require the committed projection.
+        prepared.set(roster);
+        return CatalogPublication.replace(current, expected, new Roster(true, roster));
+    }
+
+    /** Descriptors verified by the current local installation before its projection CAS is published. */
+    public Optional<CatalogDescriptor> getPreparedCatalogDescriptor(String name) {
+        Objects.requireNonNull(name, "name");
+        return current.get().entries().containsKey(name)
+                ? Optional.empty()
+                : Optional.ofNullable(prepared.get().get(name)).map(Entry::descriptor);
+    }
+
+    void discardPrepared() {
+        prepared.set(Map.of());
     }
 
     private Entry revision(Map<String, Entry> roster, CatalogDeploymentIdentity identity) {

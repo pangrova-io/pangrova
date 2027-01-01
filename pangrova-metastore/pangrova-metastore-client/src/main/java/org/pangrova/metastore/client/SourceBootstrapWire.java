@@ -22,7 +22,7 @@ final class SourceBootstrapWire {
     private static final long MAX_INITIAL_BYTES = 16L * 1024 * 1024;
     private static final long MAX_REFERENCE_RECORDS = 1_000_000L;
     private static final long MAX_REFERENCE_BYTES = 512L * 1024 * 1024;
-    private static final int MAX_SOURCE_POLICY_RECORDS = 512;
+    private static final int MAX_SOURCE_POLICY_RECORDS = 4096;
     private static final long MAX_SOURCE_POLICY_BYTES = 8L * 1024 * 1024;
     static final int MAX_BOOTSTRAP_ROWS = 128;
     static final int MAX_TEXT_ITEMS = 4096;
