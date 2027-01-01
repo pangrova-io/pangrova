@@ -27,7 +27,6 @@ import java.util.function.Supplier;
 
 /**
  * Stage-only orchestration over the existing durable execution journal and Worker dispatcher.
- * Not installed until the Worker report and independent production admission contracts qualify.
  * Neither dispatch nor an exit-only recovery result means the staged inventory was obtained.
  */
 public final class WorkerCompactionStageDispatcher {
@@ -202,12 +201,18 @@ public final class WorkerCompactionStageDispatcher {
         if (!tracker.beginOriginalDispatch(request, worker)) return Status.ORIGINAL_REMAINS_OWNED;
         boolean acknowledged = false;
         try {
-            // Persist the exact original request before any external dispatch entry.
-            // The durable owner retains the original TaskWindow operation, attempt,
-            // Worker endpoint and owner fence for restart resolution.
-            authority.retainOriginalDispatch(work, request.canonicalBytes());
-            // Worker admission deduplicates the exact canonical digest until its original deadline.
-            // Transport entry remains owned even if the HTTP response was lost.
+            // Lookup and entry are separate steps. Only the first durable claimant may send,
+            // even when an earlier transport returned without an acknowledgement.
+            var claimed = authority.retainOriginalDispatch(work, request.canonicalBytes());
+            if (claimed.isEmpty()) return Status.ORIGINAL_REMAINS_OWNED;
+            var binding = claimed.orElseThrow();
+            if (!binding.workerId().equals(worker.workerId()) || !binding.workerHost().equals(worker.host())
+                    || binding.workerHttpPort() != worker.httpPort()
+                    || binding.fencingToken() != request.taskRequest().getAttempt().getExecutionOwner().getFencingToken()
+                    || !java.util.Arrays.equals(binding.canonicalRequest(), request.canonicalBytes())) {
+                throw new IllegalStateException("Compaction dispatch claim no longer matches the original task");
+            }
+            if (binding.resolved()) return Status.ORIGINAL_REMAINS_OWNED;
             var response = dispatcher.dispatchBound(request, worker);
             if (response == null || !request.taskRequest().getAttempt().getTaskId().equals(response.taskId())) {
                 throw new IllegalStateException("Compaction Worker acknowledgement changed the original task");

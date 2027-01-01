@@ -31,8 +31,9 @@ public interface CompactionStageJournal {
 
     /**
      * Persists the exact canonical original request before its first external
-     * transport entry. Repeated persistence of the same bytes is idempotent;
-     * different bytes are rejected.
+     * transport entry. Only the creator of the durable transport record receives
+     * a binding. An identical prior claim returns empty and cannot authorize a
+     * second send. Different bytes must be rejected.
      */
     Optional<OriginalDispatch> retainOriginalDispatch(CompactionStageCodec.Work work, byte[] canonicalRequest);
 

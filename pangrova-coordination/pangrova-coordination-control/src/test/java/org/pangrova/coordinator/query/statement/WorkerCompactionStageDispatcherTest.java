@@ -133,6 +133,38 @@ class WorkerCompactionStageDispatcherTest {
     }
 
     @Test
+    void dispatchAlreadyClaimedBeforeTransportCannotSendOrReleaseAgain() {
+        var f = new Fixture();
+        f.claimedElsewhere = true;
+        assertEquals(Status.ORIGINAL_REMAINS_OWNED, f.adapter.issue(f.request, f.worker(), f.anchor));
+        assertEquals(List.of("atomic-enrollment"), f.calls);
+        assertTrue(!f.tracker.originalDispatchAcknowledged(f.request.taskRequest().getAttempt().getTaskId()));
+        assertEquals(1, f.tracker.placementLoad(f.worker()));
+        assertTrue(!f.drained);
+    }
+
+    @Test
+    void originalStatusReceiptCannotAuthorizeAWorkerSend() {
+        var f = new Fixture();
+        f.statusOnly = true;
+        assertEquals(Status.ORIGINAL_REMAINS_OWNED, f.adapter.issue(f.request, f.worker(), f.anchor));
+        assertEquals(List.of("atomic-enrollment"), f.calls);
+        assertTrue(!f.tracker.originalDispatchAcknowledged(f.request.taskRequest().getAttempt().getTaskId()));
+        assertEquals(1, f.tracker.placementLoad(f.worker()));
+    }
+
+    @Test
+    void mismatchedOriginalDispatchCannotEnterWorkerTransport() {
+        var f = new Fixture();
+        f.foreignClaim = true;
+        assertThrows(IllegalStateException.class, () -> f.adapter.issue(f.request, f.worker(), f.anchor));
+        assertEquals(List.of("atomic-enrollment"), f.calls);
+        assertTrue(!f.tracker.originalDispatchAcknowledged(f.request.taskRequest().getAttempt().getTaskId()));
+        assertEquals(1, f.tracker.placementLoad(f.worker()));
+        assertTrue(!f.drained);
+    }
+
+    @Test
     void sameOwnerResolvesUnacknowledgedDispatchFromDurableOwnerWithoutResending() {
         var f = new Fixture();
         f.originalWorkerAvailable = true;
@@ -844,6 +876,9 @@ class WorkerCompactionStageDispatcherTest {
         private final java.util.Set<UUID> unissuedAttempts = new java.util.HashSet<>();
         private boolean originalWorkerAvailable;
         private boolean loseAcknowledgement;
+        private boolean claimedElsewhere;
+        private boolean foreignClaim;
+        private boolean statusOnly;
         private boolean dispatchRetained;
         private boolean dispatchResolved;
         private int resolveCalls;
@@ -898,8 +933,9 @@ class WorkerCompactionStageDispatcherTest {
                 CompactionStageCodec.Work selected, byte[] canonicalRequest) {
             assertEquals(work, selected);
             assertEquals(request.taskRequest(), readTask(canonicalRequest));
+            if (dispatchRetained || claimedElsewhere) return Optional.empty();
             dispatchRetained = true;
-            return Optional.of(originalDispatch(canonicalRequest, dispatchResolved));
+            return Optional.of(originalDispatch(canonicalRequest, statusOnly));
         }
 
         @Override
@@ -916,7 +952,7 @@ class WorkerCompactionStageDispatcherTest {
             var attempt = request.taskRequest().getAttempt();
             return new CompactionWorkerTaskAuthority.OriginalDispatch(
                     "original-operation", "original-attempt", "w-1", "localhost", 8080,
-                    attempt.getExecutionOwner().getFencingToken(), canonicalRequest, resolved);
+                    attempt.getExecutionOwner().getFencingToken() + (foreignClaim ? 1 : 0), canonicalRequest, resolved);
         }
 
         private static TaskRequest readTask(byte[] canonicalRequest) {
@@ -941,7 +977,6 @@ class WorkerCompactionStageDispatcherTest {
             if (holdAssociation) throw new IllegalStateException("Enrollment did not commit");
             original = event;
             bound = true;
-            dispatchRetained = true;
             dispatchResolved = true;
             return true;
         }

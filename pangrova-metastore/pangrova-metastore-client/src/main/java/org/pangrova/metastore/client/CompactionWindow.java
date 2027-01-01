@@ -72,18 +72,37 @@ public record CompactionWindow(UUID tableId, UUID runId, long epoch, long pageOr
         }
 
         public void requireSeal(org.pangrova.protocol.v2.TaskAdmissionSealRequest seal) {
-            var original = seal.getAttempt();
-            var issuer = original.getExecutionOwner();
-            require(owner.getExecutionId().equals(original.getQueryOrJobId())
-                    && owner.getOwnerId().equals(issuer.getOwnerId())
-                    && owner.getOwnerIncarnation().equals(issuer.getOwnerIncarnation())
-                    && owner.getFencingToken() == issuer.getFencingToken()
-                    && workerSha256.equals(sha256(original.getWorkerExecutionIdentity().toByteString()))
-                    && attemptId.equals(sha256(original.toByteString()).substring(0, 16))
-                    && checksum.equals(seal.getCanonicalRequestChecksum().getDigest())
-                    && expiry.equals(Instant.ofEpochMilli(seal.getDeadlineEpochMs())),
-                    "Compaction roster differs from the committed dispatch");
+            requireTaskSeal(owner, workerSha256, attemptId, checksum, seal);
+            require(expiry.equals(Instant.ofEpochMilli(seal.getDeadlineEpochMs())),
+                    "Compaction roster differs from the committed expiry");
         }
+    }
+
+    /** Bind the locally retained operation to the canonical task before lookup or first transport entry. */
+    public void requireOriginalDispatch(TaskWindowMutationRequest original, TaskRequest request) {
+        require(!planning && original.hasDispatch() && original.getWindowId().equals(id())
+                && original.getDispatch().getSlotIndex() == 0 && original.getDispatch().getAttemptNumber() == 1
+                && original.getDispatch().getTaskId().equals(request.getAttempt().getTaskId())
+                && CoordinatorMembershipIntentCodec.digestEquals(original.getIntentSha256(),
+                        TaskWindowIntentCodec.digest(original, original.getRoute(), original.getOwner())),
+                "Foreign or altered original compaction dispatch");
+        var dispatch = original.getDispatch();
+        requireTaskSeal(dispatch.getOwnerFence(), dispatch.getWorkerIncarnationSha256(), dispatch.getAttemptId(),
+                dispatch.getRequestChecksum(), CanonicalTaskAdmissionSeals.create(request));
+    }
+
+    private static void requireTaskSeal(TaskWindowOwnerFence owner, ByteString workerSha256, ByteString attemptId,
+            ByteString checksum, org.pangrova.protocol.v2.TaskAdmissionSealRequest seal) {
+        var original = seal.getAttempt();
+        var issuer = original.getExecutionOwner();
+        require(owner.getExecutionId().equals(original.getQueryOrJobId())
+                && owner.getOwnerId().equals(issuer.getOwnerId())
+                && owner.getOwnerIncarnation().equals(issuer.getOwnerIncarnation())
+                && owner.getFencingToken() == issuer.getFencingToken()
+                && workerSha256.equals(sha256(original.getWorkerExecutionIdentity().toByteString()))
+                && attemptId.equals(sha256(original.toByteString()).substring(0, 16))
+                && checksum.equals(seal.getCanonicalRequestChecksum().getDigest()),
+                "Compaction roster differs from the committed dispatch");
     }
 
     public record Output(ExactObjectRevision revision, String sha256) {}

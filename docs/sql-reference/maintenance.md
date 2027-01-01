@@ -131,9 +131,11 @@ The Coordinator visits pending groups in turn. One visit shares a Worker
 action budget across all pages it reaches. When the budget runs out, the
 next visit starts with the next unchecked group. If no eligible Worker
 is available for a group, the Coordinator finishes the sweep before
-retrying that group. A retry of an unacknowledged dispatch uses the same
-Worker and the same sealed request. The Coordinator settles each page in
-plan order once all original results and physical drains are confirmed.
+retrying that group. Before sending a task, the Coordinator records the exact
+request, Worker and execution owner. Only the first claimant may send it.
+If the acknowledgement is lost, the Coordinator checks the original operation
+without sending the task again. The Coordinator settles each page in plan
+order once all original results and physical drains are confirmed.
 
 ```sql
 COMPACT prod.analytics.events;
