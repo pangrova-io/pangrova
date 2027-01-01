@@ -47,32 +47,6 @@ record MetaMaterializations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
         Optional<MetaIcebergNativeMembership> intervalProofReader,
         java.util.function.BiConsumer<StatementExecutionContext,MetaMaterializationIntervalRead.Admitted> intervalRegistrar,
         java.util.function.BiConsumer<StatementExecutionContext,org.pangrova.metastore.client.MaterializationDefinitionClient.Intent> ordinaryWriterRegistrar) {
-    MetaMaterializations(CoordinatorMetaCatalogAuthority catalogs,MetaCatalogDeploymentProjection projection,
-            SecretResolver secrets,Optional<MetaSourceObjects> storage){
-        this(catalogs,projection,secrets,storage,(context,request)->{throw unavailable();},Optional.empty(),(context,interval)->{throw unavailable();},(context,writer)->{throw unavailable();});
-    }
-    MetaMaterializations(CoordinatorMetaCatalogAuthority catalogs,MetaCatalogDeploymentProjection projection,
-            SecretResolver secrets,Optional<MetaSourceObjects> storage,
-            java.util.function.BiFunction<StatementExecutionContext,org.pangrova.metastore.client.MaterializationReaderClient.Request,
-                    org.pangrova.planner.metadata.catalog.PlanningCatalog.Selection> dependencyReader){
-        this(catalogs,projection,secrets,storage,dependencyReader,Optional.empty(),(context,interval)->{throw unavailable();},(context,writer)->{throw unavailable();});
-    }
-    MetaMaterializations(CoordinatorMetaCatalogAuthority catalogs,MetaCatalogDeploymentProjection projection,
-            SecretResolver secrets,Optional<MetaSourceObjects> storage,
-            java.util.function.BiFunction<StatementExecutionContext,org.pangrova.metastore.client.MaterializationReaderClient.Request,
-                    org.pangrova.planner.metadata.catalog.PlanningCatalog.Selection> dependencyReader,
-            Optional<MetaIcebergNativeMembership> intervalProofReader){
-        this(catalogs,projection,secrets,storage,dependencyReader,intervalProofReader,(context,interval)->{throw unavailable();},(context,writer)->{throw unavailable();});
-    }
-    MetaMaterializations(CoordinatorMetaCatalogAuthority catalogs,MetaCatalogDeploymentProjection projection,
-            SecretResolver secrets,Optional<MetaSourceObjects> storage,
-            java.util.function.BiFunction<StatementExecutionContext,org.pangrova.metastore.client.MaterializationReaderClient.Request,
-                    org.pangrova.planner.metadata.catalog.PlanningCatalog.Selection> dependencyReader,
-            Optional<MetaIcebergNativeMembership> intervalProofReader,
-            java.util.function.BiConsumer<StatementExecutionContext,MetaMaterializationIntervalRead.Admitted> intervalRegistrar){
-        this(catalogs,projection,secrets,storage,dependencyReader,intervalProofReader,intervalRegistrar,(context,writer)->{throw unavailable();});
-    }
-
     PlanExecutionFactory plans(NativeDmlCompileFunction dispatch, ManagedInsertAuthority writer) {
         return PlanExecutionFactory.managedInsert(dispatch, writer, (statement, context) ->
                 select(context).prepareRefresh(statement));

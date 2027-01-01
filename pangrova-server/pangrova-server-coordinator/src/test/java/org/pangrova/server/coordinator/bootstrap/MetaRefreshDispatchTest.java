@@ -30,7 +30,11 @@ class MetaRefreshDispatchTest {
     private static final RefreshMaterializedViewStatement REFRESH =
             (RefreshMaterializedViewStatement) new AntlrSqlParser().parse(SQL);
     private final MetadataExecutionFactory metadata = new MetadataExecutionFactory(Map.of());
-    private final MetaMaterializations statements = new MetaMaterializations(null, null, null, Optional.empty());
+    private final MetaMaterializations statements = new MetaMaterializations(null, null, null, Optional.empty(),
+            (context, request) -> { throw new AssertionError("Unexpected dependency access before admission"); },
+            Optional.empty(),
+            (context, interval) -> { throw new AssertionError("Unexpected interval before admission"); },
+            (context, writer) -> { throw new AssertionError("Unexpected writer before admission"); });
 
     @Test
     void readOnlyHostHasAnExplicitCapabilityFailure() {

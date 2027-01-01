@@ -172,41 +172,15 @@ final class QueryExecutionBootstrap {
     private WorkerManager workerManager;
     private MetaExternalRegistrationTask.Deployment externalRegistrations;
     private MetaPaimonPrivateCreation paimonPrivateCreation;
-    private java.util.function.BiFunction<StatementExecutionContext,
-            org.pangrova.metastore.client.MaterializationReaderClient.Request,
-            org.pangrova.planner.metadata.catalog.PlanningCatalog.Selection> materializationDependencyReader;
+    private MetaMaterializationReaderOwners materializationOwners;
 
-    private java.util.function.BiConsumer<StatementExecutionContext, MetaMaterializationIntervalRead.Admitted> materializationIntervalRegistrar;
-
-    private java.util.function.BiConsumer<StatementExecutionContext,
-            org.pangrova.metastore.client.MaterializationDefinitionClient.Intent> materializationOrdinaryWriterRegistrar;
-
-    void configureMaterializationOrdinaryWriterRegistrar(
-            java.util.function.BiConsumer<StatementExecutionContext,
-                    org.pangrova.metastore.client.MaterializationDefinitionClient.Intent> registrar) {
-        if (metadataFactory != null || materializationOrdinaryWriterRegistrar != null) {
-            throw new IllegalStateException("Original materialization writer registrar must precede task registration");
+    /** Planning, interval admission and ordinary writes must share the same query retirement owner. */
+    void configureMaterializationOwners(MetaMaterializationReaderOwners owners) {
+        if (metadataFactory != null || materializationOwners != null) {
+            throw new IllegalStateException("Materialization owners must be bound once before SQL task registration");
         }
-        materializationOrdinaryWriterRegistrar = Objects.requireNonNull(registrar);
+        materializationOwners = Objects.requireNonNull(owners);
     }
-
-    void configureMaterializationIntervalRegistrar(
-            java.util.function.BiConsumer<StatementExecutionContext, MetaMaterializationIntervalRead.Admitted> registrar) {
-        if (metadataFactory != null || materializationIntervalRegistrar != null) {
-            throw new IllegalStateException("Materialization interval registrar must be bound before SQL task registration");
-        }
-        materializationIntervalRegistrar = Objects.requireNonNull(registrar);
-    }
-
-    void configureMaterializationDependencyReader(java.util.function.BiFunction<StatementExecutionContext,
-            org.pangrova.metastore.client.MaterializationReaderClient.Request,
-            org.pangrova.planner.metadata.catalog.PlanningCatalog.Selection> reader) {
-        if (metadataFactory != null || materializationDependencyReader != null) {
-            throw new IllegalStateException("Materialization dependency reader must be bound before SQL task registration");
-        }
-        materializationDependencyReader = Objects.requireNonNull(reader);
-    }
-
 
     void configurePaimonPrivateCreation(MetaPaimonPrivateCreation creation) {
         if (metadataFactory != null || paimonPrivateCreation != null) {
@@ -824,13 +798,9 @@ final class QueryExecutionBootstrap {
 
     private Optional<MetaMaterializations> metaMaterializations() {
         if (!(metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority)) return Optional.empty();
-        if (materializationDependencyReader == null || materializationIntervalRegistrar == null
-                || materializationOrdinaryWriterRegistrar == null) {
-            return Optional.of(new MetaMaterializations(authority, metaCatalogProjection, metaSecrets, sourceObjects));
-        }
+        var owners = Objects.requireNonNull(materializationOwners, "Missing materialization query owners");
         return Optional.of(new MetaMaterializations(authority, metaCatalogProjection, metaSecrets, sourceObjects,
-                materializationDependencyReader, nativeProofReader, materializationIntervalRegistrar,
-                materializationOrdinaryWriterRegistrar));
+                owners::dependency, nativeProofReader, owners::registerInterval, owners::registerOrdinaryWriter));
     }
 
     private void registerMetaGovernanceTasks() {

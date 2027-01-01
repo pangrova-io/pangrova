@@ -1052,9 +1052,7 @@ final class QueryBootstrap {
         if (blobGenesis != null) queryExecutionBootstrap.configureOriginalSqlBlob(blobGenesis);
         if (lanceInput != null) queryExecutionBootstrap.configureLanceIndex(lanceInput);
         if (paimonPrivateCreation != null) queryExecutionBootstrap.configurePaimonPrivateCreation(paimonPrivateCreation);
-        queryExecutionBootstrap.configureMaterializationDependencyReader(materializationReaderOwners::dependency);
-        queryExecutionBootstrap.configureMaterializationIntervalRegistrar(materializationReaderOwners::registerInterval);
-        queryExecutionBootstrap.configureMaterializationOrdinaryWriterRegistrar(materializationReaderOwners::registerOrdinaryWriter);
+        queryExecutionBootstrap.configureMaterializationOwners(materializationReaderOwners);
         queryExecutionBootstrap.configureNativeProofReader(nativeProofReader);
         if (nativeIndexOutput != null) {
             queryExecutionBootstrap.configureNativeIndexOutput(nativeIndexOutput, generatedInput);
