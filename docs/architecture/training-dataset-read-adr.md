@@ -688,6 +688,15 @@ without inventing a physical receipt; missing ACK evidence remains held.
 Iceberg uncertain acquisition needs terminal revocation proof; Lance uses
 its exact owner tombstone, including late acquire.
 
+An ordinary managed S3 Lance member requires the selected connector's stable
+row identity, direct read and scoped materialization capabilities. MetaServer
+checks the authorized original version, schema, membership and manifest and
+installs its reverse hold in the same commit as the member pin. Only that
+confirmed member skips the external unpin. Its reverse hold remains until the
+final retirement transaction after all members and any export have drained.
+An earlier external pin attempt, managed Blob, event history and OSS each
+keep their own admission and release rules.
+
 Multi-member preparation validates the persisted catalog/source map, each
 member's current SELECT policy, exact owner, compiled selection and coverage
 after compilation. Public snapshot preparation recompiles the immutable

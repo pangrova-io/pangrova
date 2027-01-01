@@ -2,6 +2,7 @@
 //! A declared table, its physical root and its ordered name must be reserved
 //! together. The published head starts empty. No manifest is synthesized.
 mod dataset;
+pub(in crate::source) use dataset::dataset_pin;
 pub(super) mod version;
 mod official_btree;
 pub(in crate::source) mod scalar_read;

@@ -16,6 +16,15 @@ import java.util.function.Consumer;
 /** Durable version admission and its ordered retained sources. */
 @Internal
 public interface TrainingDatasetDefinitions {
+    /** The original ordinary Lance version and its reverse hold commit in the Dataset group. */
+    interface OrdinaryLanceHolds {
+        Version confirmOrdinaryLanceHold(Key key, Intent intent, DatasetSourceHold member,
+                Runnable verifySelection, Instant now);
+
+        /** False only for an existing external pin. A missing or changed owner must fail. */
+        boolean validateOrdinaryLanceHold(Version version, DatasetSourceHold member);
+    }
+
     /** Enroll every retained source atomically with the immutable catalog version. */
     Version createWithSources(TrainingDatasetVersion version, Definition definition,
             List<DatasetSourceHold> holds, boolean ifNotExists, Instant now);

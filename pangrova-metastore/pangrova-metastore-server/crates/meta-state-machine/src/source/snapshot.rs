@@ -236,9 +236,66 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
         };
         Ok(v)
     }
+    // Follow immutable physical custody, even after an ACL or catalog change.
+    // Replaying the live read policy would make a revoked Dataset unrestorable.
+    fn training_lance_source(
+        &mut self, row: &meta_protocol::source::training::Row,
+        member: &meta_protocol::source::training::Hold,
+        held: &meta_protocol::source::training::LanceHold,
+    ) -> io::Result<()> {
+        use meta_protocol::source::{lance, ordinary, training};
+        let uri = training::lance::member_location(row, member)
+            .ok_or_else(|| err("missing original Lance Dataset location"))?;
+        let g = self.generation;
+        let SourceCell::LanceDeclaration(slot) = self.source(lance::physical_key(g, &uri).map_err(err)?)?
+            else { return Err(err("missing Lance Dataset physical claim")); };
+        let lance::Slot::Physical(source) = *slot else { return Err(err("foreign Lance physical claim")); };
+        if !training::lance::ordinary_lance_owner(row, member, &source) {
+            return Err(err("foreign Lance Dataset owner"));
+        }
+        let uuid = source.table_uuid().map_err(err)?;
+        let SourceCell::LanceDeclaration(slot) = self.source(lance::declaration_key(g, uuid).map_err(err)?)?
+            else { return Err(err("missing Lance Dataset declaration")); };
+        let declaration = match *slot {
+            lance::Slot::Document(d) => d,
+            lance::Slot::RetiredPublished { original, .. } if row.control.stage == 6 => original,
+            _ => return Err(err("foreign or prematurely retired Lance Dataset source")),
+        };
+        if declaration.source != source || declaration.event_table() || declaration.schema_sha256 != held.schema {
+            return Err(err("Lance Dataset schema or source identity changed"));
+        }
+        if row.control.stage != 6 {
+            let current = self.source(source::source_head_key(g, &source).map_err(err)?)?;
+            if !matches!(current, SourceCell::Head(h) if h.source == source && h.version >= held.snapshot) {
+                return Err(err("detached live Lance Dataset"));
+            }
+        }
+        let SourceCell::LanceVersion(index) =
+            self.source(ordinary::version_key(g, uuid, held.snapshot).map_err(err)?)?
+            else { return Err(err("missing Lance Dataset version")); };
+        let SourceCell::LancePublication(publication) =
+            self.source(ordinary::publication_key(g, &index.execution).map_err(err)?)?
+            else { return Err(err("missing Lance Dataset publication")); };
+        let root = publication.root().map_err(err)?;
+        if publication.source != source || index.version != held.snapshot
+            || ordinary::Version::accepted(&publication).map_err(err)? != index
+            || root.fingerprint != held.membership || root.manifest.content_sha256 != held.manifest
+            || root.transaction.provider != meta_protocol::object::ObjectProvider::S3
+            || root.manifest.provider != meta_protocol::object::ObjectProvider::S3
+        {
+            return Err(err("Lance Dataset publication differs from its original"));
+        }
+        Ok(())
+    }
+
     fn training_sources(&mut self, row: &meta_protocol::source::training::Row) -> io::Result<()> {
         use meta_protocol::source::{paimon::publication, training::Cell};
         if row.control.export_release_claimed {self.check_dataset_release(row)?;}
+        for member in &row.holds {
+            if let Some(held) = member.lance.as_ref().filter(|v| v.co_located) {
+                self.training_lance_source(row, member, held)?;
+            }
+        }
 
         for original in row.holds.iter().filter_map(|hold| hold.paimon.as_ref()) {
             let key = publication::version_key(self.generation, &original.table, original.snapshot)
@@ -2582,6 +2639,16 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                         let Some(original)=self.optional_record(o.work.key(self.generation).map_err(err)?)? else{return Err(err("missing Dataset source append"))};
                         if original.revision>=record.revision || hold.table!=o.work.table_uuid || !matches!(original.value,SourceRelativeValue::Source(SourceCell::GeneratedWork(w)) if *w==o.work){
                             return Err(err("foreign Dataset generated append"));
+                        }
+                    }
+                    Cell::LanceOwner(k, _, _) => {
+                        let primary = self.optional_record(k.key(self.generation).map_err(err)?)?
+                            .ok_or_else(|| err("orphan Lance Dataset owner"))?;
+                        if primary.revision != record.revision
+                            || !matches!(primary.value, SourceRelativeValue::Source(SourceCell::TrainingDataset(ref v))
+                                if matches!(v.as_ref(), Cell::Version(row) if row.revision_indexes().contains(cell.as_ref())))
+                        {
+                            return Err(err("stale Lance Dataset owner"));
                         }
                     }
                     Cell::Job(k,_)|Cell::Read(k,_)|Cell::Pin(k,_)|Cell::Reservation(k,_)|Cell::PaimonOwner(k,_)=>{

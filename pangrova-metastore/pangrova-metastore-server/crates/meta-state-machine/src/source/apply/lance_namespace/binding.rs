@@ -183,6 +183,26 @@ impl SelectedHead {
         } else {
             Some(published_digest(selected, d, created, &head, published)?.ok_or_else(conflict)?)
         };
+        // A published Dataset original is resolved by name and exact physical ID. Rebinding
+        // that name while it is held would strand a reader. Check under this same write cut.
+        if head.version != 0 {
+            let t = &name.table;
+            let source = format!("{}.{}.{}", t.catalog, t.schema, t.table);
+            let prefix = meta_protocol::source::training::lance_owner_prefix(
+                g, &t.tenant, &source, &head.source.table_id,
+            ).map_err(err)?;
+            let mut held = false;
+            selected.table_range_after::<SourceCell>(&prefix, None, 1, |_, page| {
+                held = !page.rows.is_empty();
+                Ok(())
+            })?;
+            if selected.exhausted {
+                return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
+            }
+            if held {
+                return Err(conflict());
+            }
+        }
         let mut changes = vec![Change::Delete(old)];
         let put = |slot: Slot| -> io::Result<Change> {
             let cell = SourceCell::LanceDeclaration(Box::new(slot));

@@ -38,7 +38,19 @@ pub(super) fn lookup(selected: &mut Selected<'_, '_>, key: &Key) -> io::Result<O
     match selected.table_cell::<SourceCell>(encoded)? {
         None => Ok(None),
         Some((revision, SourceCell::TrainingDataset(row))) => match *row {
-            Cell::Version(v) => Ok(Some((revision, v))),
+            Cell::Version(v) => {
+                for index in v.revision_indexes().into_iter().filter(|v| matches!(v, Cell::LanceOwner(..))) {
+                    let k = index.key(selected.generation).map_err(err)?;
+                    let observed = selected.table_cell::<SourceCell>(k)?;
+                    if selected.exhausted {
+                        return Ok(None);
+                    }
+                    if observed != Some((revision, SourceCell::TrainingDataset(Box::new(index)))) {
+                        return Err(err("Lance Dataset owner differs from the original hold"));
+                    }
+                }
+                Ok(Some((revision, v)))
+            }
             _ => Err(err("invalid Training Dataset primary")),
         },
         _ => Err(err("invalid Training Dataset key")),
@@ -606,7 +618,20 @@ fn advance(previous: Option<&(u64, Row)>, cmd: &Command) -> Option<bool> {
     }
     let mut entered = None;
     for (a, b) in old.holds.iter().zip(&row.holds) {
-        if a.source != b.source || a.identity != b.identity || a.paimon != b.paimon || a.iceberg != b.iceberg || a.lance != b.lance || a.ordinary != b.ordinary {
+        // An ordinary S3 hold can enter physical custody in this very commit. The
+        // qualifier must prove the original publication before we install the index.
+        let acquiring = !reserve && (a.phase, b.phase) == (1, 3)
+            && b.lance.as_ref().is_some_and(|l| l.co_located);
+        let mut expected = a.clone();
+        expected.phase = b.phase;
+        if acquiring {
+            let original = expected.lance.as_mut()?;
+            if original.co_located || training::history::is_history(row) {
+                return None;
+            }
+            original.co_located = true;
+        }
+        if expected != *b {
             return None;
         }
         if reserve {
@@ -614,8 +639,8 @@ fn advance(previous: Option<&(u64, Row)>, cmd: &Command) -> Option<bool> {
                 return None;
             }
         } else if a.phase != b.phase {
-            // A co-located event hold has no external pin effect or uncertain ENTERED state.
-            let valid = if training::history::is_history(row) {
+            // In particular an unresolved external effect may never turn into a local pin.
+            let valid = if acquiring || training::history::is_history(row) {
                 (a.phase, b.phase) == (1, 3)
             } else {
                 matches!((a.phase, b.phase), (1, 2) | (2, 3))
@@ -654,6 +679,25 @@ impl Transition<'_> {
         let entered_now = advance(old.as_ref(), intent).ok_or_else(conflict)?;
         let revision = self.applied.index;
         if let Some((_, before)) = &old {
+            for (prior, member) in before.holds.iter().zip(&intent.next.holds) {
+                if !member.lance.as_ref().is_some_and(|h| h.co_located) {
+                    continue;
+                }
+                let acquiring = prior.phase != member.phase;
+                let publishing = before.control.stage == 0 && matches!(intent.next.control.stage, 1 | 2);
+                // Publication consumes the already pinned input at stage 0. The proposed
+                // export stage is not an independent privilege to read that input.
+                let original = if acquiring { &intent.next } else { before };
+                if (acquiring || publishing)
+                    && !super::lance_declaration::dataset_pin(selected, original, member, cmd.observed_at)?
+                {
+                    return Err(if selected.exhausted {
+                        PlanError::Rejected(SourceAuthorityRejection::Capacity)
+                    } else {
+                        PlanError::Denied
+                    });
+                }
+            }
             if before.control.export_release_claimed && !intent.next.control.export_release_claimed {
                 return Err(conflict());
             }

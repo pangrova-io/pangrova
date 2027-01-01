@@ -7,6 +7,7 @@ import org.pangrova.ai.control.feature.DatasetExternalMediaSourceAssociation;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
+import org.pangrova.ai.control.feature.TrainingDatasetDefinitions.OrdinaryLanceHolds;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
@@ -14,8 +15,13 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceHoldStatus;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.json.CanonicalJsonMapper;
+import org.pangrova.metastore.client.LanceDeclarationClient;
 import org.pangrova.metastore.client.MetaCallDeadline;
+import org.pangrova.metastore.client.SourceCatalogAclView;
+import org.pangrova.metastore.client.SourceCatalogAuthorityClient;
 import org.pangrova.metastore.client.TrainingDatasetClient;
 import org.pangrova.metastore.client.TrainingDatasetClient.Hold;
 import org.pangrova.metastore.client.TrainingDatasetClient.Observed;
@@ -31,12 +37,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
 /** The logical catalog and the physical source owners are projections of one Meta row. */
-class MetaTrainingDatasets implements CoordinatorDataCatalog.DatasetOwner {
+class MetaTrainingDatasets implements CoordinatorDataCatalog.DatasetOwner, OrdinaryLanceHolds {
     private static final Duration BUDGET = Duration.ofSeconds(10);
     private final Supplier<CoordinatorMetaRuntime> runtime;
     private final Supplier<MetaSourceObjects> physicalObjects;
@@ -119,8 +126,12 @@ class MetaTrainingDatasets implements CoordinatorDataCatalog.DatasetOwner {
             var key = new Key(logical.id(), logical.version());
             return new Row(wireKey(key), logical.ownerPrincipal(),
                     definition == null ? Instant.MAX : definition.retentionUntil(), bytes(this),
-                    holds.stream().map(hold -> new Hold(hold.source().id(), digest(hold), Phase.ABSENT, paimon(hold), iceberg(hold), lance(hold), ordinaryIceberg(hold))).toList(),
-                    ByteString.EMPTY);
+                    holds.stream().map(Document::originalHold).toList(), ByteString.EMPTY);
+        }
+
+        static Hold originalHold(DatasetSourceHold member) {
+            return new Hold(member.source().id(), digest(member), Phase.ABSENT,
+                    paimon(member), iceberg(member), lance(member), ordinaryIceberg(member));
         }
 
         private static Optional<TrainingDatasetClient.PaimonHold> paimon(DatasetSourceHold hold) {
@@ -188,6 +199,9 @@ class MetaTrainingDatasets implements CoordinatorDataCatalog.DatasetOwner {
                         || row.intent().isEmpty() && !initial.principal().equals(row.principal())
                         || !row.holds().stream().map(h -> h.at(Phase.ABSENT)).toList().equals(initial.holds())) {
                     throw new IllegalStateException("Training Dataset logical and physical identities disagree");
+                }
+                for (int i = 0; i < row.holds().size(); i++) {
+                    if (coLocated(row.holds().get(i))) requireOrdinaryMember(document, i);
                 }
                 return document;
             } catch (IOException malformed) {
@@ -325,6 +339,85 @@ class MetaTrainingDatasets implements CoordinatorDataCatalog.DatasetOwner {
         return new Row(row.key(), row.principal(), row.expires(), row.document(), holds, row.intent(), row.control());
     }
 
+    static boolean coLocated(Hold hold) {
+        return hold.lance().filter(TrainingDatasetClient.LanceHold::coLocated).isPresent();
+    }
+
+    private static void requireOrdinaryMember(Document document, int index) {
+        var member = document.holds().get(index);
+        if (Document.lance(member).isEmpty() || StorageObjectScope.requireRemoteProvider(member.source().location()) != StorageType.S3
+                || org.pangrova.ai.control.feature.DatasetRealtimeHistorySelector.fromDefinition(document.logical()).isPresent()) {
+            throw new SecurityException("Expected an original ordinary S3 Lance member");
+        }
+    }
+
+    private static void requireDeclaration(Operation call, Observed selected, DatasetSourceHold member) {
+        var row = selected.row();
+        var names = member.source().id().split("\\.", -1);
+        if (names.length != 3 || selected.retired()) throw new SecurityException("Missing original Dataset scope");
+        var check = new SourceCatalogAclView.Check(SourceCatalogAclView.Privilege.SELECT, names[0], names[1], names[2]);
+        var permission = call.runtime().sourceCatalogAuthority().readCatalogAcl(row.key().tenant(), row.principal(),
+                Optional.of(check), OptionalLong.of(selected.authorizationRevision()), call.deadline(), call.workflow());
+        if (!(permission instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl acl) || !acl.observation().authorized()) {
+            throw new SecurityException("Dataset Lance member is no longer visible");
+        }
+        var catalog = acl.observation().findCatalog(names[0]).orElseThrow();
+        if (!"lance".equals(catalog.provider())) throw new SecurityException("Original Dataset catalog changed");
+        var target = new LanceDeclarationClient.Name(row.key().tenant(), row.principal(), selected.authorizationRevision(),
+                names[0], catalog.incarnation(), catalog.revision(), names[1], names[2]);
+        var current = call.runtime().sourcePublicationAuthority().lanceDeclarations().datasetDeclaration(
+                call.runtime().sourceActor(call.deadline()), target, selected, call.deadline(), call.workflow());
+        if (!current.uri().equals(member.source().location()) || !current.physicalId().equals(member.source().uuid())
+                || current.blobParent().isPresent() || current.parent().isEmpty()
+                || current.parent().orElseThrow().manifest().revision().provider() != StorageType.S3) {
+            throw new SecurityException("Dataset does not select the original ordinary Lance publication");
+        }
+        acl.requireLive();
+    }
+
+    @Override public Version confirmOrdinaryLanceHold(Key key, Intent intent, DatasetSourceHold member,
+            Runnable verifySelection, Instant now) {
+        Objects.requireNonNull(verifySelection).run();
+        var call = operation();
+        var selected = call.require(key);
+        var row = selected.row();
+        var document = Document.decode(row);
+        checkIntent(document, row, intent);
+        int index = document.holds().indexOf(member);
+        if (index < 0 || row.intent().isEmpty() || row.control().stage() > 1 || !row.expires().isAfter(now)) {
+            throw new IllegalStateException("Missing live ordinary Lance Dataset intent");
+        }
+        requireOrdinaryMember(document, index);
+        var original = row.holds().get(index);
+        if (!coLocated(original) && original.phase() != Phase.INTENDED) {
+            throw new IllegalStateException("Cannot convert an issued external hold into an ordinary Lance claim");
+        }
+        requireDeclaration(call, selected, member);
+        verifySelection.run();
+        if (coLocated(original)) return version(row, document);
+        var holds = new ArrayList<>(row.holds());
+        holds.set(index, original.pinOrdinaryLance());
+        var pinned = new Row(row.key(), row.principal(), row.expires(), row.document(), holds, row.intent(), row.control());
+        call.apply(Optional.of(selected), pinned);
+        return version(pinned, document);
+    }
+
+    @Override public boolean validateOrdinaryLanceHold(Version version, DatasetSourceHold member) {
+        var call = operation();
+        var selected = call.require(version.definition().key());
+        var row = selected.row();
+        var document = Document.decode(row);
+        int index = document.holds().indexOf(member);
+        if (index < 0 || !version.definition().equals(document.definition())
+                || row.holds().get(index).phase() != Phase.PINNED || row.control().stage() >= 5) {
+            throw new SecurityException("Dataset source is no longer held by this version");
+        }
+        checkIntent(document, row, version.intent().orElseThrow());
+        if (!coLocated(row.holds().get(index))) return false;
+        requireDeclaration(call, selected, member);
+        return true;
+    }
+
     @Override public Version confirmSourceHold(Key key, Intent intent, DatasetSourceHold hold,
             Consumer<DatasetSourceHold> effect, Instant now) {
         Objects.requireNonNull(effect);
@@ -342,6 +435,7 @@ class MetaTrainingDatasets implements CoordinatorDataCatalog.DatasetOwner {
         int index = document.holds().indexOf(hold);
         if (index < 0) throw new SecurityException("Foreign Training Dataset source");
         var phase = row.holds().get(index).phase();
+        if (coLocated(row.holds().get(index))) throw new SecurityException("Ordinary Lance requires its original hold path");
         if (phase == Phase.PINNED) return version(row, document);
         if (phase != Phase.INTENDED) throw new IllegalStateException("Original source pin remains unresolved");
         var started = transition(row, index, Phase.ENTERED);

@@ -22,6 +22,7 @@ import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.coordinator.feature.TrainingDatasetDefinitionValidator.SourceSelector;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication.ObservedMetadata;
+import org.pangrova.ai.control.feature.TrainingDatasetDefinitions.OrdinaryLanceHolds;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.DatasetRealtimeHistorySelector;
 import org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata;
@@ -54,8 +55,17 @@ final class TrainingDatasetSourceRetention {
     private final CatalogRegistry catalogs;
     private final Optional<TrainingDatasetStatementService.PaimonSourceAuthority> paimonSourceAuthority;
 
+    private final Optional<OrdinaryLanceHolds> ordinaryLance;
+
     TrainingDatasetSourceRetention(CatalogRegistry catalogs,
             Optional<TrainingDatasetStatementService.PaimonSourceAuthority> paimonSourceAuthority) {
+        this(catalogs, paimonSourceAuthority, Optional.empty());
+    }
+
+    TrainingDatasetSourceRetention(CatalogRegistry catalogs,
+            Optional<TrainingDatasetStatementService.PaimonSourceAuthority> paimonSourceAuthority,
+            Optional<OrdinaryLanceHolds> ordinaryLance) {
+        this.ordinaryLance = Objects.requireNonNull(ordinaryLance);
         this.catalogs = Objects.requireNonNull(catalogs);
         this.paimonSourceAuthority = Objects.requireNonNull(paimonSourceAuthority);
     }
@@ -726,6 +736,32 @@ final class TrainingDatasetSourceRetention {
                 new IllegalStateException("Authoritative Paimon Dataset metadata is unavailable"));
     }
 
+    /** Only the connector's verified ordinary S3 closure qualifies. Managed Blob supports direct reads only. */
+    static boolean ordinaryLance(DatasetSourceHold hold, SourceContext context, ConnectorReadSelection selected) {
+        if (!ConnectorFormat.LANCE.formatName().equals(hold.source().format())
+                || !hold.source().location().startsWith("s3://")) return false;
+        if (context.paimon().isPresent() || !context.selector().name().equals(name(hold.source()))
+                || !context.selector().snapshot().equals(hold.source().snapshot())
+                || !selected.sourceIdentity().equals(hold.readIdentity())
+                || !ConnectorFormat.LANCE.connectorId().equals(context.deployment().descriptor().provider())) {
+            throw new IllegalStateException("Changed ordinary Lance Dataset selection");
+        }
+        context.deployment().requireExpected(hold.catalogSha256()).verifyCurrent();
+        var metadata = context.deployment().serving().getMetadata(context.connector());
+        var uses = metadata.retainedSnapshotUses(context.connector(), selected);
+        context.deployment().verifyCurrent();
+        if (!uses.contains(RetainedSnapshotUse.DIRECT_READ)) {
+            throw new IllegalStateException("Lance Dataset source lost its original read qualification");
+        }
+        // Positive ordinary Lance handles alone require stable identities. A lost
+        // publication scope must fail, never redirect that handle to an external pin.
+        boolean ordinary = selected.handle().requiresStableRowIdentity();
+        if (ordinary != uses.contains(RetainedSnapshotUse.MATERIALIZATION_INPUT)) {
+            throw new IllegalStateException("Lance Dataset handle and retained publication scope disagree");
+        }
+        return ordinary;
+    }
+
     void pin(DatasetSourceHold hold, SourceContext context) {
         if (!context.selector().name().equals(name(hold.source()))
                 || !context.selector().snapshot().equals(hold.source().snapshot())) {
@@ -778,7 +814,16 @@ final class TrainingDatasetSourceRetention {
             PaimonDatasetRetainedSource.restore(version, member, catalogs, requirePaimonAuthority()::restore,
                     memberCount);
         } else {
-            validate(hold.source(), hold.owner(), retainedSession(version, hold.source()), hold.catalogSha256());
+            var session = retainedSession(version, hold.source());
+            if (ordinaryLance.isPresent() && ConnectorFormat.LANCE.formatName().equals(hold.source().format())
+                    && hold.source().location().startsWith("s3://")) {
+                var deployment = deployment(name(hold.source()), session, hold.catalogSha256());
+                if (ordinaryLance.orElseThrow().validateOrdinaryLanceHold(version, hold)) {
+                    deployment.verifyCurrent();
+                    return;
+                }
+            }
+            validate(hold.source(), hold.owner(), session, hold.catalogSha256());
         }
     }
 

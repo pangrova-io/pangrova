@@ -775,7 +775,8 @@ final class MetaDatasetLifecycle extends MetaTrainingDatasets implements Trainin
         var edit = edit(key);
         if (edit.definition().retentionUntil().isAfter(now) || !drained(edit)) return List.of();
         var ledger = edit.ledger();
-        if (ledger.claims.isEmpty() || ledger.export!=null && !Boolean.TRUE.equals(ledger.exportReleaseClaimed)) {
+        boolean changed = ledger.claims.isEmpty() || ledger.export != null && !Boolean.TRUE.equals(ledger.exportReleaseClaimed);
+        if (changed) {
             if(ledger.export!=null)ledger.exportReleaseClaimed=true;
             for (var member : sourceHolds(edit.before().row())) {
                 if (member.state() != TrainingDatasetPinState.ABSENT) {
@@ -798,9 +799,29 @@ final class MetaDatasetLifecycle extends MetaTrainingDatasets implements Trainin
                 edit.commit();
                 return List.of();
             }
-            edit.commit();
         }
+        // Repeat this check on recovery too. No co-located claim may escape to a connector.
+        changed |= completeLocalClaims(key, edit.before().row().holds(), edit.document().holds(), ledger);
+        if (changed) edit.commit();
         return ledger.claims.values().stream().filter(c -> !ledger.released.contains(c.hold().owner())).toList();
+    }
+
+    /** The original index remains held until the final Stage 6 transaction. */
+    static boolean completeLocalClaims(Key key, List<TrainingDatasetClient.Hold> originals,
+            List<DatasetSourceHold> members, DatasetLedger ledger) {
+        require(originals.size() == members.size());
+        boolean changed = false;
+        for (int index = 0; index < originals.size(); index++) {
+            var original = originals.get(index);
+            if (!coLocated(original)) continue;
+            var member = members.get(index);
+            var claim = ledger.claims.get(member.owner());
+            require(original.at(TrainingDatasetClient.Phase.ABSENT).equals(Document.originalHold(member))
+                    && claim != null && claim.key().equals(key) && claim.hold().equals(member)
+                    && claim.action() == TrainingDatasetReleaseAction.UNPIN_CONFIRMED);
+            changed |= ledger.released.add(member.owner());
+        }
+        return changed;
     }
 
     @Override public Version acknowledgeSourceRelease(SourceReleaseClaim claim, Instant now) {

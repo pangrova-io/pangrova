@@ -20,6 +20,7 @@ import org.pangrova.ai.control.feature.DatasetDerivedMediaAuthority;
 import org.pangrova.ai.control.feature.DatasetDerivedMediaOutput;
 import org.pangrova.ai.control.feature.DatasetMediaPagedProof;
 import org.pangrova.ai.control.feature.DatasetExternalMediaQualityDecision;
+import org.pangrova.ai.control.feature.TrainingDatasetDefinitions.OrdinaryLanceHolds;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.DatasetRealtimeHistorySelector;
 import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
@@ -479,7 +480,8 @@ public final class TrainingDatasetStatementService {
         planner = new DurableTabularExportPlanner(splitPlanner, storage.artifactUri(), catalogs, storage.profiles(),
                 storage.sourceReadBytesPerComputeTask(), generatedExports);
         validator = new TrainingDatasetDefinitionValidator(generatedExports.isPresent());
-        retention = new TrainingDatasetSourceRetention(catalogs, paimonSourceAuthority);
+        retention = new TrainingDatasetSourceRetention(catalogs, paimonSourceAuthority,
+                lifecycle instanceof OrdinaryLanceHolds owner ? Optional.of(owner) : Optional.empty());
         qualification = DatasetRetainedSourceAuthority.qualificationPlanner(catalogs, retention);
         storageAuthority = version -> TrainingDatasetStorageAuthority.requireCurrentTarget(catalogs, version,
                 lifecycle.sourceHolds(version.definition().key()).size(), independentTarget(version));
@@ -3310,6 +3312,23 @@ public final class TrainingDatasetStatementService {
             var hold = publication.members().get(i);
             var context = publication.contexts().get(i);
             context.deployment().verifyCurrent();
+            if (publication.originalOss().isEmpty() && ConnectorFormat.LANCE.formatName().equals(hold.source().format())
+                    && hold.source().location().startsWith("s3://")) {
+                var scan = exactScan(publication.relation(), context.selector());
+                DatasetSelectedSourceEvidence.requireSelection(hold, scan,
+                        publication.relation().requireSourceSchema(hold.source().id()));
+                if (TrainingDatasetSourceRetention.ordinaryLance(hold, context, scan.readBinding().orElseThrow())) {
+                    if (!(lifecycle instanceof OrdinaryLanceHolds owner)) {
+                        throw invalid("Ordinary Lance requires atomic Dataset retention");
+                    }
+                    reserved = owner.confirmOrdinaryLanceHold(key, intent, hold, () -> {
+                        checkOwner.run();
+                        context.deployment().requireExpected(hold.catalogSha256()).verifyCurrent();
+                    }, clock.instant());
+                    checkOwner.run();
+                    continue;
+                }
+            }
             reserved = lifecycle.confirmSourceHold(key, intent, hold,
                     member -> {
                         checkOwner.run();

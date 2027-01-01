@@ -45,7 +45,7 @@ impl Purpose {
     }
 }
 
-fn original_owner(key: &Key) -> Option<String> {
+pub(super) fn original_owner(key: &Key) -> Option<String> {
     let bytes = serde_json::to_vec(&(&key.tenant, &key.catalog, &key.schema, &key.dataset, key.version)).ok()?;
     Some(format!("training-dataset:{}:generation:0:attempt:dataset-v1", hex(&sha256(&bytes))))
 }

@@ -96,6 +96,15 @@ impl Declaration {
     }
 }
 
+/// Resolves the original physical claim independently of the current catalog and ACL.
+pub fn physical_key(g: u64, uri: &str) -> Result<Vec<u8>, CodecError> {
+    let mut key = generation_prefix(g)?;
+    key.extend([TAG, 2]);
+    framed(&mut key, SECURITY_SOURCE_PUBLICATION_SCOPE)?;
+    key.extend(Sha256::digest(uri.as_bytes()));
+    Ok(key)
+}
+
 pub fn declaration_key(g: u64, id: [u8; 16]) -> Result<Vec<u8>, CodecError> {
     let mut key = generation_prefix(g)?;
     key.extend([TAG, 1]);
@@ -135,13 +144,7 @@ impl Slot {
             Self::PreviousName { name, bound_at } => binding::previous_key(g, name.uuid, *bound_at),
             Self::RetiredName { name, .. } => binding::current_key(g, name.uuid),
             Self::Bound(v) => binding::current_key(g, v.head.source.table_uuid()?),
-            Self::Physical(s) => {
-                let mut key = generation_prefix(g)?;
-                key.extend([TAG, 2]);
-                framed(&mut key, SECURITY_SOURCE_PUBLICATION_SCOPE)?;
-                key.extend(Sha256::digest(s.dataset_uri.as_bytes()));
-                Ok(key)
-            }
+            Self::Physical(s) => physical_key(g, &s.dataset_uri),
         }
     }
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {

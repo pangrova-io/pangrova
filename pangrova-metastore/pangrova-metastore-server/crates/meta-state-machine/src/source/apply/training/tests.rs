@@ -63,6 +63,42 @@ fn pin_enters_once_and_requires_its_original_identity() {
 }
 
 #[test]
+fn ordinary_s3_pin_is_atomic_and_never_resolves_an_entered_external_effect() {
+    use super::training::{lance_owner_prefix, LanceHold};
+    let mut cmd = create();
+    cmd.revision = 5;
+    cmd.authorization_revision = 7;
+    cmd.next.intent = vec![3];
+    cmd.next.holds[0].phase = 1;
+    cmd.next.holds[0].lance = Some(LanceHold {
+        co_located: false, owner: "dataset-owner".into(), physical_id: "physical-123".into(),
+        snapshot: 7, membership: [5; 32], manifest: [6; 32], schema: [8; 32],
+    });
+    let mut before = (5, cmd.next.clone());
+    assert!(before.1.revision_indexes().is_empty());
+    cmd.next.holds[0].phase = 3;
+    assert_eq!(advance(Some(&before), &cmd), None);
+    cmd.next.holds[0].lance.as_mut().unwrap().co_located = true;
+    assert_eq!(advance(Some(&before), &cmd), Some(false));
+    let index = cmd.next.revision_indexes();
+    assert_eq!(index.len(), 1);
+    let encoded = index[0].key(1).unwrap();
+    assert!(encoded.starts_with(&lance_owner_prefix(1, "team", "raw.lab.files", "physical-123").unwrap()));
+    assert!(!encoded.starts_with(&lance_owner_prefix(1, "other", "raw.lab.files", "physical-123").unwrap()));
+    assert!(!encoded.starts_with(&lance_owner_prefix(1, "team", "raw.lab.files", "replacement").unwrap()));
+    let mut closing = cmd.next.clone();
+    closing.control.stage = 5;
+    assert_eq!(closing.revision_indexes(), index);
+    closing.control.stage = 6;
+    assert!(closing.revision_indexes().is_empty());
+    before.1.holds[0].phase = 2;
+    assert_eq!(advance(Some(&before), &cmd), None);
+    before.1.holds[0].phase = 1;
+    cmd.next.holds[0].lance.as_mut().unwrap().manifest = [9; 32];
+    assert_eq!(advance(Some(&before), &cmd), None);
+}
+
+#[test]
 fn invisible_build_or_replaced_owner_cannot_acquire_a_version() {
     let mut cmd = create();
     let before = (11, cmd.next.clone());

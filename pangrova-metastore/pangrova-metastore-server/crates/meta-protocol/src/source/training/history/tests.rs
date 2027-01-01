@@ -88,7 +88,7 @@ fn enrolled(version: u64) -> (Row, Selection) {
         holds:vec![Hold {
             source:name.into(), phase:3, identity:sha256(&serde_json::to_vec(&member).unwrap()),
             paimon:None, ordinary:None, iceberg:None,
-            lance:Some(LanceHold {owner:q.pin.clone(),physical_id:id.into(),snapshot:version,membership:q.membership,
+            lance:Some(LanceHold {co_located:false,owner:q.pin.clone(),physical_id:id.into(),snapshot:version,membership:q.membership,
                 manifest:q.manifest,schema:q.schema}),
         }],
         control:Control {stage:1,records:serde_json::to_vec(&records).unwrap(),..Control::default()},

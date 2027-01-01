@@ -4,6 +4,7 @@
 pub mod media;
 pub mod ordinary;
 pub mod history;
+pub mod lance;
 use crate::{
     command::{framed, read_frame, InstantValue},
     index::Hash,
@@ -82,6 +83,8 @@ pub struct IcebergHold {
 /// Original ordinary Lance SDK selector from the business Dataset definition. Not a read grant.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LanceHold {
+    /// Only an atomic pin of a validated ordinary S3 head sets this bit.
+    pub co_located: bool,
     pub owner: String,
     pub physical_id: String,
     pub snapshot: u64,
@@ -151,7 +154,7 @@ impl Row {
             require_hash(&h.identity)?;
             out.extend(h.identity);
             if [h.paimon.is_some(), h.iceberg.is_some(), h.lance.is_some(), h.ordinary.is_some()].into_iter().filter(|v| *v).count() > 1 {return Err(CodecError::Inconsistent);}
-            out.push(h.phase | if h.paimon.is_some() { 0x80 } else if let Some(id)=&h.iceberg {if id.targets.is_empty(){0x40}else{0x60}} else if h.lance.is_some() {0x20} else if h.ordinary.is_some() {0xa0} else { 0 });
+            out.push(h.phase | if h.paimon.is_some() { 0x80 } else if let Some(id)=&h.iceberg {if id.targets.is_empty(){0x40}else{0x60}} else if let Some(l) = &h.lance {if l.co_located {0xc0} else {0x20}} else if h.ordinary.is_some() {0xa0} else { 0 });
             if let Some(id) = &h.paimon {
                 if id.table == [0; 16] || id.snapshot == 0 || id.snapshot > i64::MAX as u64
                     || id.reference == [0; 16] || !owners.insert(&id.owner)
@@ -183,6 +186,9 @@ impl Row {
                 id.append(out)?;
             }
             if let Some(id) = &h.lance {
+                if id.co_located && (h.phase != 3 || history::is_history(self)) {
+                    return Err(CodecError::Inconsistent);
+                }
                 if id.snapshot == 0 || id.snapshot > i64::MAX as u64 || !owners.insert(&id.owner) {
                     return Err(CodecError::Inconsistent);
                 }
@@ -233,7 +239,7 @@ impl Row {
             let source = string(r)?;
             let identity = hash(r)?;
             let tag = r.u8()?;
-            if !matches!(tag & 0xe0, 0 | 0x20 | 0x40 | 0x60 | 0x80 | 0xa0) {return Err(CodecError::Inconsistent);}
+            if !matches!(tag & 0xe0, 0 | 0x20 | 0x40 | 0x60 | 0x80 | 0xa0 | 0xc0) {return Err(CodecError::Inconsistent);}
             let paimon = if tag & 0xe0 != 0x80 {
                 None
             } else {
@@ -245,14 +251,14 @@ impl Row {
                     fingerprint: hash(r)?,
                 })
             };
-            let iceberg=if tag & 0x40 == 0 {None} else {Some(IcebergHold{
+            let iceberg=if !matches!(tag & 0xe0, 0x40 | 0x60) {None} else {Some(IcebergHold{
                 owner:string(r)?,table:r.take(16)?.try_into().map_err(|_|CodecError::Bounds)?,
                 snapshot:r.u64()?,incarnation:string(r)?,catalog_revision:r.u64()?,
                 declaration:hash(r)?,catalog:hash(r)?,read:hash(r)?,
                 targets:if tag & 0x20==0 {Vec::new()}else{let n=r.u16()?;if n==0||n>256{return Err(CodecError::Bounds)}
                   (0..n).map(|_|string(r)).collect::<Result<Vec<_>,_>>()?}})};
-            let lance = if tag & 0xe0 == 0x20 {
-                Some(LanceHold { owner: string(r)?, physical_id: string(r)?, snapshot: r.u64()?,
+            let lance = if matches!(tag & 0xe0, 0x20 | 0xc0) {
+                Some(LanceHold { co_located: tag & 0xe0 == 0xc0, owner: string(r)?, physical_id: string(r)?, snapshot: r.u64()?,
                     membership: hash(r)?, manifest: hash(r)?, schema: hash(r)? })
             } else { None };
             let ordinary = if tag & 0xe0 == 0xa0 {Some(Box::new(ordinary::OriginalRequest::read(r)?))} else {None};
@@ -737,8 +743,42 @@ pub enum Cell {
     Job(Key, String),
     Read(Key, String),
     PaimonOwner(Key, String),
+    LanceOwner(Key, Hash, Hash),
     Pin(Key, Hash),
     Reservation(Key, Hash),
+}
+
+/// A namespace change must not detach a live Dataset from its physical publication.
+/// Multiple versions and multiple Datasets can protect one table concurrently.
+fn lance_source(tenant: &str, source: &str, physical_id: &str) -> Hash {
+    let mut digest = Sha256::new();
+    digest.update(b"pangrova-training-lance-source-v1\0");
+    for field in [tenant, source, physical_id] {
+        digest.update((field.len() as u64).to_be_bytes());
+        digest.update(field.as_bytes());
+    }
+    digest.finalize().into()
+}
+
+pub fn lance_owner_prefix(generation: u64, tenant: &str, source: &str, physical_id: &str)
+    -> Result<Vec<u8>, CodecError>
+{
+    object_key(generation, 10, &lance_source(tenant, source, physical_id))
+}
+
+fn lance_owner(key: &Key, hold: &Hold) -> Option<Cell> {
+    let original = hold.lance.as_ref().filter(|h| h.co_located)?;
+    let source = lance_source(&key.tenant, &hold.source, &original.physical_id);
+    let mut member = Sha256::new();
+    member.update(b"pangrova-training-lance-member-v1\0");
+    member.update(source);
+    member.update(hold.identity);
+    member.update(original.snapshot.to_be_bytes());
+    member.update(original.membership);
+    member.update(original.manifest);
+    member.update(original.schema);
+    member.update(original.owner.as_bytes());
+    Some(Cell::LanceOwner(key.clone(), source, member.finalize().into()))
 }
 
 pub fn pin_prefix(generation: u64, id: &Hash) -> Result<Vec<u8>, CodecError> {
@@ -758,6 +798,10 @@ fn object_key(generation: u64, tag: u8, id: &Hash) -> Result<Vec<u8>, CodecError
 impl Row {
     pub fn revision_indexes(&self) -> Vec<Cell> {
         let mut indexes = Vec::new();
+        // Closing admission (stage 5) is not a release. Only final retirement drops the index.
+        if self.control.stage != 6 {
+            indexes.extend(self.holds.iter().filter_map(|hold| lance_owner(&self.id, hold)));
+        }
         indexes.extend(self.holds.iter().filter_map(|h| {
             let version = h.paimon.as_ref()?;
             Some(Cell::PaimonOwner(self.id.clone(), version.owner.clone()))
@@ -799,6 +843,13 @@ impl Cell {
             Self::OrdinaryIcebergHold(v) => v.key(generation, true),
             Self::IcebergOriginal(v)=>IcebergOriginal::key_for(generation,&v.dataset,&v.source),
             Self::Job(k, j) => Selection::Job(k.tenant.clone(), j.clone()).key(generation),
+            Self::LanceOwner(key, source, member) => {
+                let mut p = object_key(generation, 10, source)?;
+                key.append(&mut p)?;
+                require_hash(member)?;
+                p.extend(member);
+                Ok(p)
+            }
             Self::PaimonOwner(_, id) => Selection::PaimonOwner(id.clone()).key(generation),
             Self::Read(_, id) => Selection::Read(id.clone()).key(generation),
             Self::Pin(key, id) => {
@@ -827,6 +878,15 @@ impl Cell {
                 p.extend(id);
                 Ok(())
             }
+            Self::LanceOwner(k, source, member) => {
+                p.push(10);
+                k.append(p)?;
+                require_hash(source)?;
+                require_hash(member)?;
+                p.extend(source);
+                p.extend(member);
+                Ok(())
+            }
             Self::PaimonOwner(k, id) => {
                 p.push(6);
                 k.append(p)?;
@@ -850,6 +910,7 @@ impl Cell {
             7 => Ok(Self::IcebergOriginal(Box::new(IcebergOriginal::read(r)?))),
             8 => Ok(Self::OrdinaryIceberg(Box::new(ordinary::Receipt::read(r)?))),
             9 => Ok(Self::OrdinaryIcebergHold(Box::new(ordinary::Receipt::read(r)?))),
+            10 => Ok(Self::LanceOwner(Key::read(r)?, hash(r)?, hash(r)?)),
             _ => Err(CodecError::Kind),
         }
     }
@@ -864,12 +925,30 @@ mod iceberg_hold_tests {
         let mut row=Row {id:Key{tenant:"team".into(),catalog:"lab".into(),schema:"measurements".into(),dataset:"samples".into(),version:1},
             principal:"owner".into(),expires:InstantValue{epoch_second:100,nano:0},document:vec![1],
             holds:vec![Hold{source:"raw.lab.files".into(),identity:[2;32],phase:3,paimon:None,iceberg:None,ordinary:None,
-                lance:Some(LanceHold{owner:"dataset-source-owner".into(),physical_id:"physical-123".into(),snapshot:7,
+                lance:Some(LanceHold{co_located:false,owner:"dataset-source-owner".into(),physical_id:"physical-123".into(),snapshot:7,
                     membership:[5;32],manifest:[6;32],schema:[8;32]})}],intent:b"original".to_vec(),control:Control::default()};
         let bytes=row.canonical().unwrap();
         assert_eq!(meta_common::hex::encode_lower(&meta_common::digest::sha256(&bytes)),
             "d136f55c0145df7dbe4c645aff67d5dc2f5f31dff5ed9c0bb4a7d6d36fd0951b");
         let mut r=Cursor::new(&bytes); assert_eq!(Row::read(&mut r).unwrap(),row); r.finish().unwrap();
+        let mut local = row.clone();
+        local.holds[0].lance.as_mut().unwrap().co_located = true;
+        let pinned = local.canonical().unwrap();
+        assert_eq!(pinned.len(), bytes.len());
+        let differences: Vec<_> = pinned.iter().copied().zip(bytes.iter().copied())
+            .filter(|(new, old)| new != old).collect();
+        assert_eq!(differences, vec![(0xc3, 0x23)]);
+        let mut r = Cursor::new(&pinned);
+        assert_eq!(Row::read(&mut r).unwrap(), local);
+        r.finish().unwrap();
+        let owner = local.revision_indexes().pop().unwrap();
+        let mut encoded = Vec::new();
+        owner.append(&mut encoded).unwrap();
+        let mut r = Cursor::new(&encoded);
+        assert_eq!(Cell::read(&mut r).unwrap(), owner);
+        r.finish().unwrap();
+        local.holds[0].phase = 2;
+        assert!(local.canonical().is_err());
         row.holds[0].paimon=Some(PaimonHold{owner:"other".into(),table:[1;16],snapshot:1,reference:[1;16],fingerprint:[2;32]});
         assert!(row.canonical().is_err());
     }

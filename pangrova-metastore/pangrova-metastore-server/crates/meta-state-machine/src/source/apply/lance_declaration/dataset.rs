@@ -70,3 +70,73 @@ pub(super) fn exact(s:&mut Selected<'_, '_>, table:&meta_protocol::source::acl::
     Ok(Some(Observation { name_revision: None, sql_release:None, blob_audit:None, custody_counts: None, scalar:None,quality:None, protected_policy:None, positive_blob:None, data: if held.include_members { data } else { Vec::new() },
         valid_through: expires.min(dataset.expires), declaration, head }))
 }
+
+/// A co-located PINNED transition is only a ledger change. Reopen the
+/// original published version on the same authority cut without issuing
+/// an object read grant or admitting a Blob or event-history request.
+pub(in crate::source) fn dataset_pin(
+    s: &mut Selected<'_, '_>,
+    row: &meta_protocol::source::training::Row,
+    hold: &meta_protocol::source::training::Hold,
+    now: InstantValue,
+) -> io::Result<bool> {
+    use meta_protocol::{object::ObjectProvider, source::{acl::TableIdentity, training}};
+    let Some(physical) = &hold.lance else { return Ok(false) };
+    if hold.phase != 3 || !physical.co_located || row.control.stage > 1
+        || row.expires <= now || row.intent.is_empty() || training::history::is_history(row)
+    {
+        return Ok(false);
+    }
+    let mut parts = hold.source.split('.');
+    let (Some(name), Some(schema), Some(table), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else { return Ok(false) };
+    let table = TableIdentity {
+        tenant: row.id.tenant.clone(), catalog: name.into(), schema: schema.into(), table: table.into(),
+    };
+    let g = s.generation;
+    let Some(AclCell::AuthorizationRevision(revision)) = s.acl(AclIdentity::AuthorizationRevision)?
+    else { return Ok(false) };
+    let Some(CatalogCell::Current(catalog)) =
+        s.catalog(catalog::catalog_current_key(g, name).map_err(err)?)?
+    else { return Ok(false) };
+    let Some(selected) = lance_namespace::binding::select(s, &table, &catalog.incarnation)?
+    else { return Ok(false) };
+    let head = selected.current.head;
+    let source = &head.source;
+    // Never follow a rebound name. Both directions of the original
+    // declaration and the immutable deployment must still be current.
+    if selected.revision.is_some() || selected.current.name.table != table || source.table != table
+        || source.deployment_revision != catalog.revision || source.deployment_incarnation != catalog.incarnation
+        || catalog.require_lance_source(&table, &catalog.incarnation, catalog.revision, &source.dataset_uri).is_err()
+        || s.catalog(catalog::catalog_revision_key(g, name, &catalog.incarnation, catalog.revision).map_err(err)?)?
+            != Some(CatalogCell::Revision(catalog))
+        || !training::lance::ordinary_lance_owner(row, hold, source)
+        || !scalar_read::full_select(s, &row.principal, revision, source)?
+    {
+        return Ok(false);
+    }
+    let uuid = source.table_uuid().map_err(err)?;
+    let Some(SourceCell::LanceDeclaration(document)) = s.source(lance::declaration_key(g, uuid).map_err(err)?)?
+    else { return Ok(false) };
+    let Slot::Document(declaration) = *document else { return Ok(false) };
+    let claim = Slot::Physical(source.clone());
+    if declaration.event_table() || declaration.source != *source
+        || declaration.schema_sha256 != head.schema_sha256
+        || s.source(claim.key(g).map_err(err)?)? != Some(SourceCell::LanceDeclaration(Box::new(claim)))
+    {
+        return Ok(false);
+    }
+    let original = DatasetOriginal {
+        key: row.id.clone(), hold: hold.identity, owner: physical.owner.clone(),
+        version: physical.snapshot, membership: physical.membership, manifest: physical.manifest,
+        include_members: false, blob_read: None,
+    };
+    let Some(proof) = exact(s, &table, uuid, &row.principal, revision, row, &original,
+        head, declaration, row.expires, now, false)?
+    else { return Ok(false) };
+    Ok(!s.exhausted && proof.head.version == physical.snapshot
+        && proof.head.schema_sha256 == physical.schema && proof.head.accepted.is_none()
+        && proof.head.ordinary.as_ref().is_some_and(|root|
+            root.transaction.provider == ObjectProvider::S3 && root.manifest.provider == ObjectProvider::S3))
+}

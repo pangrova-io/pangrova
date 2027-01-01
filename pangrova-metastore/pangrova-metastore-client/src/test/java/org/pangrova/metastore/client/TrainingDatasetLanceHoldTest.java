@@ -26,6 +26,28 @@ class TrainingDatasetLanceHoldTest {
                 ByteString.copyFromUtf8("original"));
     }
 
+    @Test void onlyIntendedOrdinaryLanceCanInstallTheCoLocatedHold() {
+        var row = original();
+        var old = row.holds().get(0);
+        var intended = old.at(TrainingDatasetClient.Phase.INTENDED);
+        var installed = intended.pinOrdinaryLance();
+        assertEquals(old.at(TrainingDatasetClient.Phase.ABSENT), installed.at(TrainingDatasetClient.Phase.ABSENT));
+        assertThrows(RuntimeException.class, old::pinOrdinaryLance);
+        assertThrows(RuntimeException.class, () -> old.at(TrainingDatasetClient.Phase.ENTERED).pinOrdinaryLance());
+        assertThrows(RuntimeException.class, () -> installed.at(TrainingDatasetClient.Phase.ENTERED));
+        var pinned = new TrainingDatasetClient.Row(row.key(), row.principal(), row.expires(), row.document(),
+                List.of(installed), row.intent());
+        var bytes = pinned.canonical();
+        assertEquals(pinned, TrainingDatasetClient.decodeExactRow(ByteString.copyFrom(bytes)));
+        int tag = Arrays.mismatch(row.canonical(), bytes);
+        assertEquals(0xc3, Byte.toUnsignedInt(bytes[tag]));
+        assertEquals(0x23, Byte.toUnsignedInt(row.canonical()[tag]));
+        for (int invalid : new int[] {0xc0, 0xc1, 0xc2, 0xe3}) {
+            bytes[tag] = (byte) invalid;
+            assertThrows(RuntimeException.class, () -> TrainingDatasetClient.decodeExactRow(ByteString.copyFrom(bytes)));
+        }
+    }
+
     @Test void exactOrdinaryHistorySurvivesRestartWithoutBecomingAnotherKindOfSource() {
         var row = original();
         var bytes = row.canonical();
