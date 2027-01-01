@@ -15,6 +15,7 @@ import java.util.Locale;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class IcebergEmptyAppendReceiptTest {
     @Test
@@ -41,6 +42,10 @@ class IcebergEmptyAppendReceiptTest {
                 byte[] encoded = IcebergEmptyAppendReceipt.issued(allocation).encode();
                 var reopened = IcebergEmptyAppendReceipt.decode(encoded);
                 reopened.requireOperation(IcebergPublicationOperation.APPEND);
+                reopened.requireAllocation(allocation);
+                assertThat(IcebergAppendWinner.receipts(plan, allocation.outputHandleSha256(), List.of(encoded))).isEmpty();
+                assertThatThrownBy(() -> IcebergAppendWinner.receipts(plan, allocation.outputHandleSha256(),
+                        List.of(encoded, encoded))).isInstanceOf(IllegalArgumentException.class);
                 assertThat(IcebergEmptyAppendReceipt.isEnvelope(encoded)).isTrue();
                 assertThat(reopened.seal()).isEqualTo(seal);
                 assertThat(reopened.restoreAllocation(plan, allocation.outputHandleSha256())).isEqualTo(allocation);

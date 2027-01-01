@@ -156,7 +156,8 @@ class PaimonStageControlTransportTest {
     }
 
     private static PaimonStageMessages.Call call() {
-        var ref = new CompactionStageLocator(UUID.randomUUID(), 0, 0, UUID.randomUUID(), "a".repeat(64));
+        var ref = new CompactionStageLocator(UUID.randomUUID(), UUID.randomUUID(), 1, 0, 0,
+                UUID.randomUUID(), "a".repeat(64));
         return new PaimonStageMessages.Call(ref, PaimonStageOperation.ACTIVE, CompactionStageFrames.value(null));
     }
 }

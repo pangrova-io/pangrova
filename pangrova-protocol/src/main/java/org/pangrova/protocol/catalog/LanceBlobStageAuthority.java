@@ -116,6 +116,17 @@ public interface LanceBlobStageAuthority extends LanceSourceDefinitions.Blob {
 
         public long rows() { return observation.getRows(); }
 
+        public boolean hasObserver() { return observation.hasOriginalObserver(); }
+
+        public void requireStored(SourcePrepareInvocation invocation) {
+            LanceBlobCandidateCodec.requireStoredObserver(invocation, observation);
+        }
+
+        public void requireOriginal(LanceBlobCandidateCodec.OriginalObserverCall call,
+                SourcePrepareInvocation invocation) {
+            LanceBlobCandidateCodec.requireResult(call.issue(invocation), observation);
+        }
+
         public byte[] selectionSha256() { return observation.getSelectionSha256().toByteArray(); }
 
         public byte[] observationSha256() { return Sha256Digests.sha256().digest(observation.toByteArray()); }

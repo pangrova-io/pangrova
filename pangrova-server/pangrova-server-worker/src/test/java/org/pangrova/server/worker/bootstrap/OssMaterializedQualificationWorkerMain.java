@@ -15,9 +15,12 @@ public final class OssMaterializedQualificationWorkerMain {
         PangrovaWorkerMain.validateProductionConfig(config);
         var bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
         try {
+            PangrovaWorkerMain.installMembership(properties, bootstrap);
             bootstrap.setCatalogResourceResolver(WorkerCatalogRuntime.discoverTrainingArtifactQualification(
                     config.coordinatorUrl(), config.internalAuthSecret(),
-                    Thread.currentThread().getContextClassLoader(), config.pluginDirectory()));
+                    Thread.currentThread().getContextClassLoader(), config.pluginDirectory(),
+                    PangrovaWorkerMain.readIcebergWriter(args,
+                            org.pangrova.server.bootstrap.VerifiedRoleDeployment.runningArtifact(PangrovaWorkerMain.class))));
             WorkerCompactionRuntimeBootstrap.install(properties, bootstrap);
             CdcWorkerRuntimeBootstrap.install(properties, bootstrap);
             Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdownForProcessExit, "worker-shutdown"));

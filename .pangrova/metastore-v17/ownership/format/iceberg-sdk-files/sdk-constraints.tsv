@@ -1,0 +1,3 @@
+nspname	relname	conname	pg_get_constraintdef
+v17_sdk_inventory	iceberg_namespace_properties	iceberg_namespace_properties_pkey	PRIMARY KEY (catalog_name, namespace, property_key)
+v17_sdk_inventory	iceberg_tables	iceberg_tables_pkey	PRIMARY KEY (catalog_name, table_namespace, table_name)

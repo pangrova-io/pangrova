@@ -3,7 +3,6 @@ package org.pangrova.connector.paimon;
 import org.pangrova.connector.paimon.enums.PaimonRetainedCompactionCohort;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
@@ -15,6 +14,7 @@ import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
+import org.pangrova.protocol.catalog.RecordedCompactionPlanningFactory;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 
 import java.io.IOException;
@@ -36,7 +36,7 @@ import java.util.function.Function;
  * stage method cannot substitute for an independently issued Worker.
  */
 @Internal
-final class PaimonRetainedCompactionMaintenance implements CompactionMaintenance {
+final class PaimonRetainedCompactionMaintenance implements RecordedCompactionPlanningFactory.Lease {
     /** Exact table and original run selected by the host; the catalog rechecks this admission. */
     record Target(SourceTableKey key, String principal, ConnectorMaintenanceRun run,
             PaimonServingCatalog.Selected selected) {
@@ -51,6 +51,13 @@ final class PaimonRetainedCompactionMaintenance implements CompactionMaintenance
                 throw new IllegalArgumentException("Paimon maintenance target differs from its exact original source");
             }
         }
+    }
+
+    /** Every plan session closes in its own operation. The host joins page cursors before releasing this lease. */
+    @Override public synchronized void close() {
+        recorded = null;
+        originalPlan = null;
+        proven = null;
     }
 
     private final Target target;
@@ -220,6 +227,18 @@ final class PaimonRetainedCompactionMaintenance implements CompactionMaintenance
         if (!authority.noRewriteCompleted(current, empty)) {
             throw new IllegalStateException("Paimon no-rewrite terminal receipt is unavailable");
         }
+    }
+
+    /** Restore the existing admission without planning again or granting any stage dispatch. */
+    synchronized Publication publishRecovered(CompactionPlan plan, SettlementSource settlements, Runnable checkpoint) {
+        if (recorded != null || !target.run().equals(plan.run()) || !tableIdentity().equals(plan.table())) {
+            throw new SecurityException("Recovered Paimon plan changed table or run");
+        }
+        requireBudget(plan.budget());
+        checkpoint.run();
+        recorded = original();
+        originalPlan = plan;
+        return publish(plan, settlements, checkpoint);
     }
 
     @Override

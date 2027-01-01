@@ -20,7 +20,7 @@ import org.pangrova.generation.api.enums.GenerationExecutionKind;
 import org.pangrova.planner.generation.GenerationPlan;
 import org.pangrova.protocol.storage.NativeIndexOutputStorageContract;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
-import org.pangrova.protocol.generation.GeneratedValuesOverlayPlanBinder;
+import org.pangrova.protocol.substrait.GeneratedValuesOverlayPlanBinder;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
 import org.pangrova.protocol.v2.ArtifactDependency;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;

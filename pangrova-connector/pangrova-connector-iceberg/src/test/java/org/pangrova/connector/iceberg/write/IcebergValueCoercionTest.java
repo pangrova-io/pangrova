@@ -101,7 +101,21 @@ class IcebergValueCoercionTest {
                 .isInstanceOf(org.pangrova.connector.api.exception.ConnectorException.class)
                 .hasMessageContaining("amount");
         var fraction = new BigDecimal("0.125");
-        assertThat(IcebergValueCoercion.coerceValue(fraction, type, "amount")).isSameAs(fraction);
+        assertThatThrownBy(() -> IcebergValueCoercion.coerceValue(fraction, type, "amount"))
+                .isInstanceOf(org.pangrova.connector.api.exception.ConnectorException.class)
+                .hasMessageContaining("amount").hasMessageContaining("DECIMAL(24,2)");
+    }
+
+    @Test
+    void wideFixedPointAdapterUsesTheActualSdkDecimalType() {
+        var type = Types.DecimalType.of(30, 8);
+        var source = new BigDecimal("12345678901234567890.12345678");
+        var actual = (BigDecimal) IcebergValueCoercion.coerceValue(source, type, "amount");
+        assertThat(actual.equals(source)).isTrue();
+        assertThat(IcebergValueCoercion.coerceValue(null, type, "amount")).isNull();
+        assertThatThrownBy(() -> IcebergValueCoercion.coerceValue(new BigDecimal("0.000000001"), type, "amount"))
+                .isInstanceOf(org.pangrova.connector.api.exception.ConnectorException.class)
+                .hasMessageContaining("DECIMAL(30,8)");
     }
 
     @Test

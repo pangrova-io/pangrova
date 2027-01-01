@@ -127,7 +127,7 @@ class CompactionPlanPreparationTest {
         return new CompactionPlanPage(cursor, List.of(group), next);
     }
 
-    /** Small deterministic metadata fixture; the integration probe exercises the SDK and PostgreSQL. */
+    /** Small deterministic metadata fixture; the integration probe exercises the SDK. */
     private static final class Fixture implements CompactionMaintenance, CompactionPageAuthority,
             CompactionPageAuthority.PlanPreparation {
         private final AtomicLong clock = new AtomicLong();

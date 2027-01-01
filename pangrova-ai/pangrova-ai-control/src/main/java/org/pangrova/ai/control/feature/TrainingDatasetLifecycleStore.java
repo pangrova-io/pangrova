@@ -18,6 +18,7 @@ import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.generation.api.page.GenerationPage;
 import org.pangrova.generation.api.publication.GenerationManifest;
+import org.pangrova.security.api.authorization.AuthorizationPublication;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 
 import java.time.Instant;
@@ -31,7 +32,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
 
 /** The independent durable Training Dataset lifecycle, not a second export engine. */
 @Internal
-public interface TrainingDatasetLifecycleStore {
+public interface TrainingDatasetLifecycleStore extends TrainingDatasetDefinitions, AuthorizationPublication.Participant {
     String ORDER_VERSION = "artifact-manifest-order-v1";
     int MAX_INDEX_PAGE_OBJECTS = 256;
 
@@ -381,19 +382,12 @@ public interface TrainingDatasetLifecycleStore {
         }
     }
 
-    /** Enrolls every retained source atomically with the immutable catalog version. */
-    Version createWithSources(TrainingDatasetVersion version, Definition definition,
-            List<DatasetSourceHold> holds, boolean ifNotExists, Instant now);
-
     record SourceHoldStatus(DatasetSourceHold hold, TrainingDatasetPinState state) {
         public SourceHoldStatus {
             Objects.requireNonNull(hold);
             Objects.requireNonNull(state);
         }
     }
-
-    /** The complete nonempty canonical bounded list of retained sources. */
-    List<SourceHoldStatus> sourceHolds(Key key);
 
     /** Metadata-only planning receipt reconstructed from one locked, complete retained member set. */
     record SnapshotPlanningReceipt(Version version, TrainingDatasetVersion logical,
@@ -471,15 +465,15 @@ public interface TrainingDatasetLifecycleStore {
     /** Returns the number of bounded published-manifest GC steps after reader/source release. */
     default int reclaimRetiredPhysicalManifests(int limit) { return 0; }
 
+    /** Metadata-only qualification port, not an execution/activation lease. An owner may expose it independently. */
+    default SnapshotQualificationReceipt recordSnapshotQualification(Key key, Intent intent, Instant now,
+            java.util.function.Function<SnapshotPlanningReceipt, String> inspect) {
+        return snapshotQualifications().recordQualification(key,intent,now,inspect);
+    }
+
     default SnapshotQualifications snapshotQualifications() {
         throw new UnsupportedOperationException("Dataset snapshot qualification unavailable");
     }
-
-    /** Holding one source does not make a multi-source publication readable. */
-    Version confirmSourceHold(Key key, Intent intent, DatasetSourceHold hold,
-            java.util.function.Consumer<DatasetSourceHold> effect, Instant now);
-
-    Optional<Version> find(Key key);
 
     record ArtifactReclaim(String jobId, String pageId, String objectId, String uri, long sizeBytes,
                            String checksumSha256, String s3VersionId, Optional<ExactObjectRevision> exactRevision) {
@@ -560,14 +554,17 @@ public interface TrainingDatasetLifecycleStore {
     /** Bounded expired lifecycle cohort; includes unresolved external effects for operator visibility. */
     List<Key> retentionCandidates(int limit, Instant now);
 
-    /** Claims all eligible source members durably; retry returns their original claim IDs and actions. */
+    /** The original event base and Dataset live in the same group. No connector effect is involved. */
+    Version confirmHistoryHold(Key key, Intent intent, DatasetSourceHold hold, Instant now);
+
+    /** Recheck a published original history member and the current raw source policy in one view. */
+    void requireHistoryHold(Version version, DatasetSourceHold hold, Instant now);
+
+    /** Retire local event holds atomically. Return only pending external member releases. */
     List<SourceReleaseClaim> claimSourceReleases(Key key, Instant now);
 
     /** Acknowledges only the exact completed connector effect; artifact reclaim remains separate. */
     Version acknowledgeSourceRelease(SourceReleaseClaim claim, Instant now);
-
-    /** Persist the exact reauthorized intent before any connector effect. */
-    Version reservePublication(Key key, Intent intent, Instant now);
 
     /** Atomically binds the exact PINNED intent, generic export job, graph, and catalog association. */
     Version bindExport(Key key, CatalogExportRequest request, GenerationJob job,
@@ -692,6 +689,17 @@ public interface TrainingDatasetLifecycleStore {
         throw new UnsupportedOperationException("Derived media authority is unavailable");
     }
 
+    /** Only the original public Dataset query may attest an exact declared ancestor. Never a physical source grant. */
+    default boolean qualifiesOriginalOrdinaryAncestor(Key ancestor, String manifest, String execution,
+            org.pangrova.security.api.identity.UserIdentity subject, Instant now) { return false; }
+
+    /** Recover the original published witness before opening the same ordinary Dataset's read lease.
+     * This consults current authority and never grants a source scan or an endpoint. */
+    default Optional<DatasetDerivedMediaAuthority> originalSnapshotAncestry(Key key,
+            org.pangrova.security.api.identity.UserIdentity subject, String manifestSha256, Instant now) {
+        throw new UnsupportedOperationException("Ordinary Dataset read enrollment is unavailable");
+    }
+
     /** Recheck the exact complete ancestry of the original authenticated reader. */
     default void requireCurrentPublishedDerivedMediaAuthority(Key key,
             org.pangrova.security.api.identity.UserIdentity subject, DatasetDerivedMediaAuthority expected,
@@ -699,16 +707,18 @@ public interface TrainingDatasetLifecycleStore {
         throw new UnsupportedOperationException("Derived media authority is unavailable");
     }
 
-    /** Publish bounded output only after every paged original input was checked at the same authorization epoch. */
-    default Version markSnapshotPublishedWithDerivedMedia(Key key, SnapshotPublication publication, Intent intent,
-            DatasetExternalMediaManifest manifest, Optional<DatasetExternalMediaQualityDecision> quality,
-            DatasetDerivedMediaAuthority authority, Instant now) {
-        throw new UnsupportedOperationException("Derived media authority is unavailable");
-    }
+    /**
+     * Captures the current authorization revision before any inline Stage checks or physical proofs.
+     * The returned action holds no transaction or lock while the Coordinator performs external I/O.
+     */
+    InlineMediaPublication beginInlineMediaPublication(Key key, SnapshotPublication publication, Intent intent);
 
-    /** Freezes the trusted media proof root and existing SNAPSHOT publication in one original owner transaction. */
-    Version markSnapshotPublishedWithExternalMedia(Key key, SnapshotPublication publication, Intent intent,
-            DatasetExternalMediaManifest manifest, Optional<DatasetExternalMediaQualityDecision> quality, Instant now);
+    /** Publishes the exact retained snapshot only if its original authorization revision still holds. */
+    @FunctionalInterface
+    interface InlineMediaPublication {
+        Version publish(DatasetExternalMediaManifest manifest, Optional<DatasetExternalMediaQualityDecision> quality,
+                Optional<DatasetDerivedMediaAuthority> derivedAuthority, Instant now);
+    }
 
     /** Records one idempotent human review against the original retained media release. */
     DatasetExternalMediaAnnotation.Event appendExternalMediaAnnotation(Key key,
@@ -914,7 +924,7 @@ public interface TrainingDatasetLifecycleStore {
      * False means no lease exists after the same version-row serialization as prepare;
      * a mismatched existing lease is rejected, never treated as absence.
      */
-    boolean recordDrained(ReadRequest request, Instant now);
+    boolean recordDrained(ReadRequest request, byte[] drainEvidence, Instant now);
 
     private static void requireColumns(List<String> columns) {
         if (columns.isEmpty() || columns.stream().anyMatch(String::isBlank)

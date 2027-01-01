@@ -11,6 +11,8 @@ import net.jqwik.api.Provide;
 import net.jqwik.api.constraints.IntRange;
 import org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrapConfig;
 
+import java.util.List;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -35,7 +37,7 @@ class CoordinatorBootstrapConfigPropertyTest {
         // Feature flags
         assertThat(config.observabilityEnabled()).isEqualTo(config.featureFlags().observability());
         assertThat(config.securityEnabled()).isEqualTo(config.featureFlags().security());
-        assertThat(config.metadataEnabled()).isEqualTo(config.featureFlags().metadata());
+        assertThat(config.core().metadataCache()).isNotNull();
         assertThat(config.streamingEnabled()).isEqualTo(config.featureFlags().streaming());
         assertThat(config.governanceEnabled()).isEqualTo(config.featureFlags().governance());
         assertThat(config.resilienceEnabled()).isEqualTo(config.featureFlags().resilience());
@@ -72,8 +74,7 @@ class CoordinatorBootstrapConfigPropertyTest {
         // Reconstruct from sub-config values — must be equal
         CoordinatorBootstrapConfig reconstructed = new CoordinatorBootstrapConfig(
                 config.core(), config.featureFlags(), config.query(),
-                config.transport(), config.workerHealth(),
-                config.metadataJdbcConfig(), config.securityConfig(),
+                config.transport(), config.workerHealth(), config.securityConfig(),
                 config.observabilityBootstrapConfig(), config.indexBasePath(), config.indexingConfig(),
                 config.artifactDispatchSettings(), config.artifactPublicationSettings());
         assertThat(reconstructed).isEqualTo(config);
@@ -89,7 +90,7 @@ class CoordinatorBootstrapConfigPropertyTest {
         assertThat(config.httpPort()).isEqualTo(port);
         assertThat(config.observabilityEnabled()).isFalse();
         assertThat(config.securityEnabled()).isFalse();
-        assertThat(config.metadataEnabled()).isFalse();
+        assertThat(config.core().metadataCache()).isNotNull();
         assertThat(config.streamingEnabled()).isFalse();
         assertThat(config.governanceEnabled()).isFalse();
         assertThat(config.resilienceEnabled()).isFalse();
@@ -101,7 +102,7 @@ class CoordinatorBootstrapConfigPropertyTest {
     void topLevelConstructorParamsNotExceedSix(
             @ForAll("validConfigs") CoordinatorBootstrapConfig config) {
         // The record has 12 components (core, featureFlags, query, transport, workerHealth,
-        // metadataJdbcConfig, securityConfig, observabilityBootstrapConfig, indexBasePath,
+        // securityConfig, observabilityBootstrapConfig, indexBasePath,
         // indexingConfig, artifactDispatchSettings, artifactPublicationSettings).
         // Five sub-configs are required; index values are optional and artifact
         // scheduling/publication settings have explicit defaults.
@@ -124,12 +125,12 @@ class CoordinatorBootstrapConfigPropertyTest {
                 Arbitraries.of("0.0.0.0", "127.0.0.1", "::1")
         ).as(CoordinatorBootstrapConfig.CoreConfig::new);
 
-        Arbitrary<CoordinatorBootstrapConfig.FeatureFlags> flags = Combinators.combine(
-                Arbitraries.of(true, false), Arbitraries.of(true, false),
-                Arbitraries.of(true, false), Arbitraries.of(true, false),
-                Arbitraries.of(true, false), Arbitraries.of(true, false),
-                Arbitraries.of(true, false), Arbitraries.of(true, false)
-        ).as(CoordinatorBootstrapConfig.FeatureFlags::new);
+        Arbitrary<CoordinatorBootstrapConfig.FeatureFlags> flags = Arbitraries.integers().between(0, 4095)
+                .map(bits -> new CoordinatorBootstrapConfig.FeatureFlags(
+                        (bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0, (bits & 8) != 0,
+                        (bits & 16) != 0, (bits & 32) != 0, (bits & 64) != 0, (bits & 128) != 0,
+                        (bits & 256) != 0, (bits & 512) != 0, (bits & 1024) != 0, (bits & 2048) != 0,
+                        org.pangrova.config.enums.ShuffleMode.NATIVE, List.of()));
 
         Arbitrary<CoordinatorBootstrapConfig.QueryConfig> queries = Combinators.combine(
                 Arbitraries.longs().between(10, 3600),
@@ -153,7 +154,7 @@ class CoordinatorBootstrapConfigPropertyTest {
 
         return Combinators.combine(cores, flags, queries, transports, healths)
                 .as((core, ff, q, t, wh) -> new CoordinatorBootstrapConfig(
-                        core, ff, q, t, wh, null, null, null));
+                        core, ff, q, t, wh, null, null));
     }
 
     @Provide

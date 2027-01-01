@@ -1,4 +1,4 @@
-//! Official empty event-store initialization over the already accepted v1.
+//! Official empty event-table v1 and store initialization over the accepted v1.
 //! The SDK's builder runs in one bounded private metadata stage; only the
 //! original catalog owner may publish the resulting deterministic two objects.
 use super::*;
@@ -25,14 +25,53 @@ use uuid::Uuid;
 
 use crate::{
     read::managed::CatalogReadResolver,
-    write::snapshot_change::FrozenSnapshotCandidate,
+    write::snapshot_change::{build_initial_snapshot, FrozenSnapshotCandidate, PreparedSnapshotChange},
     write::private_generated_stage::GeneratedStageStore,
-    realtime::event_memwal::require_event_lance_schema,
+    realtime::event_memwal::{event_table_schema, require_event_lance_schema},
     storage::sdk::scoped_lance_store,
 };
 
 const SYSTEM_INDEX: &str = "__lance_mem_wal";
 const INITIALIZATION_BUDGET: u64 = 8 * 1024 * 1024;
+
+/// Produce the exact empty parent consumed by the MemWAL initializer. The
+/// physical fingerprint excludes field metadata, including the primary key,
+/// so check the caller's normalized schema before building the transaction.
+pub(crate) async fn prepare_empty_event_table(
+    schema: &Schema,
+    schema_sha256: [u8; 32],
+    intent_sha256: [u8; 32],
+    timestamp_millis: u64,
+    transaction_uuid: Uuid,
+    metadata_budget: u64,
+) -> Result<FrozenSnapshotCandidate> {
+    if !(1..=INITIALIZATION_BUDGET).contains(&metadata_budget)
+        || !(1..=i64::MAX as u64 / 1_000_000).contains(&timestamp_millis)
+        || transaction_uuid.is_nil() || intent_sha256 == [0; 32]
+    {
+        return Err(invalid("Empty event table requires its original intent, UUID, timestamp and byte grant"));
+    }
+    if event_table_schema(schema)? != *schema
+        || crate::schema::physical_schema_identity::try_fingerprint(schema)? != schema_sha256
+    {
+        return Err(invalid("Empty event table differs from the normalized event schema or its physical digest"));
+    }
+    let (transaction, transaction_bytes, manifest) = build_initial_snapshot(
+        lance_core::datatypes::Schema::try_from(schema)?, vec![], 0,
+        lance_file::version::ConcreteFileVersion::V2_0,
+        &crate::write::write_identity::hex_digest(&intent_sha256), transaction_uuid,
+        u128::from(timestamp_millis) * 1_000_000, metadata_budget,
+    )?;
+    require_original(&manifest)?;
+    PreparedSnapshotChange {
+        source_manifest_sha256: [0; 32],
+        transaction,
+        transaction_bytes,
+        manifest,
+        #[cfg(feature = "qualification")]
+        files: Vec::new(),
+    }.freeze_in_memory(metadata_budget).await
+}
 
 /// The actual official builder is allowed only one local empty metadata commit.
 /// The stage store enforces exclusive create and the original byte/object grant.

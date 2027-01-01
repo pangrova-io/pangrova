@@ -16,7 +16,7 @@
 #   2. Adjust the values below for your environment
 #   3. Set secrets via environment variables (see pangrova-env.sh)
 #
-# All keys below are defined in CoordinatorOptions (pangrova-config).
+# CoordinatorOptions and MetaDeploymentOptions define the server and Meta client keys.
 # See docs/configuration/coordinator.md for the full reference.
 # ============================================================
 
@@ -49,11 +49,11 @@ coordinator:
   # dies loses its output and the affected stage chain must be recomputed.
   # REMOTE writes to the external shuffle service so that output can be re-read
   # from another node instead. REMOTE additionally requires:
-  #   - shared PostgreSQL execution authority (the metadata database)
+  #   - a MetaServer execution owner and Shuffle custody scope in one group
   #   - coordinator.transport.tls.* and coordinator.shuffle.tls.server-identity
   #     (the shuffle service demands mutual TLS)
   #   - worker.shuffle.mode=REMOTE on every Worker
-  #   - a deployed shuffle service (PostgreSQL + S3 + capability secret)
+  #   - an enrolled Shuffle service, S3 bucket and capability secret
   # Note: BROADCAST exchange is not supported in REMOTE mode.
   shuffle:
     mode: "NATIVE"
@@ -62,11 +62,7 @@ coordinator:
 
   # ── High Availability ───────────────────────────────────────
   #
-  # Leader election uses the metadata DataSource and the distributed_lease
-  # table in pangrova_meta. All coordinator nodes MUST share that metadata
-  # database. There is no separate HA database and no coordinator.ha.jdbc-url
-  # option. coordinator.ha.enabled is declared in CoordinatorOptions but is
-  # not read by the current bootstrap.
+  # Membership and execution ownership require an enrolled MetaServer identity.
   ha:
     enabled: true
 
@@ -107,14 +103,17 @@ coordinator:
 
 
 
+# Startup requires the complete MetaServer client, SQL role and storage settings in
+# docs/configuration/coordinator.md. Merge this entry into that configuration.
+# Keep the directory local and restrict writes to its owner. Create the exact
+# marker only after Root confirms the new process and TLS leaf.
+# meta:
+#   client:
+#     coordinator:
+#       enrollment-ready-directory: "/run/pangrova/coordinator-enrollment"
+
 # ── Metadata ─────────────────────────────────────────────────
 metadata:
-  enabled: true
-  jdbc-url: "jdbc:postgresql://${PANGROVA_DB_HOST}:${PANGROVA_DB_PORT:-5432}/pangrova_meta"
-  jdbc-username: "${PANGROVA_DB_USERNAME}"
-  jdbc-password: "${PANGROVA_DB_PASSWORD}"
-
-  # ── Metadata Cache ────────────────────────────────────────
   cache:
     # Per-node on-heap cache for schema and partition stats.
     l1-max-size: 50000
@@ -139,9 +138,8 @@ tenant:
 
 indexing:
   enabled: false
-  # Durable scalar index and Native artifact staging root. PostgreSQL stores
-  # only descriptors/mappings/manifests. Set this before enabling indexing;
-  # production deployments should use a shared filesystem or object-store URI.
+  # Durable scalar index and Native artifact staging root. Configure a shared
+  # filesystem or object-store URI before enabling indexing.
   base-path: "${PANGROVA_INDEX_BASE_PATH:-/var/lib/pangrova/indexes}"
   build:
     thread-pool-size: 4

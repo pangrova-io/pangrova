@@ -47,7 +47,7 @@ public final class IndependentAnnScope {
         this.processes = processes;
         this.proxy = proxy;
         cache = processes.warehouse().resolveSibling("local-worker-1-artifact-cache");
-        checks = new VectorIndexChecks(processes.metadataDataSource(), ProcessSecurityAuthority.TENANT, cache, true);
+        checks = new VectorIndexChecks((fqn,index)->{var reader=processes.stageAuthority();return reader.meta().nativeIndex(reader.coordinator(),fqn,index);}, ProcessSecurityAuthority.TENANT, cache, true);
     }
 
     public static void run(Scenario scenario) throws Exception {
@@ -57,7 +57,7 @@ public final class IndependentAnnScope {
     /** Enables periodic maintenance before the first Coordinator process starts. */
     public static void run(Scenario scenario, boolean refresh) throws Exception {
         var target = new AtomicReference<URI>();
-        try (var storage = new IndependentStageStorage();
+        try (var storage = IndependentStageStorage.nativeIndex();
                 var proxy = new ProcessWorkerHttpRelay(() -> Objects.requireNonNull(target.get()));
                 var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             try {
@@ -68,7 +68,7 @@ public final class IndependentAnnScope {
                 processes.allowCatalog("index_store", "default");
                 processes.configureNativeIndex(storage, refresh);
                 processes.startCoordinatorAndFirstWorker();
-                processes.createSourceCatalog();
+                NativeIndexFixture.createSourceCatalog(processes, storage);
                 scenario.verify(new IndependentAnnScope(storage, processes, proxy));
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
                 assertThat(proxy.forwardingFailures()).isEmpty();
@@ -91,6 +91,47 @@ public final class IndependentAnnScope {
         }
     }
 
+    /** Compare already-materialized companions with the exact original physical data file. */
+    public void assertPhysicalVectorRows(VectorIndexChecks.PublishedIndex index) throws java.io.IOException {
+        var raw = index.outputs().stream().filter(output -> output.objectRole().equals("RAW_VECTORS"))
+                .collect(Collectors.toMap(org.pangrova.generation.api.output.GenerationOutput::sourceObjectId, output -> output));
+        var locators = index.outputs().stream().filter(output -> output.objectRole().equals("ROW_LOCATORS"))
+                .collect(Collectors.toMap(org.pangrova.generation.api.output.GenerationOutput::sourceObjectId, output -> output));
+        assertThat(raw.keySet()).isEqualTo(index.splits().keySet()).isEqualTo(locators.keySet());
+        for (var source : index.splits().entrySet()) {
+            var split = org.pangrova.protocol.v2.DataSplit.parseFrom(source.getValue().canonicalSplitBytes());
+            assertThat(split.getDataObjectId()).isEqualTo(source.getKey());
+            assertThat(split.getSourceSnapshot()).isEqualTo(index.manifest().sourceSnapshot());
+            assertThat(split.hasExactSourceRevision()).isTrue();
+            assertThat(split.getFileDetail().hasIceberg()).isTrue();
+            assertThat(split.getFileDetail().getIceberg().getDeleteFilesCount()).isZero();
+            var revision = org.pangrova.protocol.storage.ObjectRevisionCodec.decode(split.getExactSourceRevision());
+            assertThat(revision.provider()).isEqualTo(org.pangrova.common.enums.StorageType.S3);
+            // Only this fixture's known original data objects, never a current provider HEAD.
+            assertThat(URI.create(split.getOpaqueLocation()).getHost()).isEqualTo(storage.managedBucket());
+            assertThat(revision.objectKey()).startsWith("native-index-source/");
+            assertThat(revision.matchesLocation(split.getOpaqueLocation(), split.getLength())).isTrue();
+            assertThat(split.getStartOffset()).isZero();
+            assertThat(revision.sizeBytes()).isPositive().isLessThanOrEqualTo(64L << 20);
+            var vectors = raw.get(source.getKey());
+            var positions = locators.get(source.getKey());
+            assertThat(vectors.rowCount()).isEqualTo(positions.rowCount());
+            var physical = storage.objects().getObjectAsBytes(request -> request.bucket(storage.managedBucket())
+                    .key(revision.objectKey()).versionId(revision.versionId()));
+            assertThat(physical.response().versionId()).isEqualTo(revision.versionId());
+            var bytes = physical.asByteArray();
+            assertThat((long) bytes.length).isEqualTo(revision.sizeBytes());
+            Path parquet = Files.createTempFile("ann-original-", ".parquet");
+            try {
+                Files.write(parquet, bytes);
+                OriginalAnnPhysicalRows.verify(parquet, checks.cachedObject(vectors), checks.cachedObject(positions),
+                        vectors.rowCount());
+            } finally {
+                Files.delete(parquet);
+            }
+        }
+    }
+
     public void execute(String statement) throws SQLException {
         try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
             sql.execute(statement);
@@ -100,8 +141,11 @@ public final class IndependentAnnScope {
     public QueryEvidence executeObserved(String statement) throws Exception {
         long start = System.nanoTime();
         List<TypedRow> rows = new ArrayList<>();
+        OriginalIndexQueryEvidence originalQuery;
         try (var connection = processes.openJdbc(); var sql = connection.createStatement();
                 var result = sql.executeQuery(statement)) {
+            originalQuery = new OriginalIndexQueryEvidence(start, sql.unwrap(org.pangrova.client.jdbc.PangrovaStatement.class)
+                    .lastAcceptedSubmission().orElseThrow());
             var columns = result.getMetaData();
             while (result.next()) {
                 var row = TypedRow.builder();
@@ -115,11 +159,21 @@ public final class IndependentAnnScope {
         List<TaskRequest> requests = new ArrayList<>();
         for (var transfer : proxy.transfers()) {
             if (transfer.receivedNanos() >= start && transfer.isTaskSubmission()) {
-                requests.add(transfer.submittedTask().taskRequest());
+                var original=transfer.submittedTask();
+                var request=original.taskRequest();
+                if (!originalQuery.includes(transfer.receivedNanos(), request.getAttempt())) continue;
+                if(org.pangrova.protocol.catalog.NativeAnnTaskEvidence.candidate(request)){
+                    // The actual Coordinator→Worker bytes must carry the physical ANN approval,
+                    // never a plain COUNT, scalar, model, or generated-value grant.
+                    assertThat(original.taskApproval().startsWith(org.pangrova.protocol.rest.task.SubmitTaskRequest.NATIVE_ANN_PREFIX)).isTrue();
+                    assertThat(org.pangrova.protocol.catalog.NativeAnnTaskEvidence.require(request,original.taskApproval()))
+                            .isEqualTo(org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(request));
+                }
+                requests.add(request);
             }
         }
         assertThat(requests).as("observed actual Worker submissions").isNotEmpty();
-        assertThat(requests.stream().map(r -> r.getAttempt().getQueryOrJobId()).distinct()).hasSize(1);
+        assertThat(requests).extracting(r -> r.getAttempt().getQueryOrJobId()).containsOnly(originalQuery.submission().queryId());
         List<IssuedTask> issued = new ArrayList<>();
         for (var request : requests) {
             var report = await("matching terminal Native report").atMost(Duration.ofSeconds(10)).until(() ->

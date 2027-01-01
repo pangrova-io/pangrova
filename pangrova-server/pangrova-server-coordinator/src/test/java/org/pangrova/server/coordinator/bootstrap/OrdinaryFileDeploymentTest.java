@@ -108,7 +108,7 @@ class OrdinaryFileDeploymentTest {
                     exchange, Optional.empty(), Optional.empty(), Optional.of(multipart),
                     enableProof ? Optional.of(proof) : Optional.empty());
             var context = new CoordinatorHttpServerContext(receiver, null, null, auth, null, null,
-                    null, null, null, null, token, null, null, null, null, null, null, null, null, null, null, null, null);
+                    null, null, null, null, token, null, null, null, null, null, null, null, null, null, null, null);
             var server = new CoordinatorHttpServer(new InetSocketAddress("localhost", 0), context,
                     null, null, Optional.of(selectedControl));
             try {

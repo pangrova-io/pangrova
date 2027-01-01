@@ -104,7 +104,7 @@ class WorkerBootstrapCleanupTest {
         var resume = new CountDownLatch(1);
         var exited = new CountDownLatch(1);
         var scheduler = Executors.newSingleThreadScheduledExecutor();
-        refs.setHeartbeatExecutor(scheduler);
+        refs.setSoftTelemetryExecutor(scheduler);
         var cdcBlocked = new AtomicBoolean(true);
         var cdcAttempts = new AtomicInteger();
         AutoCloseable cdc = () -> {
@@ -144,17 +144,12 @@ class WorkerBootstrapCleanupTest {
         }
     }
 
-    /**
-     * Heartbeats must outlive the task drain. Stopping them first made the
-     * Coordinator declare this worker dead after coordinator.worker.heartbeat-timeout
-     * (default 30s, equal to the drain timeout), failing the very queries the drain
-     * was finishing. Raising the K8s grace period alone could not fix that.
-     */
-    @Test void heartbeatSurvivesTaskDrainAndStopsBeforeDeregistration() throws Exception {
+    /** The telemetry scheduler must outlive the local task drain. */
+    @Test void telemetrySurvivesTaskDrainAndStopsOnRetirement() throws Exception {
         var refs = new WorkerComponentRefs();
         var config = WorkerBootstrapConfig.withDefaults("drain-heartbeat");
         var scheduler = Executors.newSingleThreadScheduledExecutor();
-        refs.setHeartbeatExecutor(scheduler);
+        refs.setSoftTelemetryExecutor(scheduler);
         var aliveDuringDrain = new AtomicBoolean(false);
         var drainObserved = new AtomicBoolean(false);
         var delegate = org.pangrova.worker.task.TaskManager.forHttpWiringOnly();

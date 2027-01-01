@@ -5,16 +5,45 @@ from __future__ import annotations
 from dataclasses import dataclass
 from math import prod
 from re import fullmatch
+from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 from .errors import ProtocolError
 
 if TYPE_CHECKING:
     from numpy import ndarray
+    from pyarrow import Array
 
 _MAX_BYTES = 16 * 1024 * 1024
 _WIDTHS = {"int8": 1, "uint8": 1, "int16": 2, "uint16": 2, "int32": 4, "uint32": 4,
            "int64": 8, "uint64": 8, "float16": 2, "float32": 4, "float64": 8}
+
+
+def _binary_cell_views(column: Array) -> Iterator[memoryview | None]:
+    """Borrow the variable-width Arrow values buffer, accounting for sliced array offsets."""
+    from pyarrow.types import is_binary, is_large_binary
+
+    if not (is_binary(column.type) or is_large_binary(column.type)):
+        raise ProtocolError("Tensor Dataset output is not an Arrow binary field")
+    bitmap, offsets_buffer, values_buffer = column.buffers()
+    first, stop = column.offset, column.offset + len(column)
+    width = 8 if is_large_binary(column.type) else 4
+    needed = (stop + 1) * width
+    if offsets_buffer is None or offsets_buffer.size < needed or (bitmap is not None and bitmap.size * 8 < stop):
+        raise ProtocolError("Incomplete Arrow binary offset or validity buffer")
+    # Arrow arrays in memory use native-endian offsets; the IPC reader has already decoded the stream.
+    offsets = memoryview(offsets_buffer)[:needed].cast("q" if width == 8 else "i")
+    valid = memoryview(bitmap).cast("B") if bitmap is not None else None
+    values = memoryview(values_buffer).toreadonly() if values_buffer is not None else memoryview(b"")
+    begin = offsets[first]
+    if not 0 <= begin <= values.nbytes:
+        raise ProtocolError("Arrow binary tensor offset is outside its values buffer")
+    for i in range(first, stop):
+        end = offsets[i + 1]
+        if not begin <= end <= values.nbytes:
+            raise ProtocolError("Arrow binary tensor offsets are inconsistent")
+        yield values[begin:end] if valid is None or valid[i // 8] & (1 << (i % 8)) else None
+        begin = end
 
 
 @dataclass(frozen=True, slots=True)

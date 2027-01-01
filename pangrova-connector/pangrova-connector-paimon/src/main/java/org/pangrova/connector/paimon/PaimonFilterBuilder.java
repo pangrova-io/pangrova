@@ -10,6 +10,7 @@ import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeFamily;
+import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.RowType;
 import org.slf4j.Logger;
@@ -24,7 +25,6 @@ import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.stream.Collectors;
 
 /**
  * Converts SPI Constraint domains into Paimon Predicates for partition/bucket pruning.
@@ -33,6 +33,8 @@ final class PaimonFilterBuilder {
 
     private static final Logger LOG = LoggerFactory.getLogger(PaimonFilterBuilder.class);
     private static final int NANOS_PER_MILLISECOND = 1_000_000;
+    private static final float NEGATIVE_FLOAT_ZERO = -0.0f;
+    private static final double NEGATIVE_DOUBLE_ZERO = -0.0d;
 
     private PaimonFilterBuilder() {}
 
@@ -109,9 +111,19 @@ final class PaimonFilterBuilder {
             return PredicateBuilder.or(predicates);
         }
         if (domain instanceof Domain.InList inList) {
-            List<Object> coerced = inList.values().stream()
-                    .map(v -> coerceToPaimonType(v, fieldType))
-                    .collect(Collectors.toCollection(ArrayList::new));
+            List<Object> coerced = new ArrayList<>();
+            boolean addedZero = false;
+            for (Object value : inList.values()) {
+                if (isFloatingZero(value, fieldType)) {
+                    if (!addedZero) {
+                        coerced.add(signedZero(fieldType, true));
+                        coerced.add(signedZero(fieldType, false));
+                        addedZero = true;
+                    }
+                } else {
+                    coerced.add(coerceToPaimonType(value, fieldType));
+                }
+            }
             return builder.in(fieldIndex, coerced);
         }
         return null;
@@ -120,6 +132,11 @@ final class PaimonFilterBuilder {
     private static Predicate rangeToPredicate(
             PredicateBuilder builder, int fieldIndex, Domain.Range range, DataType fieldType) {
         if (isEqualityRange(range)) {
+            if (isFloatingZero(range.low(), fieldType)) {
+                return PredicateBuilder.or(List.of(
+                        builder.equal(fieldIndex, signedZero(fieldType, true)),
+                        builder.equal(fieldIndex, signedZero(fieldType, false))));
+            }
             return builder.equal(fieldIndex, coerceToPaimonType(range.low(), fieldType));
         }
         List<Predicate> parts = collectRangeBounds(builder, fieldIndex, range, fieldType);
@@ -136,18 +153,40 @@ final class PaimonFilterBuilder {
             PredicateBuilder builder, int fieldIndex, Domain.Range range, DataType fieldType) {
         List<Predicate> parts = new ArrayList<>(2);
         if (range.low() != null) {
-            Object low = coerceToPaimonType(range.low(), fieldType);
+            Object low = isFloatingZero(range.low(), fieldType)
+                    ? signedZero(fieldType, range.lowInclusive()) : coerceToPaimonType(range.low(), fieldType);
             parts.add(range.lowInclusive()
                     ? builder.greaterOrEqual(fieldIndex, low)
                     : builder.greaterThan(fieldIndex, low));
         }
         if (range.high() != null) {
-            Object high = coerceToPaimonType(range.high(), fieldType);
+            Object high = isFloatingZero(range.high(), fieldType)
+                    ? signedZero(fieldType, !range.highInclusive()) : coerceToPaimonType(range.high(), fieldType);
             parts.add(range.highInclusive()
                     ? builder.lessOrEqual(fieldIndex, high)
                     : builder.lessThan(fieldIndex, high));
         }
         return parts;
+    }
+
+    /** SDK predicates order negative zero below positive zero; SQL regards them as equal. */
+    private static boolean isFloatingZero(Object value, DataType type) {
+        // The SQL planner can supply boxed Double literals for REAL/FLOAT. Zero is represented
+        // exactly in either floating type; leave all other cross-wrapper values unchanged.
+        return switch (type.getTypeRoot()) {
+            case FLOAT, DOUBLE -> value instanceof Float single && single == 0.0f
+                    || value instanceof Double doubled && doubled == 0.0d;
+            default -> false;
+        };
+    }
+
+    /** Preserve the SDK's exact scalar type and both representations at a zero boundary. */
+    private static Object signedZero(DataType type, boolean negative) {
+        return switch (type.getTypeRoot()) {
+            case FLOAT -> negative ? NEGATIVE_FLOAT_ZERO : 0.0f;
+            case DOUBLE -> negative ? NEGATIVE_DOUBLE_ZERO : 0.0d;
+            default -> throw new IllegalArgumentException("Signed zero requires a floating column");
+        };
     }
 
     private static Object coerceToPaimonType(Object value, DataType fieldType) {
@@ -180,6 +219,27 @@ final class PaimonFilterBuilder {
                 case INTEGER -> Math.toIntExact(bound);
                 default -> bound;
             };
+        }
+        return exactFloatingWrapper(value, fieldType);
+    }
+
+    /** The SQL domain may use a different floating wrapper than the selected SDK type. */
+    private static Object exactFloatingWrapper(Object value, DataType type) {
+        // Only exchange wrappers for a finite nonzero value with an exact roundtrip.
+        // Signed zero is normalized separately; never narrow an inexact bound or change
+        // the existing unsupported handling of non-finite and other incompatible values.
+        if (type.getTypeRoot() == DataTypeRoot.FLOAT
+                && value instanceof Double bound && Double.isFinite(bound) && bound != 0.0d) {
+            float narrowed = bound.floatValue();
+            if ((double) narrowed == bound) {
+                return narrowed;
+            }
+        } else if (type.getTypeRoot() == DataTypeRoot.DOUBLE
+                && value instanceof Float bound && Float.isFinite(bound) && bound != 0.0f) {
+            double widened = bound.doubleValue();
+            if ((float) widened == bound) {
+                return widened;
+            }
         }
         return value;
     }

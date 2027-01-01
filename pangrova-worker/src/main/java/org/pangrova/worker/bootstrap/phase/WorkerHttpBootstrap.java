@@ -97,7 +97,8 @@ public final class WorkerHttpBootstrap {
                                     refs.shuffleHmacCurrentKey()),
                             stageLeases,
                             fileSpace,
-                            reclusterResource(refs));
+                            reclusterResource(refs),
+                            refs.requireMetaMembership());
             } catch (RuntimeException | Error failure) {
                 closeAfterFailure(failure, fileSpace, stageLeases, control);
                 throw failure;
@@ -302,7 +303,8 @@ public final class WorkerHttpBootstrap {
                 var actual = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
                         refs.nativeCapabilityInventory());
                 scalarRead = new org.pangrova.worker.dataset.NativeScalarIndexReadControl(config.workerId(),
-                        refs.taskManager(), catalogs, memory, refs.scalarReadQualification().orElseThrow(), actual);
+                        refs.taskManager(), catalogs, memory, refs.scalarIndexProof(),
+                        refs.scalarReadQualification().orElseThrow(), actual);
             }
             var build = refs.officialIndexQualification(
                     LanceIndexQualificationRole.BUILD);
@@ -328,7 +330,9 @@ public final class WorkerHttpBootstrap {
                 var stores = org.pangrova.worker.file.ObjectStoreAccessorFactory.discover();
                 try {
                     history = new org.pangrova.worker.dataset.NativeRealtimeHistoryControl(config.workerId(),
-                            refs.taskManager(), catalogs, memory, stores, qualification::supports);
+                            refs.taskManager(), catalogs, memory, stores, qualification::supports,
+                            refs.realtimeEventProof().orElseThrow(() -> new IllegalStateException(
+                                    "Retained event history requires the registered Worker proof transport")));
                 } catch (RuntimeException | Error failure) {
                     closeAfterFailure(failure, stores);
                     throw failure;
@@ -365,6 +369,12 @@ public final class WorkerHttpBootstrap {
     private static NativeDatasetControlService installExtentRead(NativeDatasetControlService control,
             WorkerComponentRefs refs) {
         refs.retainedBlobExtentEnrollment().ifPresent(control::installQualifiedExtentRead);
+        if (refs.metaMembership() != null) {
+            control.installProtectedManifestVerifier(refs.metaMembership()::verifyProtectedManifest);
+            control.installOrdinaryScalarManifestVerifier(refs.metaMembership()::verifyOrdinaryScalarManifest);
+            control.installQualityManifestVerifier(refs.metaMembership()::verifyQualityManifest);
+            control.installBlobReadWitness(refs.metaMembership()::advanceOriginalBlobReadControl);
+        }
         return control;
     }
 

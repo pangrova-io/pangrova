@@ -1,7 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.connector.api.enums.ConnectorFormat;
-import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
@@ -32,7 +31,7 @@ final class LanceCompactionCatalogs {
 
     static LanceRecordedCompactionDeployment.Catalog resolve(Scope scope,
             Function<String, Optional<CatalogDescriptor>> current, PluginConnectorHandleFactory plugins,
-            SecretResolver secrets, Function<CatalogDescriptor, Optional<ManagedSourceCatalog>> owner) {
+            SecretResolver secrets, Function<CatalogDescriptor, MetaLanceMaintenanceSource> owner) {
         var descriptor = current.apply(scope.binding().getCatalogName())
                 .filter(value -> value.state() == CatalogState.ACTIVE
                         && value.deploymentUse() == CatalogDeploymentUse.SERVING
@@ -40,8 +39,7 @@ final class LanceCompactionCatalogs {
                         && (value.allowedTenants().isEmpty() || value.allowedTenants().contains(scope.tenant())))
                 .orElseThrow(() -> new IllegalStateException("The exact qualified Lance catalog is not serving"));
         var resolved = CompactionCatalogStorage.resolved(descriptor, scope.tenant(), plugins, secrets);
-        var authority = owner.apply(descriptor)
-                .orElseThrow(() -> new IllegalStateException("Original Lance compaction catalog owner is unavailable"));
+        var authority = Objects.requireNonNull(owner.apply(descriptor));
         return new LanceRecordedCompactionDeployment.Catalog(scope.binding(), scope.tenant(),
                 descriptor.sourceDeclaration(), authority, resolved, scope.profile());
     }

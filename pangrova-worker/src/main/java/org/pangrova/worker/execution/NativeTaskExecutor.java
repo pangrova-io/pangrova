@@ -1,5 +1,6 @@
 package org.pangrova.worker.execution;
 
+import org.pangrova.protocol.substrait.GeneratedInputWitnessReadContract;
 import org.pangrova.worker.exception.NativeTaskCreationFailure;
 import org.pangrova.protocol.execution.AiTaskLifecycle;
 import org.pangrova.worker.function.WorkerCallbackProviders;
@@ -75,14 +76,42 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
         if (generatedValueWrite != null) throw new IllegalStateException("Generated value writer already installed");
         generatedValueWrite = java.util.Objects.requireNonNull(qualification);
     }
-    private volatile org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner managedOssReadOwner;
+    private volatile java.util.function.Consumer<SubmitTaskRequest> materializationReadAdmission;
+    private volatile java.util.function.Consumer<SubmitTaskRequest> materializationEmptyAdmission;
+    public synchronized void installMaterializationEmptyAdmission(java.util.function.Consumer<SubmitTaskRequest> verifier) {
+        if (materializationEmptyAdmission!=null) throw new IllegalStateException("Native empty verifier already configured");
+        materializationEmptyAdmission=java.util.Objects.requireNonNull(verifier);
+    }
+
+    public synchronized void installMaterializationReadAdmission(java.util.function.Consumer<SubmitTaskRequest> verifier) {
+        if (materializationReadAdmission != null) throw new IllegalStateException("Materialization Native read role installed twice");
+        materializationReadAdmission = java.util.Objects.requireNonNull(verifier);
+    }
+
+    private volatile java.util.function.Function<SubmitTaskRequest,org.pangrova.worker.task.admission.LanceQualityOriginal> lanceQualityRead;
+    public synchronized void installLanceQualityRead(java.util.function.Function<SubmitTaskRequest,org.pangrova.worker.task.admission.LanceQualityOriginal> selected) {
+        if(lanceQualityRead!=null)throw new IllegalStateException("Lance quality reader already installed");
+        lanceQualityRead=java.util.Objects.requireNonNull(selected);
+    }
+    private volatile java.util.function.Function<SubmitTaskRequest,org.pangrova.worker.task.admission.OrdinaryLanceOriginal> ordinaryLanceRead;
+    public synchronized void installOrdinaryLanceRead(java.util.function.Function<SubmitTaskRequest,org.pangrova.worker.task.admission.OrdinaryLanceOriginal> selected) {
+        if(ordinaryLanceRead!=null)throw new IllegalStateException("Protected Lance reader already installed");
+        ordinaryLanceRead=java.util.Objects.requireNonNull(selected);
+    }
+    private volatile java.util.function.Function<SubmitTaskRequest,org.pangrova.worker.task.admission.ProtectedLanceOriginal> protectedLanceRead;
+    public synchronized void installProtectedLanceRead(java.util.function.Function<SubmitTaskRequest,org.pangrova.worker.task.admission.ProtectedLanceOriginal> selected) {
+        if(protectedLanceRead!=null)throw new IllegalStateException("Protected Lance reader already installed");
+        protectedLanceRead=java.util.Objects.requireNonNull(selected);
+    }
+
+    private volatile org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner managedReadOwner;
 
     /** Borrow the same live execution fences as the task manager that admits this Worker. */
     @org.pangrova.common.api.annotation.Internal
-    public synchronized void installManagedOssReadOwner(
+    public synchronized void installManagedReadOwner(
             org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner owner) {
-        if (managedOssReadOwner != null) throw new IllegalStateException("Managed OSS read owner already installed");
-        managedOssReadOwner = java.util.Objects.requireNonNull(owner);
+        if (managedReadOwner != null) throw new IllegalStateException("Managed read owner already installed");
+        managedReadOwner = java.util.Objects.requireNonNull(owner);
     }
 
     @org.pangrova.common.api.annotation.Internal
@@ -351,6 +380,58 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
 
     private TaskRequest prepareOriginalLocalStorage(ValidatedTaskSubmission admission) {
         var request = admission.submission().taskRequest();
+        var approval = admission.submission().taskApproval();
+        // An authenticated PLT1 is a metadata/planning pin, not a normal Lance DATA grant.
+        // There is deliberately no fallback to generic catalog runtime storage.
+        if(org.pangrova.protocol.catalog.LanceQualityTaskContract.candidate(request)
+                || approval.startsWith(org.pangrova.protocol.catalog.LanceQualityTaskContract.MARKER)){
+            org.pangrova.protocol.catalog.LanceQualityTaskContract.require(request,approval);
+            var selected=lanceQualityRead;
+            if(selected==null)throw new SecurityException("Missing original borrowed Lance physical reader");
+            return org.pangrova.worker.catalog.WorkerLanceQualityRead.prepare(admission.submission(),catalogRuntime,managedReadOwner,
+                    selected.apply(admission.submission()));
+        }
+        if (org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.candidate(request)
+                || approval.startsWith(org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.MARKER)) {
+            org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.require(request, approval);
+            var selected=ordinaryLanceRead;
+            if(selected==null)throw new SecurityException("Protected Lance SQL requires its original Worker-bound physical reader");
+            return org.pangrova.worker.catalog.WorkerOrdinaryLanceRead.prepare(admission.submission(), catalogRuntime,
+                    managedReadOwner, selected.apply(admission.submission()), scalarReadQualification);
+        }
+        if (org.pangrova.protocol.catalog.ProtectedLanceTaskContract.candidate(request)
+                || approval.startsWith(org.pangrova.protocol.catalog.ProtectedLanceTaskContract.MARKER)) {
+            org.pangrova.protocol.catalog.ProtectedLanceTaskContract.require(request, approval);
+            var selected=protectedLanceRead;
+            if(selected==null)throw new SecurityException("Protected Lance SQL requires its original Worker-bound physical reader");
+            return org.pangrova.worker.catalog.WorkerProtectedLanceRead.prepare(admission.submission(),catalogRuntime,
+                    managedReadOwner,selected.apply(admission.submission()));
+        }
+        if (org.pangrova.protocol.catalog.MaterializationReaderTaskContract.isCandidate(request)
+                != approval.startsWith(org.pangrova.protocol.rest.task.SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)) {
+            throw new SecurityException("Private materialization split lacks its original independent reader approval");
+        }
+        if (approval.startsWith(org.pangrova.protocol.rest.task.SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)
+                || org.pangrova.protocol.catalog.MaterializationTaskContract.isNativeApproval(approval)) {
+            var verifier = materializationReadAdmission;
+            if (verifier == null) throw new SecurityException("Missing original Native materialization reader");
+            verifier.accept(admission.submission());
+            return org.pangrova.worker.catalog.WorkerNativeStorageTasks.prepareManagedIceberg(
+                    admission.submission(), catalogRuntime, managedReadOwner);
+        }
+        if (approval.startsWith(org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.MARKER)) {
+            var verifier=materializationEmptyAdmission;
+            if (verifier==null) throw new SecurityException("Missing actual Native empty materialization verifier");
+            verifier.accept(admission.submission());
+            return org.pangrova.worker.catalog.WorkerNativeStorageTasks.prepareManagedIceberg(
+                    admission.submission(),catalogRuntime,managedReadOwner);
+        }
+        if (org.pangrova.protocol.rest.task.SubmitTaskRequest.isIcebergRead(approval)
+                || org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(approval)
+                || approval.startsWith(org.pangrova.protocol.rest.task.SubmitTaskRequest.QUALITY_READ_PREFIX)) {
+            return org.pangrova.worker.catalog.WorkerNativeStorageTasks.prepareManagedIceberg(
+                    admission.submission(), catalogRuntime, managedReadOwner);
+        }
         if (request.getSplitsList().stream().anyMatch(
                 org.pangrova.protocol.catalog.NativeLanceExtentPartitionCodec::isCandidate)) {
             var role = java.util.Optional.ofNullable(extentRead).orElseThrow(() ->
@@ -367,7 +448,7 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
         if (request.getSplitsList().stream().anyMatch(
                 org.pangrova.protocol.source.ExactSourceReadContract::isManagedOssParquetRead)) {
             return org.pangrova.worker.catalog.WorkerNativeStorageTasks.prepareManagedOssRead(
-                    request, catalogRuntime, managedOssReadOwner);
+                    request, catalogRuntime, managedReadOwner);
         }
         if (request.getSplitsList().stream().anyMatch(split ->
                 split.getFileDetail().getScanPartition().hasExternalLance())) {
@@ -409,19 +490,22 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
                     .prepare(request, catalogRuntime);
         }
         if (org.pangrova.protocol.catalog.PaimonOssLogicalReadContract.containsCandidate(request)) {
-            return java.util.Optional.ofNullable(paimonOssLogicalRead).orElseThrow(() ->
-                    new IllegalStateException("No qualified original Paimon OSS logical READ task owner"))
-                    .prepare(request, catalogRuntime);
+            var owner=java.util.Optional.ofNullable(paimonOssLogicalRead).orElseThrow(() ->
+                    new IllegalStateException("No qualified original Paimon OSS logical task owner"));
+            return request.getTaskKind()==org.pangrova.protocol.v2.TaskKind.TASK_KIND_WRITE
+                    ?owner.prepareFixedMutation(admission.submission(),catalogRuntime):owner.prepare(request,catalogRuntime);
         }
-        if (org.pangrova.protocol.catalog.GeneratedInputWitnessReadContract.directLeaf(request).isPresent()) {
+        if (GeneratedInputWitnessReadContract.directLeaf(request.getSubstraitPlan()).isPresent()) {
             return java.util.Optional.ofNullable(generatedInputWitness).orElseThrow(() ->
                     new IllegalStateException("No independently qualified original generated input witness READ owner"))
                     .prepare(request);
         }
         if (org.pangrova.protocol.catalog.RetainedBlobReadContract.directLeaf(request).isPresent()) {
-            return java.util.Optional.ofNullable(retainedBlobResult).orElseThrow(() ->
-                    new IllegalStateException("No independently qualified original retained Blob result owner"))
-                    .prepare(request, catalogRuntime);
+            var qualified=java.util.Optional.ofNullable(retainedBlobResult).orElseThrow(() ->
+                    new IllegalStateException("No independently qualified original retained Blob result owner"));
+            if(org.pangrova.protocol.catalog.DatasetBlobFlightTask.candidate(request))
+                return qualified.prepareFlight(request,approval,catalogRuntime);
+            return qualified.prepare(request,catalogRuntime);
         }
         if (org.pangrova.worker.catalog.NativeRealtimeHistoryReadTaskQualification.containsHistory(request)) {
             return java.util.Optional.ofNullable(historyReadQualification).orElseThrow(() ->

@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <stdexcept>
 #include <utility>
@@ -75,6 +76,7 @@ struct ReaderProbe {
   unsigned calls = 0;
   uint64_t bytes = 0;
   bool destroyed = false;
+  std::function<void(unsigned)> afterRead;
   ScopedRangeReadContext::Clock::time_point until{};
 };
 
@@ -95,6 +97,7 @@ class ProbeReader final : public ScopedObjectVersionReader {
     probe_->bytes += count;
     probe_->until = context.deadline;
     std::fill_n(destination, count, 'r');
+    if (probe_->afterRead) probe_->afterRead(probe_->calls);
   }
 
  private:
@@ -433,6 +436,82 @@ TEST(ExactSourceReadFileTest, ExactBorrowedDecoderWindowUsesOriginalTaskPoolAndB
   reader.reset();
   EXPECT_TRUE(probe->destroyed);
   budget->stopAndDrain();
+}
+
+TEST(ExactSourceReadFileTest, ExactOwnedRegionsJoinOnlyAdjacentSlicesInOriginalOrder) {
+  const auto split = qualifiedOss();
+  auto budget = std::make_shared<TaskObjectReadBudget>(10);
+  auto pool = pangrova::test::testLeafPool("exact-owned-adjacent");
+  folly::CancellationSource cancelled;
+  ScopedSourceReaderFactory provider = [](const DataSplit&, const ObjectStoreExecutionBinding&,
+      const std::string&) -> std::unique_ptr<ScopedObjectVersionReader> {
+    return std::make_unique<OriginalParquetReader>("abcdefghijkl");
+  };
+  auto reader = ExactSourceReadFile::open(task(split, ossAuthority(split)), 0, budget, pool,
+      cancelled.getToken(), provider);
+  // A gap, an overlap and a backward seek separate four provider reads.
+  const std::array<facebook::velox::common::Region, 7> regions{{
+      {4, 2}, {6, 2}, {8, 0}, {10, 2}, {11, 1}, {0, 1}, {1, 2}}};
+  const std::array<std::string_view, 7> expected{{"ef", "gh", "", "kl", "l", "a", "bc"}};
+  std::array<folly::IOBuf, 7> output;
+  const auto read = [&] {
+    return reader->preadv(folly::Range(regions.data(), regions.size()),
+        folly::Range(output.data(), output.size()));
+  };
+  EXPECT_EQ(read(), 10);
+  EXPECT_THROW(read(), ObjectReadRejected);
+  for (size_t i = 0; i < output.size(); ++i) {
+    ASSERT_EQ(output[i].length(), expected[i].size());
+    EXPECT_FALSE(output[i].isChained());
+    if (expected[i].empty()) continue;
+    EXPECT_FALSE(output[i].isShared());
+    EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(output[i].data()), output[i].length()), expected[i]);
+  }
+  const auto counts = budget->snapshot();
+  EXPECT_EQ(counts.requested_bytes, 10);
+  EXPECT_EQ(counts.returned_bytes, 10);
+  EXPECT_EQ(counts.payload_calls, 4);
+  EXPECT_EQ(counts.failed_calls, 0);
+  EXPECT_EQ(budget->activeReads(), 0);
+}
+
+TEST(ExactSourceReadFileTest, FailedOrCancelledOwnedWindowNeverPublishesPartialOutputs) {
+  const auto split = qualifiedOss();
+  auto pool = pangrova::test::testLeafPool("exact-owned-failed");
+  const std::array<facebook::velox::common::Region, 5> regions{{
+      {0, 2}, {2, 2}, {8, 1}, {9, 1}, {12, 1}}};
+  for (bool cancel : {false, true}) {
+    auto budget = std::make_shared<TaskObjectReadBudget>(7);
+    auto probe = std::make_shared<ReaderProbe>();
+    folly::CancellationSource cancelled;
+    probe->afterRead = [&](unsigned calls) {
+      if (calls != 2) return;
+      if (!cancel) throw ScopedRangeReadError(RangeStatus::RESPONSE);
+      cancelled.requestCancellation();
+    };
+    ScopedSourceReaderFactory provider = [&](const DataSplit&, const ObjectStoreExecutionBinding&,
+        const std::string&) -> std::unique_ptr<ScopedObjectVersionReader> {
+      return std::make_unique<ProbeReader>(probe);
+    };
+    auto reader = ExactSourceReadFile::open(task(split, ossAuthority(split)), 0, budget, pool,
+        cancelled.getToken(), provider);
+    std::array<folly::IOBuf, 5> output;
+    for (auto& buffer : output) buffer = std::move(*folly::IOBuf::copyBuffer("x", 1));
+    EXPECT_THROW(reader->preadv(folly::Range(regions.data(), regions.size()),
+        folly::Range(output.data(), output.size())), ScopedRangeReadError);
+    for (const auto& buffer : output) {
+      ASSERT_EQ(buffer.length(), 1);
+      EXPECT_EQ(buffer.data()[0], 'x');
+    }
+    EXPECT_EQ(probe->calls, 2);
+    const auto counts = budget->snapshot();
+    EXPECT_EQ(counts.requested_bytes, 7);
+    EXPECT_EQ(counts.returned_bytes, cancel ? 6 : 4);
+    EXPECT_EQ(counts.payload_calls, 2);
+    EXPECT_EQ(counts.failed_calls, cancel ? 0 : 1);
+    EXPECT_EQ(budget->activeReads(), 0);
+    EXPECT_EQ(pool->usedBytes(), 0);
+  }
 }
 
 TEST(ExactSourceReadFileTest, ExactOwnedRegionsRetainOneContiguousTaskPoolAllocationPerRegion) {

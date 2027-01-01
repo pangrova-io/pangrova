@@ -19,10 +19,8 @@ import org.pangrova.connector.api.metadata.ConnectorSplit;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.connector.api.enums.FileGranularity;
-import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.common.enums.StorageType;
-import org.pangrova.metadata.api.enums.CatalogState;
 import java.util.Map;
 import org.pangrova.coordinator.query.execution.split.RetainedScanEvidence;
 import org.pangrova.coordinator.query.execution.split.SplitFetcher;
@@ -188,13 +186,10 @@ public final class DatasetPhysicalSplitPlan {
         var fence = guarded.snapshotReadFence().orElseThrow(
                 () -> new IllegalStateException("Dataset split plan requires its admitted query fence"));
         var source = version.definition().source();
-        var handle = registry.getCatalog(TrainingDatasetSourceRetention.name(source).catalog());
-        var descriptor = handle.getDescriptor();
-        if (handle.getState() != CatalogState.ACTIVE
-                || !Sha256Digests.matchesSha256(CatalogExecutionBindingFactory.from(descriptor).toByteArray(),
-                        fence.catalogSha256())) {
-            throw new IllegalStateException("Dataset physical manifest requires its original catalog deployment");
-        }
+        var descriptor = TrainingDatasetSourceRetention.physicalDeployment(
+                registry, version, source, fence.catalogSha256()).orElseThrow(() ->
+                        new IllegalStateException(
+                                "Dataset physical manifest requires its original catalog deployment"));
         var properties = descriptor.properties();
         CatalogStorageRoutingContract.requireS3Routing(properties);
         String scopeProfile = new ExactSourceReadContract.PublicationScope(

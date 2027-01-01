@@ -205,7 +205,7 @@ class KernelMaterializedViewRewriteCatalogTest {
                 QualifiedName.parse(name));
         return new PublishedMaterialization(object, kind, state, new GenerationId(UUID.randomUUID()),
                 new PhysicalTableRef("lake", "__pangrova_materializations",
-                        "__pg_mat_" + "a".repeat(32)),
+                        "__pangrova_mat_" + "a".repeat(32)),
                 1, "SELECT id, SUM(amount) AS total FROM orders GROUP BY id",
                 new OutputSchema(List.of(
                         new ColumnDefinition("id", "BIGINT", false, 0),

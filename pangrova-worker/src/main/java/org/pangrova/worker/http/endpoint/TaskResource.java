@@ -33,6 +33,8 @@ import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.shuffle.exchange.ExchangeTransport;
 import org.pangrova.transport.http.SizeLimitedInputStream;
 import org.pangrova.worker.task.TaskManager;
+import org.pangrova.worker.task.admission.TaskAdmissionAuthority;
+import org.pangrova.protocol.catalog.PaimonWriteTaskContract;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -68,6 +70,7 @@ public final class TaskResource implements Closeable {
     private final String resultProtocol;
     private final org.pangrova.worker.result.ResultReadTickets resultTickets;
     private final org.pangrova.observability.api.tracing.TracingProvider tracingProvider;
+    private final TaskAdmissionAuthority taskAdmissionAuthority;
 
     public record ResultTicketTransport(
             String protocol, org.pangrova.worker.result.ResultReadTickets tickets) {}
@@ -110,6 +113,19 @@ public final class TaskResource implements Closeable {
             int transportPort,
             org.pangrova.observability.api.tracing.TracingProvider tracingProvider,
             ResultTicketTransport resultBinding) {
+        this(taskManager, exchangeTransport, workerHost, transportPort, tracingProvider,
+                resultBinding, null);
+    }
+
+    /** Binds the exact Meta task-selection authority used instead of the legacy handshake. */
+    public TaskResource(
+            TaskManager taskManager,
+            ExchangeTransport<TaskAttemptId, ExchangeInputBinding> exchangeTransport,
+            String workerHost,
+            int transportPort,
+            org.pangrova.observability.api.tracing.TracingProvider tracingProvider,
+            ResultTicketTransport resultBinding,
+            TaskAdmissionAuthority taskAdmissionAuthority) {
         this.taskManager = checkNotNull(taskManager, "taskManager must not be null");
         this.exchangeTransport =
                 checkNotNull(exchangeTransport, "exchangeTransport must not be null");
@@ -118,6 +134,7 @@ public final class TaskResource implements Closeable {
         this.resultProtocol = ResultProtocol.fromValue(resultBinding.protocol()).value();
         this.resultTickets = resultBinding.tickets();
         this.tracingProvider = tracingProvider;
+        this.taskAdmissionAuthority = taskAdmissionAuthority;
     }
 
     /**
@@ -175,6 +192,11 @@ public final class TaskResource implements Closeable {
                 return CompletableFuture.completedFuture(
                         rejectSubmit(Response.Status.BAD_REQUEST.getStatusCode(), reason));
             }
+            if (org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(request.taskRequest())
+                    && !authenticatedExchange(request.taskApproval(), transport)) {
+                return CompletableFuture.completedFuture(rejectSubmit(Response.Status.FORBIDDEN.getStatusCode(),
+                        "Remote Shuffle requires its original Coordinator TLS identity"));
+            }
             return submitTask(request, admission, transport != null && transport.isSecure());
         } catch (TaskBodyTooLargeException overflow) {
             return rejectOversizedTask();
@@ -182,6 +204,13 @@ public final class TaskResource implements Closeable {
             return CompletableFuture.completedFuture(
                     rejectSubmit(Response.Status.SERVICE_UNAVAILABLE.getStatusCode(), capacity.getMessage()));
         }
+    }
+
+    private static boolean authenticatedExchange(ByteString approval, HttpServletRequest transport) {
+        return transport != null && transport.isSecure()
+                && transport.getAttribute("jakarta.servlet.request.X509Certificate")
+                        instanceof java.security.cert.X509Certificate[] chain && chain.length > 0
+                && org.pangrova.protocol.catalog.RemoteShuffleAdmission.transportMatches(approval, chain[0]);
     }
 
     private static CompletionStage<Response> rejectOversizedTask() {
@@ -212,12 +241,23 @@ public final class TaskResource implements Closeable {
     }
 
     private CompletionStage<Response> executeSubmit(SubmitTaskRequest request, TaskManager.TaskBodyAdmission body) {
-        // Classify a missing or stale control epoch through the fail-closed
-        // fencing path before full contract validation. This check is pure and
-        // must precede every admission side effect.
-        taskManager.verifyControlEpochForAdmission(
-                request.taskRequest().getAttempt().getControlEpoch());
-        taskManager.verifyAdmissionDeadline(request.taskRequest().getDeadlineEpochMs());
+        // In Meta mode verify the exact original canonical task through the selected
+        // authority before any admission side effect. Otherwise classify a missing or
+        // stale control epoch through the legacy fail-closed fencing path first.
+        TaskManager.NetworkAdmission verified = null;
+        if (taskAdmissionAuthority != null || !request.taskApproval().isEmpty()
+                || PaimonWriteTaskContract.isPaimonWrite(request.taskRequest())) {
+            try {
+                verified = taskManager.verifyNetworkAdmission(request, taskAdmissionAuthority);
+            } catch (IllegalArgumentException invalidRequest) {
+                return CompletableFuture.completedFuture(rejectSubmit(
+                        Response.Status.BAD_REQUEST.getStatusCode(), invalidRequest.getMessage()));
+            }
+        } else {
+            taskManager.verifyControlEpochForAdmission(
+                    request.taskRequest().getAttempt().getControlEpoch());
+            taskManager.verifyAdmissionDeadline(request.taskRequest().getDeadlineEpochMs());
+        }
         // Validate the one canonical contract before any admission side effect.
         ValidatedTaskSubmission validated;
         try {
@@ -228,7 +268,9 @@ public final class TaskResource implements Closeable {
         }
         taskManager.verifyExecutionOwnerForAdmission(request);
         ResultEndpoint endpoint = resultEndpoint(validated);
-        var ownership = taskManager.submitValidatedTask(validated, body);
+        var ownership = verified == null
+                ? taskManager.submitValidatedTask(validated, body)
+                : verified.submit(validated, body);
         var attempt = request.taskRequest().getAttempt();
         String taskId = attempt.getTaskId();
         String query = attempt.getQueryOrJobId();
@@ -306,6 +348,15 @@ public final class TaskResource implements Closeable {
                     fenceError.getMessage());
             return rejectSubmit(status, fenceError.getMessage());
         }
+        if (e instanceof org.pangrova.worker.exception.TaskAdmissionAuthorityException authorityError) {
+            int status = authorityStatus(authorityError).getStatusCode();
+            LOG.warn(
+                    "event=task_submit_authority_rejected queryId={} reason={} error={}",
+                    queryId,
+                    authorityError.reason(),
+                    authorityError.getMessage());
+            return rejectSubmit(status, authorityError.getMessage());
+        }
         if (e instanceof org.pangrova.worker.exception.ExecutionOwnerFenceException) {
             LOG.warn(
                     "event=task_submit_owner_rejected queryId={} error={}",
@@ -374,6 +425,8 @@ public final class TaskResource implements Closeable {
         } catch (com.google.protobuf.InvalidProtocolBufferException
                 | IllegalArgumentException failure) {
             return sealError(Response.Status.BAD_REQUEST, failure);
+        } catch (org.pangrova.worker.exception.TaskAdmissionAuthorityException failure) {
+            return sealError(authorityStatus(failure), failure);
         } catch (org.pangrova.worker.exception.TaskAdmissionException failure) {
             return sealError(
                     failure.reason()
@@ -390,6 +443,14 @@ public final class TaskResource implements Closeable {
             LOG.error("event=task_admission_seal_failed taskId={}", taskId, failure);
             return sealError(Response.Status.INTERNAL_SERVER_ERROR, failure);
         }
+    }
+
+    private static Response.Status authorityStatus(
+            org.pangrova.worker.exception.TaskAdmissionAuthorityException failure) {
+        return switch (failure.reason()) {
+            case DENIED -> Response.Status.CONFLICT;
+            case UNAVAILABLE -> Response.Status.SERVICE_UNAVAILABLE;
+        };
     }
 
     private static Response sealError(Response.Status status, Exception failure) {

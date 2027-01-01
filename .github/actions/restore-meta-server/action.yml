@@ -1,0 +1,33 @@
+name: Restore MetaServer for Java and process tests
+description: Verify the same-run Linux server before starting the Maven reactor.
+inputs:
+  artifact:
+    description: Artifact selected by the producer job
+    required: true
+  sha256:
+    description: Digest of the exact executable
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v8
+      with:
+        name: ${{ inputs.artifact }}
+        path: ${{ runner.temp }}/meta-runtime
+        digest-mismatch: error
+    - shell: bash
+      env:
+        ARTIFACT: ${{ inputs.artifact }}
+        EXPECTED: ${{ inputs.sha256 }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        [[ "$ARTIFACT" =~ ^meta-server-$GITHUB_SHA-[1-9][0-9]*$ ]] || exit 1
+        [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]] || exit 1
+        binary="$RUNNER_TEMP/meta-runtime/meta-server"
+        test -f "$binary" && test ! -L "$binary" || exit 1
+        printf '%s  %s\n' "$EXPECTED" "$binary" | shasum -a 256 --check -
+        chmod 0755 "$binary"
+        test "$("$binary" --version)" = 'meta-server 0.0.0'
+        echo "PANGROVA_REQUIRE_META_INTEROP=1" >> "$GITHUB_ENV"
+        echo "MAVEN_ARGS=$MAVEN_ARGS -Dpangrova.meta.server.bin=$binary" >> "$GITHUB_ENV"

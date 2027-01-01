@@ -51,12 +51,12 @@ public final class QueryPeerResource {
         }
         request.setProperty(REPLY, new Reply(signature, command.operation()));
         String id = command.queryId();
-        String principal = command.principal();
+        var caller = new QueryResource.Caller(command.principal(), command.tenantClaim());
         switch (command.operation()) {
-            case STATE -> queries.observeLocal(id, principal, command.observation(), response);
-            case CANCEL -> response.resume(queries.cancelLocal(id, principal));
-            case PROFILE -> response.resume(queries.jsonProfileLocal(id, principal));
-            case FLAME_GRAPH -> response.resume(queries.flameGraphLocal(id, principal));
+            case STATE -> queries.observeLocal(id, caller, command.observation(), response);
+            case CANCEL -> response.resume(queries.cancelLocal(id, caller));
+            case PROFILE -> response.resume(queries.jsonProfileLocal(id, caller));
+            case FLAME_GRAPH -> response.resume(queries.flameGraphLocal(id, caller));
             default -> throw new IllegalArgumentException("Unsupported query peer operation");
         }
     }

@@ -4,9 +4,11 @@ import org.pangrova.coordination.api.membership.WorkerRegistrationIdentity;
 import org.pangrova.coordinator.enums.ScheduledTaskState;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.worker.WorkerInfo;
-import org.pangrova.metadata.catalog.registry.CatalogRegistry;
-import org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore;
-import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
+import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
+import org.pangrova.protocol.catalog.ExternalPaimonReadQualification;
+import org.pangrova.protocol.v2.SecurityContext;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.query.api.state.CommittedTaskIssuanceReader;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.catalog.IcebergMixedReadQualification;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
@@ -18,31 +20,37 @@ import java.io.IOException;
 import java.security.MessageDigest;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /** Verifies prior exact issuance; performs no HTTP authentication, placement or Worker admission. */
 final class ExternalIcebergIssuedReadVerifier {
-    private final JdbcQueryStateJournal journal;
-    private final ExecutionAnchorStore anchors;
+    private final CommittedTaskIssuanceReader journal;
+    private final Function<String, Optional<ExecutionAnchor>> currentAnchor;
     private final CoordinatorTaskTracker tracker;
     private final Supplier<List<WorkerInfo>> registeredWorkers;
     private final LongSupplier controlEpoch;
     private final IcebergMixedReadQualification qualification;
-    private final CatalogRegistry catalogs;
-    private final ExternalTableMetadataControl metadata;
+    private final MetaCatalogDeploymentProjection catalogs;
+    private final Function<SecurityContext, ExternalTableMetadataControl> metadata;
+    private final Optional<ExternalPaimonReadQualification> paimon;
 
-    ExternalIcebergIssuedReadVerifier(JdbcQueryStateJournal journal, ExecutionAnchorStore anchors,
+    ExternalIcebergIssuedReadVerifier(CommittedTaskIssuanceReader journal,
+            Function<String, Optional<ExecutionAnchor>> currentAnchor,
             CoordinatorTaskTracker tracker, Supplier<List<WorkerInfo>> registeredWorkers,
             LongSupplier controlEpoch, IcebergMixedReadQualification qualification,
-            CatalogRegistry catalogs, ExternalTableMetadataControl metadata) {
+            MetaCatalogDeploymentProjection catalogs, Function<SecurityContext, ExternalTableMetadataControl> metadata,
+            Optional<ExternalPaimonReadQualification> paimon) {
+        this.paimon = Objects.requireNonNull(paimon);
         this.journal = Objects.requireNonNull(journal);
-        this.anchors = Objects.requireNonNull(anchors);
+        this.currentAnchor = Objects.requireNonNull(currentAnchor);
         this.tracker = Objects.requireNonNull(tracker);
         this.registeredWorkers = Objects.requireNonNull(registeredWorkers);
         this.controlEpoch = Objects.requireNonNull(controlEpoch);
         this.qualification = qualification;
-        if (qualification == null && metadata.paimonReader().isEmpty() && metadata.lanceReader().isEmpty()) {
+        if (qualification == null && paimon.isEmpty()) {
             throw denied();
         }
         this.catalogs = Objects.requireNonNull(catalogs);
@@ -62,7 +70,8 @@ final class ExternalIcebergIssuedReadVerifier {
         var worker = requireRegistered(authenticated);
         var entered = requireEntered(locator, worker);
         var context = tracker.scheduledJournalEvent(attempt.getTaskId());
-        var owner = anchors.current(attempt.getQueryOrJobId()).orElseThrow(ExternalIcebergIssuedReadVerifier::denied);
+        var owner = currentAnchor.apply(attempt.getQueryOrJobId())
+                .orElseThrow(ExternalIcebergIssuedReadVerifier::denied);
         var authority = attempt.getExecutionOwner();
         if (authority.getFencingToken() != owner.fencingToken() || !authority.getOwnerId().equals(owner.ownerId())
                 || !authority.getOwnerIncarnation().equals(owner.ownerIncarnation())) {
@@ -73,11 +82,12 @@ final class ExternalIcebergIssuedReadVerifier {
                 .orElseThrow(ExternalIcebergIssuedReadVerifier::denied);
         requireSameIssuedFact(context, committed, worker, locator);
         // Only the tracker-owned full request may name the protected query and current registration.
-        metadata.requireCurrentIssuedIcebergRead(catalogs, owner, entered.request().taskRequest());
+        var issued = entered.request().taskRequest();
+        metadata.apply(issued.getSecurity()).requireCurrentIssuedIcebergRead(catalogs, owner, issued);
         // Recheck the Worker and exact entered attempt after both durable lookups.
         var currentWorker = requireRegistered(authenticated);
         var current = requireEntered(locator, currentWorker);
-        var latestOwner = anchors.current(attempt.getQueryOrJobId())
+        var latestOwner = currentAnchor.apply(attempt.getQueryOrJobId())
                 .orElseThrow(ExternalIcebergIssuedReadVerifier::denied);
         if (!current.request().equals(entered.request()) || latestOwner.fencingToken() != owner.fencingToken()
                 || !latestOwner.ownerId().equals(owner.ownerId())
@@ -102,13 +112,8 @@ final class ExternalIcebergIssuedReadVerifier {
         }
         var original = entered.request().taskRequest();
         requireExactLocator(original, locator);
-        if (original.getSplitsList().stream().anyMatch(split ->
-                split.getFileDetail().getScanPartition().hasExternalLance())) {
-            var role = metadata.lanceReader().orElseThrow(ExternalIcebergIssuedReadVerifier::denied);
-            if (!role.inventoryMatches(worker.capabilityInventory())) throw denied();
-            role.requireTask(original, worker.workerExecutionIdentity());
-        } else if (original.getSplitsList().stream().anyMatch(split -> split.hasExternalPaimonRead())) {
-            var role = metadata.paimonReader().orElseThrow(ExternalIcebergIssuedReadVerifier::denied);
+        if (original.getSplitsList().stream().anyMatch(split -> split.hasExternalPaimonRead())) {
+            var role = paimon.orElseThrow(ExternalIcebergIssuedReadVerifier::denied);
             if (!role.inventoryMatches(worker.capabilityInventory())) throw denied();
             role.requireTask(original, worker.workerExecutionIdentity());
         } else {
@@ -130,9 +135,7 @@ final class ExternalIcebergIssuedReadVerifier {
         if (!NativeDatasetControlBootstrap.matchesRegisteredPeer(peer, worker)
                 || worker.healthState() != HealthState.ACTIVE
                 || ((qualification == null || !qualification.inventoryMatches(worker.capabilityInventory()))
-                        && metadata.lanceReader().filter(reader -> reader.inventoryMatches(
-                                worker.capabilityInventory())).isEmpty()
-                        && metadata.paimonReader().filter(reader -> reader.inventoryMatches(
+                        && paimon.filter(reader -> reader.inventoryMatches(
                                 worker.capabilityInventory())).isEmpty())) {
             throw denied();
         }

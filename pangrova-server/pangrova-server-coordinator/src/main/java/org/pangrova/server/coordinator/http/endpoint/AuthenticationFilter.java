@@ -37,6 +37,7 @@ public final class AuthenticationFilter implements ContainerRequestFilter {
     private static final Logger LOG = LoggerFactory.getLogger(AuthenticationFilter.class);
 
     /** Request property key for the authenticated UserIdentity. */
+    static final String FOREGROUND_PROOF_PROPERTY = "pangrova.internal.foregroundProof";
     public static final String USER_IDENTITY_PROPERTY = "pangrova.userIdentity";
     static final String INTERNAL_IDENTITY_PROPERTY = "pangrova.internalServiceIdentity";
 
@@ -54,7 +55,7 @@ public final class AuthenticationFilter implements ContainerRequestFilter {
      * endpoints (e.g., /v1/query) where it would bypass user identity resolution.
      */
     private static final String[] INTERNAL_ROUTE_PREFIXES = {
-            "v1/worker", "v1/workers", "v1/task", "v1/internal/catalog-deployments",
+            "v1/task", "v1/internal/catalog-deployments",
             "v1/internal/copy-source-read", "v1/internal/stage-import-source"
     };
 
@@ -117,7 +118,8 @@ public final class AuthenticationFilter implements ContainerRequestFilter {
             return;
         }
 
-        AuthenticationResult result = authenticate(requestContext);
+        var foreground = authenticate(requestContext);
+        AuthenticationResult result = foreground.result();
         if (!result.success()) {
             bruteForceGuard.recordFailedAttempt(clientIp);
             rejectUnauthenticated(requestContext, result.errorMessage());
@@ -126,18 +128,13 @@ public final class AuthenticationFilter implements ContainerRequestFilter {
 
         bruteForceGuard.recordSuccess(clientIp);
         requestContext.setProperty(USER_IDENTITY_PROPERTY, result.userIdentity());
+        foreground.proof().ifPresent(proof -> requestContext.setProperty(FOREGROUND_PROOF_PROPERTY, proof));
     }
 
     private boolean isQueryPeerRpc(ContainerRequestContext request) {
         if (!queryPeerEnabled || !"POST".equals(request.getMethod())) return false;
         String path = request.getUriInfo().getPath();
         return QueryPeerRouting.PATH.equals(path) || ("/" + QueryPeerRouting.PATH).equals(path);
-    }
-
-    static String queryPrincipal(ContainerRequestContext context) {
-        Object identity = context == null ? null : context.getProperty(USER_IDENTITY_PROPERTY);
-        return identity instanceof org.pangrova.security.api.identity.UserIdentity user
-                ? user.principal() : "anonymous";
     }
 
     /**
@@ -172,9 +169,9 @@ public final class AuthenticationFilter implements ContainerRequestFilter {
                 token.getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
-    private AuthenticationResult authenticate(ContainerRequestContext ctx) {
+    private AuthenticationManager.ForegroundResult authenticate(ContainerRequestContext ctx) {
         AuthenticationRequest authRequest = extractCredentials(ctx);
-        return authenticationManager.authenticate(authRequest);
+        return authenticationManager.authenticateForeground(authRequest);
     }
 
     private static AuthenticationRequest extractCredentials(ContainerRequestContext ctx) {
@@ -226,7 +223,7 @@ public final class AuthenticationFilter implements ContainerRequestFilter {
 
     /**
      * Returns true if the request targets an internal RPC route
-     * (worker heartbeat, task status, etc.).
+     * (task status, etc.).
      */
     private static boolean isInternalRoute(ContainerRequestContext ctx) {
         String path = ctx.getUriInfo().getPath();

@@ -41,7 +41,7 @@ class LanceTableHandleTest {
         var draft = new LanceTableHandle("catalog", "tenant", table.table(), "table-id",
                 table.datasetUri(), table.columns(), Map.of(), new byte[32], 0, 1, 0);
         assertThat(draft.plannedDeleteMode()).isEqualTo(DeleteMutationMode.COPY_ON_WRITE);
-        var session = LanceSplitManagerTest.session("tenant");
+        var session = LanceTestSessions.session("tenant");
         var metadata = new LanceMetadata("catalog", "oss://bucket", () -> {
             throw new AssertionError("Unexpected access to S3 index authority");
         }, java.util.Optional.empty());

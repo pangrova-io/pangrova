@@ -1,6 +1,7 @@
 package org.pangrova.connector.paimon.scan;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.paimon.handle.PaimonDeletionVector;
 import org.pangrova.connector.paimon.handle.PaimonLsmLevel;
 import org.pangrova.connector.paimon.handle.PaimonLsmFile;
 import org.pangrova.connector.paimon.handle.PaimonPhysicalFile;
@@ -67,7 +68,7 @@ public final class PaimonDataFileExtractor {
         }
 
         Map<Integer, LevelAccumulator> levelMap =
-                accumulateByLevel(evolution, dataSplit, dataFiles);
+                accumulateByLevel(evolution, dataSplit);
         List<PaimonLsmLevel> levels = toLsmLevels(levelMap);
 
         LOG.debug("event=paimon_lsm_levels_extracted level_count={} total_files={}",
@@ -75,41 +76,46 @@ public final class PaimonDataFileExtractor {
         return levels;
     }
 
-    private static Map<Integer, LevelAccumulator> accumulateByLevel(
-            PaimonPartitionExtractor.SchemaEvolution evolution, DataSplit dataSplit, List<DataFileMeta> dataFiles) {
-        // Sort files by minSequenceNumber ascending within each level so that
-        // older files get lower reader indices and newer files get higher ones.
-        // The native DeduplicateMergeReader uses reader_index as synthetic
-        // sequence number when no explicit sequence column is configured —
-        // higher reader_index wins the dedup tie-break for equal primary keys.
-        List<DataFileMeta> sorted = new ArrayList<>(dataFiles);
-        sorted.sort(Comparator.comparingLong(DataFileMeta::minSequenceNumber));
+    record Member(DataFileMeta file, PaimonDeletionVector deletionVector) {}
 
+    static List<Member> orderedMembers(DataSplit split) {
+        var dataFiles = split.dataFiles();
+        var members = new ArrayList<Member>(dataFiles.size());
+        for (int i = 0; i < dataFiles.size(); i++) {
+            // SDK deletion vectors are positionally aligned, not keyed by a metadata equality search.
+            members.add(new Member(dataFiles.get(i), deletionVector(split, i)));
+        }
+        // Stable for ties: the native dedup reader uses the reader index as its last tie-break.
+        members.sort(Comparator.comparingLong(member -> member.file().minSequenceNumber()));
+        return members;
+    }
+
+    private static Map<Integer, LevelAccumulator> accumulateByLevel(
+            PaimonPartitionExtractor.SchemaEvolution evolution, DataSplit dataSplit) {
         Map<Integer, LevelAccumulator> levelMap = new LinkedHashMap<>();
-        for (DataFileMeta file : sorted) {
+        for (var member : orderedMembers(dataSplit)) {
+            var file = member.file();
             String fullPath = buildFilePath(dataSplit, file);
             var mapping = evolution.forSource(file.schemaId(), file.fileFormat());
             levelMap.computeIfAbsent(file.level(), LevelAccumulator::new)
                     .addFile(new PaimonLsmFile(new PaimonPhysicalFile(fullPath, file.fileFormat(),
                             file.fileSize(), file.rowCount(), file.schemaId()),
-                            file.minSequenceNumber(), file.maxSequenceNumber(), deletionVector(dataSplit, file),
+                            file.minSequenceNumber(), file.maxSequenceNumber(), member.deletionVector(),
                             mapping.columnMappings(), mapping.typePromotions()));
         }
         return levelMap;
     }
 
     /** Resolves the manifest-aligned deletion vector for exactly one physical data file. */
-    public static org.pangrova.connector.paimon.handle.PaimonDeletionVector deletionVector(
-            DataSplit split, DataFileMeta file) {
-        if (split.deletionFiles().isEmpty()) return null;
-        var files = split.deletionFiles().orElseThrow();
+    public static PaimonDeletionVector deletionVector(DataSplit split, int ordinal) {
+        var file = split.dataFiles().get(ordinal);
+        var files = split.deletionFiles().orElse(null);
+        if (files == null) return null;
         if (files.size() != split.dataFiles().size()) {
             throw new IllegalArgumentException("Paimon deletion files must align exactly with data files");
         }
-        int index = split.dataFiles().indexOf(file);
-        if (index < 0) throw new IllegalArgumentException("Physical file does not belong to Paimon split");
-        var deletion = files.get(index);
-        return deletion == null ? null : new org.pangrova.connector.paimon.handle.PaimonDeletionVector(
+        var deletion = files.get(ordinal);
+        return deletion == null ? null : new PaimonDeletionVector(
                 deletion.path(), deletion.offset(), deletion.length(), deletion.cardinality(), file.rowCount());
     }
 

@@ -47,8 +47,6 @@
 #include "engine/velox/exchange/PendingEndpointRegistry.h"
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
 
-// Velox AsyncDataCache for cache operations.
-#include "engine/resource/ImmutableArtifactCache.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "capabilities/capability/FunctionCatalogAssembler.h"
 #include "capabilities/capability/NativeCapabilityInventory.h"

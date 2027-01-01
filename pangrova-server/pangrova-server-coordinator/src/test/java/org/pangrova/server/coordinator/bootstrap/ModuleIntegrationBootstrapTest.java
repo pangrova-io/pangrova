@@ -1,4 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
+import org.pangrova.governance.api.lineage.LineageBackend;
+import org.pangrova.governance.api.lineage.LineageEvent;
+import org.pangrova.governance.runtime.lineage.LineageEventEmitter;
 import org.pangrova.query.runtime.QueryManager;
 
 import org.junit.jupiter.api.AfterEach;
@@ -16,6 +19,7 @@ import static org.pangrova.server.coordinator.testinfra.SecuredCoordinatorFixtur
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Verifies ModuleIntegrationBootstrap correctly assembles all 8 cross-cutting
@@ -44,7 +48,7 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
     @Test
     void startStreamingInitializesCdcAndMaintenanceComponents() {
         try (ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap()) {
-            wiring.startStreaming(buildAllModulesEnabled(), null);
+            wiring.startStreaming(buildAllModulesEnabled(), () -> null);
             assertThat(wiring.getCdcLifecycleManager()).isNotNull();
             assertThat(wiring.getMaintenanceScheduler()).isNotNull();
         }
@@ -53,7 +57,7 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
     @Test
     void startStreamingSkippedWhenDisabled() {
         try (ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap()) {
-            wiring.startStreaming(CoordinatorBootstrapConfig.withDefaults("coord-test", 0), null);
+            wiring.startStreaming(CoordinatorBootstrapConfig.withDefaults("coord-test", 0), () -> null);
             assertThat(wiring.getCdcLifecycleManager()).isNull();
             assertThat(wiring.getMaintenanceScheduler()).isNull();
         }
@@ -62,7 +66,7 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
     @Test
     void maintenanceScheduleOnlyRunsWhileLeader() {
         try (ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap()) {
-            wiring.startStreaming(buildAllModulesEnabled(), null);
+            wiring.startStreaming(buildAllModulesEnabled(), () -> null);
             var scheduler = wiring.getMaintenanceScheduler();
             assertThat(scheduler).isNotNull();
             assertThat(scheduler.isPeriodicScanRunning()).isFalse();
@@ -81,24 +85,73 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
     // -- 2. Governance module wiring --
 
     @Test
-    void startGovernanceInitializesLineageAndQualityComponents() throws Exception {
-        try (ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap()) {
-            var source = org.pangrova.coordinator.testinfra.SharedPostgresContainer
-                    .migratedDataSource("governance_wiring");
-            wiring.startGovernance(buildAllModulesEnabled(), source, GovernanceBootstrapTestAuthority.bind(wiring, source));
+    void timedOutDeliveryOwnerRemainsInstalledUntilPhysicalShutdown() {
+        var lock = new java.util.concurrent.locks.ReentrantLock();
+        var closed = new java.util.concurrent.atomic.AtomicBoolean();
+        var backend = new LineageBackend() {
+            @Override public void send(LineageEvent event) {
+                throw new AssertionError("No event was submitted");
+            }
+            @Override public void close() {
+                lock.lock();
+                try {
+                    closed.set(true);
+                } finally {
+                    lock.unlock();
+                }
+            }
+        };
+        var wiring = new ModuleIntegrationBootstrap();
+        lock.lock();
+        try {
+            wiring.startGovernance(buildAllModulesEnabled(), () -> new LineageEventEmitter(backend, 100, 1));
+            var owner = wiring.getLineageEmitter();
+            assertThatThrownBy(wiring::close).isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("governance-lineage");
+            assertThat(wiring.getLineageEmitter()).isSameAs(owner);
+            assertThat(owner.shutdownTimedOut()).isTrue();
+            assertThat(closed).isFalse();
+        } finally {
+            lock.unlock();
+            wiring.close();
+        }
+        assertThat(closed).isTrue();
+        assertThat(wiring.getLineageEmitter()).isNull();
+    }
+
+    @Test
+    void governanceOwnsOnePublisherAndCannotReplaceTheManagedWriteGate() {
+        try (var wiring = new ModuleIntegrationBootstrap()) {
+            var config = buildAllModulesEnabled();
+            wiring.startGovernance(config, () -> LineageBackendConfiguration.createEmitter(null));
+            var owned = wiring.getLineageEmitter();
+            assertThat(owned).isNotNull();
+            assertThatThrownBy(() -> wiring.startGovernance(config, () -> {
+                throw new AssertionError("duplicate publisher opened");
+            })).isInstanceOf(IllegalStateException.class);
+            assertThat(wiring.getLineageEmitter()).isSameAs(owned);
+            assertThatThrownBy(() -> MetaWriteQualityGate.requireRunner(() -> null))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("measurement runner");
+        }
+    }
+
+    @Test
+    void scheduledRulesRequireAnInstalledMaintenanceOwnerEvenWhenDeliveryIsReady() {
+        try (var wiring = new ModuleIntegrationBootstrap()) {
+            wiring.startGovernance(buildAllModulesEnabled(), () -> LineageBackendConfiguration.createEmitter(null));
+            assertThatThrownBy(() -> wiring.validateQualitySchedule("*/5 * * * *"))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("Quality scheduling");
             assertThat(wiring.getLineageEmitter()).isNotNull();
-            assertThat(wiring.getWriteQualityGate()).isNotNull();
-            GovernanceBootstrapTestAuthority.assertMissingRunnerBlocks(
-                    wiring.getWriteQualityGate().apply(null, java.util.List::of), source);
         }
     }
 
     @Test
     void startGovernanceSkippedWhenDisabled() {
-        try (ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap()) {
-            wiring.startGovernance(CoordinatorBootstrapConfig.withDefaults("coord-test", 0), null, null);
+        try (var wiring = new ModuleIntegrationBootstrap()) {
+            wiring.startGovernance(CoordinatorBootstrapConfig.withDefaults("coord-test", 0), () -> {
+                throw new AssertionError("disabled publisher opened");
+            });
             assertThat(wiring.getLineageEmitter()).isNull();
-            assertThat(wiring.getWriteQualityGate()).isNull();
         }
     }
 
@@ -119,26 +172,6 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
             wiring.startResilience(CoordinatorBootstrapConfig.withDefaults("coord-test", 0));
             assertThat(wiring.getCircuitBreakerPolicy()).isNull();
             assertThat(wiring.getResilienceRegistry()).isNull();
-        }
-    }
-
-    // -- 4. Tenant module wiring --
-
-    @Test
-    void startTenantInitializesResolverAndQuotaChecker() {
-        try (ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap()) {
-            wiring.startTenant(buildAllModulesEnabled(), null);
-            assertThat(wiring.getTenantResolver()).isNotNull();
-            assertThat(wiring.getQuotaChecker()).isNotNull();
-        }
-    }
-
-    @Test
-    void startTenantSkippedWhenDisabled() {
-        try (ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap()) {
-            wiring.startTenant(CoordinatorBootstrapConfig.withDefaults("coord-test", 0), null);
-            assertThat(wiring.getTenantResolver()).isNull();
-            assertThat(wiring.getQuotaChecker()).isNull();
         }
     }
 
@@ -179,11 +212,10 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
                 new CoordinatorBootstrapConfig.CoreConfig(
                         "coord-sec", 0, CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS, org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole.COMBINED, "0.0.0.0"),
                 new CoordinatorBootstrapConfig.FeatureFlags(
-                        false, true, false, false, false, false, false, false),
+                        false, true, false, false, false, false, false),
                 CoordinatorBootstrapConfig.QueryConfig.defaults(),
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                null, CoordinatorBootstrapConfig.SecurityConfig.noop(), null);
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), CoordinatorBootstrapConfig.SecurityConfig.noop(), null);
         bootstrap = startAuthorizedCoordinator(config);
 
         assertThat(bootstrap.isStarted()).isTrue();
@@ -261,19 +293,6 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
     }
 
     @Test
-    void closeReleasesTenantComponents() {
-        ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap();
-        wiring.startTenant(buildAllModulesEnabled(), null);
-        assertThat(wiring.getTenantResolver()).isNotNull();
-        assertThat(wiring.getQuotaChecker()).isNotNull();
-
-        wiring.close();
-
-        assertThat(wiring.getTenantResolver()).isNull();
-        assertThat(wiring.getQuotaChecker()).isNull();
-    }
-
-    @Test
     void closeReleasesOperationsComponents() {
         ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap();
         wiring.startOperations(buildAllModulesEnabled());
@@ -289,21 +308,17 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
         // Verifies close() completes without error when all modules are active.
         ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap();
         CoordinatorBootstrapConfig config = buildAllModulesEnabled();
-        wiring.startStreaming(config, null);
-        var source = org.pangrova.coordinator.testinfra.SharedPostgresContainer
-                .migratedDataSource("governance_close");
-        wiring.startGovernance(config, source, GovernanceBootstrapTestAuthority.bind(wiring, source));
+        wiring.startStreaming(config, () -> null);
+        wiring.startGovernance(config, () -> LineageBackendConfiguration.createEmitter(null));
         wiring.startResilience(config);
-        wiring.startTenant(config, null);
         wiring.startOperations(config);
 
         assertThatCode(wiring::close).doesNotThrowAnyException();
 
         // All components should be null after close
+        assertThat(wiring.getLineageEmitter()).isNull();
         assertThat(wiring.getResilienceRegistry()).isNull();
         assertThat(wiring.getCircuitBreakerPolicy()).isNull();
-        assertThat(wiring.getTenantResolver()).isNull();
-        assertThat(wiring.getQuotaChecker()).isNull();
         assertThat(wiring.getRecoveryPlaybook()).isNull();
     }
 
@@ -311,7 +326,6 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
     void closeIsIdempotent() {
         ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap();
         wiring.startResilience(buildAllModulesEnabled());
-        wiring.startTenant(buildAllModulesEnabled(), null);
         wiring.startOperations(buildAllModulesEnabled());
 
         wiring.close();
@@ -319,14 +333,13 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
     }
 
     @Test
-    void enabledGovernanceRejectsMissingDurableDatasourceBeforePublishingComponents() {
-        try (var wiring = new ModuleIntegrationBootstrap()) {
-            org.assertj.core.api.Assertions.assertThatThrownBy(
-                    () -> wiring.startGovernance(buildAllModulesEnabled(), null, null))
-                    .isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("durable metadata datasource");
-            assertThat(wiring.getLineageEmitter()).isNull();
-        }
+    void governanceCannotReopenAfterShutdown() {
+        var wiring = new ModuleIntegrationBootstrap();
+        wiring.close();
+        assertThatThrownBy(() -> wiring.startGovernance(buildAllModulesEnabled(), () -> {
+            throw new AssertionError("publisher opened after shutdown");
+        })).isInstanceOf(IllegalStateException.class);
+        assertThat(wiring.getLineageEmitter()).isNull();
     }
 
     // -- Helpers --
@@ -337,11 +350,10 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
                         "coord-all-modules", 0,
                         CoordinatorBootstrapConfig.CoreConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS, org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole.COMBINED, "0.0.0.0"),
                 new CoordinatorBootstrapConfig.FeatureFlags(
-                        false, true, false, true, true, true, true, true),
+                        false, true, true, true, true, true, true),
                 CoordinatorBootstrapConfig.QueryConfig.defaults(),
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                null, new CoordinatorBootstrapConfig.SecurityConfig(
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), new CoordinatorBootstrapConfig.SecurityConfig(
                         "OAUTH2",
                         "bootstrap-test-internal-secret", java.util.Map.of("issuerUri", issuerUri())), null);
     }

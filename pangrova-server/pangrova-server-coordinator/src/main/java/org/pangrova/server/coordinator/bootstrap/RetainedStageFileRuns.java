@@ -25,7 +25,16 @@ final class RetainedStageFileRuns {
     private final ConcurrentHashMap<UUID, Run> active = new ConcurrentHashMap<>();
     private final Semaphore slots;
 
-    RetainedStageFileRuns(int maximum) {
+    interface Journal {
+        void claim(IssuedCompactionStages.Peer peer, RetainedStageFileWindow window);
+        void stopBeforeGrant(IssuedCompactionStages.Peer peer, RetainedStageFileWindow window);
+        void close(IssuedCompactionStages.Peer peer, RetainedStageFileWindow window);
+    }
+
+    private final Journal journal;
+
+    RetainedStageFileRuns(int maximum, Journal journal) {
+        this.journal = java.util.Objects.requireNonNull(journal);
         if (maximum <= 0 || maximum > 1024) throw new IllegalArgumentException("Invalid FILE read capacity");
         slots = new Semaphore(maximum);
     }
@@ -68,7 +77,9 @@ final class RetainedStageFileRuns {
             requireCurrent.run();
             return joined;
         } finally {
-            active.remove(window.issuance(), run);
+            synchronized (run) {
+                active.remove(window.issuance(), run);
+            }
         }
     }
 
@@ -91,12 +102,34 @@ final class RetainedStageFileRuns {
     private RetainedStageFileExchange.Opened claim(IssuedCompactionStages.Peer peer, RetainedStageFileWindow window) {
         var run = requireOriginal(peer, window);
         run.requireCurrent().run();
-        if (!run.state().compareAndSet(0, 1) || active.get(window.issuance()) != run) {
+        if (!run.state().compareAndSet(0, -1) || active.get(window.issuance()) != run) {
             throw new IllegalStateException("Retained FILE original claim is no longer available");
         }
-        var assignment = run.issued().assignment();
-        return new RetainedStageFileExchange.Opened(window, assignment.seal().toByteArray(), assignment.identity(),
-                run.reference().uri(), run.reference().mimeType());
+        // Only this invocation won the local claim. Even a lost Meta reply precedes the first
+        // possible grant to the Worker. A transport failure after return has no such guarantee.
+        try {
+            journal.claim(peer, window);
+            run.requireCurrent().run();
+            var assignment = run.issued().assignment();
+            var grant = new RetainedStageFileExchange.Opened(window, assignment.seal().toByteArray(),
+                    assignment.identity(), run.reference().uri(), run.reference().mimeType());
+            synchronized (run) {
+                if (active.get(window.issuance()) != run) {
+                    throw new IllegalStateException("Retained FILE dispatch exited before claim");
+                }
+                run.state().set(1);
+                return grant;
+            }
+        } catch (RuntimeException | Error failure) {
+            if (run.state().get() == -1) {
+                try {
+                    journal.stopBeforeGrant(peer, window);
+                } catch (RuntimeException | Error pending) {
+                    if (pending != failure) failure.addSuppressed(pending);
+                }
+            }
+            throw failure;
+        }
     }
 
     private RetainedStageFileExchange.Acknowledged check(
@@ -111,16 +144,23 @@ final class RetainedStageFileRuns {
 
     private RetainedStageFileExchange.Acknowledged close(
             IssuedCompactionStages.Peer peer, RetainedStageFileWindow window) {
-        var run = requireOriginal(peer, window);
-        // Exit only: revocation must prevent new reads, not prevent the same original Worker from closing.
-        if (!run.state().compareAndSet(1, 2) && run.state().get() != 2) {
-            throw new IllegalStateException("No original retained FILE claim to close");
+        // After timeout or restart the active map may be empty. Only an exact durable claim
+        // and the original mTLS peer can close it. This operation never reopens the read.
+        var run = active.get(window.issuance());
+        if (run != null) {
+            requireOriginal(run, peer, window);
+            if (run.state().get() < 1) throw new IllegalStateException("No original retained FILE claim to close");
         }
+        journal.close(peer, window);
+        if (run != null) run.state().set(2);
         return new RetainedStageFileExchange.Acknowledged(window);
     }
 
     private Run requireOriginal(IssuedCompactionStages.Peer peer, RetainedStageFileWindow window) {
-        var run = active.get(window.issuance());
+        return requireOriginal(active.get(window.issuance()), peer, window);
+    }
+
+    private static Run requireOriginal(Run run, IssuedCompactionStages.Peer peer, RetainedStageFileWindow window) {
         if (run == null || !run.window().equals(window) || !run.issued().event().workerId().equals(peer.id())
                 || !run.issued().assignment().seal().getAttempt().getWorkerExecutionIdentity()
                         .equals(peer.identity().toProto())) {

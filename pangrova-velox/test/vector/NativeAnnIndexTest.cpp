@@ -78,10 +78,9 @@ TEST(NativeAnnIndexTest, PersistedMultiObjectRecallSeparatesCoverageDiscoveryAnd
       EXPECT_EQ(sample.final_hits, sample.candidate_hits);
     }
   }
-  // All clusters or a complete reachable graph walk with a full candidate
-  // request are exhaustive for IVF-PQ and DiskANN.
-  // An approximate low-budget result has no asserted empirical guarantee.
-  for (const auto* exhaustive : {&ivf, &disk}) {
+  // This budget probes every list or requests every row in the reopened,
+  // connected level-zero graph. Only this exhaustive case promises exact recall.
+  for (const auto* exhaustive : {&hnsw, &ivf, &disk}) {
     for (const auto& sample : *exhaustive) {
       if (sample.budget == 2) {
         EXPECT_EQ(sample.discovered_rows, sample.artifact_rows);
@@ -115,6 +114,51 @@ TEST(NativeAnnIndexTest, HnswBuildsPersistsAndEnforcesResidentQuota) {
   auto result = loaded.search(query, 5, 32);
   ASSERT_EQ(result.size(), 5);
   EXPECT_EQ(result.front().node_id, 11);
+}
+
+TEST(NativeAnnIndexTest, Float32WideDistancesPreserveFiniteRankAfterReopen) {
+  for (const int64_t dimension : {8, 16, 17}) {
+    for (const float magnitude : {1.0e30F, 1.0e-30F}) {
+      SCOPED_TRACE(dimension);
+      SCOPED_TRACE(magnitude);
+      const double wide = magnitude;
+      const double expected_l2 = 2.0 * wide * std::sqrt(static_cast<double>(dimension));
+      const double expected_dot = static_cast<double>(dimension) * wide * wide;
+      const std::vector<float> positive(dimension, magnitude);
+      const std::vector<float> negative(dimension, -magnitude);
+      EXPECT_NEAR(l2Distance(positive.data(), negative.data(), dimension),
+                  expected_l2, expected_l2 * 1e-12);
+      EXPECT_NEAR(cosineDistance(positive.data(), negative.data(), dimension), 2.0, 1e-12);
+      EXPECT_NEAR(cosineDistance(positive.data(), positive.data(), dimension), 0.0, 1e-12);
+      EXPECT_NEAR(innerProduct(positive.data(), negative.data(), dimension),
+                  expected_dot, expected_dot * 1e-12);
+      // The actual persisted graph must rank real rows rather than tying all
+      // finite candidates after the SIMD fast path over-/underflows.
+      TestDirectory directory;
+      std::vector<float> rows;
+      for (const float scale : {3.0F, 1.0F, 4.0F, 2.0F}) {
+        rows.insert(rows.end(), dimension, scale * magnitude);
+      }
+      hnsw::HnswIndex graph({dimension, 3, 8, DistanceMetric::L2});
+      graph.build(rows.data(), 4, dimension);
+      const auto path = directory.path() / "wide.hnsw";
+      ASSERT_TRUE(graph.save(path.string()));
+      const auto resident = hnsw::HnswIndex::residentBytesFromDisk(path.string(), dimension);
+      ASSERT_TRUE(resident.has_value());
+      hnsw::HnswIndex loaded({dimension, 2, 2});
+      ASSERT_TRUE(loaded.load(path.string(), *resident));
+      const std::vector<float> query(dimension, 0.0F);
+      auto ranked = loaded.search(query.data(), 4, 8);
+      ASSERT_EQ(ranked.size(), 4);
+      const std::array<int64_t, 4> expected{1, 3, 0, 2};
+      for (size_t i = 0; i < ranked.size(); ++i) {
+        EXPECT_EQ(ranked[i].node_id, expected[i]);
+        const double value = rows[expected[i] * dimension];
+        const double exact = value * std::sqrt(static_cast<double>(dimension));
+        EXPECT_NEAR(ranked[i].distance, exact, exact * 1e-12);
+      }
+    }
+  }
 }
 
 TEST(NativeAnnIndexTest, HnswRejectsTruncatedArtifactBeforeAllocation) {

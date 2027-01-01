@@ -6,6 +6,7 @@ import org.apache.paimon.table.FileStoreTableFactory;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.connector.api.index.ColumnValueReader;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.paimon.PaimonRetainedFileScan.ScalarFile;
 import org.pangrova.connector.paimon.fs.PaimonColumnValueReader;
 import org.pangrova.filesystem.api.object.ObjectLocation;
@@ -21,6 +22,7 @@ import java.util.function.Supplier;
 
 /** Each borrowed build cursor owns its exact FileIO and a temporary hold independent of the durable index pin. */
 final class PaimonRetainedColumnReader implements ColumnValueReader {
+    private final ConnectorSession session;
     private final PaimonServingCatalog host;
     private final Selected selected;
     private final ObjectLocation location;
@@ -28,8 +30,9 @@ final class PaimonRetainedColumnReader implements ColumnValueReader {
     private final Map<String, ScalarFile> files;
     private volatile boolean closed;
 
-    PaimonRetainedColumnReader(PaimonServingCatalog host, Selected selected, ObjectLocation location,
-            Supplier<ObjectStoreAccessorProvider> stores, Map<String, ScalarFile> files) {
+    PaimonRetainedColumnReader(ConnectorSession session, PaimonServingCatalog host, Selected selected,
+            ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores, Map<String, ScalarFile> files) {
+        this.session = java.util.Objects.requireNonNull(session);
         this.host = host;
         this.selected = selected;
         this.location = location;
@@ -47,7 +50,7 @@ final class PaimonRetainedColumnReader implements ColumnValueReader {
         var inventory = new PaimonRetainedObjects(scope, Map.of(dataFilePath, file.original()));
         var owner = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "scalar-file");
         PaimonRetainedScalarIndex.checkInterrupted();
-        host.pin(publication, owner);
+        host.pin(session, publication, owner);
         var cursor = new Cursor(owner, file.file().rowCount());
         try {
             cursor.checkpoint();
@@ -87,7 +90,7 @@ final class PaimonRetainedColumnReader implements ColumnValueReader {
 
         private void checkpoint() {
             PaimonRetainedScalarIndex.checkInterrupted();
-            host.validate(selected.publication(), owner);
+            host.validate(session, selected.publication(), owner);
         }
 
         @Override public boolean hasNext() {
@@ -127,7 +130,7 @@ final class PaimonRetainedColumnReader implements ColumnValueReader {
                 if (!rows.isDrained()) throw new IOException("Paimon index cursor did not drain");
             }
             if (io != null) io.close();
-            host.revoke(selected.publication(), owner);
+            host.revoke(session, selected.publication(), owner);
             released = true;
         }
     }

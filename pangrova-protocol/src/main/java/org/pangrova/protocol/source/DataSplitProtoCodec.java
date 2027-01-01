@@ -43,7 +43,15 @@ public final class DataSplitProtoCodec {
 
     /** Verifies the immutable physical range identity independently of scan-only detail. */
     public static String requireStableSplitId(DataSplit split) {
+        if (split.getFileDetail().getScanPartition().hasProtectedLanceScalarRead() || split.getFileDetail().getScanPartition().hasOrdinaryLanceScalarRead() || split.getFileDetail().getScanPartition().hasLanceQualityRead())
+            throw new SecurityException("Remote split cannot supply Worker-local protected source members");
         Objects.requireNonNull(split, "split must not be null");
+        if (!split.getFileDetail().getScanPartition().getOrdinaryLanceScalarPin().isEmpty()) {
+            return org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.requireSplitId(split);
+        }
+        if (!split.getFileDetail().getScanPartition().getProtectedLanceSqlPin().isEmpty()) {
+            return org.pangrova.protocol.catalog.ProtectedLanceTaskContract.requireSplitId(split);
+        }
         if (IcebergEqualityReadContract.isCandidate(split)) {
             ExactSourceReadContract.inspectIcebergEqualityCandidate(split);
             return split.getSplitId();

@@ -57,7 +57,7 @@ Guarantees:
 - Publishing is a CAS on the object revision; a stale attempt cannot overwrite
   a newer head.
 - Physical generations live in `<catalog>.__pangrova_materializations` as
-  `__pg_mat_<32 hex>`; direct SQL access is rejected during authorization and
+  `__pangrova_mat_<32 hex>`; direct SQL access is rejected during authorization and
   the namespace is hidden from `SHOW SCHEMAS` / `SHOW TABLES` / `DESCRIBE`.
 - The definition is compiled in the query cluster, with the session properties
   captured at create time, and never recursively rewrites through another
@@ -115,7 +115,7 @@ unified materialization kernel; there is no separate in-memory view registry.
 Any failed guard, unplannable definition, or unexpected substitution returns
 the original plan; a rewrite never falls back to an approximate result. The
 rewritten plan scans the physical generation table stored under
-`<catalog>.__pangrova_materializations.__pg_mat_<32 hex>`, and the reader pin
+`<catalog>.__pangrova_materializations.__pangrova_mat_<32 hex>`, and the reader pin
 for that generation is leased through the same path as Dynamic Table reads.
 
 An expired query lease prevents new reads. Garbage collection also checks

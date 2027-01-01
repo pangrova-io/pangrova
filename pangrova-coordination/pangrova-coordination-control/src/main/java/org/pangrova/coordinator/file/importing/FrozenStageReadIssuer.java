@@ -7,7 +7,7 @@ import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageImportAccess.FrozenReadIdentity;
 import org.pangrova.file.api.importing.StageImportManifest;
-import org.pangrova.persistence.file.api.importing.StageImportStore;
+import org.pangrova.persistence.file.api.importing.StageFrozenReads;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.stage.FrozenStageReadAssignment;
@@ -25,20 +25,18 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
-import java.util.function.Consumer;
 
 /** Issues one independently admitted read of the original exact FILE selection before any network I/O. */
 @Internal
 public final class FrozenStageReadIssuer {
     private static final Duration READ_LIMIT = Duration.ofMinutes(10);
     private static final long FIRST_ATTEMPT_FENCE = (1L << 32) | 1L;
-    private final StageImportStore imports;
-    private final Consumer<TaskStateEvent> recordIssuance;
+    private final StageFrozenReads imports;
     private final Clock clock;
 
-    public FrozenStageReadIssuer(StageImportStore imports, Consumer<TaskStateEvent> recordIssuance, Clock clock) {
+    /** Production issuance is committed by the same Stage authority later used to claim and join. */
+    public FrozenStageReadIssuer(StageFrozenReads imports, Clock clock) {
         this.imports = Objects.requireNonNull(imports);
-        this.recordIssuance = Objects.requireNonNull(recordIssuance);
         this.clock = Objects.requireNonNull(clock);
     }
 
@@ -99,7 +97,13 @@ public final class FrozenStageReadIssuer {
                 new TaskIssuance(worker.host(), worker.httpPort(), owner.ownerIncarnation(),
                         owner.fencingToken(), seal.toByteArray()));
         // Journal replays reconcile the exact immutable payload; replacement attempts cannot share this event ID.
-        recordIssuance.accept(event);
+        var original = new org.pangrova.file.api.importing.StageImportAccess.OriginalIssuance(eventId,
+                java.util.HexFormat.of().formatHex(checksum.getDigest().toByteArray()), seal.toByteArray());
+        var issue = new org.pangrova.file.api.importing.StageImportAccess.FrozenReadIssue(worker.workerId(),
+                taskId, maxReadBytes, original);
+        imports.issueFrozenRead(manifest.importId(), manifest.sha256(), rows, new StageFrozenReads.Original(issue,
+                event.context().timestampMs(), worker.host(), worker.httpPort(), worker.copyTaskTlsPort(),
+                role.acceptanceEvidenceSha256(), role.nativeInventorySha256()), actor, owner);
         return new Issued(event, assignment);
     }
 

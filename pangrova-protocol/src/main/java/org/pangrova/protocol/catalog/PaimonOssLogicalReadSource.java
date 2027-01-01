@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.StorageObjectScope;
@@ -20,6 +21,12 @@ public record PaimonOssLogicalReadSource(CatalogExecutionBinding catalog, String
                 || !Sha256Digests.isSha256Hex(scopeSha256)) {
             throw new IllegalArgumentException("Expected exact retained Paimon OSS logical root");
         }
+    }
+
+    public boolean matches(SourceCatalogDeployment deployment) {
+        return catalog.getCatalogName().equals(deployment.catalog())
+                && catalog.getCatalogIncarnationId().equals(deployment.incarnation())
+                && catalog.getCatalogRevision() == deployment.revision();
     }
 
     private static boolean validCatalog(CatalogExecutionBinding catalog) {

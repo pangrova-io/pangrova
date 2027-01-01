@@ -16,7 +16,7 @@ class ShuffleServiceConfigTest {
     @Test
     void rejectsRepeatedKeysBeforeBindingAndOmitsSourceValues(@TempDir Path directory) throws Exception {
         Path yaml = directory.resolve("shuffle.yml");
-        Files.writeString(yaml, "database:\n  password-file: first-private-path\n  password-file: second-private-path\n");
+        Files.writeString(yaml, "security:\n  private-key-path: first-private-path\n  private-key-path: second-private-path\n");
         assertThatThrownBy(() -> ShuffleServiceConfig.load(yaml))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Duplicate shuffle configuration key at line 3, column 3")
@@ -103,12 +103,42 @@ class ShuffleServiceConfigTest {
                 .hasMessageContaining("exact 32-bit integer");
     }
 
+    @Test
+    void requiresExactEnrolledProcessAndBothPositiveRouteTuples() {
+        var values = validConfig();
+        var meta = meta();
+        values.put("meta", meta);
+        meta.put("custody-revision", 3_000_000_000L);
+        assertThat(ShuffleServiceConfig.from(values).meta().custodyRevision()).isEqualTo(3_000_000_000L);
+        for (var key : List.of("custody-epoch", "custody-revision", "custody-authority-epoch", "execution-epoch",
+                "execution-revision", "execution-authority-epoch", "enrollment-revision")) {
+            for (var invalid : List.of(0, -1, 1.5, "123", java.math.BigInteger.ONE.shiftLeft(63))) {
+                meta.put(key, invalid);
+                assertThatThrownBy(() -> ShuffleServiceConfig.from(values)).isInstanceOf(IllegalArgumentException.class);
+            }
+            meta.put(key, 1);
+        }
+        meta.remove("process-incarnation");
+        assertThatThrownBy(() -> ShuffleServiceConfig.from(values))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("process-incarnation");
+    }
+
+    private static Map<String, Object> meta() {
+        return new java.util.HashMap<>(Map.ofEntries(
+                Map.entry("host", "meta"), Map.entry("port", 8443), Map.entry("tls-identity", "meta.internal"),
+                Map.entry("cluster-incarnation", "cluster"), Map.entry("group-id", "root"),
+                Map.entry("custody-epoch", 1), Map.entry("custody-revision", 2),
+                Map.entry("custody-authority-epoch", 1), Map.entry("execution-epoch", 1),
+                Map.entry("execution-revision", 2), Map.entry("execution-authority-epoch", 1),
+                Map.entry("actor-id", "shuffle"), Map.entry("process-incarnation", "process"),
+                Map.entry("enrollment-revision", 4), Map.entry("request-timeout-ms", 5000)));
+    }
+
     private static Map<String, Object> validConfig() {
         return new java.util.HashMap<>(Map.of(
                 "server", Map.of("port", 7443, "advertised-host", "shuffle",
                         "tls-identity", "shuffle.internal"),
-                "database", Map.of("jdbc-url", "jdbc:postgresql://db/shuffle",
-                        "username", "shuffle", "password-file", "/password"),
+                "meta", meta(),
                 "object-storage", Map.of("bucket", "shuffle"),
                 "security", Map.of("certificate-chain-path", "/cert",
                         "private-key-path", "/key", "root-ca-path", "/ca",

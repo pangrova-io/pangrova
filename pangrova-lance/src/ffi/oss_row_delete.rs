@@ -53,6 +53,8 @@ impl Inputs<'_> {
             || request.version != accepted.version || request.physical_schema_sha256 != accepted.physical_schema_sha256
             || request.security.as_ref().is_none_or(|s| s.tenant_id != accepted.tenant_id || s.principal.is_empty())
             || request.include_original_fields || request.original_oss_blob_owner.is_some()
+            || request.protected_manifest_input.is_some() || request.ordinary_scalar_manifest.is_some()
+            || request.quality_manifest.is_some()
             || request.original_oss_blob_location.is_some() || request.original_oss_selected_owner.is_none()
             || request.has_cursor || request.after_partition_id != 0 || request.page_size != 1
             || !(accepted.size_bytes..=MAX_METADATA).contains(&request.metadata_budget_bytes)
@@ -70,7 +72,7 @@ impl Inputs<'_> {
         };
         let (page, rows) = crate::read::scan::select_rows(input, manifest, selection, request.metadata_budget_bytes,
             async |receipt| self.open(receipt).await).await?;
-        let partitions = page.partitions.into_iter().map(|entry| ScanPartitionDetail {
+        let partitions = page.partitions.into_iter().map(|entry| ScanPartitionDetail { ordinary_lance_scalar_read:None, ordinary_lance_scalar_pin:Vec::new(), protected_lance_scalar_read: None, protected_lance_sql_pin: Vec::new(), lance_quality_read:None, lance_quality_pin:Vec::new(),
             partition_id: entry.partition_id, physical_rows: entry.physical_rows, visible_rows: entry.visible_rows,
             manifest_sha256: accepted.manifest_sha256.clone(), physical_schema_sha256: accepted.physical_schema_sha256.clone(),
             accepted_snapshot: Some(accepted.clone()), exact_read_receipts: None, external_lance: None,

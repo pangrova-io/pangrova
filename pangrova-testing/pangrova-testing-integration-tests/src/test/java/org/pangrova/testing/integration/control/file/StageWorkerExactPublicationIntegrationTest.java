@@ -11,12 +11,9 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.metadata.file.StageExactOssFixture;
 import org.pangrova.metadata.file.StageExactOssFixture.ResponseKind;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
-import org.pangrova.query.api.exception.ExecutionOwnerLostException;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.testing.testkit.file.ReadOnlyObjectStoreAccessor;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.worker.copy.CopyPreparation;
 import org.pangrova.worker.copy.StageExactSourcePublisher;
 
@@ -31,12 +28,11 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import javax.sql.DataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Actual Worker source spool, issued PostgreSQL authority and official OSS TLS; no public route or child claim. */
+/** Actual Worker source spool, issued Meta authority and official OSS TLS; no public route or child claim. */
 class StageWorkerExactPublicationIntegrationTest {
     private static final UserIdentity USER = new UserIdentity("alice", Set.of(), Map.of("tenant_id", "tenant"),
             Instant.EPOCH);
@@ -45,12 +41,12 @@ class StageWorkerExactPublicationIntegrationTest {
 
     @Test
     void actualWorkerSingleUsesOriginalSourceVersionAndExactPublication() throws Exception {
-        verifyPublication(MigratedPostgres.create(), new byte[]{11, 22, 33}, false);
+        verifyPublication(new byte[]{11, 22, 33}, false);
     }
 
     @Test
     void actualWorkerEmptySourceRequiresHistoricalStatAndOriginalZeroLengthAck() throws Exception {
-        verifyPublication(MigratedPostgres.create(), new byte[0], false);
+        verifyPublication(new byte[0], false);
     }
 
     @Test
@@ -58,15 +54,15 @@ class StageWorkerExactPublicationIntegrationTest {
         var bytes = new byte[8 * 1024 * 1024 + 137];
         Arrays.fill(bytes, 0, 8 * 1024 * 1024, (byte) 19);
         Arrays.fill(bytes, 8 * 1024 * 1024, bytes.length, (byte) 29);
-        verifyPublication(MigratedPostgres.create(), bytes, true);
+        verifyPublication(bytes, true);
     }
 
     @Test
     void actualWorkerMultipartCrossesManagedReadWindowWithExactPhysicalVersion() throws Exception {
-        verifyMultipartAcrossManagedReadWindow(MigratedPostgres.create());
+        verifyMultipartAcrossManagedReadWindow();
     }
 
-    void verifyMultipartAcrossManagedReadWindow(DataSource db) throws Exception {
+    void verifyMultipartAcrossManagedReadWindow() throws Exception {
         int managedWindow = 64 * 1024 * 1024;
         byte[] content = new byte[managedWindow + 137];
         // Unequal markers on each side rule out aliasing the final window to the first.
@@ -74,24 +70,24 @@ class StageWorkerExactPublicationIntegrationTest {
         content[managedWindow - 1] = 22;
         content[managedWindow] = 33;
         content[content.length - 1] = 44;
-        verifyPublication(db, content, true);
+        verifyPublication(content, true);
     }
 
-    private void verifyPublication(DataSource db, byte[] bytes, boolean multipart) throws Exception {
+    private void verifyPublication(byte[] bytes, boolean multipart) throws Exception {
         try (var http = new StageExactOssFixture(directory);
-                var uploader = http.provider(); var destinationProvider = http.provider()) {
+                var uploader = http.provider(); var destinationProvider = http.provider();
+                var db = new MetaExactIssuer(directory, http.location("managed"))) {
             var incoming = http.location("incoming");
             var destination = http.location("managed");
             var original = originalSource(uploader.accessor(incoming.profile()), incoming, bytes);
-            var issued = StageOriginalLateReceiptIntegrationTest.openIssuedOriginal(db, destination,
-                    incoming.profile().name(), original.source(), original.content(), 120_000);
+            var issued = db.start(incoming.profile().name(), original.source(), original.content(), 120_000, true);
             var attempt = issued.attempt();
             var budget = budget(issued);
             var publisher = publisher(bytes.length);
             var scope = attempt.manifest().copyScope(attempt.request().sourceSha256());
             var accessor = destinationProvider.accessor(destination.profile());
-            var single = attempt.store().exactPublication(attempt.request(), USER, attempt.owner());
-            var large = attempt.store().exactMultipartPublication(attempt.request(), USER, attempt.owner());
+            var single = db.producer(attempt);
+            var large = single;
             if (!multipart) {
                 int requests = http.requestCount();
                 assertThatThrownBy(() -> publisher.publish(new StageExactSourcePublisher.Source(
@@ -104,7 +100,8 @@ class StageWorkerExactPublicationIntegrationTest {
                         incoming, scope, null, "image/png"), new StageExactSourcePublisher.Destination(
                             () -> accessor, destination, single, large), budget)).isInstanceOf(AccessDeniedException.class);
                 assertThat(http.requestCount()).isEqualTo(requests);
-                assertThat(count(db, "stage_import_exact_publication_reservations")).isZero();
+                assertThat(db.meta.exactStatus(destination, attempt.manifest().importId(),
+                        0, attempt.owner())).isEmpty();
             }
             var sourceOwner = http.provider();
             budget.ownSourceClient(sourceOwner);
@@ -124,11 +121,13 @@ class StageWorkerExactPublicationIntegrationTest {
             assertThat(budget.usage().getSpillBytes()).isEqualTo(bytes.length);
             assertThat(budget.resourcesReleased()).isTrue();
             requireDraftsEmpty();
-            assertThat(count(db, "stage_import_exact_publication_reservations")).isOne();
-            assertThat(count(db, "stage_import_exact_publication_acks")).isOne();
-            assertThat(count(db, "stage_import_exact_publication_verifications")).isOne();
-            assertThat(count(db, "managed_file_exact_publication_selection")).isOne();
-            assertThat(count(db, "stage_import_exact_receipt_issuances")).isPositive();
+            var reservation = db.status(attempt);
+            assertThat(reservation.completed()).isTrue();
+            assertThat(reservation.selected()).isTrue();
+            assertThat(reservation.lateKind()).isZero();
+            assertThat(reservation.task()).isEqualTo(attempt.request().attempt().taskId());
+            assertThat(attempt.store().exactSelection(attempt.request(), USER, attempt.owner()))
+                    .contains(selected);
             if (multipart) {
                 assertThat(http.multipartInitiations()).isOne();
                 assertThat(http.multipartParts()).isEqualTo(
@@ -152,14 +151,13 @@ class StageWorkerExactPublicationIntegrationTest {
 
     @Test
     void actualWorkerLateOriginalAckRetainsEvidenceWithoutSelectingOrLeakingDraft() throws Exception {
-        var db = MigratedPostgres.create();
         try (var http = new StageExactOssFixture(directory);
-                var uploader = http.provider(); var destinationProvider = http.provider()) {
+                var uploader = http.provider(); var destinationProvider = http.provider();
+                var db = new MetaExactIssuer(directory, http.location("managed"))) {
             var incoming = http.location("incoming");
             var destination = http.location("managed");
             var original = originalSource(uploader.accessor(incoming.profile()), incoming, new byte[]{1, 2, 3});
-            var issued = StageOriginalLateReceiptIntegrationTest.openIssuedOriginal(db, destination,
-                    incoming.profile().name(), original.source(), original.content(), 120_000);
+            var issued = db.start(incoming.profile().name(), original.source(), original.content(), 120_000, true);
             var attempt = issued.attempt();
             var budget = budget(issued);
             var sourceOwner = http.provider();
@@ -168,21 +166,22 @@ class StageWorkerExactPublicationIntegrationTest {
                     incoming, attempt.manifest().copyScope(attempt.request().sourceSha256()), null,
                     attempt.receipt().mimeType());
             var target = new StageExactSourcePublisher.Destination(
-                    () -> destinationProvider.accessor(destination.profile()), destination, attempt.store().exactPublication(attempt.request(), USER, attempt.owner()),
-                    attempt.store().exactMultipartPublication(attempt.request(), USER, attempt.owner()));
+                    () -> destinationProvider.accessor(destination.profile()), destination,
+                    db.producer(attempt), db.producer(attempt));
             var gate = http.pauseManaged(ResponseKind.PUT);
             var executor = Executors.newSingleThreadExecutor();
             try {
                 var result = executor.submit(() -> publisher(3).publish(source, target, budget));
                 assertThat(gate.awaitEntered(15)).isTrue();
-                assertThat(new JdbcExecutionAnchorStore(db).yield(attempt.owner())).isTrue();
+                var later = db.replace(attempt);
                 gate.release();
                 assertThatThrownBy(() -> result.get(15, TimeUnit.SECONDS))
-                        .hasCauseInstanceOf(ExecutionOwnerLostException.class);
-                assertThat(count(db, "stage_import_exact_late_observations")).isOne();
-                assertThat(count(db, "stage_import_exact_publication_acks")).isZero();
-                assertThat(count(db, "stage_import_exact_publication_verifications")).isZero();
-                assertThat(count(db, "managed_file_exact_publication_selection")).isZero();
+                        .hasCauseInstanceOf(AccessDeniedException.class);
+                var retained = db.status(attempt, later);
+                assertThat(retained.lateKind()).isEqualTo(3);
+                assertThat(retained.lateValue()).isNotBlank();
+                assertThat(retained.completed()).isFalse();
+                assertThat(retained.selected()).isFalse();
                 assertThat(http.managedReads()).isZero();
                 assertThat(budget.usage().getObjectStoreReadBytes()).isEqualTo(3);
                 assertThat(budget.usage().getObjectStoreWriteBytes()).isEqualTo(3);
@@ -202,7 +201,7 @@ class StageWorkerExactPublicationIntegrationTest {
                 Duration.ofMinutes(2), Set.of("application/octet-stream"));
     }
 
-    private static CopyPreparation budget(StageOriginalLateReceiptIntegrationTest.IssuedAttempt issued) {
+    private static CopyPreparation budget(MetaExactIssuer.IssuedAttempt issued) {
         return new CopyPreparation(issued.grant(), issued.attempt().request().attempt().deadlineEpochMs(),
                 Clock.systemUTC());
     }
@@ -223,14 +222,6 @@ class StageWorkerExactPublicationIntegrationTest {
         var stat = accessor.statRevision(incoming, original);
         return new Original(new StageImportManifest.Source(name, original.versionId(), stat.etag(), bytes.length),
                 new BlobObjectId(Sha256Digests.sha256Hex("tenant"), Sha256Digests.sha256Hex(bytes), bytes.length));
-    }
-
-    private static long count(DataSource source, String table) throws Exception {
-        try (var connection = source.getConnection(); var statement = connection.createStatement();
-                var rows = statement.executeQuery("SELECT count(*) FROM " + table)) {
-            if (!rows.next()) throw new AssertionError("missing count");
-            return rows.getLong(1);
-        }
     }
 
     private record Original(StageImportManifest.Source source, BlobObjectId content) {}

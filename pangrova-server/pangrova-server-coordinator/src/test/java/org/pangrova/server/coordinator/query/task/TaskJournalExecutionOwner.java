@@ -6,7 +6,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
-/** Owns the real SQL consumer while the test observes a blocked PostgreSQL commit. */
+/** Owns the real SQL consumer while the test observes a blocked journal commit. */
 final class TaskJournalExecutionOwner implements AutoCloseable {
     private final ExecutorService executor = ManagedExecutorFactory.newSingleThreadExecutor("journal-sql-consumer");
     private final Future<?> execution;

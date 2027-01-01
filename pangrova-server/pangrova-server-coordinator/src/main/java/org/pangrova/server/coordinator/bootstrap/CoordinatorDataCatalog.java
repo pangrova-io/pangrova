@@ -1,43 +1,50 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.concurrency.ThreadSafe;
-import org.pangrova.persistence.ai.postgresql.controlplane.AiInfrastructureStores;
-import org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores;
+import org.pangrova.ai.control.feature.CatalogExportBuildStore;
+import org.pangrova.ai.control.feature.FeatureCatalogStore;
+import org.pangrova.ai.control.feature.TrainingDatasetDefinitions;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 
 import javax.annotation.concurrent.GuardedBy;
-import javax.sql.DataSource;
 import java.util.Objects;
 
-/** Publishes the one-shot catalog composition and lazily retains its explicit compatibility view. */
+/** Publishes the one selected data catalog composition exactly once. */
 @ThreadSafe
 final class CoordinatorDataCatalog {
-    @GuardedBy("this")
-    private PublishedCatalog published;
-    @GuardedBy("this")
-    private AiInfrastructureStores legacy;
+    interface DatasetOwner extends TrainingDatasetDefinitions {
+        org.pangrova.file.api.profile.CurrentStorageProfile profiles();
+        TrainingDatasetLifecycleStore lifecycle();
+        org.pangrova.coordinator.feature.TrainingDatasetStatementService.ExportOwner exports();
+        void acceptedReport(org.pangrova.generation.api.identity.GenerationJobKey job,
+            org.pangrova.protocol.rest.task.TaskReportEvidence report);
+    }
 
-    synchronized void publish(DataSource source, DataCatalogStores stores) {
+    /** Definition, export and read ownership are installed together. The query layer never opens a second store. */
+    record Stores(FeatureCatalogStore features, CatalogExportBuildStore catalogExports,
+            DatasetOwner trainingDatasets) {
+        Stores {
+            Objects.requireNonNull(features, "features");
+            Objects.requireNonNull(catalogExports, "catalogExports");
+            Objects.requireNonNull(trainingDatasets, "trainingDatasets");
+        }
+
+        TrainingDatasetLifecycleStore trainingLifecycle() {
+            return trainingDatasets.lifecycle();
+        }
+    }
+
+    @GuardedBy("this")
+    private Stores published;
+
+    synchronized void publish(Stores stores) {
         if (published != null) {
             throw new IllegalStateException("Coordinator data catalog already published");
         }
-        published = new PublishedCatalog(Objects.requireNonNull(source, "dataSource"),
-                Objects.requireNonNull(stores, "dataCatalogStores"));
+        published = Objects.requireNonNull(stores, "dataCatalogStores");
     }
 
-    synchronized DataCatalogStores stores() {
-        return published == null ? null : published.stores();
+    synchronized Stores stores() {
+        return published;
     }
-
-    synchronized AiInfrastructureStores legacyView() {
-        if (published == null) {
-            return null;
-        }
-        if (legacy == null) {
-            // Constructs persistence objects only; no I/O or external callback is invoked.
-            legacy = AiInfrastructureStores.compatibilityView(published.source(), published.stores());
-        }
-        return legacy;
-    }
-
-    private record PublishedCatalog(DataSource source, DataCatalogStores stores) { }
 }

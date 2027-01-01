@@ -557,3 +557,13 @@ async fn write_legacy(
 #[cfg(test)]
 #[path = "../../sdk-tests/modern-catalog/src/physical_file/tests.rs"]
 mod tests;
+
+
+/// Same physical format contract in metadata-only planning and actual, independently admitted row reading.
+pub(crate) fn ordinary_sql_scalar_schema(schema:&arrow_schema::Schema)->bool {
+    use arrow_schema::DataType as T;
+    !schema.fields().is_empty() && schema.fields().iter().all(|f|
+        !f.metadata().keys().any(|k|k.starts_with("ARROW:extension:") || k.starts_with("lance:blob"))
+        && matches!(f.data_type(),T::Boolean|T::Int8|T::Int16|T::Int32|T::Int64|T::Float32|T::Float64|
+                    T::Utf8|T::LargeUtf8|T::Date32|T::Timestamp(_,_)|T::Decimal128(_,_)))
+}

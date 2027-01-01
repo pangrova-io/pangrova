@@ -128,11 +128,16 @@ public final class CompilationPhase implements QueryExecutionPhase {
         return new PhaseResult.Continue(compiled);
     }
 
+    /** Classify an original SQL statement before granting any retained read lifetime. */
+    public static boolean canRetainRead(Analysis sql) {
+        return sql != null && ordinaryRead(sql.statement()) && sql.sql().equals(sql.strippedSql());
+    }
+
     /** Repeats the same protected compiler for an exact retained read, without durable effects or Worker authority. */
     public QueryExecutionContext recompileRetainedRead(QueryExecutionContext fresh, SnapshotReadFence original) {
         var sql = fresh.parsedSql();
         var session = fresh.session();
-        if (sql == null || !ordinaryRead(sql.statement()) || !sql.sql().equals(sql.strippedSql())
+        if (!canRetainRead(sql)
                 || session.userIdentity() == null || session.sqlSessionAdmission().isPresent()
                 || session.internalMaterializationExecution() || !session.sourceSnapshots().isEmpty()
                 || !session.sourceSelection().discoveries().isEmpty()
@@ -234,7 +239,8 @@ public final class CompilationPhase implements QueryExecutionPhase {
         if (source.relationAuthority().relation().metadataKind().isPresent()) return java.util.Optional.empty();
         return source.readBinding().filter(binding ->
                 binding.state() == org.pangrova.connector.api.enums.ReadSnapshotState.EMPTY
-                        && binding.physicalOwner().isPresent() && binding.snapshotId().isEmpty())
+                        && (binding.physicalOwner().isPresent() || source.relationAuthority().empty().isPresent())
+                        && binding.snapshotId().isEmpty())
                 .map(ignored -> source.relationAuthority().base());
     }
 

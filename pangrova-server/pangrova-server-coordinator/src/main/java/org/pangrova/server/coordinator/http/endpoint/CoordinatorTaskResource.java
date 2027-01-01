@@ -52,29 +52,51 @@ public final class CoordinatorTaskResource {
 
     private final Optional<FileCustody> custody;
 
+    /** Only the live owner of the original entered task may attest a retained history read. */
+    @FunctionalInterface
+    public interface HistoryTaskProof {
+        TaskFileCustodyReply prove(WorkerExecutionIdentity worker, TaskFileCustodyRequest proof);
+    }
+
+    @FunctionalInterface
+    public interface HistoryObservation {
+        void confirm(String workerId, WorkerExecutionIdentity peer, com.google.protobuf.ByteString commandSha256);
+    }
+
+    public record HistoryProof(HistoryTaskProof tasks, HistoryObservation observations) {
+        public HistoryProof {
+            Objects.requireNonNull(tasks);
+            Objects.requireNonNull(observations);
+        }
+    }
+
     /**
      * An explicitly qualified ordinary-write deployment maps its authenticated TLS peer
      * to its registered execution identity. Shared tokens or request-supplied identities are insufficient.
      */
     public record FileCustody(Function<X509Certificate, Optional<WorkerExecutionIdentity>> verifiedPeers,
-            OrdinaryFileCustodyExchange exchange,
+            Optional<OrdinaryFileCustodyExchange> files,
+            Optional<HistoryProof> history,
             Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads,
             Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads,
             Optional<GenerationMultipartEndpoint> multipart) {
         public FileCustody(Function<X509Certificate, Optional<WorkerExecutionIdentity>> verifiedPeers,
                 OrdinaryFileCustodyExchange exchange) {
-            this(verifiedPeers, exchange, Optional.empty(), Optional.empty(), Optional.empty());
+            this(verifiedPeers, Optional.of(exchange), Optional.empty(), Optional.empty(), Optional.empty(),
+                    Optional.empty());
         }
 
         public FileCustody(Function<X509Certificate, Optional<WorkerExecutionIdentity>> verifiedPeers,
                 OrdinaryFileCustodyExchange exchange,
                 Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads) {
-            this(verifiedPeers, exchange, paimonReads, Optional.empty(), Optional.empty());
+            this(verifiedPeers, Optional.of(exchange), Optional.empty(), paimonReads,
+                    Optional.empty(), Optional.empty());
         }
 
         public FileCustody {
             Objects.requireNonNull(verifiedPeers);
-            Objects.requireNonNull(exchange);
+            Objects.requireNonNull(files);
+            Objects.requireNonNull(history);
             Objects.requireNonNull(paimonReads);
             Objects.requireNonNull(icebergReads);
             Objects.requireNonNull(multipart);
@@ -104,8 +126,24 @@ public final class CoordinatorTaskResource {
                 Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads,
                 Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads,
                 Optional<GenerationMultipartEndpoint> multipart) {
+            return services(enrollment, registry, maxHeartbeatAge, Optional.of(exchange), Optional.empty(),
+                    paimonReads, icebergReads, multipart);
+        }
+
+        public static FileCustody services(java.util.Map<String,
+                org.pangrova.coordination.api.membership.WorkerRegistrationIdentity> enrollment,
+                org.pangrova.persistence.coordination.api.membership.WorkerRegistry registry,
+                java.time.Duration maxHeartbeatAge, Optional<OrdinaryFileCustodyExchange> exchange,
+                Optional<HistoryProof> history,
+                Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads,
+                Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads,
+                Optional<GenerationMultipartEndpoint> multipart) {
             return new FileCustody(new RegisteredWorkerCertificates(enrollment, registry, maxHeartbeatAge),
-                    exchange, paimonReads, icebergReads, multipart);
+                    exchange, history, paimonReads, icebergReads, multipart);
+        }
+
+        private OrdinaryFileCustodyExchange requireFiles() {
+            return files.orElseThrow(jakarta.ws.rs.ServiceUnavailableException::new);
         }
 
         /** Recheck live registration for each journal operation, including completion and readback. */
@@ -167,18 +205,26 @@ public final class CoordinatorTaskResource {
 
         /** The caller supplies the actual leaf from its authenticated TLS connection. */
         public TaskFileCustodyReply receive(X509Certificate peer, InputStream body) throws IOException {
+            if (files.isEmpty() && history.isEmpty()) throw new jakarta.ws.rs.ServiceUnavailableException();
             var worker = verifiedPeers.apply(Objects.requireNonNull(peer))
                     .orElseThrow(jakarta.ws.rs.ForbiddenException::new);
             var payload = body.readNBytes(TaskFileCustodyWire.MAX_BODY_BYTES + 1);
             if (payload.length > TaskFileCustodyWire.MAX_BODY_BYTES) {
                 throw new jakarta.ws.rs.WebApplicationException(Response.Status.REQUEST_ENTITY_TOO_LARGE);
             }
-            return exchange.apply(worker, TaskFileCustodyRequest.parseFrom(payload));
+            var request = TaskFileCustodyRequest.parseFrom(payload);
+            if (request.getRole() == TaskFileCustodyRequest.Role.HISTORY_READ) {
+                var reader = history.orElseThrow(jakarta.ws.rs.ServiceUnavailableException::new);
+                var proof = org.pangrova.protocol.rest.task.RealtimeHistoryTaskProofWire.require(request);
+                return reader.tasks().prove(worker, proof);
+            }
+            return requireFiles().apply(worker, request);
         }
 
         /** The same trusted private listener supplies the actual registered process identity. */
         public OriginalOrdinaryPublicationProof reopenPublication(X509Certificate peer, InputStream body)
                 throws IOException {
+            var exchange = requireFiles();
             var worker = verifiedPeers.apply(Objects.requireNonNull(peer))
                     .orElseThrow(jakarta.ws.rs.ForbiddenException::new);
             int maximum = OrdinaryPublicationWire.MAX_REQUEST_BYTES + 1024;
@@ -191,6 +237,7 @@ public final class CoordinatorTaskResource {
 
         /** Only the actual enrolled certificate may reopen an already issued scalar SDK command. */
         public byte[] proveScalarIndex(X509Certificate peer, InputStream body) throws IOException {
+            var exchange = requireFiles();
             if (!(verifiedPeers instanceof RegisteredWorkerCertificates registered)) {
                 throw new jakarta.ws.rs.ForbiddenException();
             }
@@ -211,6 +258,7 @@ public final class CoordinatorTaskResource {
 
         /** Only the actual enrolled certificate may reopen an already issued official index SDK command. */
         public byte[] proveOfficialIndex(X509Certificate peer, InputStream body) throws IOException {
+            var exchange = requireFiles();
             if (!(verifiedPeers instanceof RegisteredWorkerCertificates registered)) {
                 throw new jakarta.ws.rs.ForbiddenException();
             }
@@ -229,8 +277,25 @@ public final class CoordinatorTaskResource {
             return exchange.proveOfficialIndex(selected, original).toByteArray();
         }
 
+        /** The digest resolves the exact retained command in memory, without forwarding an object roster. */
+        byte[] confirmHistory(X509Certificate peer, InputStream body) throws IOException {
+            var proof = history.orElseThrow(jakarta.ws.rs.ServiceUnavailableException::new);
+            if (!(verifiedPeers instanceof RegisteredWorkerCertificates registered)) {
+                throw new jakarta.ws.rs.ForbiddenException();
+            }
+            var identity = registered.registration(Objects.requireNonNull(peer))
+                    .orElseThrow(jakarta.ws.rs.ForbiddenException::new);
+            var digest = body.readNBytes(33);
+            if (digest.length != 32) throw new IllegalArgumentException("Expected one history command SHA-256");
+            proof.observations().confirm(identity.workerId(),
+                    new WorkerExecutionIdentity(identity.admissionDomainId(), identity.incarnationId()),
+                    com.google.protobuf.ByteString.copyFrom(digest));
+            return digest;
+        }
+
         /** The same trusted registered private mTLS port confirms only original event control. */
         public byte[] proveRealtimeEvent(X509Certificate peer, InputStream body) throws IOException {
+            var exchange = requireFiles();
             if (!(verifiedPeers instanceof RegisteredWorkerCertificates registered)) {
                 throw new jakarta.ws.rs.ForbiddenException();
             }
@@ -252,6 +317,7 @@ public final class CoordinatorTaskResource {
         /** Only original authenticated Worker joined candidate bytes reach the real final owner. */
         public org.pangrova.protocol.v2.PrepareDistributedWriteResult completePublication(
                 X509Certificate peer, InputStream body) throws IOException {
+            var exchange = requireFiles();
             var worker = verifiedPeers.apply(Objects.requireNonNull(peer))
                     .orElseThrow(jakarta.ws.rs.ForbiddenException::new);
             var payload = body.readNBytes(OrdinaryPublicationWire.MAX_SUBMISSION_BYTES + 1);
@@ -310,7 +376,9 @@ public final class CoordinatorTaskResource {
     public Response fileCustody(InputStream body, @Context ContainerRequestContext context,
             @Context HttpServletRequest transport) throws IOException {
         AuthenticationFilter.requireInternalServiceIdentity(context);
-        if (custody.isEmpty()) return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        if (custody.isEmpty()) {
+            return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        }
         var deployment = custody.orElseThrow();
         if (!transport.isSecure() || !(transport.getAttribute("jakarta.servlet.request.X509Certificate")
                 instanceof X509Certificate[] chain) || chain.length == 0) {
@@ -378,7 +446,9 @@ public final class CoordinatorTaskResource {
     public Response ordinaryPublicationProof(InputStream body, @Context ContainerRequestContext context,
             @Context HttpServletRequest transport) throws IOException {
         AuthenticationFilter.requireInternalServiceIdentity(context);
-        if (custody.isEmpty()) return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        if (custody.flatMap(FileCustody::files).isEmpty()) {
+            return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        }
         if (!transport.isSecure() || !(transport.getAttribute("jakarta.servlet.request.X509Certificate")
                 instanceof X509Certificate[] chain) || chain.length == 0) {
             return Response.status(Response.Status.FORBIDDEN).build();
@@ -401,7 +471,9 @@ public final class CoordinatorTaskResource {
     public Response scalarIndexProof(InputStream body, @Context ContainerRequestContext context,
             @Context HttpServletRequest transport) throws IOException {
         AuthenticationFilter.requireInternalServiceIdentity(context);
-        if (custody.isEmpty()) return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        if (custody.flatMap(FileCustody::files).isEmpty()) {
+            return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        }
         if (!transport.isSecure() || !(transport.getAttribute("jakarta.servlet.request.X509Certificate")
                 instanceof X509Certificate[] chain) || chain.length == 0) {
             return Response.status(Response.Status.FORBIDDEN).build();
@@ -424,7 +496,9 @@ public final class CoordinatorTaskResource {
     public Response officialIndexProof(InputStream body, @Context ContainerRequestContext context,
             @Context HttpServletRequest transport) throws IOException {
         AuthenticationFilter.requireInternalServiceIdentity(context);
-        if (custody.isEmpty()) return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        if (custody.flatMap(FileCustody::files).isEmpty()) {
+            return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        }
         if (!transport.isSecure() || !(transport.getAttribute("jakarta.servlet.request.X509Certificate")
                 instanceof X509Certificate[] chain) || chain.length == 0) {
             return Response.status(Response.Status.FORBIDDEN).build();
@@ -441,19 +515,35 @@ public final class CoordinatorTaskResource {
         }
     }
 
+    /** Confirmation for a single read-only observation, independent of EVENT_TABLE publishing. */
+    @POST
+    @Path("/realtime-history/proof")
+    public Response realtimeHistoryProof(InputStream body, @Context ContainerRequestContext context,
+            @Context HttpServletRequest transport) throws IOException {
+        return originalEventProof(body, context, transport, true);
+    }
+
     /** Independent original event proof on the existing registered private mTLS listener. */
     @POST
     @Path("/realtime-event/proof")
     public Response realtimeEventProof(InputStream body, @Context ContainerRequestContext context,
             @Context HttpServletRequest transport) throws IOException {
+        return originalEventProof(body, context, transport, false);
+    }
+
+    private Response originalEventProof(InputStream body, ContainerRequestContext context,
+            HttpServletRequest transport, boolean historyRead) throws IOException {
         AuthenticationFilter.requireInternalServiceIdentity(context);
-        if (custody.isEmpty()) return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        if (historyRead ? custody.flatMap(FileCustody::history).isEmpty() : custody.flatMap(FileCustody::files).isEmpty()) {
+            return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        }
         if (!transport.isSecure() || !(transport.getAttribute("jakarta.servlet.request.X509Certificate")
                 instanceof X509Certificate[] chain) || chain.length == 0) {
             return Response.status(Response.Status.FORBIDDEN).build();
         }
         try {
-            var reply = custody.orElseThrow().proveRealtimeEvent(chain[0], body);
+            var reply = historyRead ? custody.orElseThrow().confirmHistory(chain[0], body)
+                    : custody.orElseThrow().proveRealtimeEvent(chain[0], body);
             return Response.ok(reply, TaskStatusWire.MEDIA_TYPE).build();
         } catch (InvalidProtocolBufferException | IllegalArgumentException malformed) {
             return Response.status(Response.Status.BAD_REQUEST).build();
@@ -470,7 +560,9 @@ public final class CoordinatorTaskResource {
     public Response ordinaryPublicationComplete(InputStream body, @Context ContainerRequestContext context,
             @Context HttpServletRequest transport) throws IOException {
         AuthenticationFilter.requireInternalServiceIdentity(context);
-        if (custody.isEmpty()) return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        if (custody.flatMap(FileCustody::files).isEmpty()) {
+            return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        }
         if (!transport.isSecure() || !(transport.getAttribute("jakarta.servlet.request.X509Certificate")
                 instanceof X509Certificate[] chain) || chain.length == 0) {
             return Response.status(Response.Status.FORBIDDEN).build();

@@ -1,0 +1,6 @@
+dependencies:
+- name: pangrova-meta
+  repository: file://../pangrova-meta
+  version: 0.1.0
+digest: sha256:4489989f2d032ae52c4aa6ad26215cfcf9c9db4a9ef76e3076b87cbeace94240
+generated: "2026-12-29T16:24:48.245547758+09:00"

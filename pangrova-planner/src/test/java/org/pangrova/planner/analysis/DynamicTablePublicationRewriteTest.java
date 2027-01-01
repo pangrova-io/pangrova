@@ -26,7 +26,7 @@ class DynamicTablePublicationRewriteTest {
     @Test
     void publicationRewritePreservesSetResultClauses() {
         var logical = new QualifiedTableName("lake", "analytics", "rollup");
-        var physical = new QualifiedTableName("lake", "analytics", "__pg_mat_first");
+        var physical = new QualifiedTableName("lake", "analytics", "__pangrova_mat_first");
         var resolver = new DynamicTableRewriter(parts -> parts.get(parts.size() - 1).equals(logical.table())
                 ? Optional.of(new DynamicTableRewriter.PublishedTarget(logical, physical)) : Optional.empty());
         var before = (SetQuery) TimeTravelSqlClauses.extract(
@@ -36,7 +36,7 @@ class DynamicTablePublicationRewriteTest {
         var after = (SetQuery) rewrite.statement();
 
         assertThat(after.queries().get(0).from().get(0).name().parts())
-                .containsExactly("lake", "analytics", "__pg_mat_first");
+                .containsExactly("lake", "analytics", "__pangrova_mat_first");
         assertThat(rewrite.physicalToLogical()).containsEntry(physical, logical);
         assertThat(after.orderBy()).isEqualTo(before.orderBy()).hasSize(1);
         assertThat(after.limit()).isEqualTo(before.limit()).isPresent();
@@ -46,7 +46,7 @@ class DynamicTablePublicationRewriteTest {
     @Test
     void preservesSampleAndExactPhysicalIdentifierComponents() {
         var logical = new QualifiedTableName("lake", "analytics", "rollup");
-        var physical = new QualifiedTableName("lake", "analytics.region", "__pg_mat first");
+        var physical = new QualifiedTableName("lake", "analytics.region", "__pangrova_mat first");
         var resolver = new DynamicTableRewriter(parts -> Optional.of(
                 new DynamicTableRewriter.PublishedTarget(logical, physical)));
         var rewriter = new DynamicTableSqlRewriter(new PangrovaParserFactory(), resolver);
@@ -54,7 +54,7 @@ class DynamicTablePublicationRewriteTest {
         var before = ((Query) input.statement()).from().get(0);
         var result = rewriter.rewriteWithAuthority(input);
         var after = ((Query) result.statement()).from().get(0);
-        assertThat(after.name().parts()).containsExactly("lake", "analytics.region", "__pg_mat first");
+        assertThat(after.name().parts()).containsExactly("lake", "analytics.region", "__pangrova_mat first");
         assertThat(after.alias()).contains("rollup");
         assertThat(after.tableSample()).isEqualTo(before.tableSample()).isPresent();
         assertThat(result.physicalToLogical()).containsEntry(physical, logical);
@@ -63,7 +63,7 @@ class DynamicTablePublicationRewriteTest {
     @Test
     void bindsPublishedPivotAndUnpivotWithTheirOriginalClauses() {
         var logical = new QualifiedTableName("lake", "analytics", "rollup");
-        var physical = new QualifiedTableName("lake", "analytics", "__pg_mat_first");
+        var physical = new QualifiedTableName("lake", "analytics", "__pangrova_mat_first");
         var root = CalciteSchema.createRootSchema(false);
         var schema = root.add("lake", new AbstractSchema()).add("analytics", new AbstractSchema());
         schema.add(physical.table(), new AbstractTable() {
@@ -86,7 +86,7 @@ class DynamicTablePublicationRewriteTest {
             var before = ((Query) parsed.statement()).from().get(0);
             var rewritten = rewriter.rewriteWithAuthority(parsed);
             var after = ((Query) rewritten.statement()).from().get(0);
-            assertThat(after.name().parts()).containsExactly("lake", "analytics", "__pg_mat_first");
+            assertThat(after.name().parts()).containsExactly("lake", "analytics", "__pangrova_mat_first");
             assertThat(after.alias()).isEqualTo(before.alias());
             assertThat(after.pivotClause()).isEqualTo(before.pivotClause());
             assertThat(after.unpivotClause()).isEqualTo(before.unpivotClause());
@@ -99,7 +99,7 @@ class DynamicTablePublicationRewriteTest {
     @Test
     void bindsImplicitLogicalQualifierAndExplicitAlias() {
         var logical = new QualifiedTableName("lake", "analytics", "rollup");
-        var physical = new QualifiedTableName("lake", "analytics", "__pg_mat_first");
+        var physical = new QualifiedTableName("lake", "analytics", "__pangrova_mat_first");
         var root = CalciteSchema.createRootSchema(false);
         var schema = root.add("lake", new AbstractSchema()).add("analytics", new AbstractSchema());
         for (String name : List.of(physical.table(), "ordinary")) {

@@ -1,0 +1,34 @@
+syntax = "proto3";
+
+package pangrova.protocol.meta.v1;
+option java_package = "org.pangrova.protocol.meta.v1";
+option java_multiple_files = true;
+
+// Qualified route IDs are issued by the original authority/directory, never arbitrary redirects.
+message ReadRoute {
+  bytes cluster_incarnation = 1;
+  bytes group_id = 2;
+  bytes scope_id = 3;
+  optional uint64 owner_epoch = 4;
+  optional uint64 directory_revision = 5;
+  optional uint64 authority_epoch = 6; // Separate from scope owner epoch and Raft term.
+}
+
+// Exact Java Instant precision, with explicit scalar presence (epoch zero is a value).
+message AnchorInstant {
+  optional sint64 epoch_second = 1;
+  optional uint32 nano = 2;
+}
+
+// Full advanced OpenRaft identity; all scalars have explicit presence.
+message RaftLogId {
+  optional uint64 term = 1;
+  optional uint64 node_id = 2;
+  optional uint64 index = 3;
+}
+
+message RaftVote {
+  optional uint64 term = 1;
+  optional uint64 node_id = 2;
+  optional bool committed = 3;
+}

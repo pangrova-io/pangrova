@@ -4,11 +4,9 @@ import org.pangrova.common.api.annotation.Internal;
 
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.generation.api.job.GenerationJob;
-import org.pangrova.generation.api.identity.GenerationJobKey;
 import org.pangrova.generation.api.page.GenerationLease;
 import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.generation.api.page.GenerationPage;
-import org.pangrova.generation.api.page.GenerationPageCompletion;
 import org.pangrova.generation.api.page.GenerationSplit;
 
 import org.pangrova.generation.api.publication.GenerationManifest;
@@ -22,7 +20,7 @@ import java.util.Optional;
 
 /** Durable, lease-fenced control plane for generic immutable artifact builds. */
 @Internal
-public interface GenerationJobStore {
+public interface GenerationJobStore extends GenerationPageControl {
     int GENERATED_ANN_SOURCE_WINDOW = 256;
 
     void createJob(
@@ -153,49 +151,7 @@ public interface GenerationJobStore {
                 GenerationDispatchSpec inputDispatch, String catalogDeployment);
     }
 
-    /** Immutable memory demand selected with the runnable job, before any attempt is claimed. */
-    record RunnableJob(GenerationJobKey key, long maxMemoryBytes) {}
-
-    /** Lists runnable jobs that fit the largest available Worker grant, in stable age order. */
-    List<RunnableJob> listRunnableJobs(int limit, long availableMemoryBytes, Instant now);
-
-    /**
-     * Nonterminal pre-claim source deferral of one exact observed runnable job.
-     * Move the queue order and delay only still-pending pages; never claim,
-     * increment attempts, revoke a lease or release a source pin.
-     */
-    boolean deferUnqualifiedRunnableJob(
-            GenerationJob observed, Instant nextAvailableAt, String reason, Instant now);
-
-    /** Returns complete jobs with an available/expired publication lease in stable order. */
-    List<GenerationJobKey> listReadyForPublication(int limit, Instant now);
-
-    Optional<GenerationLease> claimNextPage(
-            String tenantId, String jobId,
-            org.pangrova.execution.api.ownership.ExecutionAnchor executionAnchor, long ownerEpoch,
-            Duration leaseDuration, Instant now);
-
-    /** Returns the original persisted expiry, or empty when the exact lease was not renewed. */
-    Optional<Instant> renewPage(GenerationLease lease, Duration leaseDuration, Instant now);
-
-    /** Commits one validated Native report and atomically advances the all-pages barrier. */
-    boolean completePage(GenerationPageCompletion completion);
-
-    boolean retryPage(
-            GenerationLease lease, Instant nextAvailableAt,
-            String failureReason, Instant now);
-
     boolean failPage(GenerationLease lease, String failureReason, Instant now);
-
-    Optional<GenerationJob> findJob(String tenantId, String jobId);
-
-    /** Finds one exact durable routing association, without granting execution authority. */
-    Optional<GenerationJobKey> findExecutionJob(String executionId);
-
-    Optional<GenerationDispatchSpec> findDispatchSpec(String tenantId, String jobId);
-
-    /** Loads replayable work only after current subject, tenant, grants and observed policies are validated. */
-    GenerationDispatchSpec loadAuthorizedDispatchSpec(String tenantId, String jobId);
 
     /** Looks up the exact immutable publication; unpublished work is never returned. */
     Optional<GenerationManifest> findPublishedGeneration(
@@ -278,7 +234,4 @@ public interface GenerationJobStore {
 
     /** Cancels every non-terminal generation for an artifact and fences its work pages. */
     int cancelArtifactBuilds(String tenantId, String artifactId, Instant now);
-
-    /** Cancels exactly one uncompleted job after its subject or observed policy loses authority. */
-    boolean cancelJob(String tenantId, String jobId, String reason, Instant now);
 }

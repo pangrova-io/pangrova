@@ -1,6 +1,8 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.protocol.catalog.IcebergWriteTaskContract.Head;
 import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
+import org.pangrova.connector.api.plugin.ManagedInsertFactory;
 
 import org.pangrova.protocol.catalog.enums.OriginalSdkWriter;
 import org.pangrova.protocol.catalog.ConnectorServiceContracts;
@@ -8,6 +10,7 @@ import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.protocol.catalog.OriginalSdkWriteQualification;
 import org.pangrova.protocol.catalog.PaimonTaskReadAccess;
+import org.pangrova.protocol.catalog.PaimonWriteTaskContract;
 import org.pangrova.protocol.source.RealtimeEventOutputCodec;
 import org.pangrova.worker.catalog.WorkerCatalogRegistry.CatalogEntry;
 import org.pangrova.worker.catalog.WorkerCatalogRegistry.CatalogRuntime;
@@ -21,6 +24,9 @@ import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.protocol.v2.SerializedConnectorOutputHandle;
 import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.catalog.MaterializationTaskContract;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.protocol.v2.QualifiedMaterializationRead;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
@@ -95,8 +101,14 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
 
     /** Explicit independent plugin role; no role is inferred from ordinary file transport. */
     @Internal
-    public record OriginalPaimonRole(Path drafts, long spoolLimit, OriginalSdkWriteQualification qualification) {
+    public record OriginalPaimonRole(Path drafts, long spoolLimit, OriginalSdkWriteQualification qualification,
+            Optional<org.pangrova.protocol.catalog.PrivatePaimonWriterSource> privateSource) {
+        public OriginalPaimonRole(Path drafts, long spoolLimit, OriginalSdkWriteQualification qualification) {
+            this(drafts, spoolLimit, qualification, Optional.empty());
+        }
         public OriginalPaimonRole {
+            privateSource = java.util.Objects.requireNonNull(privateSource);
+            privateSource.ifPresent(source -> source.requireSigned(qualification));
             if (qualification.writer() != OriginalSdkWriter.PAIMON_211) {
                 throw new IllegalArgumentException("Expected Paimon write qualification");
             }
@@ -196,8 +208,21 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     @Internal
     public static WorkerCatalogRuntime discoverTrainingArtifactQualification(String coordinatorUrl,
             String internalAuthSecret, ClassLoader classLoader, Optional<Path> pluginDirectory) {
+        return discoverTrainingArtifactQualification(coordinatorUrl, internalAuthSecret, classLoader, pluginDirectory,
+                Optional.empty());
+    }
+
+    /** Separate source authority from the private output observer; never infer writer rights from that observer. */
+    @Internal
+    public static WorkerCatalogRuntime discoverTrainingArtifactQualification(String coordinatorUrl,
+            String internalAuthSecret, ClassLoader classLoader, Optional<Path> pluginDirectory,
+            Optional<OriginalIcebergRole> originalIceberg) {
+        if (originalIceberg.isPresent() && pluginDirectory.isEmpty()) {
+            throw new IllegalArgumentException("Verified Iceberg writer requires its original SDK plugin");
+        }
         return open(coordinatorUrl, internalAuthSecret, classLoader, pluginDirectory,
-                plugins -> Optional.empty(), true, false);
+                plugins -> Optional.empty(), true, originalIceberg.isPresent(), Optional.empty(),
+                originalIceberg.map(role -> new ConfiguredIcebergRole(classLoader, role)));
     }
 
     /** Installed from the existing verified Dataset release before any task can be admitted. */
@@ -336,7 +361,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         String tenantId = request.getSecurity().getTenantId();
         if (!cdc && !nativeSink && issuedPaimon.isPresent()
                 && issuedPaimon.orElseThrow().recognizes(request)) {
-            bindIssuedPaimon(taskId, request, catalogBinding, tenantId);
+            bindIssuedPaimon(taskId, request, catalogBinding, tenantId, null);
             return;
         }
         if (!nativeSink && issuedIceberg.isPresent() && issuedIceberg.orElseThrow().recognizes(request)) {
@@ -479,6 +504,140 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         return task.ordinaryFile().prepare(original);
     }
 
+    private volatile Path managedInsertSpool;
+
+    /** The registered Worker owns the local disk route, independently of any submitted task. */
+    public synchronized void installManagedInsertSpool(Path directory) {
+        if (!directory.isAbsolute() || managedInsertSpool != null) {
+            throw new IllegalStateException("Managed INSERT requires one Worker-local spool");
+        }
+        managedInsertSpool = directory;
+    }
+
+    @Override
+    public void bindManagedInsert(String taskId, TaskRequest request, Head head) {
+        if (request.hasCdcIngest() || MaterializationTaskContract.isPrivateOutput(request)) {
+            throw new SecurityException("A private or CDC write cannot borrow an ordinary INSERT");
+        }
+        bindManagedSink(taskId, request, head, Optional.empty());
+    }
+
+    @Override
+    public void bindManagedCdc(String taskId, TaskRequest request, Head head) {
+        var stream = request.getCdcIngest();
+        if (request.getTaskKind() != TaskKind.TASK_KIND_CDC_INGEST || stream.hasRealtimeOutput()
+                || !stream.getWrite().hasConnector() || stream.getRangesCount() != 1
+                || stream.getAllowedOperationsCount() != 1 || stream.getAllowedOperations(0)
+                        != org.pangrova.protocol.v2.CdcWriteOperation.CDC_WRITE_OPERATION_INSERT
+                || !stream.getTenantId().equals(request.getSecurity().getTenantId())) {
+            throw new SecurityException("Managed CDC requires its exact single-range append");
+        }
+        bindManagedSink(taskId, request, head, Optional.empty());
+    }
+
+    @Override
+    public void bindMaterialization(String taskId, SubmitTaskRequest submission, Head head) {
+        var marker = MaterializationReadMarker.create(submission, head);
+        bindManagedSink(taskId, submission.taskRequest(), head, Optional.of(marker));
+    }
+
+    private void bindManagedSink(String taskId, TaskRequest request, Head head,
+            Optional<QualifiedMaterializationRead> materialization) {
+        var output = request.getTaskKind() == TaskKind.TASK_KIND_CDC_INGEST
+                ? request.getCdcIngest().getWrite().getConnector()
+                : request.getExecutionOptions().getWrite().getOutputBinding().getConnector();
+        var catalog = output.getCatalog();
+        var tenant = request.getSecurity().getTenantId();
+        if (!taskId.equals(request.getAttempt().getTaskId())) {
+            throw new IllegalArgumentException("Managed INSERT differs from the admitted task");
+        }
+        var lease = catalogs.acquirePrivateDeclaration(catalog, tenant, declaration -> {
+            var raw = declaration.properties();
+            if (!"iceberg".equals(declaration.provider()) || !"meta".equals(raw.get("type"))
+                    || raw.containsKey("catalog-impl")) {
+                throw new SecurityException("Managed INSERT requires an explicit Meta Iceberg catalog");
+            }
+            var provider = org.pangrova.common.file.StorageObjectScope.requireRemoteProvider(head.tableLocation());
+            if (head.metadata().provider() != provider) {
+                throw new SecurityException("Managed write metadata differs from its original provider");
+            }
+            if (provider == org.pangrova.common.enums.StorageType.S3) {
+                org.pangrova.protocol.catalog.CatalogStorageRoutingContract.requireS3Routing(raw);
+            } else {
+                if (request.hasCdcIngest() || materialization.isPresent()) {
+                    throw new SecurityException("Private and CDC write storage requires its own qualification");
+                }
+                org.pangrova.protocol.catalog.CatalogStorageRoutingContract.ordinaryOssWriteOptions(raw);
+            }
+            org.pangrova.common.file.StorageObjectScope.object(provider.name().toLowerCase(java.util.Locale.ROOT),
+                    raw.get("warehouse"), head.tableLocation());
+        });
+        try {
+            var deployment = lease.declaration();
+            if (!(deployment.factory() instanceof ManagedInsertFactory factory)) {
+                throw new IllegalStateException("Managed INSERT requires the selected connector capability");
+            }
+            var session = TaskConnectorSession.from(request.getSecurity(), request.getAttempt(),
+                    catalog.getCatalogName(), request.getExecutionOptions().getSessionPropertiesMap());
+            var codec = factory.managedOutputCodec();
+            var handle = decodeHandle(codec, output.getOutputHandle());
+            var columns = requireWriteColumns(output.getOutputHandle());
+            if (!codec.writeColumnNames(handle).equals(columns)) {
+                throw new IllegalArgumentException("Managed INSERT changed its output columns");
+            }
+            var seal = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(request);
+            var grant = request.getResourceGrant();
+            var source = new org.pangrova.connector.api.metadata.SourceCatalogDeployment(
+                    catalog.getCatalogName(), catalog.getCatalogIncarnationId(), catalog.getCatalogRevision());
+            var digest = java.util.HexFormat.of().formatHex(
+                    output.getOutputHandle().getPayloadChecksum().getDigest().toByteArray());
+            long spill = grant.getSpillBytes();
+            Path drafts = managedInsertSpool;
+            byte[] ordinaryIdentityRoster=new byte[0];
+            if (configuredIceberg.isPresent()) {
+                var role = configuredIceberg.orElseThrow().role();
+                if (!role.qualification().supports(catalog, tenant)) {
+                    throw new SecurityException("Original Iceberg deployment is not qualified for this Worker");
+                }
+                var table = handle.targetTable().orElseThrow();
+                var identity = handle.tableIdentity().orElseThrow();
+                var allocation = new org.pangrova.protocol.catalog.IcebergIssuedWrite(seal, source,
+                        tenant, table.schema(), table.table(), java.util.UUID.fromString(identity.formatTableUuid()),
+                        handle.writeBaseSnapshotId().orElseThrow(), head.metadata().provider(),
+                        new org.pangrova.protocol.catalog.CatalogObjectMembership.Scope(
+                                head.metadata().scopeSha256(), head.tableLocation()), digest);
+                var runtime=issuedIceberg.orElseThrow();
+                if(!request.hasCdcIngest() && materialization.isEmpty()) {
+                    var partitions=runtime.managedIdentityAppend(request);
+                    if(partitions.isPresent()) {
+                        allocation=allocation.withIdentityPartitions(partitions.orElseThrow());
+                        ordinaryIdentityRoster=partitions.orElseThrow().encode();
+                    }
+                }
+                runtime.requireManagedParent(allocation, head);
+                spill = Math.min(spill, role.spoolLimit());
+                drafts = role.drafts();
+            }
+            var issuance = new ManagedInsertFactory.Issuance(seal.toByteArray(), source, tenant, digest,
+                    spill, grant.getObjectStoreReadBytes(), grant.getObjectStoreWriteBytes(),
+                    java.util.Objects.requireNonNull(drafts, "Worker INSERT spool unavailable"),ordinaryIdentityRoster);
+            var metadata = new ManagedInsertFactory.Metadata(head.tableLocation(), head.metadataLocation(),
+                    head.formatVersion(), head.metadata(), head.metadataSha256(), issuance);
+            var sink = factory.bindManagedInsert(deployment.resolved(), metadata, session,
+                    handle, request.getDeadlineEpochMs());
+            try {
+                publish(taskId, new CatalogResources(sink, session, handle, columns, materialization),
+                        () -> org.pangrova.common.lifecycle.ResourceCloser.closeAll(null, sink::close, lease::close));
+            } catch (RuntimeException | Error failure) {
+                org.pangrova.common.lifecycle.ResourceCloser.closeOnFailure(failure, sink);
+                throw failure;
+            }
+        } catch (RuntimeException | Error failure) {
+            org.pangrova.common.lifecycle.ResourceCloser.closeOnFailure(failure, lease);
+            throw failure;
+        }
+    }
+
     private void bindIssuedIceberg(String taskId, TaskRequest request, CatalogExecutionBinding catalog, String tenant) {
         if (!configuredIceberg.orElseThrow().role().qualification().supports(catalog, tenant)) {
             throw new IllegalArgumentException("Iceberg issued task is outside its accepted catalog and tenant");
@@ -502,21 +661,58 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         configuredPaimon.ifPresent(configured -> configured.role().qualification().requireInventory(inventory));
     }
 
-    private void bindIssuedPaimon(String taskId, TaskRequest request, CatalogExecutionBinding catalog, String tenant) {
+    @Override
+    public void bindPaimonInsert(String taskId, TaskRequest request, PaimonWriteTaskContract.Target target) {
+        requireTaskIdentity(taskId, request);
+        if (configuredPaimon.isEmpty() || issuedPaimon.isEmpty()
+                || !issuedPaimon.orElseThrow().recognizes(request)) {
+            throw new IllegalStateException("Initial Paimon INSERT requires a registered original SDK role");
+        }
+        var catalog = request.getExecutionOptions().getWrite().getOutputBinding().getConnector().getCatalog();
+        bindIssuedPaimon(taskId, request, catalog, request.getSecurity().getTenantId(),
+                java.util.Objects.requireNonNull(target));
+    }
+
+    private void bindIssuedPaimon(String taskId, TaskRequest request, CatalogExecutionBinding catalog, String tenant,
+            PaimonWriteTaskContract.Target target) {
         if (configuredPaimon.isPresent()
                 && !configuredPaimon.orElseThrow().role().qualification().supports(catalog, tenant)) {
             throw new IllegalArgumentException("Paimon issued task is outside its accepted catalog and tenant");
         }
-        var lease = catalogs.acquirePrivateDeclaration(catalog, tenant);
+        var privateSource = configuredPaimon.flatMap(configured -> configured.role().privateSource())
+                .filter(input -> input.binding().equals(catalog));
+        var lease = privateSource.isPresent()
+                ? catalogs.acquirePrivatePaimon(privateSource.orElseThrow(), configuredPaimon.orElseThrow().role().qualification(),
+                        request, target, declaration -> issuedPaimon.orElseThrow().requirePrivateOriginal(request, declaration, target))
+                : catalogs.acquirePrivateDeclaration(catalog, tenant);
         boolean bound = false;
         try {
             var session = TaskConnectorSession.from(request.getSecurity(), request.getAttempt(),
                     catalog.getCatalogName(), request.getExecutionOptions().getSessionPropertiesMap());
-            var resources = issuedPaimon.orElseThrow().resources(request, lease.declaration(), session);
-            publish(taskId, resources, lease::close);
+            var holder=issuedPaimon.orElseThrow();
+            boolean fixedOss=target!=null && org.pangrova.protocol.catalog.PaimonMutationTaskContract.candidate(request)
+                    && org.pangrova.protocol.catalog.PaimonOssLogicalReadContract.containsCandidate(request);
+            if (fixedOss) {
+                if(privateSource.isPresent() || configuredPaimon.isEmpty()) throw new SecurityException("Private first writer cannot lend a fixed-key source");
+                // Independently reopen the real SDK allocation and elected Worker before admitting its Native input.
+                holder.requirePrivateOriginal(request,lease.declaration().declaration(),target);
+            }
+            var resources = holder.resources(request, lease.declaration(), session, target);
+            if (fixedOss) {
+                var original=org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(request);
+                publish(taskId,new TaskCatalogResources(lease::close,resources,null,null,null,original));
+            } else publish(taskId, resources, lease::close);
             bound = true;
         } finally {
             if (!bound) lease.close();
+        }
+    }
+
+    void requireOriginalFixedOssWriter(TaskRequest request) {
+        var active=taskBindings.get(request.getAttempt().getTaskId());
+        if(active==null || active.originalFixedOssWriter()==null || !active.originalFixedOssWriter().equals(
+                org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(request))) {
+            throw new SecurityException("Original fixed-PK SDK writer is not active on this Worker");
         }
     }
 
@@ -862,7 +1058,14 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
 
     CatalogControlLease leaseExternalOssRead(org.pangrova.protocol.v2.TaskRequest original,
             org.pangrova.protocol.v2.DataSplit selected, Runnable requireOriginalOwner) {
-        return catalogs.leaseExternalOssRead(original, selected, requireOriginalOwner);
+        return leaseExternalOssRead(original, selected, requireOriginalOwner, () -> requireOriginalOwner);
+    }
+
+    /** Select a fresh read authority after the exact catalog route, immediately before secret resolution. */
+    CatalogControlLease leaseExternalOssRead(org.pangrova.protocol.v2.TaskRequest original,
+            org.pangrova.protocol.v2.DataSplit selected, Runnable requireOriginalOwner,
+            java.util.function.Supplier<Runnable> selectRead) {
+        return catalogs.leaseExternalOssRead(original, selected, requireOriginalOwner, selectRead);
     }
 
     /** Lease the original catalog for a public retained result after its read owner confirms admission. */
@@ -1036,6 +1239,27 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         }
     }
 
+    CatalogControlLease leaseManagedIceberg(org.pangrova.protocol.v2.DataSplit split, String tenant) {
+        var binding = split.getCatalog();
+        var lease = catalogs.acquirePrivateDeclaration(binding, tenant, declaration -> {
+            var raw = declaration.properties();
+            if (!"iceberg".equals(declaration.provider()) || !"meta".equals(raw.get("type"))
+                    || raw.containsKey("catalog-impl")) {
+                throw new SecurityException("Managed read requires an explicit Meta Iceberg catalog");
+            }
+            org.pangrova.protocol.catalog.CatalogStorageRoutingContract.requireS3Routing(raw);
+            org.pangrova.common.file.StorageObjectScope.directory(
+                    "s3", raw.get("warehouse"), split.getIcebergExactTableRoot());
+        });
+        try {
+            var storage = NativeStorageScopeResolver.create(binding, tenant, lease.declaration().resolved());
+            return new CatalogControlLease(lease::close, storage);
+        } catch (RuntimeException | Error failure) {
+            lease.close();
+            throw failure;
+        }
+    }
+
     /** Materialized local output and range reads borrow only the original catalog's artifact warehouse. */
     CatalogControlLease leaseLocalArtifact(ArtifactStorageAuthority authority, SecurityContext security) {
         ArtifactStorageAuthorityContract.validate(authority);
@@ -1145,7 +1369,11 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
 
     private record TaskCatalogResources(Runnable release, CatalogResources resources,
             OrdinaryFileTaskLease ordinaryFile, RealtimeResources realtime,
-            OriginalOssBlobInputTaskLease originalOssBlob) {
+            OriginalOssBlobInputTaskLease originalOssBlob,org.pangrova.protocol.v2.TaskAdmissionSealRequest originalFixedOssWriter) {
+        TaskCatalogResources(Runnable release,CatalogResources resources,OrdinaryFileTaskLease ordinaryFile,
+                RealtimeResources realtime,OriginalOssBlobInputTaskLease originalOssBlob) {
+            this(release,resources,ordinaryFile,realtime,originalOssBlob,null);
+        }
         TaskCatalogResources(Runnable release, CatalogResources resources,
                 OrdinaryFileTaskLease ordinaryFile, RealtimeResources realtime) {
             this(release, resources, ordinaryFile, realtime, null);

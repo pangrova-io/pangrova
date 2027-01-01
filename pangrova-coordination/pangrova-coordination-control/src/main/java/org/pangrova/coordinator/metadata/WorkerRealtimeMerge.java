@@ -91,13 +91,17 @@ public final class WorkerRealtimeMerge {
         var worker = target(request);
         var endpoint = endpoint(worker);
         var issued = authority.issueMerge(generation, request, endpoint.toString());
-        if (issued.joined().isPresent()) return issued.joined().orElseThrow();
-        requireCurrent.run();
-        var response = client.call(endpoint, command(request), request.getPlan().getDeadlineEpochMs());
-        var result = response.getPayload().unpack(LanceRealtimeMergeResult.class);
-        NativeRealtimeMergeCodec.requireResult(request, result);
-        authority.joinMerge(generation, request, result);
-        return result;
+        try {
+            if (issued.joined().isPresent()) return issued.joined().orElseThrow();
+            requireCurrent.run();
+            var response = client.call(endpoint, command(request), request.getPlan().getDeadlineEpochMs());
+            var result = response.getPayload().unpack(LanceRealtimeMergeResult.class);
+            NativeRealtimeMergeCodec.requireResult(request, result);
+            authority.joinMerge(generation, request, result);
+            return result;
+        } finally {
+            authority.closeDispatch(issued);
+        }
     }
 
     private WorkerInfo target(LanceRealtimeMergeRequest request) {

@@ -17,6 +17,17 @@ public record PublicationVerification(Generation generation, RefreshAttempt atte
         if (generation == null || attempt == null || evidence == null) {
             throw new IllegalArgumentException("generation, attempt, and evidence must not be null");
         }
+        requireOriginalAllocation(generation, attempt);
+        if (attempt.evidence().isPresent() && !attempt.evidence().get().equals(evidence)) {
+            throw new IllegalArgumentException("evidence does not match the attempt receipt");
+        }
+        if (generation.evidence().isPresent() && !generation.evidence().get().equals(evidence)) {
+            throw new IllegalArgumentException("evidence does not match the generation receipt");
+        }
+    }
+
+    /** Validate the reservation before any external receipt verification, pin, or head publication. */
+    static void requireOriginalAllocation(Generation generation, RefreshAttempt attempt) {
         if (!generation.object().equals(attempt.object())) {
             throw new IllegalArgumentException("generation and attempt belong to different objects");
         }
@@ -26,11 +37,14 @@ public record PublicationVerification(Generation generation, RefreshAttempt atte
         if (!generation.physicalTable().sameTable(attempt.candidateTable())) {
             throw new IllegalArgumentException("generation is not stored in the attempt candidate");
         }
-        if (attempt.evidence().isPresent() && !attempt.evidence().get().equals(evidence)) {
-            throw new IllegalArgumentException("evidence does not match the attempt receipt");
+        if (!generation.producingAttempt().equals(attempt.id())
+                || !generation.incarnation().equals(attempt.incarnation())) {
+            throw new IllegalArgumentException("generation does not belong to the original attempt and incarnation");
         }
-        if (generation.evidence().isPresent() && !generation.evidence().get().equals(evidence)) {
-            throw new IllegalArgumentException("evidence does not match the generation receipt");
+        if (generation.refreshKind() != attempt.refreshKind()
+                || !generation.baseGeneration().equals(attempt.baseGeneration())
+                || !generation.sourceVector().equals(attempt.sourceVector())) {
+            throw new IllegalArgumentException("generation was not built from the original attempt inputs");
         }
     }
 }

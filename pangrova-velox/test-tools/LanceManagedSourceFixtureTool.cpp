@@ -1,4 +1,5 @@
 // Test-only executable using the formal C ABI. No catalog authority or reader bypass lives here.
+// Allocations and issued attempts must be supplied by a real deployment authority.
 #include <array>
 #include <cstdio>
 #include <filesystem>
@@ -122,7 +123,7 @@ void write(char** args) {
   proto::WriteOutputBinding output;
   if (!attempt.ParseFromString(attemptBytes) || !attempt.has_execution_owner()
       || !output.ParseFromString(metadata(args[4])) || !output.has_lance()) {
-    throw std::runtime_error("Fixture needs its genuine PG allocation and issued owner");
+    throw std::runtime_error("Fixture needs its genuine authority allocation and issued owner");
   }
   const auto input = batches(args[6]);
   proto::ObjectStoreExecutionBinding storageBinding;

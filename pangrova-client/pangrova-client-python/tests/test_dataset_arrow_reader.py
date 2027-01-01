@@ -1,6 +1,6 @@
 """Ordinary Arrow reader integration over the existing real TLS REST/Flight fixtures."""
 
-from base64 import b64encode
+from base64 import b64decode, b64encode
 from hashlib import sha256
 from io import BytesIO, RawIOBase
 from pathlib import Path
@@ -115,6 +115,35 @@ class DatasetArrowReaderTest(unittest.TestCase):
                         self.fail("unexpected reader")
         self.assertEqual(self.flight.calls, 0)
         self.assertTrue(all(event[0] == "GET" for event in self.rest.events))
+
+    def test_zero_row_export_requires_v1_framing_and_canonical_base64(self):
+        manifest, schema, original = self._empty_materialized()
+        sink = pa.BufferOutputStream()
+        with pa.ipc.new_stream(sink, schema, options=pa.ipc.IpcWriteOptions(use_legacy_format=True)):
+            pass
+        # This is a readable Arrow stream, but the schema message still has a
+        # legacy four-byte header, not the eight-byte header required by V1.
+        legacy = sink.getvalue().to_pybytes()[:-4] + original[-8:]
+        with pa.ipc.open_stream(legacy) as reader:
+            self.assertTrue(reader.schema.equals(schema, check_metadata=True))
+        proof = self._empty_evidence(manifest, original)
+        canonical = proof["ipcBase64"]
+        if canonical.endswith("="):
+            # Python's strict decoder still ignores unused bits in the last sextet.
+            alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            last = len(canonical.rstrip("=")) - 1
+            alternate = canonical[:last] + alphabet[alphabet.index(canonical[last]) ^ 1] + canonical[last + 1:]
+        else:
+            alternate = canonical + "="
+        self.assertEqual(b64decode(alternate, validate=True), original)
+        for candidate in (self._empty_evidence(manifest, legacy), proof | {"ipcBase64": alternate}):
+            with self.subTest(candidate=candidate["ipcSha256"]):
+                self.rest.schema_response = {"arrowSchema": candidate}
+                output = BytesIO()
+                with self.rest.client() as client, self.assertRaises(ProtocolError):
+                    export_empty_dataset_arrow_ipc(client, manifest, output)
+                self.assertEqual(output.getvalue(), b"")
+        self.assertEqual(self.flight.calls, 0)
 
     def test_exact_empty_materialized_ipc_export_preserves_original_schema_bytes_and_sink(self):
         manifest, expected, data = self._empty_materialized()

@@ -138,5 +138,21 @@ class RaySourceContractTest(unittest.TestCase):
             RayReadPlan(selection(rows=8, budget=ReadBudget(2, 65536, 4, 2, 10)),
                         FACTORY, SCHEMA, 3, 1024)
 
+    def test_adapter_uses_only_public_pangrova_integration_imports(self):
+        import ast
+        from pathlib import Path
+        import pangrova_ray.source as ray_source
+        private_imports = []
+        for path in sorted(Path(ray_source.__file__).resolve().parent.glob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("pangrova.integrations."):
+                    private_imports.append((path.name, node.module))
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name.startswith("pangrova.integrations."):
+                            private_imports.append((path.name, alias.name))
+        self.assertEqual(private_imports, [])
+
 if __name__ == "__main__":
     unittest.main()

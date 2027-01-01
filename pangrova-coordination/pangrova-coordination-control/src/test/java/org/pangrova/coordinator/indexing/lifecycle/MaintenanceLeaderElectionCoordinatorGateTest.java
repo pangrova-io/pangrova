@@ -23,6 +23,36 @@ import static org.assertj.core.api.Assertions.assertThat;
 class MaintenanceLeaderElectionCoordinatorGateTest {
 
     @Test
+    void electedWorkCannotAcquireReleaseOrFollowAReplacementTerm() {
+        var lease = new InMemoryDistributedLease();
+        var owner = new MaintenanceLeaderElection(lease, "coord-1");
+        var installed = new java.util.concurrent.atomic.AtomicLong();
+        var observer = owner.forElectedWork(installed::get);
+        assertThat(observer.acquireOrRenewEpoch()).isEmpty();
+        assertThat(lease.currentHolder("maintenance-control")).isEmpty();
+
+        long original = owner.acquireOrRenewEpoch().orElseThrow();
+        assertThat(observer.acquireOrRenewEpoch()).isEmpty();
+        installed.set(original);
+        assertThat(observer.acquireOrRenewEpoch()).hasValue(original);
+        assertThat(observer.release()).isFalse();
+        assertThat(owner.holdsEpoch(original)).isTrue();
+        assertThat(owner.release()).isTrue();
+        assertThat(observer.acquireOrRenewEpoch()).isEmpty();
+
+        long replacement = owner.acquireOrRenewEpoch().orElseThrow();
+        assertThat(replacement).isGreaterThan(original);
+        assertThat(observer.acquireOrRenewEpoch()).isEmpty();
+        assertThat(observer.renewHeldEpoch(replacement)).isFalse();
+        installed.set(replacement);
+        assertThat(observer.acquireOrRenewEpoch()).hasValue(replacement);
+        installed.set(0);
+        assertThat(observer.verifiedHeldEpoch()).isEmpty();
+        assertThat(owner.holdsEpoch(replacement)).isTrue();
+        assertThat(owner.release()).isTrue();
+    }
+
+    @Test
     @DisplayName("First coordinator can acquire maintenance lease")
     void firstCoordinatorCanAcquire() {
         InMemoryDistributedLease lease = new InMemoryDistributedLease();

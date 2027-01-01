@@ -10,6 +10,9 @@ import org.pangrova.connector.api.data.ColumnarPageSink;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.api.data.ConnectorPageSink;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
+import org.pangrova.protocol.catalog.IcebergWriteTaskContract;
+import org.pangrova.protocol.catalog.PaimonWriteTaskContract;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.batch.api.page.Page;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
@@ -201,11 +204,45 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
 
     /** Pre-binds the exact catalog deployment and output handle before Native starts. */
     public void bindTask(String taskId, org.pangrova.protocol.v2.TaskRequest request) {
+        bindTask(taskId, request, null, null, null, null);
+    }
+
+    /** Bind the already selected network submission before allowing any connector PageSink creation. */
+    public void bindSubmission(String taskId, SubmitTaskRequest submission, IcebergWriteTaskContract.Head head) {
+        var approval = submission.taskApproval();
+        boolean materialization = org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(approval);
+        boolean insert = approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX);
+        if ((insert || materialization) != (head != null)) {
+            throw new IllegalArgumentException("Selected Iceberg INSERT requires its own exact metadata");
+        }
+        var task = submission.taskRequest();
+        var selected = materialization
+                ? org.pangrova.protocol.catalog.MaterializationTaskContract.selected(task, approval)
+                : insert ? IcebergWriteTaskContract.selected(task, approval) : null;
+        bindTask(taskId, task, selected, head,
+                SubmitTaskRequest.isPaimonWrite(approval)
+                        ? PaimonWriteTaskContract.selected(task, approval) : null, materialization ? submission : null);
+    }
+
+    private void bindTask(String taskId, org.pangrova.protocol.v2.TaskRequest request,
+            IcebergWriteTaskContract.Target selected, IcebergWriteTaskContract.Head head,
+            PaimonWriteTaskContract.Target initial, SubmitTaskRequest materialization) {
         admission.enter(taskId);
         boolean bound = false;
         try {
-            catalogLookup.bindTask(taskId, request);
+            if (initial != null) {
+                catalogLookup.bindPaimonInsert(taskId, request, initial);
+            } else if (materialization != null) {
+                catalogLookup.bindMaterialization(taskId, materialization, head);
+            } else if (selected == null) {
+                catalogLookup.bindTask(taskId, request);
+            } else {
+                catalogLookup.bindManagedInsert(taskId, request, head);
+            }
             bound = true;
+            if (selected != null) {
+                requireSelectedInsert(catalogLookup.resolve(taskId).outputHandle(), selected);
+            }
             admission.requireOpen();
         } catch (RuntimeException | Error failure) {
             if (bound) {
@@ -220,6 +257,19 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
             throw failure;
         } finally {
             admission.leave(taskId);
+        }
+    }
+
+    private static void requireSelectedInsert(ConnectorOutputTableHandle output,
+            IcebergWriteTaskContract.Target selected) {
+        var table = output.targetTable().orElseThrow();
+        var identity = output.tableIdentity().orElseThrow();
+        if (output.requiresOriginalSdkPublication() || !"INSERT".equals(output.writeMode())
+                || !"ICEBERG".equals(identity.format())
+                || !selected.tableUuid().toString().equals(identity.formatTableUuid())
+                || selected.baseSnapshot() != output.writeBaseSnapshotId().orElseThrow()
+                || !selected.schema().equals(table.schema()) || !selected.table().equals(table.table())) {
+            throw new IllegalArgumentException("Decoded output differs from the selected Iceberg INSERT");
         }
     }
 

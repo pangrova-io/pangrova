@@ -23,13 +23,20 @@ public final class StatusOnlyQueryManagerFixture {
     }
 
     public static QueryManager create(WorkerManager workers, CoordinatorTaskTracker tasks, QueryStateJournal journal) {
+        return create(workers, tasks, journal, null);
+    }
+
+    public static QueryManager create(WorkerManager workers, CoordinatorTaskTracker tasks, QueryStateJournal journal,
+            org.pangrova.query.lifecycle.TenantAdmissionPort tenants) {
         var tracing = new NoOpTracingProvider();
         var context = SourceFreeQueryFixture.withPolicies(QueryDispatcherContext.withDefaults(
                 new SqlCompiler(), null, null, null,
                 new RemoteTaskDispatcher(CircuitBreakerPolicy.noOp(), tracing),
                 new TaskScheduler(new LoadBalancedStrategy(), ignoredTenantForPlacement -> java.util.Optional.empty()),
                 workers, tasks, null, null, null, 0L));
-        return new QueryManager(QueryManagerTestContexts.minimal(
-                new QueryDispatcher(context, null, tracing), tracing, journal));
+        var base = QueryManagerTestContexts.minimal(new QueryDispatcher(context, null, tracing), tracing, journal);
+        return new QueryManager(new org.pangrova.query.runtime.QueryManagerContext(
+                base.queryDispatcher(), base.tracingProvider(), base.metricsProvider(), tenants, base.admission(),
+                base.audit(), base.journal(), base.eventDispatcher(), base.traceContexts()));
     }
 }

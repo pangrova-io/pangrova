@@ -1,275 +1,243 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
-import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
-import org.pangrova.persistence.table.postgresql.maintenance.JdbcCompactionPageAuthority;
-import org.pangrova.persistence.table.postgresql.maintenance.JdbcTableControlMaintenanceStore;
+import org.pangrova.coordinator.query.statement.WorkerCompactionRunAdmission;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.table.api.enums.ExecutionState;
 import org.pangrova.table.api.enums.MaintenanceOperation;
 import org.pangrova.table.api.enums.MaintenanceRunState;
+import org.pangrova.table.api.maintenance.CompactionPageAuthority.Issued;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
 import org.pangrova.table.api.maintenance.WorkerCompactionStatus;
 import org.pangrova.table.maintenance.TableControlMaintenanceService;
-import org.pangrova.testing.testkit.ContainerTestBase;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
-import javax.sql.DataSource;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import org.pangrova.table.api.enums.ExecutionState;
 
-/** Real backend lifecycle for metadata-only plans with no physical dispatch, not SDK qualification. */
+/** Actual maintenance, leadership and execution cuts with a versioned page object provider. */
 @Tag("integration")
-class WorkerCompactionRecoveryTest extends ContainerTestBase {
-    private static final Duration LEASE = Duration.ofMinutes(5);
-    private static final String TENANT = "test-tenant";
+class WorkerCompactionRecoveryTest {
+    private static final Duration LEASE = Duration.ofSeconds(60);
+    private static final String TENANT = "tenant-a";
+    private static final String OWNER = "coordinator-1";
+    private static final String NEXT = "coordinator-2";
+    private static final String LAST = "coordinator-3";
+    private static final CompactionPlan.Budget BUDGET = new CompactionPlan.Budget(4, 65536, 8, 4096, 4096, 4, 4096);
+    private MetaElectionFixture cluster;
+    private ProcessIncarnationStore ledger;
+    private MetaLeadershipLease leases;
+    private MetaCompactionPages pages;
 
-    @Test
-    void reopensRetiredRunAndAdmitsFreshWorkAfterOriginalLeaseEnds() throws Exception {
-        verifyUnissuedRecovery(MigratedPostgres.create());
+    @BeforeEach
+    void start(@TempDir Path directory) throws Exception {
+        Path root = directory.resolve("writer");
+        ledger = ProcessIncarnationStore.open(root);
+        cluster = new MetaElectionFixture(directory, ledger.identity());
+        var runtime = cluster.runtime(OWNER);
+        leases = MetaLeadershipLease.tables(budget -> runtime.executionAnchorAuthority(8, budget));
+        var provider = new CoordinatorMetaRuntimeTlsTest.FrameObjectProvider();
+        var objects = new MetaSourceObjects(LiveMetaQueryHost.FRAMES, provider);
+        pages = new MetaCompactionPages(runtime, new TaskWindowObjects(objects.location(), provider),
+                objects, root, (group, attempt) -> { throw new AssertionError("Unissued Worker queried"); },
+                IcebergCompactionObservation.none());
+    }
+
+    @AfterEach
+    void close() throws Exception {
+        try {
+            if (cluster != null) cluster.close();
+        } finally {
+            if (ledger != null) ledger.closeAfterDrain(() -> {});
+        }
     }
 
     @Test
-    void retiresPlannedPageWithoutWorkerDispatchAfterOriginalExecutionAndLeaseEnd() throws Exception {
-        verifyPlannedRecovery(MigratedPostgres.create());
+    void reopensRetiredRunAndAdmitsFreshWorkAfterOriginalLeaseEnds() {
+        var original = begin(UUID.randomUUID());
+        var status = status(original);
+        assertThat(status.observation().orElseThrow().originalLeaseLive()).contains(true);
+        assertThat(status.observation().orElseThrow().latestPage()).isEmpty();
+        assertThat(status.observation().orElseThrow().executionState()).isEqualTo(ExecutionState.ORIGINAL_ACTIVE);
+        var reader = store(NEXT);
+        assertThat(reader.recoverUnissuedWorkerCompaction(original.run())).isEmpty();
+        var successor = replace(original);
+        assertThat(reader.recoverUnissuedWorkerCompaction(original.run())).isEmpty();
+        release(original);
+        var closed = reader.recoverUnissuedWorkerCompaction(original.run()).orElseThrow();
+        assertThat(closed.details()).containsAllEntriesOf(original.run().details());
+        assertThat(closed.state()).isEqualTo(MaintenanceRunState.FAILED);
+        assertThat(closed.versionAfter()).isEmpty();
+        assertThat(new TableControlMaintenanceService(reader).confirmedTerminal(original.run())).contains(closed);
+        assertThat(reader.findPendingWorkerCompaction(original.run().tableId())).isEmpty();
+        assertThat(cluster.anchors(NEXT).releaseDrainedQuery(successor, false)).isTrue();
+        var retired = status(original);
+        assertThat(retired.run()).isEqualTo(closed);
+        assertThat(retired.recoveryDisposition()).contains("RETIRED_BEFORE_FIRST_PAGE");
+        assertThat(retired.observation().orElseThrow().executionState()).isEqualTo(ExecutionState.RETIRED);
+        assertThat(retired.observation().orElseThrow().originalLeaseLive()).contains(false);
+        assertThat(retired.observation().orElseThrow().latestPage()).isEmpty();
+        var next = begin(original.run().tableId());
+        assertThat(next.run().runId()).isNotEqualTo(original.run().runId());
+        assertThat(next.source().epoch()).isGreaterThan(original.source().epoch());
+        assertThat(status(original)).isEqualTo(retired);
+        var grant = replace(next);
+        release(next);
+        assertThat(reader.recoverUnissued(next.run(), grant)).isPresent();
+        assertThat(cluster.anchors(NEXT).releaseDrainedQuery(grant, false)).isTrue();
     }
 
     @Test
-    void successorClosesExactMetadataOnlyPlanAndUsesExistingExecutionRetirement() throws Exception {
-        verifySuccessorClosure(MigratedPostgres.create());
+    void retiresPlannedPageWithoutWorkerDispatchAfterOriginalExecutionAndLeaseEnd() {
+        closure(false);
     }
 
     @Test
-    void replacementCannotConsumeAnEarlierSuccessorsConfirmedDrain() throws Exception {
-        verifySuccessorClosure(MigratedPostgres.create(), true);
+    void replacementCannotConsumeAnEarlierSuccessorsConfirmedDrain() {
+        closure(true);
     }
 
-    @Test
-    void preservesSettledNoRewriteCandidateForItsFormatDecision() throws Exception {
-        verifySettledNoRewriteStillPending(MigratedPostgres.create());
-    }
-
-    @Test
-    void replacedTableLeaseFencesPlanWritesEvenWhenTheExecutionIsStillLive() throws Exception {
-        var db = MigratedPostgres.create();
-        var original = begin(db, UUID.randomUUID());
-        var issued = issuePage(db, original, true);
-        releaseLease(db, original);
-        var replacement = new JdbcDistributedLease(db).tryAcquire("table-maintenance:" + original.run().tableId(),
-                "successor", LEASE).orElseThrow();
-        assertThat(replacement.epoch()).isGreaterThan(original.source().epoch());
-        var pages = new JdbcCompactionPageAuthority(db);
-        assertThatThrownBy(() -> pages.issue(issued.page()))
-                .isInstanceOf(org.pangrova.table.api.exception.TableControlException.class);
-        assertThatThrownBy(() -> pages.settleAfterDrains(issued, List.of()))
-                .isInstanceOf(org.pangrova.table.api.exception.TableControlException.class);
-        assertThat(pages.load(issued.page().cursor()).orElseThrow().settled()).isEmpty();
-    }
-
-    static void verifyUnissuedRecovery(DataSource db) {
-        var tableId = UUID.randomUUID();
-        var previous = begin(db, tableId);
-        var restarted = new TableControlMaintenanceService(new JdbcTableControlMaintenanceStore(db));
-        assertThat(restarted.recoverUnissuedWorkerCompaction(previous.run())).isEmpty();
-        var original = status(restarted, previous);
-        assertThat(original.observation().orElseThrow().executionState())
-                .isEqualTo(ExecutionState.ORIGINAL_ACTIVE);
-        assertThat(original.observation().orElseThrow().originalLeaseLive()).contains(true);
-        assertThat(original.observation().orElseThrow().latestPage()).isEmpty();
-
-        retireExecution(db, previous);
-        assertThat(restarted.recoverUnissuedWorkerCompaction(previous.run())).isEmpty();
-        releaseLease(db, previous);
-
-        var recovered = restarted.recoverUnissuedWorkerCompaction(previous.run()).orElseThrow();
-        assertThat(recovered.state()).isEqualTo(MaintenanceRunState.FAILED);
-        assertThat(recovered.versionAfter()).isEmpty();
-        assertThat(recovered.details()).containsAllEntriesOf(previous.run().details())
-                .containsEntry("compaction_recovery", "RETIRED_BEFORE_FIRST_PAGE");
-        assertThat(restarted.confirmedTerminal(previous.run())).contains(recovered);
-        assertThat(restarted.findPendingWorkerCompaction(tableId)).isEmpty();
-        var observed = status(restarted, previous);
-        assertThat(observed.run()).isEqualTo(recovered);
-        assertThat(observed.recoveryDisposition()).contains("RETIRED_BEFORE_FIRST_PAGE");
-        assertThat(observed.observation().orElseThrow().executionState())
-                .isEqualTo(ExecutionState.RETIRED);
-        assertThat(observed.observation().orElseThrow().originalLeaseLive()).contains(false);
-        assertThat(observed.observation().orElseThrow().latestPage()).isEmpty();
-
-        var replacement = begin(db, tableId);
-        assertThat(replacement.run().runId()).isNotEqualTo(previous.run().runId());
-        assertThat(replacement.source().epoch()).isGreaterThan(previous.source().epoch());
-        assertThat(restarted.requireRun(previous.run().runId())).isEqualTo(recovered);
-        retireExecution(db, replacement);
-        releaseLease(db, replacement);
-        assertThat(restarted.recoverUnissuedWorkerCompaction(replacement.run())).isPresent();
-    }
-
-    static void verifyPlannedRecovery(DataSource db) {
-        var previous = begin(db, UUID.randomUUID());
-        var page = issuePage(db, previous, false).page();
-        retireExecution(db, previous);
-        var restarted = new TableControlMaintenanceService(new JdbcTableControlMaintenanceStore(db));
-        assertThat(restarted.recoverUnissuedWorkerCompaction(previous.run())).isEmpty();
-        releaseLease(db, previous);
-        var recovered = restarted.recoverUnissuedWorkerCompaction(previous.run()).orElseThrow();
-        assertThat(recovered.state()).isEqualTo(MaintenanceRunState.FAILED);
-        assertThat(recovered.versionAfter()).isEmpty();
-        assertThat(recovered.details()).containsAllEntriesOf(previous.run().details())
-                .containsEntry("compaction_recovery", "RETIRED_BEFORE_FIRST_WORKER");
-        assertThat(new JdbcCompactionPageAuthority(db).load(page.cursor()).orElseThrow().settled()).isEmpty();
-        var observed = status(restarted, previous);
-        assertThat(observed.run()).isEqualTo(recovered);
+    private void closure(boolean replaced) {
+        var original = begin(UUID.randomUUID());
+        var page = issue(original, false).page();
+        var successor = replace(original);
+        assertThatThrownBy(() -> pages.issue(page)).isInstanceOf(IllegalStateException.class);
+        assertThat(store(NEXT).recoverUnissued(original.run(), successor)).isEmpty();
+        release(original);
+        var terminal = store(NEXT).recoverUnissued(original.run(), successor).orElseThrow();
+        assertThat(terminal.details()).containsAllEntriesOf(original.run().details());
+        assertThat(terminal.state()).isEqualTo(MaintenanceRunState.FAILED);
+        assertThat(terminal.versionAfter()).isEmpty();
+        assertThat(store(NEXT).recoverUnissued(terminal, successor)).contains(terminal);
+        assertThat(cluster.anchors(NEXT).isQueryRetired(successor.executionId())).isFalse();
+        if (replaced) {
+            assertThat(cluster.anchors(NEXT).yield(successor)).isTrue();
+            var finalGrant = claim(LAST, "incarnation-3", original);
+            assertThat(finalGrant.fencingToken()).isGreaterThan(successor.fencingToken());
+            assertThat(cluster.anchors(NEXT).releaseDrainedQuery(successor, false)).isFalse();
+            assertThat(cluster.anchors(LAST).releaseDrainedQuery(finalGrant, false)).isFalse();
+            assertThat(store(LAST).recoverUnissued(terminal, successor)).isEmpty();
+            assertThat(store(LAST).recoverUnissued(terminal, finalGrant)).contains(terminal);
+            assertThat(cluster.anchors(LAST).releaseDrainedQuery(finalGrant, false)).isTrue();
+        } else {
+            assertThat(cluster.anchors(NEXT).releaseDrainedQuery(successor, false)).isTrue();
+        }
+        var observed = status(original);
+        assertThat(observed.run()).isEqualTo(terminal);
         assertThat(observed.recoveryDisposition()).contains("RETIRED_BEFORE_FIRST_WORKER");
-        assertThat(observed.observation().orElseThrow().executionState())
-                .isEqualTo(ExecutionState.RETIRED);
+        assertThat(observed.observation().orElseThrow().executionState()).isEqualTo(ExecutionState.RETIRED);
         assertThat(observed.observation().orElseThrow().latestPage())
                 .contains(new WorkerCompactionStatus.Page(0, 1, 0, 0, 0, false));
-        assertThat(restarted.findPendingWorkerCompaction(previous.run().tableId())).isEmpty();
-        assertThat(restarted.findWorkerCompactionStatus(previous.run().tableId(), TENANT, Optional.empty()))
+        assertThat(store(OWNER).findWorkerCompactionStatus(original.run().tableId(), TENANT, Optional.empty()))
                 .contains(observed);
+        assertThat(store(OWNER).findPendingWorkerCompaction(original.run().tableId())).isEmpty();
+        assertThat(pages.load(page.cursor()).orElseThrow().settled()).isEmpty();
     }
 
-    static void verifySuccessorClosure(DataSource db) {
-        verifySuccessorClosure(db, false);
-    }
-
-    static void verifySuccessorClosure(DataSource db, boolean replaceBeforeRetirement) {
-        var previous = begin(db, UUID.randomUUID());
-        var page = issuePage(db, previous, false).page();
-        var anchors = new JdbcExecutionAnchorStore(db);
-        assertThat(anchors.yield(previous.anchor())).isTrue();
-        var successor = new JdbcExecutionAnchorStore(db).claimExpired("successor", UUID.randomUUID().toString(),
-                LEASE, 256).stream().filter(claim -> claim.executionId().equals(previous.anchor().executionId()))
-                .findFirst().orElseThrow();
-        var retirement = new org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionRecoveryRetirement(db);
-        // The original lease is still live, but its execution grant was replaced.
-        assertThatThrownBy(() -> new JdbcCompactionPageAuthority(db).issue(page))
-                .isInstanceOf(org.pangrova.table.api.exception.TableControlException.class);
-        // The actual HA successor exists, but the original physical ownership lease must first end.
-        assertThat(retirement.confirmUnstarted(successor)).isFalse();
-        releaseLease(db, previous);
-        assertThat(retirement.confirmUnstarted(successor)).isTrue();
-        var history = new TableControlMaintenanceService(new JdbcTableControlMaintenanceStore(db));
-        var terminal = history.requireRun(previous.run().runId());
-        assertThat(terminal.state()).isEqualTo(MaintenanceRunState.FAILED);
-        assertThat(terminal.details()).containsEntry("compaction_recovery", "RETIRED_BEFORE_FIRST_WORKER");
-        assertThat(retirement.confirmUnstarted(successor)).isTrue();
-        assertThat(history.requireRun(previous.run().runId())).isEqualTo(terminal);
-        assertThat(anchors.isQueryRetired(successor.executionId())).isFalse();
-        var retiringGrant = successor;
-        if (replaceBeforeRetirement) {
-            // The format decision committed, but its owner did not retire the anchor.
-            assertThat(anchors.yield(successor)).isTrue();
-            retiringGrant = new JdbcExecutionAnchorStore(db)
-                    .claimExpired("replacement", UUID.randomUUID().toString(), LEASE, 256).stream()
-                    .filter(claim -> claim.executionId().equals(successor.executionId())).findFirst().orElseThrow();
-            assertThat(retiringGrant.fencingToken()).isGreaterThan(successor.fencingToken());
-            assertThat(anchors.releaseDrainedQuery(successor, false)).isFalse();
-            assertThat(retirement.confirmUnstarted(successor)).isFalse();
-            assertThat(anchors.releaseDrainedQuery(retiringGrant, false)).isFalse();
-            assertThat(history.requireRun(previous.run().runId())).isEqualTo(terminal);
-            assertThat(retirement.confirmUnstarted(retiringGrant)).isTrue();
-            assertThat(history.requireRun(previous.run().runId())).isEqualTo(terminal);
-        }
-        assertThat(anchors.releaseDrainedQuery(retiringGrant, false)).isTrue();
-        assertThat(anchors.isQueryRetired(successor.executionId())).isTrue();
-        assertThat(new JdbcCompactionPageAuthority(db).load(page.cursor()).orElseThrow().settled()).isEmpty();
-        var replacement = begin(db, previous.run().tableId());
-        assertThat(replacement.source().epoch()).isGreaterThan(previous.source().epoch());
-        retireExecution(db, replacement);
-        releaseLease(db, replacement);
-        assertThat(history.recoverUnissuedWorkerCompaction(replacement.run())).isPresent();
-    }
-
-    static void verifySettledNoRewriteStillPending(DataSource db) {
-        var previous = begin(db, UUID.randomUUID());
-        var issued = issuePage(db, previous, true);
-        var pages = new JdbcCompactionPageAuthority(db);
+    @Test
+    void preservesSettledNoRewriteCandidateForItsFormatDecision() {
+        var prior = begin(UUID.randomUUID());
+        var issued = issue(prior, true);
         assertThat(pages.settleAfterDrains(issued, List.of()).settled()).contains(List.of());
-        retireExecution(db, previous);
-        releaseLease(db, previous);
-        var history = new TableControlMaintenanceService(new JdbcTableControlMaintenanceStore(db));
-        assertThat(history.recoverUnissuedWorkerCompaction(previous.run())).isEmpty();
-        assertThat(history.requireRun(previous.run().runId())).isEqualTo(previous.run());
+        var successor = replace(prior);
+        release(prior);
+        assertThat(store(NEXT).recoverUnissued(prior.run(), successor)).isEmpty();
+        assertThat(cluster.anchors(NEXT).releaseDrainedQuery(successor, false)).isFalse();
+        assertThat(store(NEXT).findRun(prior.run().runId())).contains(prior.run());
         assertThat(pages.load(issued.page().cursor()).orElseThrow().settled()).contains(List.of());
     }
 
-    private static org.pangrova.table.api.maintenance.CompactionPageAuthority.Issued issuePage(
-            DataSource db, Admission previous, boolean empty) {
-        var plan = new CompactionPlan(previous.source(),
-                new TableIdentity("fixture", "physical-id", "/tmp/fixture", "schema"),
-                new TableVersionToken("fixture", "1"), "a".repeat(64),
-                new CompactionPlan.Budget(4, 65536, 8, 4096, 4096, 4, 4096));
+    @Test
+    void replacedTableLeaseFencesPlanWritesEvenWhenTheExecutionIsStillLive() {
+        var prior = begin(UUID.randomUUID());
+        var issued = issue(prior, true);
+        release(prior);
+        var newer = leases.tryAcquire(key(prior), OWNER + ":" + UUID.randomUUID(), LEASE).orElseThrow();
+        assertThat(newer.epoch()).isGreaterThan(prior.source().epoch());
+        assertThat(cluster.anchors(OWNER).current(prior.anchor().executionId())).contains(prior.anchor());
+        assertThatThrownBy(() -> pages.issue(issued.page())).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> pages.settleAfterDrains(issued, List.of())).isInstanceOf(IllegalStateException.class);
+        assertThat(pages.load(issued.page().cursor()).orElseThrow().settled()).isEmpty();
+    }
+
+    private Issued issue(Admission original, boolean empty) {
+        var plan = new CompactionPlan(original.source(),
+                new TableIdentity("iceberg", "physical-id", "file:///warehouse/events", "schema"),
+                new TableVersionToken("iceberg", "1"), "a".repeat(64), BUDGET);
         var group = new CompactionPlan.Group(0,
-                new CompactionPlan.Scope("b".repeat(64), "c".repeat(64), java.util.OptionalInt.of(0)),
-                "d".repeat(64), "input-inventory", 1, 10, 4096);
+                new CompactionPlan.Scope("b".repeat(64), "c".repeat(64), OptionalInt.empty()),
+                Sha256Digests.sha256Hex("input-inventory"), "input-inventory", 1, 10, 4096);
         var page = new CompactionPlanPage(CompactionPlanPage.Cursor.start(plan),
                 empty ? List.of() : List.of(group), Optional.empty());
-        return new JdbcCompactionPageAuthority(db).issue(page).issued();
+        return pages.issue(page).issued();
     }
 
-    private static WorkerCompactionStatus status(TableControlMaintenanceService history, Admission admitted) {
-        return history.findWorkerCompactionStatus(admitted.run().tableId(), TENANT,
-                Optional.of(admitted.run().runId())).orElseThrow();
+    private record Admission(TableMaintenanceRun run, ConnectorMaintenanceRun source, ExecutionAnchor anchor) {}
+
+    private MetaTableMaintenanceStore store(String node) {
+        return new MetaTableMaintenanceStore(cluster.runtime(node));
     }
 
-    record Admission(TableMaintenanceRun run, ConnectorMaintenanceRun source,
-            org.pangrova.execution.api.ownership.ExecutionAnchor anchor) {}
-
-    private static Admission begin(DataSource db, UUID tableId) {
-        UUID runId = UUID.randomUUID();
-        String holder = "coordinator:" + runId;
-        var anchor = new JdbcExecutionAnchorStore(db).tryAcquireQuery(runId.toString(), "coordinator",
-                UUID.randomUUID().toString(), LEASE, TENANT).orElseThrow().anchor();
-        var lease = new JdbcDistributedLease(db).tryAcquire("table-maintenance:" + tableId, holder, LEASE)
-                .orElseThrow();
-        String version = new TableVersionToken("fixture", "1").token();
-        var source = new ConnectorMaintenanceRun(tableId, runId, holder, lease.epoch(), version);
-        var details = new java.util.HashMap<>(ConnectorMaintenanceRun.admission(TENANT, holder, lease.epoch()));
-        details.put("compaction_execution", "WORKER");
-        details.put("compaction_owner_id", anchor.ownerId());
-        details.put("compaction_owner_incarnation", anchor.ownerIncarnation());
-        details.put("compaction_execution_fence", Long.toString(anchor.fencingToken()));
-        details.put("compaction_deadline_ms", Long.toString(anchor.expiresAt().toEpochMilli()));
-        var run = new TableMaintenanceRun(runId, tableId, MaintenanceOperation.COMPACT, "MANUAL",
-                MaintenanceRunState.RUNNING, version, "", Map.copyOf(details), "operator", Instant.now(), null);
-        new JdbcTableControlMaintenanceStore(db).createRun(run);
+    private Admission begin(UUID tableId) {
+        var id = UUID.randomUUID();
+        String holder = OWNER + ":" + id;
+        var anchor = cluster.anchors(OWNER).tryAcquireLimitedQuery(id.toString(), OWNER,
+                ledger.identity().incarnationId(), LEASE, TENANT, 8).orElseThrow().anchor();
+        var lease = leases.tryAcquire("table-maintenance:" + tableId, holder, LEASE).orElseThrow();
+        var source = new ConnectorMaintenanceRun(tableId, id, holder, lease.epoch(), "1");
+        var admitted = new WorkerCompactionRunAdmission(BUDGET, anchor.expiresAt(), "a".repeat(64),
+                "b".repeat(64), "c".repeat(64), OWNER, anchor.ownerIncarnation(), anchor.fencingToken());
+        var run = new TableMaintenanceRun(id, tableId, MaintenanceOperation.COMPACT, "MANUAL",
+                MaintenanceRunState.RUNNING, "1", "", admitted.details(TENANT, lease), "operator", Instant.now(), null);
+        store(OWNER).createRun(run);
         return new Admission(run, source, anchor);
     }
 
-    private static void retireExecution(DataSource db, Admission previous) {
-        var original = new JdbcExecutionAnchorStore(db);
-        assertThat(original.yield(previous.anchor())).isTrue();
-        var history = new TableControlMaintenanceService(new JdbcTableControlMaintenanceStore(db));
-        assertThat(status(history, previous).observation().orElseThrow().executionState())
-                .isEqualTo(ExecutionState.EXPIRED);
-        var restarted = new JdbcExecutionAnchorStore(db);
-        var claim = restarted.claimExpired("successor", UUID.randomUUID().toString(), LEASE, 256).stream()
-                .filter(anchor -> anchor.executionId().equals(previous.run().runId().toString()))
-                .findFirst().orElseThrow();
-        assertThat(status(history, previous).observation().orElseThrow().executionState())
-                .isEqualTo(ExecutionState.RECOVERY_ACTIVE);
-        assertThat(restarted.release(claim)).isTrue();
-        assertThat(restarted.isQueryRetired(claim.executionId())).isTrue();
+    private WorkerCompactionStatus status(Admission admission) {
+        var original = admission.run();
+        return store(LAST).findWorkerCompactionStatus(original.tableId(), TENANT,
+                Optional.of(original.runId())).orElseThrow();
     }
 
-    private static void releaseLease(DataSource db, Admission previous) {
-        var lease = new JdbcDistributedLease(db);
-        assertThat(lease.release("table-maintenance:" + previous.run().tableId(),
-                previous.source().holder(), previous.source().epoch())).isTrue();
+    private ExecutionAnchor replace(Admission previous) {
+        assertThat(cluster.anchors(OWNER).yield(previous.anchor())).isTrue();
+        assertThat(status(previous).observation().orElseThrow().executionState()).isEqualTo(ExecutionState.EXPIRED);
+        var grant = claim(NEXT, "incarnation-2", previous);
+        assertThat(status(previous).observation().orElseThrow().executionState())
+                .isEqualTo(ExecutionState.RECOVERY_ACTIVE);
+        assertThat(cluster.anchors(NEXT).releaseDrainedQuery(grant, false)).isFalse();
+        return grant;
+    }
+
+    private ExecutionAnchor claim(String node, String incarnation, Admission previous) {
+        return cluster.anchors(node).claimExpired(node, incarnation, LEASE, 8).stream()
+                .filter(anchor -> anchor.executionId().equals(previous.anchor().executionId()))
+                .findFirst().orElseThrow();
+    }
+
+    private static String key(Admission original) {
+        return "table-maintenance:" + original.run().tableId();
+    }
+
+    private void release(Admission prior) {
+        assertThat(leases.release(key(prior), prior.source().holder(), prior.source().epoch())).isTrue();
     }
 }

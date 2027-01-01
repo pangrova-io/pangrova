@@ -88,6 +88,12 @@ final class ScalarIndexReadAssertions {
                     tasks.put(report.getAttempt(), report);
                 }
             }
+            assertThat(tasks.values()).as("actual completed Native attempts for " + queryId).isNotEmpty().allSatisfy(task -> {
+                assertThat(task.getReportOrigin()).isEqualTo(org.pangrova.protocol.v2.TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE);
+                assertThat(task.hasNativeTaskStats()).isTrue();
+                assertThat(task.getExecutionDrainState()).isEqualTo(
+                        org.pangrova.protocol.v2.ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED);
+            });
             assertThat(tasks.values().stream().mapToLong(task -> task.getNativeTaskStats()
                     .getIndexSplitsEvaluated()).sum()).isEqualTo(files);
             assertThat(tasks.values().stream().mapToLong(task -> task.getNativeTaskStats()

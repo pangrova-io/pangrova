@@ -11,7 +11,7 @@ The context can include `catalog`, `schema`, `timezone`, and `locale`.
 ## Current SET Behavior
 
 A durable client SQL session is available in query-serving Coordinators with
-PostgreSQL metadata, authenticated tenant membership, signed query peers, and
+MetaServer, authenticated tenant membership, signed query peers and
 persistent Coordinator admission ownership. See [Coordinator configuration](../configuration/coordinator.md).
 A selected query can execute `SET 'schema' = 'sales'` and stream one
 control-plane result row containing the session UUID and new revision.
@@ -26,7 +26,15 @@ settings in the query request or connection configuration instead.
 See [versioning](versioning.md).
 
 Open a client session with explicit defaults, lifetime and a caller-retained
-key. PostgreSQL records its initial identity and immutable revision receipt.
+key. MetaServer records the session identity, revisions
+and assignment receipts. For each lifecycle request it resolves the
+authenticated principal's active tenant from the signed roster. A session
+does not require catalog grants. A signed query concurrency limit of zero
+allows session management while preventing new execution grants.
+The service also records an accepted query and its
+terminal event under the selected tenant's execution grant. A terminal
+status can precede physical cleanup. The grant continues to count against
+concurrency until cleanup and retirement succeed.
 Query admission selects an exact active revision and freezes those defaults
 for that query. A SET atomically advances the active head and records its
 assignment receipt under the accepted query UUID. A later SET does not alter
@@ -42,15 +50,25 @@ after closing the session. Legacy stateless submissions omit `sql_session`
 and retain their original behavior.
 
 The lifecycle endpoints are documented in the [REST API](../getting-started/clients/rest-api.md).
-A Coordinator without all durable session prerequisites retains stateless
-behavior and does not install the SQL session lifecycle endpoint.
+A query-serving Coordinator checks the MetaServer deployment, issuer
+credentials and journal configuration before serving requests. Missing
+required configuration prevents startup.
 
-New sessions are admitted by a serialized PostgreSQL tenant authority,
-with at most eight active sessions per principal and 128 per tenant. Closing or
-expiration releases capacity; retrying an exact keyed open does not allocate
-capacity. Exhausted capacity returns `SESSION_ACTIVE_QUOTA` (HTTP 429).
-The original accepted expiry fixes a seven-day receipt replay horizon.
-Existing pre-policy receipts retain their previous unbounded replay contract.
+The session authority serializes admission for each tenant. It allows up to
+eight active sessions per principal and 128 per tenant. Closing or
+expiration releases a slot. A new open above either limit returns
+`SESSION_ACTIVE_QUOTA` (HTTP 429). Replaying a retained open with the
+same owner, key, properties and lifetime returns the original receipt
+without consuming a slot. If Meta lacks space for durable records or
+receipts, the Coordinator returns HTTP 503. Check the original receipt
+before submitting another operation.
+OPEN, SET and close use the same exclusive deadline, 168 hours
+after the original session expiry. A second close can succeed within that
+window if Meta confirms the closed head for the same tenant, user and session.
+Closing a session never extends the receipt window. A SET replay must match
+the original property and value even if both were already present in the
+defaults. Revision 4,096 is the last writable revision. Open a new session
+to make further changes.
 The policy does not physically delete historical identities or receipts, and an
 elapsed horizon returns `SESSION_RECEIPT_EXPIRED` (HTTP 410) without
 reissuing an open key or session ID. After the deadline, the session store
@@ -58,17 +76,14 @@ checks expiry before comparing an accepted open key or SET operation with
 its original parameters. Before the deadline, changed parameters still
 return a conflict. This does not change the separate [query submission
 idempotency contract](../getting-started/clients/rest-api.md).
-The receipt horizon is a logical service
-deadline, not a claim of physical storage reclamation.
+Receipt expiry and physical reclamation are independent operations.
 
-Local qualification starts two actual Coordinators with signed OIDC,
-PostgreSQL, independent process ownership directories, HTTP lifecycle and
-SET admission, and the Coordinator Arrow Flight result service. Concurrent
-identical admission and frozen-query defaults are also covered by the
-durable query fixture. After the original SET result stream is drained and
-the owner stops, the surviving Coordinator resolves its signed terminal
-receipt and exact session assignment, including after session closure.
-Recovery does not recreate a retired result stream.
+For recovery, retain the signed query receipt as well as the session UUID.
+While the original Coordinator is Ready, retrying the same submission can
+return the original query ID. After that process retires, use receipt
+recovery for the drained terminal state and read the SET assignment by
+query ID. Closing the session preserves the assignment receipt within its
+replay window. Recovering a terminal state does not recreate a result stream.
 
 Physical receipt compaction under an exact terminal fence, independent-host
 and crash recovery, and Native data execution with selected sessions still

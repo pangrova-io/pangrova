@@ -4,17 +4,23 @@ import org.apache.paimon.data.DataGetters;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.InternalVector;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.MapType;
+import org.apache.paimon.types.MultisetType;
+import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.types.LocalZonedTimestampType;
+import org.apache.paimon.types.VectorType;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.types.value.ColumnValue;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 
 /**
@@ -25,6 +31,7 @@ import java.util.LinkedHashMap;
 public final class PaimonRowExtractor {
 
     private static final long NANOS_PER_MILLISECOND = 1_000_000L;
+    private static final DataType MULTISET_COUNT_TYPE = new IntType(false);
 
     private PaimonRowExtractor() {}
 
@@ -48,7 +55,14 @@ public final class PaimonRowExtractor {
             case TIME_WITHOUT_TIME_ZONE -> new ColumnValue.TimeValue(
                     java.time.LocalTime.ofNanoOfDay(values.getInt(ordinal) * NANOS_PER_MILLISECOND));
             case ARRAY -> array(values.getArray(ordinal), (ArrayType) type);
-            case MAP -> map(values.getMap(ordinal), (MapType) type);
+            case VECTOR -> vector(values.getVector(ordinal), (VectorType) type);
+            case MAP -> {
+                var mapType = (MapType) type;
+                yield map(values.getMap(ordinal), mapType.getKeyType(), mapType.getValueType());
+            }
+            // Paimon describes a multiset as element -> integer multiplicity.
+            // The canonical connector declaration is MAP(element, INTEGER).
+            case MULTISET -> map(values.getMap(ordinal), ((MultisetType) type).getElementType(), MULTISET_COUNT_TYPE);
             case ROW -> {
                 var rowType = (RowType) type;
                 yield struct(values.getRow(ordinal, rowType.getFieldCount()), rowType);
@@ -58,19 +72,55 @@ public final class PaimonRowExtractor {
     }
 
     private static ColumnValue.ArrayValue array(InternalArray array, ArrayType type) {
+        return elements(array, type.getElementType());
+    }
+
+    private static ColumnValue.ArrayValue elements(InternalArray array, DataType elementType) {
         var values = new ArrayList<Object>(array.size());
         for (int i = 0; i < array.size(); i++) {
-            values.add(raw(array, i, type.getElementType()));
+            values.add(raw(array, i, elementType));
         }
         return new ColumnValue.ArrayValue(values);
     }
 
-    private static ColumnValue.MapValue map(InternalMap map, MapType type) {
+    private static ColumnValue vector(InternalVector vector, VectorType type) {
+        if (vector.size() != type.getLength()) {
+            throw new IllegalArgumentException("Paimon vector dimension differs from its declaration");
+        }
+        for (int i = 0; i < vector.size(); i++) {
+            if (vector.isNullAt(i)) {
+                throw new IllegalArgumentException("Paimon vector elements cannot be null");
+            }
+        }
+        // SDK vectors use primitive coordinates; the column itself may still be SQL NULL.
+        // Preserve the same float/double vs ARRAY mapping as the published column declaration.
+        DataType elementType = type.getElementType();
+        return switch (elementType.getTypeRoot()) {
+            case FLOAT -> new ColumnValue.VectorValue(vector.toFloatArray());
+            case DOUBLE -> new ColumnValue.DoubleVectorValue(vector.toDoubleArray());
+            case BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT -> elements(vector, elementType);
+            default -> throw new IllegalArgumentException("Unsupported Paimon vector element: " + elementType);
+        };
+    }
+
+    private static ColumnValue.MapValue map(InternalMap map, DataType keyType, DataType valueType) {
         var keys = map.keyArray();
         var values = map.valueArray();
         var entries = new LinkedHashMap<Object, Object>();
+        // Match the write side's SQL key identity: binary arrays compare by bytes.
+        var binaryKeys = switch (keyType.getTypeRoot()) {
+            case BINARY, VARBINARY -> new HashSet<ByteBuffer>(map.size());
+            default -> null;
+        };
         for (int i = 0; i < map.size(); i++) {
-            entries.put(raw(keys, i, type.getKeyType()), raw(values, i, type.getValueType()));
+            Object key = raw(keys, i, keyType);
+            if (key == null) throw new IllegalArgumentException("Map keys must not be null");
+            boolean duplicate = binaryKeys == null ? entries.containsKey(key)
+                    : !binaryKeys.add(ByteBuffer.wrap((byte[]) key));
+            if (duplicate) {
+                throw new IllegalArgumentException("Paimon MAP contains duplicate keys");
+            }
+            entries.put(key, raw(values, i, valueType));
         }
         return new ColumnValue.MapValue(entries);
     }

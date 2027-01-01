@@ -121,7 +121,7 @@ public class SecurityPolicyApplier {
         }
         var physicalToLogical = plan.physicalToLogicalDynamicTables();
         var authorization = accessControlEnforcer.authorizeReadRelations(plan.readRelations(), session.userIdentity(),
-                physicalToLogical, session.internalMaterializationExecution(), metadataScopes);
+                physicalToLogical, session.internalMaterializationExecution(), metadataScopes, session.queryAuthority());
         ObservedQueryPolicies observations = new ObservedQueryPolicies();
         PlannedQuery protectedPlan = plan
                 .applyAuthorizedMasks(columnMaskApplier.withAuthorityMapping(physicalToLogical)

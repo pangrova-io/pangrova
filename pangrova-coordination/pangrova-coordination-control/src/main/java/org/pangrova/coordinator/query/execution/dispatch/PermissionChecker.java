@@ -81,10 +81,14 @@ public final class PermissionChecker {
             }
             var target = StatementTableTargets.resolve(stmt, context);
             checkReservedDynamicTableGeneration(stmt, target);
-            accessControl.checkCanSelectFromTable(user, target.catalog(), target.schema(), target.table());
-            if (stmt instanceof org.pangrova.parser.api.ast.statement.DataQualityStatement.Create
-                    || stmt instanceof org.pangrova.parser.api.ast.statement.DataQualityStatement.Drop) {
-                accessControl.checkCanAlterTable(user, target.catalog(), target.schema(), target.table());
+            if (stmt instanceof org.pangrova.parser.api.ast.statement.DataQualityStatement.Run) {
+                accessControl.checkQualityRun(user, context.tenantId(),
+                        target.catalog(), target.schema(), target.table());
+            } else {
+                boolean mutation = stmt instanceof org.pangrova.parser.api.ast.statement.DataQualityStatement.Create
+                        || stmt instanceof org.pangrova.parser.api.ast.statement.DataQualityStatement.Drop;
+                accessControl.checkQualityRuleMetadata(user, context.tenantId(),
+                        target.catalog(), target.schema(), target.table(), mutation);
             }
             return;
         }
@@ -333,8 +337,9 @@ public final class PermissionChecker {
             ac.checkCanDropView(user, c, s, t);
         } else if (stmt instanceof DropTableStatement) {
             ac.checkCanDropTable(user, c, s, t);
-        } else if (stmt instanceof CreateTableStatement || stmt instanceof CreateTableAsSelectStatement
-                || stmt instanceof ExternalTableStatement.Register) {
+        } else if (stmt instanceof ExternalTableStatement) {
+            ac.checkExternalRegistration(user, c, s, t, stmt instanceof ExternalTableStatement.Register);
+        } else if (stmt instanceof CreateTableStatement || stmt instanceof CreateTableAsSelectStatement) {
             ac.checkCanCreateTable(user, c, s, t);
         } else if (stmt instanceof AlterTableStatement.RenameTable rename) {
             var target = QualifiedTableNames.resolveRenameTarget(rename.newName().parts(), source);

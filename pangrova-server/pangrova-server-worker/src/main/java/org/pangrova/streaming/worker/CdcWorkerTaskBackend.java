@@ -1,5 +1,6 @@
 package org.pangrova.streaming.worker;
 
+import org.pangrova.protocol.catalog.IcebergWriteTaskContract.Head;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.cdc.CdcSourceIncarnation;
@@ -46,7 +47,7 @@ import java.util.function.LongSupplier;
  * acknowledges a source offset.</p>
  */
 @Experimental
-public final class CdcWorkerTaskBackend implements WorkerExecutedTaskBackend {
+public final class CdcWorkerTaskBackend implements WorkerExecutedTaskBackend.ManagedCdc {
 
     private static final Logger LOG = LoggerFactory.getLogger(CdcWorkerTaskBackend.class);
     private static final int MAX_ERROR_MESSAGE_LENGTH = 4096;
@@ -82,7 +83,16 @@ public final class CdcWorkerTaskBackend implements WorkerExecutedTaskBackend {
     }
 
     @Override
-    public synchronized long create(TaskRequest request) {
+    public long create(TaskRequest request) {
+        return create(request, Optional.empty());
+    }
+
+    @Override
+    public long createManaged(TaskRequest request, Head head) {
+        return create(request, Optional.of(head));
+    }
+
+    private synchronized long create(TaskRequest request, Optional<Head> head) {
         if (closed) {
             throw new IllegalStateException("Worker CDC backend is closed");
         }
@@ -104,7 +114,7 @@ public final class CdcWorkerTaskBackend implements WorkerExecutedTaskBackend {
         }
         CdcRangeIngestSpec spec = spec(request, binding);
         long handle = nextHandle.incrementAndGet();
-        sessions.put(handle, new Session(request, spec));
+        sessions.put(handle, new Session(request, spec, head));
         return handle;
     }
 
@@ -183,6 +193,7 @@ public final class CdcWorkerTaskBackend implements WorkerExecutedTaskBackend {
     private final class Session {
         private final TaskRequest request;
         private final CdcRangeIngestSpec spec;
+        private final Optional<Head> head;
         private final AtomicBoolean cancelled = new AtomicBoolean();
         private final CountDownLatch terminal = new CountDownLatch(1);
         private boolean started;
@@ -191,7 +202,8 @@ public final class CdcWorkerTaskBackend implements WorkerExecutedTaskBackend {
         private volatile byte[] terminalReport;
         private volatile List<byte[]> stagedFragments = List.of();
 
-        private Session(TaskRequest request, CdcRangeIngestSpec spec) {
+        private Session(TaskRequest request, CdcRangeIngestSpec spec, Optional<Head> head) {
+            this.head = head;
             this.request = request;
             this.spec = spec;
         }
@@ -274,7 +286,8 @@ public final class CdcWorkerTaskBackend implements WorkerExecutedTaskBackend {
             try {
                 requireActive();
                 CdcRangeIngestResult result;
-                try (var opened = resources.open(request, spec)) {
+                try (var opened = head.isPresent()
+                        ? resources.openManaged(request, spec, head.orElseThrow()) : resources.open(request, spec)) {
                     requireActive();
                     if (!opened.converter().formatId().equals(request.getCdcIngest().getFormatId())) {
                         throw new IllegalArgumentException("CDC Worker converter differs from its admitted format");
@@ -282,8 +295,9 @@ public final class CdcWorkerTaskBackend implements WorkerExecutedTaskBackend {
                     Set<CdcWriteOperation> allowed = Set.copyOf(request.getCdcIngest().getAllowedOperationsList());
                     var writer = ScopedCdcRangeWriter.restrict(opened.writer(), operation -> allowed.contains(
                             CdcWriteOperation.valueOf("CDC_WRITE_OPERATION_" + operation.name())));
+                    // A managed Iceberg append owns one sealed file allocation across every short poll.
                     result = new CdcRangeIngestor(spec, opened.sourceReader(), opened.converter(), writer,
-                            this::stopRequested).ingest();
+                            this::stopRequested).ingest(head.isPresent() || writer.requiresSingleRange());
                 }
                 requireActive();
                 report = WorkerTerminalTaskReports.workerExecuted(request, CdcWorkerEventTimeReport.from(result));

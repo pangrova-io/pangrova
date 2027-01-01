@@ -61,13 +61,18 @@ if [[ "$JAVA_VERSION" -lt 17 ]]; then
     exit 1
 fi
 
-# The service ships as a shaded executable JAR; fall back to the role runtime
-# classpath when a lib/shuffle distribution is installed instead.
+# Distribution and reactor builds both launch the exact shaded executable.
+# A directory wildcard would load any leftover jars from an older installation.
 MODULE="pangrova-shuffle/pangrova-shuffle-service"
 TARGET="$PANGROVA_HOME/$MODULE/target"
 PROPERTIES="$TARGET/maven-archiver/pom.properties"
 if [[ -d "$PANGROVA_HOME/lib/shuffle" ]]; then
-    CLASSPATH="$PANGROVA_HOME/lib/shuffle/*"
+    EXECUTABLES=("$PANGROVA_HOME"/lib/shuffle/pangrova-shuffle-service-*-exec.jar)
+    if [[ ${#EXECUTABLES[@]} -ne 1 || ! -f "${EXECUTABLES[0]}" ]]; then
+        echo "ERROR: Expected one Shuffle service executable in lib/shuffle." >&2
+        exit 1
+    fi
+    CLASSPATH="${EXECUTABLES[0]}"
 elif [[ -f "$PROPERTIES" ]]; then
     VERSION="$(sed -n 's/^version=//p' "$PROPERTIES")"
     EXEC_JAR="$TARGET/pangrova-shuffle-service-${VERSION}-exec.jar"

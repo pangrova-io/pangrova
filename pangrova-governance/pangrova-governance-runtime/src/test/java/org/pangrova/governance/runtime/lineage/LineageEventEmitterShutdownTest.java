@@ -90,6 +90,46 @@ class LineageEventEmitterShutdownTest {
     }
 
     @Test
+    void lostAcknowledgementAfterAcceptanceDoesNotReleaseTheLiveClaim() throws InterruptedException {
+        var fact = new QueryLineageFact("test-deployment", "query", LineageEventType.START,
+                1000, "SELECT 1", null, QueryLineageMetadata.empty());
+        var attempted = new CountDownLatch(1);
+        var releases = new java.util.concurrent.atomic.AtomicInteger();
+        var outbox = new QueryLineageOutbox() {
+            private boolean claimed;
+
+            @Override public void append(QueryLineageFact event) {
+                throw new AssertionError("The original fact was already committed");
+            }
+
+            @Override public Optional<Delivery> claim(String namespace, Duration lease) {
+                if (claimed) return Optional.empty();
+                claimed = true;
+                return Optional.of(new Delivery(fact, 1));
+            }
+
+            @Override public void acknowledge(Delivery delivery) {
+                attempted.countDown();
+                throw new IllegalStateException("Meta acknowledgement unknown");
+            }
+
+            @Override public void release(Delivery delivery) {
+                releases.incrementAndGet();
+                claimed = false;
+            }
+
+            @Override public long pendingCount() { return 1; }
+        };
+        var backend = new ImmediateBackend();
+        emitter = new LineageEventEmitter(backend, outbox, fact.namespace());
+        assertThat(attempted.await(5, TimeUnit.SECONDS)).isTrue();
+        emitter.close();
+        assertThat(emitter.shutdownTimedOut()).isFalse();
+        assertThat(releases).hasValue(0);
+        assertThat(backend.received).extracting(LineageEvent::runId).containsExactly("query");
+    }
+
+    @Test
     void committedLocalAndJournalFactsWakeTheSameOrderedDeliveryOwner() throws InterruptedException {
         var backend = new ImmediateBackend();
         var outbox = new OrderedOutbox();

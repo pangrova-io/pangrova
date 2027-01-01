@@ -1,5 +1,7 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.connector.api.metadata.ManagedPaimonCatalogProperties;
+import org.pangrova.common.client.query.PublicQuerySettingSchema;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
@@ -47,6 +49,12 @@ public class PaimonConnectorFactory implements ConnectorFactory {
     }
 
     @Override
+    public Map<String, PublicQuerySettingSchema.Rule> publicQuerySettings(
+            PublicQuerySettingSchema.CatalogResourceBounds bounds) {
+        return bounds.eagerFirstStripeDeclaration();
+    }
+
+    @Override
     public int apiVersion() {
         return ConnectorFactoryContract.CURRENT_API_VERSION;
     }
@@ -67,7 +75,7 @@ public class PaimonConnectorFactory implements ConnectorFactory {
     @Override
     public void validateConfiguration(Map<String, String> config) {
         String warehouse = config.getOrDefault("warehouse", "");
-        if ("pangrova".equals(config.get(METASTORE_KEY))) {
+        if (ManagedPaimonCatalogProperties.usesMeta(config)) {
             if (!warehouse.startsWith("s3://") && !warehouse.startsWith("oss://")) {
                 throw new IllegalArgumentException("Paimon accepted snapshot reads require an S3 or OSS warehouse");
             }
@@ -104,14 +112,17 @@ public class PaimonConnectorFactory implements ConnectorFactory {
         var external = context == null
                 ? java.util.Optional.<org.pangrova.connector.api.metadata.ExternalSourceRegistrationService>empty()
                 : context.externalSourceRegistration();
-        if ("pangrova".equals(config.get(METASTORE_KEY))) {
+        if (ManagedPaimonCatalogProperties.usesMeta(config)) {
             var managed = context.managedSourceCatalog();
-            var host = managed.map(source -> {
-                if (!(source instanceof org.pangrova.protocol.catalog.PaimonServingCatalog.Provider provider)) {
-                    throw new IllegalStateException("Paimon serving requires its catalog publication authority");
-                }
-                return provider.paimonServingCatalog();
-            });
+            var host = context instanceof org.pangrova.protocol.catalog.PaimonServingCatalog.InsertContext initial
+                    ? java.util.Optional.<org.pangrova.protocol.catalog.PaimonServingCatalog>of(initial)
+                    : managed.map(source -> {
+                        if (!(source instanceof org.pangrova.protocol.catalog.PaimonServingCatalog.Provider provider)) {
+                            throw new IllegalStateException(
+                                    "Paimon serving requires its catalog publication authority");
+                        }
+                        return provider.paimonServingCatalog();
+                    });
             var compaction = managed.filter(PaimonCompactionAuthority.Provider.class::isInstance)
                     .map(PaimonCompactionAuthority.Provider.class::cast)
                     .map(PaimonCompactionAuthority.Provider::paimonCompactionAuthority);

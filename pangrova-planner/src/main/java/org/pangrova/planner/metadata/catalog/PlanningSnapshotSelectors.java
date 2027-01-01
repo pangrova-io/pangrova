@@ -3,6 +3,7 @@ import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
+import org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata.RealtimeHistoryBase;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
@@ -49,7 +50,7 @@ public final class PlanningSnapshotSelectors {
         });
         return new SelectedSession(session.getUser(), session.getCatalog(), session.getSchema(),
                 Map.copyOf(properties), session.getQueryAuthority(), Map.copyOf(discoveries),
-                Map.of(), Map.of(), selectCheck(session));
+                Map.of(), Map.of(), selectCheck(session), Optional.empty());
     }
 
     /**
@@ -95,7 +96,28 @@ public final class PlanningSnapshotSelectors {
         }
         var bound = (SelectedSession) bind(session, snapshots);
         return new SelectedSession(bound.user(), bound.catalog(), bound.schema(),
-                bound.properties(), bound.queryAuthority(), Map.of(), exact, metadata, Optional.empty());
+                bound.properties(), bound.queryAuthority(), Map.of(), exact, metadata, Optional.empty(), Optional.empty());
+    }
+
+    /** This selector lives only inside an authenticated Dataset compiler invocation. */
+    public static ConnectorSession bindHistory(ConnectorSession session, Map<String, Long> snapshots,
+            RealtimeHistoryBase history) {
+        var read = history.requireAdmission();
+        var owner = session.getQueryAuthority().orElseThrow();
+        if (owner.isClosed() || !owner.queryId().equals(read.queryPin().orElseThrow().queryId())
+                || !read.principal().equals(session.getUser())
+                || !read.tenant().equals(session.getProperties().get("tenant_id"))) {
+            throw new SecurityException("Historical metadata requires its original query owner");
+        }
+        var bound = (SelectedSession) bindExactSources(session, snapshots,
+                Map.of(read.name(), history.selection()), Map.of());
+        return new SelectedSession(bound.user(), bound.catalog(), bound.schema(), bound.properties(),
+                bound.queryAuthority(), Map.of(), bound.exactSelections(), Map.of(), Optional.empty(),
+                Optional.of(history));
+    }
+
+    public static Optional<RealtimeHistoryBase> history(ConnectorSession session) {
+        return session instanceof SelectedSession selected ? selected.history() : Optional.empty();
     }
 
     /** A complete selected declaration need not invent field IDs when the format has not proved them. */
@@ -107,6 +129,25 @@ public final class PlanningSnapshotSelectors {
             throw new IllegalArgumentException("Exact source requires complete selected physical table identity");
         }
         return identity;
+    }
+
+    /** A retained FILE policy selection must be the sole original source on this query. */
+    public static Optional<ConnectorReadSelection> retainedFile(ConnectorSession session, QualifiedTableName name) {
+        var exact = exactSelections(session);
+        if (exact.size() != 1 || !exact.containsKey(name) || history(session).isPresent()
+                || !metadataOnlyDeployments(session).isEmpty()) return Optional.empty();
+        var selected = exact.get(name);
+        if (!(selected.handle() instanceof org.pangrova.connector.api.metadata.SelectedTableRead.RetainedFilePin pin)) {
+            return Optional.empty();
+        }
+        if (!ConnectorFormat.LANCE.formatName().equals(requireExactTableIdentity(selected).format())
+                || session.getQueryAuthority().filter(owner -> !owner.isClosed() && owner.queryId().equals(pin.queryId())).isEmpty()
+                || selected.declaration().requireExactDeclaration().fileColumns().stream().noneMatch(
+                        field -> field.columnName().equals(pin.column()) && field.storage()
+                                == org.pangrova.connector.api.enums.FileColumnStorageMode.MANAGED)) {
+            throw new SecurityException("Different retained FILE policy owner or declaration");
+        }
+        return Optional.of(selected);
     }
 
     static Map<QualifiedTableName, ConnectorReadSelection> exactSelections(ConnectorSession session) {
@@ -133,7 +174,7 @@ public final class PlanningSnapshotSelectors {
         return selected.isEmpty() && exact.isEmpty() && selectCheck(source).isEmpty()
                 ? frozen : new SelectedSession(frozen.getUser(),
                 frozen.getCatalog(), frozen.getSchema(), frozen.getProperties(), frozen.getQueryAuthority(), selected,
-                exact, metadataOnlyDeployments(source), selectCheck(source));
+                exact, metadataOnlyDeployments(source), selectCheck(source), history(source));
     }
 
     /** Preserves only the engine's in-memory check, never a client session property. */
@@ -141,7 +182,7 @@ public final class PlanningSnapshotSelectors {
             ConnectorReadDiscovery.SelectCheck check) {
         return new SelectedSession(session.getUser(), session.getCatalog(), session.getSchema(),
                 session.getProperties(), session.getQueryAuthority(), discoveries(session), exactSelections(session),
-                metadataOnlyDeployments(session), Optional.of(check));
+                metadataOnlyDeployments(session), Optional.of(check), history(session));
     }
 
     static Optional<ConnectorReadDiscovery.SelectCheck> selectCheck(ConnectorSession session) {
@@ -202,7 +243,8 @@ public final class PlanningSnapshotSelectors {
             Map<QualifiedTableName, ConnectorReadDiscovery> discoveries,
             Map<QualifiedTableName, ConnectorReadSelection> exactSelections,
             Map<QualifiedTableName, SourceCatalogDeployment> metadataOnlyDeployments,
-            Optional<ConnectorReadDiscovery.SelectCheck> externalSelectCheck) implements ConnectorSession {
+            Optional<ConnectorReadDiscovery.SelectCheck> externalSelectCheck,
+            Optional<RealtimeHistoryBase> history) implements ConnectorSession {
         @Override public String getUser() { return user; }
         @Override public Optional<String> getCatalog() { return catalog; }
         @Override public Optional<String> getSchema() { return schema; }

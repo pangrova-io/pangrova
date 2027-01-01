@@ -1,16 +1,42 @@
 package org.pangrova.testing.integration.e2e.file;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.ws.rs.core.Response;
+import jakarta.ws.rs.core.StreamingOutput;
+import org.eclipse.jetty.server.Server;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.file.access.FileGrantAudit;
+import org.pangrova.file.access.FileSpaceAccessService;
 import org.pangrova.file.api.access.FileAccessGrant;
-import org.pangrova.persistence.security.postgresql.audit.JdbcAuditEventWriter;
+import org.pangrova.file.api.enums.FileSpaceType;
+import org.pangrova.file.api.space.FileSpaceDefinition;
+import org.pangrova.filesystem.api.object.FileDeleteCondition;
+import org.pangrova.filesystem.api.object.FileListing;
+import org.pangrova.filesystem.api.object.FileStat;
+import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.persistence.file.api.space.FileSpaceRegistry;
+import org.pangrova.persistence.security.api.audit.QueryableAuditEventWriter;
 import org.pangrova.security.api.audit.AuditEvent;
 import org.pangrova.security.api.audit.AuditEventQuery;
 import org.pangrova.security.api.enums.AuditEventType;
+import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.server.coordinator.bootstrap.MetaFileFixture;
+import org.pangrova.transport.http.EmbeddedHttpServerFactory;
+import org.pangrova.worker.file.FileSpaceFileResource;
+import org.pangrova.worker.file.ObjectStoreAccessorFactory;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -18,29 +44,6 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-
-import com.fasterxml.jackson.databind.ObjectMapper;
-import jakarta.ws.rs.core.Response;
-import jakarta.ws.rs.core.StreamingOutput;
-import org.junit.jupiter.api.BeforeEach;
-import org.pangrova.testing.testkit.postgres.PostgresTestDatabases;
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
-import org.pangrova.common.enums.PangrovaErrorCode;
-import org.pangrova.common.exception.PangrovaException;
-import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.file.access.FileSpaceAccessService;
-import org.pangrova.file.access.FileGrantAudit;
-import org.pangrova.security.api.identity.UserIdentity;
-import org.pangrova.filesystem.api.profile.StorageProfile;
-import org.pangrova.common.enums.StorageType;
-import org.pangrova.filesystem.api.object.FileDeleteCondition;
-import org.pangrova.filesystem.api.object.FileListing;
-import org.pangrova.file.api.space.FileSpaceDefinition;
-import org.pangrova.file.api.enums.FileSpaceType;
-import org.pangrova.filesystem.api.object.FileStat;
-import org.pangrova.worker.file.FileSpaceFileResource;
-import org.pangrova.worker.file.ObjectStoreAccessorFactory;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -50,11 +53,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * authorizes a user and signs a credential-free descriptor, and the Worker
  * consumes that exact wire form to move bytes.
  */
-@org.testcontainers.junit.jupiter.Testcontainers
 class FileSpaceControlPlaneContractE2ETest {
-    @org.testcontainers.junit.jupiter.Container
-    private static final org.testcontainers.containers.PostgreSQLContainer<?> POSTGRES =
-            new org.testcontainers.containers.PostgreSQLContainer<>("postgres:16-alpine");
+    private final Server server = new Server(0);
+    private MetaFileFixture meta;
 
     private static final String SECRET = "file-space-e2e-secret";
     private static final long NOW = 1_000_000L;
@@ -65,68 +66,43 @@ class FileSpaceControlPlaneContractE2ETest {
     Path root;
 
     private final ObjectMapper mapper = JsonMapperFactory.create();
-    private org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry spaces;
-    private org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry profiles;
+    private FileSpaceRegistry spaces;
     private FileSpaceAccessService coordinator;
     private FileSpaceFileResource worker;
-    private JdbcAuditEventWriter audit;
+    private QueryableAuditEventWriter audit;
 
     @BeforeEach
     void setUp() throws Exception {
-        var administrator = new org.postgresql.ds.PGSimpleDataSource();
-        administrator.setURL(POSTGRES.getJdbcUrl());
-        administrator.setUser(POSTGRES.getUsername());
-        administrator.setPassword(POSTGRES.getPassword());
-        var source = PostgresTestDatabases.create(administrator, "file_issuer");
-        org.pangrova.persistence.jdbc.migration.SchemaMigrationRunner.migrate(source);
-        var tenants = new org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore(source);
-
-        tenants.createTenant(new org.pangrova.security.api.tenant.Tenant("tenant-a", "File contract tests",
-                org.pangrova.security.api.enums.TenantStatus.ACTIVE,
-                new org.pangrova.security.api.tenant.ResourceQuota(0, 0, 0, 0, 0, 0, 0, 0),
-                List.of(), List.of(), "", Map.of(), Instant.EPOCH, "fixture"));
-        tenants.addUserToTenant("tenant-a", "alice", org.pangrova.security.api.enums.TenantRole.MEMBER);
-        spaces = new org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry(source);
-        profiles = new org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry(source);
-        assertThat(profiles.createIfAbsent(new StorageProfile("local", StorageType.LOCAL, root.toString(), "",
+        server.start();
+        meta = MetaFileFixture.spaces(root);
+        meta.startControlPlane(EmbeddedHttpServerFactory.getPort(server));
+        spaces = meta.spaces();
+        var profiles = meta.profiles();
+        var storage = Files.createDirectory(root.resolve("data"));
+        assertThat(profiles.createIfAbsent(new StorageProfile("local", StorageType.LOCAL, storage.toString(), "",
                 "", "", Map.of(), Map.of()))).isTrue();
         for (FileSpaceType type : List.of(FileSpaceType.VOLUME, FileSpaceType.STAGE)) {
             spaces.create(new FileSpaceDefinition(type, "media", "raw", "landing", false,
                     "local", "", type == FileSpaceType.STAGE, "", "alice"), false);
         }
-        var roles = new org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore(source);
-        roles.createRole(org.pangrova.security.api.policy.Role.of("file_contract"));
-        roles.grantRoleToUser(org.pangrova.security.api.policy.UserRoleAssignment.of("alice", "file_contract"));
-        var grants = new org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore(source);
-        for (var privilege : List.of(org.pangrova.security.api.enums.Privilege.READ_VOLUME,
-                org.pangrova.security.api.enums.Privilege.WRITE_VOLUME)) {
-            grants.addGrant(org.pangrova.security.api.policy.PrivilegeGrant.of("file_contract", privilege,
-                    "VOLUME", "media", "raw", "landing", null));
-        }
-        for (var privilege : List.of(org.pangrova.security.api.enums.Privilege.USAGE_STAGE,
-                org.pangrova.security.api.enums.Privilege.READ_STAGE, org.pangrova.security.api.enums.Privilege.WRITE_STAGE)) {
-            grants.addGrant(org.pangrova.security.api.policy.PrivilegeGrant.of("file_contract", privilege,
-                    "STAGE", "media", "raw", "landing", null));
-        }
-        var authorization = new org.pangrova.security.policy.authorization.DynamicRbacAccessControl(grants, roles,
-                new org.pangrova.security.rowfilter.RowLevelSecurityFilter(
-                        new org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore(source)),
-                new org.pangrova.security.mask.ColumnMaskingProcessor(
-                        new org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore(source)));
-        audit = new JdbcAuditEventWriter(source);
+        meta.change(true, "VOLUME", "landing", "reader", "READ_VOLUME", "WRITE_VOLUME");
+        meta.change(true, "STAGE", "landing", "reader", "USAGE_STAGE", "READ_STAGE", "WRITE_STAGE");
+        audit = meta.audit();
         var context = new FileSpaceAccessService.FileSpaceAccessContext("local",
                 Duration.ofMinutes(5), () -> NOW, () -> List.of("http://worker:8080"),
-                new FileGrantAudit(audit), SECRET,
-                new org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceAuthority(source,
-                        new org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore(source)));
-        coordinator = new FileSpaceAccessService(spaces, profiles, authorization, context);
+                new FileGrantAudit(audit), SECRET, meta.subjects());
+        coordinator = new FileSpaceAccessService(spaces, profiles, meta.authorization(), context);
         worker = new FileSpaceFileResource(ObjectStoreAccessorFactory.discover(), SECRET, mapper,
                 () -> NOW, audit);
     }
 
     @org.junit.jupiter.api.AfterEach
-    void closeWorker() {
-        if (worker != null) worker.close();
+    void closeWorker() throws Exception {
+        try (var fixture = meta) {
+            if (worker != null) worker.close();
+        } finally {
+            server.stop();
+        }
     }
 
     @Test

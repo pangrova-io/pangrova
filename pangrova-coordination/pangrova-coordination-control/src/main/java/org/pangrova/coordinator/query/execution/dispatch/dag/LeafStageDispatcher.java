@@ -23,6 +23,7 @@ import org.pangrova.protocol.catalog.NativeOfficialIndexReadCodec;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
 import org.pangrova.protocol.v2.ResultColumnLogicalType;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableStageRuntime;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.OriginalResultIssuanceGate;
@@ -137,7 +138,7 @@ final class LeafStageDispatcher {
             List<Long> partitionWork,
             Optional<java.util.function.Predicate<WorkerInfo>> writePlacement,
             boolean hasArtifacts,
-            int taskCount) {}
+            int taskCount,List<TaskRequestFactory.FrozenStagePlan> literalPlans) {}
 
     java.util.function.Supplier<List<DAGDispatchEngine.PartitionDispatch>> prepareLeafDispatch(
             LeafDispatch input, DurablePartitionRequest.StageRequestPlan durablePlan, boolean allowCapacityDeferral) {
@@ -181,7 +182,8 @@ final class LeafStageDispatcher {
                 throw new IllegalStateException("artifact retrieval plan has no durable metadata resolver");
             }
             artifactBindingResolver.retainSnapshotPinsForExecution(
-                    input.session().tenantId(), input.execution().executionId(), templates);
+                    input.session().tenantId(), input.execution().executionId(), templates,
+                    input.execution() instanceof StageExecutionContext.Live l ? l.queryAnchor().map(a->new PublishedGenerationBindingResolver.LiveRead(a,l.principal())):Optional.empty());
         }
         for (int first = 0; first < prepared.taskCount();) {
             int last = first + Math.min(QueryStateJournal.MAX_TASK_ISSUANCE_BATCH, prepared.taskCount() - first);
@@ -305,7 +307,8 @@ final class LeafStageDispatcher {
         int taskCount = prepared.registration().expectedProducerCount();
         var candidates = placeCompleteCohort(placement, taskCount, taskCount, prepared::partitionWork,
                 (partition, work, windowWork, assigned) -> placement.selectMatchingCohortWorker(
-                        prepared.tenant(), List.of(), List.of(), work, windowWork, assigned, qualification),
+                        prepared.tenant(), List.of(), List.of(), work, windowWork, assigned,
+                        qualification.and(LeafStageDispatcher::remoteTransport)),
                 (partition, worker, grant) -> prepared.request(
                         partition, grant, deadline, now, registered.allocation(), registered.handle()));
         var issued = partitions.dispatchRecoveredAdaptiveCompute(candidates, registered.issuance(), onCommitted);
@@ -325,7 +328,8 @@ final class LeafStageDispatcher {
         int partitions = gate.partitionCount();
         return placeCompleteCohort(placement, partitions, partitions, gate::partitionWork,
                 (partition, work, windowWork, assigned) -> placement.selectMatchingCohortWorker(
-                        gate.tenantId(), List.of(), List.of(), work, windowWork, assigned, qualification),
+                        gate.tenantId(), List.of(), List.of(), work, windowWork, assigned,
+                        qualification.and(LeafStageDispatcher::remoteTransport)),
                 (partition, worker, grant) -> gate.preparePartition(partition, grant, deadline, now));
     }
 
@@ -382,7 +386,18 @@ final class LeafStageDispatcher {
         boolean hasArtifactBindings = input.boundPlan().operatorBindings().stream()
                 .anyMatch(binding -> binding.getArtifactsCount() > 0);
         var artifactGroups = hasArtifactBindings ? groupSourceObjects(splits) : List.<SourceObjectSplits>of();
-        int taskCount = taskCount(input, shuffleConfig, leafStage, hasArtifactBindings, artifactGroups.size());
+        int ordinaryCount = taskCount(input, shuffleConfig, leafStage, hasArtifactBindings, artifactGroups.size());
+        List<TaskRequestFactory.FrozenStagePlan> literalPlans=List.of();
+        if(ordinaryCount==1 && plan.stageId()==0 && shuffleConfig==null && splits.isEmpty() && input.writeConfig()!=null
+                && !hasArtifactBindings && input.boundPlan().operatorBindings().isEmpty() && !input.distributedRetrieval()
+                && input.synchronousInsert().isEmpty() && input.indexReadWorker().isEmpty()
+                && input.dag().findDownstreamEdge(plan.stageId())==null
+                && input.execution() instanceof StageExecutionContext.Live live && live.sdkWrite().isPresent()) {
+            literalPlans=live.sdkWrite().orElseThrow().closedLiteralPartitions(
+                    com.google.protobuf.ByteString.copyFrom(input.boundPlan().planBytes()),input.workerSelector().activeWorkerCount())
+                    .stream().map(wire -> new TaskRequestFactory.FrozenStagePlan(wire.toByteArray())).toList();
+        }
+        int taskCount = literalPlans.isEmpty() ? ordinaryCount : literalPlans.size();
         if (input.writeConfig() != null && input.execution() instanceof StageExecutionContext.Live live) {
             live.sdkWrite().ifPresent(sdk -> sdk.requireWriterCohort(taskCount));
         }
@@ -412,7 +427,7 @@ final class LeafStageDispatcher {
                 ExchangeSourceBuilder.prepare(plan, input.dag(), input.dispatched()),
                 input.workerSelector().bindStagePlacement(input.session().tenantId()),
                 shuffleConfig, partitionedSplits, partitionFilePaths, work, originalOssReplacement(input),
-                hasArtifactBindings, taskCount);
+                hasArtifactBindings, taskCount,literalPlans);
     }
 
     private static void requireOriginalIndexPlacement(LeafDispatch input, int taskCount,
@@ -554,7 +569,7 @@ final class LeafStageDispatcher {
         if (nativeIndex.isPresent()) {
             return prepared.placement().selectMatchingCohortWorker(input.session().tenantId(),
                     prepared.partitionFilePaths().get(partition), bindings, work, windowWork, assigned,
-                    nativeIndex.orElseThrow());
+                    withReadTransport(prepared, nativeIndex).orElseThrow());
         }
         var replacement = prepared.writePlacement();
         if (replacement.isPresent()) {
@@ -562,7 +577,7 @@ final class LeafStageDispatcher {
         }
         var stageWriter = frozenStageWriter(input);
         if (stageWriter.isPresent()) return selectFrozenStageWriter(input, prepared, stageWriter.orElseThrow());
-        var retained = retainedFormatPlacement(input, prepared, partition);
+        var retained = readPlacement(input, prepared, partition);
         if (retained.isPresent()) {
             return prepared.placement().selectMatchingCohortWorker(input.session().tenantId(),
                     prepared.partitionFilePaths().get(partition), bindings, work, windowWork, assigned,
@@ -576,6 +591,34 @@ final class LeafStageDispatcher {
         return prepared.placement().selectCohortWorker(input.session().tenantId(),
                 work > 0 ? prepared.partitionFilePaths().get(partition) : List.of(),
                 bindings, work, windowWork, assigned);
+    }
+
+    private Optional<Predicate<WorkerInfo>> readPlacement(LeafDispatch input, PreparedDispatch prepared,
+            int partition) {
+        var retained = retainedFormatPlacement(input, prepared, partition);
+        if (input.writeConfig() != null || input.indexReadWorker().isPresent()
+                || input.synchronousInsert().isPresent()) return retained;
+        return withReadTransport(prepared, retained);
+    }
+
+    private Optional<Predicate<WorkerInfo>> withReadTransport(PreparedDispatch prepared,
+            Optional<Predicate<WorkerInfo>> role) {
+        return requireReadTransport(role, remoteShuffle && prepared.shuffleConfig() != null,
+                prepared.exchangeInputs().hasExternal());
+    }
+
+    // A REMOTE deployment also runs ordinary tasks. Only actual external inputs and outputs
+    // require a private listener, before an individual or complete cohort is durably issued.
+    static Optional<Predicate<WorkerInfo>> requireReadTransport(Optional<Predicate<WorkerInfo>> role,
+            boolean producer, boolean consumer) {
+        if (!producer && !consumer) return role;
+        Predicate<WorkerInfo> transport = LeafStageDispatcher::remoteTransport;
+        return Optional.of(role.map(transport::and).orElse(transport));
+    }
+
+    private static boolean remoteTransport(WorkerInfo worker) {
+        var installed = worker.shuffleDeployment();
+        return worker.copyTaskTlsPort() > 0 && installed != null && "REMOTE".equals(installed.mode());
     }
 
     private Optional<java.util.function.Predicate<WorkerInfo>> retainedFormatPlacement(
@@ -685,7 +728,7 @@ final class LeafStageDispatcher {
         if (nativeIndex.isPresent()) {
             return prepared.placement().selectMatchingScanWorker(input.session().tenantId(),
                     prepared.partitionFilePaths().get(partition), bindings, work, windowWork,
-                    nativeIndex.orElseThrow());
+                    withReadTransport(prepared, nativeIndex).orElseThrow());
         }
         var replacement = prepared.writePlacement();
         if (replacement.isPresent()) {
@@ -693,7 +736,7 @@ final class LeafStageDispatcher {
         }
         var stageWriter = frozenStageWriter(input);
         if (stageWriter.isPresent()) return selectFrozenStageWriter(input, prepared, stageWriter.orElseThrow());
-        var retained = retainedFormatPlacement(input, prepared, partition);
+        var retained = readPlacement(input, prepared, partition);
         if (retained.isPresent()) {
             return prepared.placement().selectMatchingScanWorker(input.session().tenantId(),
                     prepared.partitionFilePaths().get(partition), input.boundPlan().operatorBindings(),
@@ -796,10 +839,10 @@ final class LeafStageDispatcher {
             });
             var request = stampMaterialization(input.execution(), TaskRequestFactory.buildDmlWriteRequest(
                     new TaskRequestFactory.DmlWriteTask(
-                            input.session(), prepared.stagePlan(),
+                            input.session(), prepared.literalPlans().isEmpty()?prepared.stagePlan():prepared.literalPlans().get(partition),
                             dmlResourceGrant(input, limit), sources, taskBindings,
                             taskSplits, input.writeConfig(),
-                            taskTimeoutSeconds, attempt)));
+                            taskTimeoutSeconds, attempt), prepared.literalPlans().isEmpty()?0:partition));
             input.synchronousInsert().ifPresent(proof -> proof.requireTask(request.taskRequest()));
             return request;
         }

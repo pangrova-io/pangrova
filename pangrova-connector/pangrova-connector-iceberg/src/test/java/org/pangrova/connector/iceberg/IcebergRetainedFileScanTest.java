@@ -31,6 +31,7 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Real SDK manifests; original object revisions are controlled positive planning fixtures, not cloud reads. */
 class IcebergRetainedFileScanTest {
@@ -42,6 +43,25 @@ class IcebergRetainedFileScanTest {
     private static final int FILES = 8193;
     private static final int BATCH = 127;
     @TempDir Path warehouse;
+
+    @Test
+    void exactManagedRouteRequiresTheDeclaredProviderAndWarehouse() {
+        var settings = new HashMap<>(Map.of("warehouse", WAREHOUSE, "type", "meta",
+                "native.storage.s3.endpoint", "https://storage.example.com",
+                "native.storage.s3.region", "us-east-1", "native.storage.s3.path-style-access", "true"));
+        var deployment = new SourceCatalogDeployment("lake", "original", 1);
+        var managed = new SourceCatalogDeclaration(deployment, "iceberg", settings, Set.of());
+        assertThat(IcebergReservedWritePlan.location(managed, ROOT).baseKey()).isEqualTo("warehouse/table");
+        assertThatThrownBy(() -> IcebergReservedWritePlan.location(managed, "s3://fixture-bucket/other/table"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> IcebergReservedWritePlan.location(
+                new SourceCatalogDeclaration(deployment, "paimon", settings, Set.of()), ROOT))
+                .isInstanceOf(IllegalArgumentException.class);
+        settings.put("catalog-type", "jdbc");
+        assertThatThrownBy(() -> IcebergReservedWritePlan.location(
+                new SourceCatalogDeclaration(deployment, "iceberg", settings, Set.of()), ROOT))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
 
     @Test
     void exactFileSourceConvertsOnlyRequestedBatchesFromTheOriginalSnapshot() throws Exception {

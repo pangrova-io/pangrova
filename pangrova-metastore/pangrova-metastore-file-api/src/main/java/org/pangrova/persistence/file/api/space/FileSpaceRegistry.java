@@ -9,6 +9,8 @@ import java.util.List;
 import org.pangrova.file.api.space.FileSpaceLookup;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.file.api.enums.FileSpaceType;
+import org.pangrova.metastore.api.MetadataReadSchema;
+import org.pangrova.metastore.api.MetadataWriteSchema;
 
 /**
  * Durable registry for Volumes and Stages.
@@ -22,6 +24,9 @@ import org.pangrova.file.api.enums.FileSpaceType;
  */
 @Experimental
 public interface FileSpaceRegistry extends FileSpaceLookup {
+
+    MetadataWriteSchema WRITE_SCHEMA = new MetadataWriteSchema("file-space", "definition", 1);
+    MetadataReadSchema LIST_SCHEMA = new MetadataReadSchema("file-space", "definitions", 1);
 
     /**
      * Creates a space. When {@code ifNotExists} is true and the name is already

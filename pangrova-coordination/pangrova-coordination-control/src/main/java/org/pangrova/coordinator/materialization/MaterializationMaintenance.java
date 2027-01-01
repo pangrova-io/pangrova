@@ -143,16 +143,15 @@ public final class MaterializationMaintenance implements AutoCloseable {
     }
 
     private void tick() {
-        long leaderEpoch = coordination.getActiveLeaderEpoch();
-        if (!ownsLeadership(leaderEpoch)) return;
+        long leaderEpoch = coordination.localLeaderEpoch(coordinatorId);
+        if (!running.get() || leaderEpoch <= 0) return;
         submit(controlScheduled, controlExecutor, () -> runControlPlane(leaderEpoch),
                 "materialization_maintenance_failed");
         scheduledRefreshes.offer(() -> ownsLeadership(leaderEpoch), () -> runSchedule(leaderEpoch));
     }
 
     private boolean ownsLeadership(long leaderEpoch) {
-        return running.get() && leaderEpoch > 0 && coordination.isLeader(coordinatorId)
-                && coordination.getActiveLeaderEpoch() == leaderEpoch;
+        return running.get() && leaderEpoch > 0 && coordination.localLeaderEpoch(coordinatorId) == leaderEpoch;
     }
 
     /**
@@ -347,7 +346,7 @@ public final class MaterializationMaintenance implements AutoCloseable {
     }
 
     private boolean isElected() {
-        return coordination.isLeader(coordinatorId) && coordination.getActiveLeaderEpoch() > 0;
+        return coordination.localLeaderEpoch(coordinatorId) > 0;
     }
 
     @Override

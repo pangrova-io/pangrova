@@ -94,8 +94,9 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
     private volatile Function<String, ExecutionOwnerIdentity> executionOwnerResolver;
     private volatile Function<org.pangrova.protocol.v2.TaskRequest,
             org.pangrova.protocol.v2.ArtifactStorageAuthority> originalInputResolver;
+    private volatile MetaTaskSelectionEmitter metaTaskSelectionEmitter;
 
-    /** Installs explicit mutual-TLS identity and CA for private COPY task submissions. */
+    /** Installs explicit mutual-TLS identity and CA for private COPY and remote Shuffle submissions. */
     public void configureCopyTaskTls(ShuffleTlsConfig config) {
         checkNotNull(config, "config must not be null");
         this.copyTaskTlsClient = HttpClient.newBuilder()
@@ -266,11 +267,14 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
     }
 
     private DispatchResult doDispatch(SubmitTaskRequest stamped, WorkerInfo worker) {
-        requireEncryptedCopyTaskTransport(stamped, worker);
-        byte[] body = stamped.encode();
+        requirePrivateTaskTransport(stamped, worker);
+        byte[] body = null;
         long deadline = System.nanoTime() + EPOCH_CATCHUP_TIMEOUT_NANOS;
         for (boolean epochRetry = false; ; epochRetry = true) {
             verifyControlIdentityStillCurrent(stamped, worker);
+            if (body == null) {
+                body = selectedBody(stamped, worker);
+            }
             HttpResponse<byte[]> response = sendPost(stamped, worker, body, deadline, epochRetry);
             if (response.statusCode() != HTTP_EPOCH_AHEAD) {
                 return handleResponse(worker, response, stamped);
@@ -337,6 +341,14 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
     public void setExecutionOwnerResolver(
             Function<String, ExecutionOwnerIdentity> resolver) {
         this.executionOwnerResolver = checkNotNull(resolver, "resolver must not be null");
+    }
+
+    /** Installs the exact Meta task-selection emission required before Worker dispatch. */
+    public void setMetaTaskSelectionEmitter(MetaTaskSelectionEmitter emitter) {
+        if (metaTaskSelectionEmitter != null) {
+            throw new IllegalStateException("Meta task-selection emitter is already installed");
+        }
+        metaTaskSelectionEmitter = checkNotNull(emitter, "emitter must not be null");
     }
 
     private HttpResponse<byte[]> sendPost(SubmitTaskRequest request, WorkerInfo worker,
@@ -481,8 +493,14 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
 
         var stamped = alreadyBound ? request
                 : bindSourceInput(bindControlIdentity(bindWorkerIdentity(request, worker)));
-        requireEncryptedCopyTaskTransport(stamped, worker);
-        byte[] body = stamped.encode();
+        requirePrivateTaskTransport(stamped, worker);
+        byte[] body;
+        try {
+            verifyControlIdentityStillCurrent(stamped, worker);
+            body = selectedBody(stamped, worker);
+        } catch (RuntimeException failure) {
+            return CompletableFuture.failedFuture(classifyAndWrap(failure, worker.host()));
+        }
         long deadline = System.nanoTime() + EPOCH_CATCHUP_TIMEOUT_NANOS;
 
         return sendAsyncWithEpochCatchup(stamped, worker, body, deadline, false)
@@ -497,24 +515,42 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
                 });
     }
 
-    private void requireEncryptedCopyTaskTransport(SubmitTaskRequest request, WorkerInfo worker) {
-        if (request.copySourceRead() != null) {
+    private byte[] selectedBody(SubmitTaskRequest stamped, WorkerInfo worker) {
+        if (!stamped.taskApproval().isEmpty()) {
+            throw new IllegalStateException("Task selection must originate at dispatch");
+        }
+        MetaTaskSelectionEmitter emitter = metaTaskSelectionEmitter;
+        var approval = emitter == null ? com.google.protobuf.ByteString.EMPTY : emitter.emit(stamped, worker);
+        if (org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(stamped.taskRequest())
+                != approval.startsWith(SubmitTaskRequest.REMOTE_SHUFFLE_PREFIX)) {
+            throw new IllegalStateException("Remote Shuffle requires a signed Meta partition before dispatch");
+        }
+        return stamped.encode(approval);
+    }
+
+    private static boolean privateTask(SubmitTaskRequest request) {
+        return request.copySourceRead() != null
+                || org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(request.taskRequest());
+    }
+
+    private void requirePrivateTaskTransport(SubmitTaskRequest request, WorkerInfo worker) {
+        if (privateTask(request)) {
             if (copyTaskTlsClient == null || worker.copyTaskTlsPort() == 0
                     || internalAuthSecret == null || internalAuthSecret.isBlank()) {
                 throw new IllegalStateException(
-                        "COPY private task dispatch requires registered mTLS port and service identity");
+                        "Private task dispatch requires registered mTLS port and service identity");
             }
         }
     }
 
     private HttpClient taskClient(SubmitTaskRequest request) {
-        return request.copySourceRead() == null ? httpClient : copyTaskTlsClient;
+        return privateTask(request) ? copyTaskTlsClient : httpClient;
     }
 
     private static String taskUrl(SubmitTaskRequest request, WorkerInfo worker) {
-        boolean privateCopy = request.copySourceRead() != null;
-        return (privateCopy ? "https://" : "http://") + worker.host() + ":"
-                + (privateCopy ? worker.copyTaskTlsPort() : worker.httpPort()) + "/v1/task";
+        boolean secured = privateTask(request);
+        return (secured ? "https://" : "http://") + worker.host() + ":"
+                + (secured ? worker.copyTaskTlsPort() : worker.httpPort()) + "/v1/task";
     }
 
     private CompletableFuture<DispatchResult> sendAsyncWithEpochCatchup(

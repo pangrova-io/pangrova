@@ -4,6 +4,7 @@ import org.pangrova.common.enums.ExactObjectReclaimObservation;
 import org.pangrova.common.file.ExactObjectReclaimEvidence;
 import org.pangrova.coordinator.metadata.BlobRetentionStorageFixture;
 import org.pangrova.coordinator.metadata.BlobRetentionStorageFixture.ObjectReceipt;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
 
@@ -23,7 +24,7 @@ final class ManagedBlobRetentionOracle {
 
     private ManagedBlobRetentionOracle() {}
 
-    static void requireProtectedHistory(IndependentLocalProcesses processes, String catalog, byte[] original)
+    static void requireProtectedHistory(IndependentLocalProcesses processes, String catalog, byte[] original, S3Client s3)
             throws Exception {
         var cutoff = System.currentTimeMillis() - Duration.ofDays(30).toMillis();
         try (var jdbc = processes.openJdbc(); var sql = jdbc.createStatement()) {
@@ -43,164 +44,67 @@ final class ManagedBlobRetentionOracle {
             var expected = Arrays.copyOfRange(original, 23, 70);
             assertThat(current.readAt(0, 47)).containsExactly(expected);
             assertThat(source.readAt(23, 47)).containsExactly(expected);
-        }
-        try (var db = processes.metadataDataSource().getConnection();
-                var q = db.prepareStatement("""
-                        WITH RECURSIVE lineage AS (
-                            SELECT p.fingerprint AS descendant,p.fingerprint,p.inherited_membership,
-                                p.published_version,p.catalog_name,p.catalog_incarnation,p.tenant_id,p.table_id,p.generation
-                            FROM managed_source_publications p
-                            WHERE p.state='ACCEPTED' AND p.exact_receipt_protocol=3 AND p.published_version<=10
-                            UNION ALL
-                            SELECT child.descendant,p.fingerprint,p.inherited_membership,p.published_version,
-                                p.catalog_name,p.catalog_incarnation,p.tenant_id,p.table_id,p.generation
-                            FROM lineage child JOIN managed_source_publications p ON p.fingerprint=child.inherited_membership
-                                AND p.published_version=child.published_version-1 AND p.catalog_name=child.catalog_name
-                                AND p.catalog_incarnation=child.catalog_incarnation AND p.tenant_id=child.tenant_id
-                                AND p.table_id=child.table_id AND p.generation=child.generation
-                            WHERE p.state='ACCEPTED' AND p.exact_receipt_protocol=3
-                        )
-                        SELECT count(*),count(t.retired_at),count(t.confirmed_at),
-                            count(*) FILTER (WHERE p.published_version>1 AND (
-                                EXISTS (SELECT 1 FROM managed_source_exact_closure_members m
-                                    JOIN managed_source_publications original ON original.fingerprint=m.receipt_fingerprint
-                                    WHERE m.fingerprint=p.fingerprint AND original.published_version=4
-                                        AND starts_with(m.relative_path,'_blobs/'))
-                                OR EXISTS (SELECT 1 FROM lineage typed
-                                    JOIN managed_lance_blob_stage_members m USING(fingerprint)
-                                    WHERE typed.descendant=p.fingerprint AND typed.published_version=4
-                                        AND m.role='MEDIA' AND m.state='VERIFIED')))
-                        FROM managed_lance_blob_retention t JOIN managed_source_publications p USING(fingerprint)
-                        WHERE p.catalog_name=? AND p.schema_name='default' AND p.table_name='records'
-                            AND p.state='ACCEPTED' AND t.terminal_state='ACCEPTED'
-                        """)) {
-            q.setString(1, catalog);
-            try (var rows = q.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getInt(1)).isEqualTo(10);
-                assertThat(rows.getInt(2)).isZero();
-                assertThat(rows.getInt(3)).isZero();
-                assertThat(rows.getInt(4)).isEqualTo(7);
-            }
-        }
-    }
-
-    /**
-     * Use logical time for the first publication only, in this scenario's disposable PostgreSQL database.
-     * The archive trigger samples the clock at INSERT. No ledger row, policy, lease or trigger body is edited.
-     * Restore the database clock before publishing descendants, admitting readers or invoking maintenance.
-     */
-    static AutoCloseable firstPublicationClock(javax.sql.DataSource db) throws java.sql.SQLException {
-        try (var connection = db.getConnection(); var sql = connection.createStatement()) {
-            assertThat(connection.getCatalog()).matches("spec_[0-9a-f]{32}");
-            connection.setAutoCommit(false);
-            sql.execute("CREATE SCHEMA blob_fixture_time");
-            sql.execute("""
-                    CREATE FUNCTION blob_fixture_time.clock_timestamp() RETURNS timestamptz
-                    LANGUAGE sql VOLATILE AS $$ SELECT pg_catalog.clock_timestamp() - interval '14 days' $$
-                    """);
-            sql.execute("""
-                    ALTER FUNCTION public.archive_managed_lance_blob()
-                    SET search_path = blob_fixture_time, pg_catalog, public
-                    """);
-            connection.commit();
-        }
-        return () -> {
-            try (var connection = db.getConnection(); var sql = connection.createStatement()) {
-                connection.setAutoCommit(false);
-                sql.execute("ALTER FUNCTION public.archive_managed_lance_blob() RESET search_path");
-                sql.execute("DROP FUNCTION blob_fixture_time.clock_timestamp()");
-                sql.execute("DROP SCHEMA blob_fixture_time");
-                connection.commit();
-            }
-        };
-    }
-
-    private record Original(String key, String version, String role) {
-        boolean exists(S3Client s3) {
-            var entries = s3.listObjectVersions(r -> r.bucket(BUCKET).prefix(key));
-            assertThat(entries.isTruncated()).isFalse();
-            return entries.versions().stream().anyMatch(v -> v.key().equals(key) && v.versionId().equals(version));
-        }
-    }
-
-    static void requireExpired(IndependentLocalProcesses processes, String catalog, S3Client s3, byte[] source)
-            throws Exception {
-        var members = new java.util.ArrayList<Original>();
-        try (var connection = processes.metadataDataSource().getConnection(); var sql = connection.createStatement();
-                var rows = sql.executeQuery("""
-                        SELECT m.object_key,m.version_id,m.role,t.terminal_at<clock_timestamp()-interval '13 days'
-                        FROM managed_lance_blob_stage_members m JOIN managed_lance_blob_retention t USING(fingerprint)
-                        JOIN managed_source_publications p USING(fingerprint)
-                        WHERE p.published_version=1 AND p.state='ACCEPTED'
-                        """)) {
-            while (rows.next()) {
-                assertThat(rows.getBoolean(4)).isTrue();
-                members.add(new Original(rows.getString(1), rows.getString(2), rows.getString(3)));
-            }
-        }
-        assertThat(members).extracting(Original::role).contains("MANIFEST", "TRANSACTION", "SEGMENT_MANIFEST", "MEDIA", "DATA");
-        var cutoff = System.currentTimeMillis() - Duration.ofDays(8).toMillis();
-        try (var jdbc = processes.openJdbc(); var sql = jdbc.createStatement()) {
-            var client = jdbc.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class);
-            for (boolean dry : List.of(true, false)) {
-                assertThat(client.mediaRef(catalog, "default", "records", "payload", 1, 0).orElseThrow()
-                        .readAt(23, 47)).containsExactly(Arrays.copyOfRange(source, 23, 70));
-                assertThat(members).allMatch(m -> m.exists(s3));
-                try (var result = sql.executeQuery("CALL " + catalog
-                        + ".expire_snapshots('default.records', 10, " + cutoff + ", " + dry + ")")) {
-                    assertThat(result.next()).isTrue();
-                    assertThat(result.getBoolean("dry_run")).isEqualTo(dry);
-                    assertThat(result.getLong("eligible_objects")).isEqualTo(3);
-                    assertThat(result.getLong("confirmed_absent")).isEqualTo(dry ? 0 : 3);
-                    assertThat(result.next()).isFalse();
+            var authority = processes.stageAuthority();
+            var head=authority.meta().originalLanceHead(authority.coordinator(),catalog,"default","records");
+            assertThat(head.version()).isEqualTo(10);
+            var audit=authority.meta().blobVersionAudit(authority.coordinator(),"default","records",head);
+            assertThat(audit.head()).isEqualTo(10);
+            assertThat(audit.versions()).hasSize(10);
+            assertThat(audit.versions().get(3).version()).isEqualTo(4);
+            // Independently selected original Worker verified a MEDIA object at v4; .67 below
+            // validates every exact parent fingerprint and immutable pack through the seven descendants.
+            assertThat(audit.versions().get(3).verifiedMedia()).isPositive();
+            ProcessMetaAuthority.RetainedBlob parent = null;
+            int originalFourDescendants=0;
+            for (int version = 1; version <= 10; version++) {
+                var held = authority.meta().retainedBlob(authority.coordinator(), catalog, "default", "records", version);
+                var originalVersion = held.acceptance();
+                // LIVE is written by this original ACCEPT, not reconstructed from a missing retirement marker.
+                assertThat(held.liveRevision()).hasValue(held.revision());
+                assertThat(originalVersion.version()).isEqualTo(version);
+                assertThat(originalVersion.fingerprint()).matches("[0-9a-f]{64}");
+                assertThat(audit.versions().get(version-1).version()).isEqualTo(version);
+                assertThat(audit.versions().get(version-1).rows()).isEqualTo(originalVersion.rows());
+                assertThat(originalVersion.datasetUri()).isEqualTo(head.uri());
+                assertThat(originalVersion.currentHead()).isEqualTo(version == 10);
+                if (parent != null) {
+                    assertThat(held.parentFingerprint()).isEqualTo(parent.acceptance().fingerprint());
+                    assertThat(held.parentPack()).isEqualTo(parent.pack().sha256());
+                    assertThat(held.revision()).isGreaterThan(parent.revision());
+                    assertThat(held.acceptedAt()).isAfterOrEqualTo(parent.acceptedAt());
                 }
-            }
-            for (var member : members) {
-                assertThat(member.exists(s3)).as("Old %s version", member.role())
-                        .isEqualTo(List.of("DATA", "MEDIA").contains(member.role()));
-            }
-            assertThatThrownBy(() -> sql.executeQuery("CALL " + catalog
-                    + ".read_blob('default.records', 'payload', 1, 0, 23, 47)"))
-                    .isInstanceOf(java.sql.SQLException.class);
-            var window = client.mediaRef(catalog, "default", "records", "payload", 11, 1).orElseThrow();
-            assertThat(window.size()).isEqualTo(70001);
-            assertThat(window.readAt(0, 47)).containsExactly(Arrays.copyOfRange(source, 23, 70));
-            assertThat(window.readAt(65536, 4465)).containsExactly(Arrays.copyOfRange(source, 65559, 70024));
-        }
-        // The actual V388 provider retirement above has committed its original receipt.
-        // A different Dataset owner must not acquire that removed physical version,
-        // even with an unknown/aliased profile. Inherited DATA and MEDIA stay eligible.
-        try (var connection = processes.metadataDataSource().getConnection()) {
-            connection.setAutoCommit(false);
-            for (var member : members) {
-                var identity = new org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.ObjectVersion(
-                        "S3", member.key(), member.version());
-                var pin = new org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence.VersionPin(
-                        java.util.UUID.randomUUID(), 1, identity);
-                if (List.of("MANIFEST", "TRANSACTION", "SEGMENT_MANIFEST").contains(member.role())) {
-                    assertThatThrownBy(() -> org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence
-                            .requireAvailable(connection, List.of(pin)))
-                            .hasMessageContaining("Dataset media object version is held by exact cleanup");
-                } else {
-                    org.pangrova.persistence.jdbc.operation.JdbcObjectVersionCustodyFence
-                            .requireAvailable(connection, List.of(pin));
+                var manifest = originalVersion.manifest();
+                assertThat(readRevision(s3, manifest, 0).complete()).isEqualTo(manifest.sha256());
+                var pack = held.pack();
+                var observed = readRevision(s3, pack, held.indexBytes());
+                assertThat(observed.complete()).isEqualTo(pack.sha256());
+                assertThat(observed.prefix()).isEqualTo(held.indexSha256());
+                if (version >= 4) {
+                    originalFourDescendants++;
+                    var inherited = client.mediaRef(catalog, "default", "records", "payload", version, 3).orElseThrow();
+                    assertThat(inherited.manifestSha256()).isEqualTo(originalVersion.manifest().sha256());
+                    assertThat(inherited.readAt(23, 47)).containsExactly(expected);
                 }
-                connection.rollback();
+                parent = held;
             }
+            assertThat(originalFourDescendants).isEqualTo(7);
+            assertThat(parent.acceptance().fingerprint()).isEqualTo(head.blobFingerprint());
         }
-        try (var connection = processes.metadataDataSource().getConnection(); var sql = connection.createStatement();
-                var rows = sql.executeQuery("""
-                        SELECT t.fingerprint,t.retirement_run,count(*)
-                        FROM managed_lance_blob_retention t JOIN managed_lance_blob_absences a USING(fingerprint)
-                        WHERE t.retired_at IS NOT NULL AND t.confirmed_at IS NOT NULL AND t.retirement_run=a.observed_run
-                        GROUP BY t.fingerprint,t.retirement_run
-                        """)) {
-            assertThat(rows.next()).isTrue();
-            assertThat(rows.getInt(3)).isEqualTo(3);
-            org.slf4j.LoggerFactory.getLogger(ManagedBlobRetentionOracle.class)
-                    .info("event=blob_expired fixtureClock=true fingerprint={} run={}", rows.getString(1), rows.getString(2));
-            assertThat(rows.next()).isFalse();
+    }
+
+    private static RetainedObjectDigests readRevision(S3Client s3, ExactReceipt issued, int prefixBytes)
+            throws java.io.IOException {
+        var revision = issued.revision();
+        try (var input = s3.getObject(r -> r.bucket(BUCKET).key(revision.objectKey()).versionId(revision.versionId()))) {
+            boolean consumed = false;
+            try {
+                assertThat(input.response().versionId()).isEqualTo(revision.versionId());
+                var verified = RetainedObjectDigests.read(input, revision.sizeBytes(), prefixBytes);
+                consumed = true;
+                return verified;
+            } finally {
+                if (!consumed) input.abort(); // Avoid draining an abandoned oversized response on close.
+            }
         }
     }
 

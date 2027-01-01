@@ -3,8 +3,6 @@ package org.pangrova.testing.integration.e2e.speculation;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.server.bootstrap.GeneratedInputWitnessVersionedDeployment;
 import org.pangrova.server.bootstrap.GeneratedValuesOutputConfiguration;
@@ -91,16 +89,14 @@ final class GeneratedValuesVersionedFixture {
             }
             // This isolated ephemeral credential is catalog-owned only for the original generated write.
             // The other two role credentials are separately named Worker-only secrets, never catalog storage.
-            try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
-                sql.execute("CREATE CATALOG " + CATALOG + " WITH ('connector'='iceberg','type'='jdbc',"
-                        + "'uri'='" + processes.hostJdbcUrl().replace("'", "''") + "','jdbc.user'='pangrova',"
-                        + "'jdbc.password'='pangrova_test','jdbc.schema-version'='V1',"
-                        + "'warehouse'='" + uri + "','native.storage.s3.endpoint'='" + endpoint + "',"
-                        + "'native.storage.s3.region'='us-east-1','native.storage.s3.path-style-access'='true',"
-                        + "'native.storage.s3.tls-enabled'='true','native.storage.s3.access-key'='"
-                        + writer.accessKeyId() + "','native.storage.s3.secret-key'='" + writer.secretAccessKey()
-                        + "','native.storage.s3.security-token'='" + writer.sessionToken() + "')");
-            }
+            processes.createCatalogViaJdbc(CATALOG, "CREATE CATALOG " + CATALOG + " WITH ('connector'='iceberg','type'='jdbc',"
+                    + "'uri'='" + processes.hostJdbcUrl().replace("'", "''") + "','jdbc.user'='pangrova',"
+                    + "'jdbc.password'='pangrova_test','jdbc.schema-version'='V1',"
+                    + "'warehouse'='" + uri + "','native.storage.s3.endpoint'='" + endpoint + "',"
+                    + "'native.storage.s3.region'='us-east-1','native.storage.s3.path-style-access'='true',"
+                    + "'native.storage.s3.tls-enabled'='true','native.storage.s3.access-key'='"
+                    + writer.accessKeyId() + "','native.storage.s3.secret-key'='" + writer.secretAccessKey()
+                    + "','native.storage.s3.security-token'='" + writer.sessionToken() + "')");
             return signRoles(processes, worker, root, artifacts, inventory, uri, StorageType.S3, endpoint,
                     "us-east-1", routing, Map.of(ORDINARY, jsonCredential(reader), PRIVATE, jsonCredential(witness)),
                     "actual scoped versioned overwrite and foreign write denied; original=" + version,
@@ -133,9 +129,7 @@ final class GeneratedValuesVersionedFixture {
             LocalRuntimeArtifacts artifacts, byte[] inventory, String uri, StorageType provider, String endpoint,
             String region, Map<String, String> routing, Map<String, String> environment, String writeProof,
             String readProof, String privateProof) throws Exception {
-        var descriptor = new PostgresCatalogDeploymentRepository(processes.metadataDataSource())
-                .getCatalogDescriptor(CATALOG).orElseThrow();
-        var catalog = CatalogExecutionBindingFactory.from(descriptor);
+        var catalog = processes.catalogBinding(CATALOG);
         var output = new GeneratedValuesOutputConfiguration.Settings(worker, ProcessSecurityAuthority.TENANT,
                 uri, provider, endpoint, region, routing, catalog.toByteArray(), MAX);
         var writeGeometry = new GeneratedValuesOutputConfiguration(worker, ProcessSecurityAuthority.TENANT,
@@ -258,17 +252,26 @@ final class GeneratedValuesVersionedFixture {
 
     /** Independent physical oracle deliberately replaces only the latest version after exact verified original read. */
     static byte[] readOriginalThenReplaceLatest(IndependentStageStorage storage, String uri, long size, String sha,
-            String provider, String key, String version) {
+            String provider, String key, String version) throws java.io.IOException {
         assertThat(provider).isEqualTo("S3");
         assertThat(size).isBetween(1L, 4L * 1024 * 1024);
         assertThat(key).startsWith(PREFIX + "/v2/tenants/");
         assertThat(uri).isEqualTo("s3://" + storage.sourceBucket() + "/" + key);
         assertThat(version).isNotBlank().isNotEqualTo("null");
-        var original = storage.objects().getObjectAsBytes(r -> r.bucket(storage.sourceBucket()).key(key)
-                .versionId(version));
-        assertThat(original.response().versionId()).isEqualTo(version);
-        byte[] bytes = original.asByteArray();
-        assertThat(bytes).hasSize(Math.toIntExact(size));
+        byte[] bytes;
+        try (var original = storage.objects().getObject(r -> r.bucket(storage.sourceBucket()).key(key)
+                .versionId(version))) {
+            boolean consumed = false;
+            try {
+                assertThat(original.response().versionId()).isEqualTo(version);
+                bytes = original.readNBytes(Math.toIntExact(size) + 1);
+                assertThat(bytes).hasSize(Math.toIntExact(size));
+                consumed = true;
+            } finally {
+                // A failed or oversized provider response must not be drained by the HTTP client.
+                if (!consumed) original.abort();
+            }
+        }
         assertThat(Sha256Digests.sha256Hex(bytes)).isEqualTo(sha);
         var replacement = storage.objects().putObject(r -> r.bucket(storage.sourceBucket()).key(key),
                 RequestBody.fromString("deliberately different latest version"));

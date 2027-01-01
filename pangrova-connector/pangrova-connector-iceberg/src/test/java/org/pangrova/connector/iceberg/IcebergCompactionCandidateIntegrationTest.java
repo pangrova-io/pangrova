@@ -60,8 +60,7 @@ class IcebergCompactionCandidateIntegrationTest extends ContainerTestBase {
 
     @Test
     void stagesTwoPartitionRewriteFromOriginalVersionsAndReplaysOnlyVerifiedObjects() throws Exception {
-        var pg = IcebergJdbcTestDatabase.instance();
-        try (var ledger = new IcebergReceiptLedgerFixture(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
+        try (var ledger = new IcebergReceiptLedgerFixture(spool.resolve("receipts"));
              var minio = MinioContainer.create().withExposedPorts(9000).withEnv("MINIO_ROOT_USER", "minioadmin")
                      .withEnv("MINIO_ROOT_PASSWORD", "minioadmin").withCommand("server", "/data")) {
             minio.start();

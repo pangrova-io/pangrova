@@ -5,6 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.coordinator.metadata.WorkerRealtimeEventInitializer;
 import org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
@@ -13,16 +14,28 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /** Separate authenticated release statements for the existing private initializer and publisher owners. */
 @Internal
 public record TrustedRealtimeEventRelease(Optional<TrustedReleaseEvidence.VerifiedRole> initializeS3,
         Optional<TrustedReleaseEvidence.VerifiedRole> initializeOss,
-        Optional<TrustedReleaseEvidence.VerifiedRole> publishS3) {
+        Optional<TrustedReleaseEvidence.VerifiedRole> publishS3,
+        Optional<Supplier<ObjectStoreAccessorProvider>> conditionalCreator) {
+
+    public TrustedRealtimeEventRelease(Optional<TrustedReleaseEvidence.VerifiedRole> initializeS3,
+            Optional<TrustedReleaseEvidence.VerifiedRole> initializeOss,
+            Optional<TrustedReleaseEvidence.VerifiedRole> publishS3) {
+        this(initializeS3, initializeOss, publishS3, Optional.empty());
+    }
+
     public TrustedRealtimeEventRelease {
         Objects.requireNonNull(initializeS3);
         Objects.requireNonNull(initializeOss);
         Objects.requireNonNull(publishS3);
+        if (conditionalCreator.isPresent() && initializeS3.isEmpty()) {
+            throw new IllegalArgumentException("Conditional creation requires the S3 initializer release");
+        }
     }
 
     /** Ordinary startup supplies no evidence or role. */
@@ -65,7 +78,8 @@ public record TrustedRealtimeEventRelease(Optional<TrustedReleaseEvidence.Verifi
         var publisher = publishS3.map(role -> new WorkerRealtimeEventPublisher.Qualification(
                 role.acceptance().artifacts().coordinatorSha256(), role.acceptance().acceptanceSha256(),
                 role.observedArtifacts().inventorySha256()));
-        return new Roles(Optional.of(first.observedArtifacts().coordinatorSha256()), initializer, publisher);
+        return new Roles(Optional.of(first.observedArtifacts().coordinatorSha256()), initializer, publisher,
+                conditionalCreator);
     }
 
     private static void requireRole(TrustedReleaseEvidence.VerifiedRole role,
@@ -96,18 +110,23 @@ public record TrustedRealtimeEventRelease(Optional<TrustedReleaseEvidence.Verifi
     /** Immutable original typed policies, installed by the existing Coordinator metadata owner. */
     record Roles(Optional<String> observedCoordinatorSha256,
             Optional<WorkerRealtimeEventInitializer.Qualification> initializer,
-            Optional<WorkerRealtimeEventPublisher.Qualification> publisher) {
+            Optional<WorkerRealtimeEventPublisher.Qualification> publisher,
+            Optional<Supplier<ObjectStoreAccessorProvider>> conditionalCreator) {
         Roles {
             Objects.requireNonNull(observedCoordinatorSha256);
             Objects.requireNonNull(initializer);
             Objects.requireNonNull(publisher);
+            if (conditionalCreator.isPresent() && initializer.filter(role ->
+                    role.providerAcceptanceSha256().containsKey(StorageType.S3)).isEmpty()) {
+                throw new IllegalArgumentException("S3 creation requires the original initializer");
+            }
             if (observedCoordinatorSha256.isPresent() != (initializer.isPresent() || publisher.isPresent())) {
                 throw new IllegalArgumentException("Incomplete original realtime release role identity");
             }
         }
 
         static Roles unavailable() {
-            return new Roles(Optional.empty(), Optional.empty(), Optional.empty());
+            return new Roles(Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
         }
 
         boolean present() {
@@ -116,7 +135,7 @@ public record TrustedRealtimeEventRelease(Optional<TrustedReleaseEvidence.Verifi
 
         void install(NativeDatasetControlBootstrap controls) {
             initializer.ifPresent(role -> controls.installRealtimeEventInitialization(
-                    observedCoordinatorSha256.orElseThrow(), role));
+                    observedCoordinatorSha256.orElseThrow(), role, conditionalCreator));
             publisher.ifPresent(role -> controls.installRealtimeEventPublication(
                     observedCoordinatorSha256.orElseThrow(), role));
         }

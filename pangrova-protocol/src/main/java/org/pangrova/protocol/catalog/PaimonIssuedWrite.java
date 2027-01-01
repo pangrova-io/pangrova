@@ -72,6 +72,7 @@ public record PaimonIssuedWrite(byte[] canonicalSeal, PaimonRetainedPublication.
 
     @Override public byte[] canonicalSeal() { return canonicalSeal.clone(); }
     public TaskAdmissionSealRequest seal() { return parse(canonicalSeal); }
+    public Partition partition() { return Partition.from(seal()); }
 
     @Override public String format() { return "paimon"; }
     @Override public SourceCatalogDeployment deployment() { return root.deployment(); }

@@ -1,5 +1,5 @@
 #include "engine/resource/TaskObjectReadBudget.h"
-#include "engine/resource/ScopedTaskReadDeadline.h"
+#include "engine/resource/storage/lease/ScopedTaskReadDeadline.h"
 
 #include <stdexcept>
 #include <utility>

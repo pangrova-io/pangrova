@@ -6,7 +6,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrap;
 import org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrapConfig;
-import org.pangrova.security.api.tenant.ResourceQuota;
+import org.pangrova.coordinator.testinfra.SignedOidcIssuer;
+import org.pangrova.common.client.query.SubmitQueryResponse;
+import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.transport.client.FlightResultFetcher;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -17,12 +20,22 @@ import static org.pangrova.server.coordinator.testinfra.QuerySubmissionTestSuppo
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Real HTTP admission integration, not a Native SQL execution or multi-worker E2E test. */
-class SignedOidcCoordinatorTestBaseTest extends SignedOidcCoordinatorTestBase {
+public class SignedOidcCoordinatorTestBaseTest extends SignedOidcCoordinatorTestBase {
     private CoordinatorBootstrap coordinator;
+    private org.pangrova.common.client.result.ResultEndpoint held;
 
     @AfterEach
-    void stopCoordinator() {
-        if (coordinator != null) coordinator.shutdown();
+    void stopCoordinator() throws Exception {
+        try {
+            if (held != null) {
+                try (var fetcher = new FlightResultFetcher();
+                     var cursor = fetcher.open(held, System.currentTimeMillis() + 5_000)) {
+                    assertThat(cursor.next()).isFalse();
+                }
+            }
+        } finally {
+            if (coordinator != null) coordinator.shutdown();
+        }
     }
 
     @Test
@@ -54,14 +67,13 @@ class SignedOidcCoordinatorTestBaseTest extends SignedOidcCoordinatorTestBase {
         var original = CoordinatorBootstrapConfig.withDefaults("fixture-control", 0);
         var secured = withControlAuthentication(original);
         assertThat(secured.securityEnabled()).isTrue();
-        assertThat(secured.metadataEnabled()).isTrue();
+        assertThat(secured.core().metadataCache()).isNotNull();
         assertThat(secured.tenantEnabled()).isFalse();
         assertThat(secured.streamingEnabled()).isFalse();
         assertThat(secured.resilienceEnabled()).isFalse();
         assertThat(secured.securityConfig().requireAuthenticator().providerId())
                 .isEqualTo("OAUTH2");
-        coordinator = new CoordinatorBootstrap(secured);
-        coordinator.start();
+        coordinator = startAuthorizedCoordinator(secured);
         assertThat(submit(false).statusCode()).isEqualTo(401);
         var request = HttpRequest.newBuilder()
                 .uri(URI.create("http://localhost:" + coordinator.getHttpPort() + "/v1/query/submit"))
@@ -72,18 +84,41 @@ class SignedOidcCoordinatorTestBaseTest extends SignedOidcCoordinatorTestBase {
                 .isEqualTo(401);
     }
 
-    private void startExhaustedTenant() {
-        coordinator = startAuthorizedCoordinator(CoordinatorBootstrapConfig.withDefaults("fixture-quota", 0),
-                new ResourceQuota(1_073_741_824L, 0, 10, 60_000, 1_073_741_824L,
-                        1_000, 1_099_511_627_776L, 1_099_511_627_776L));
+    private void startExhaustedTenant() throws Exception {
+        coordinator = startAuthorizedCoordinator(CoordinatorBootstrapConfig.withDefaults("fixture-quota", 0), 1);
+        var accepted = submit(coordinator, authorizationHeader(), "SHOW CATALOGS");
+        assertThat(accepted.statusCode()).as(accepted.body()).isEqualTo(200);
+        var receipt = JsonMapperFactory.shared().readValue(accepted.body(), SubmitQueryResponse.class);
+        held = QuerySubmissionTestSupport.awaitResultOrTerminal(coordinator.getQueryManager(), receipt).endpoint();
+        assertThat(held).isNotNull();
+    }
+
+    public static void requireExhausted(CoordinatorBootstrap host, SignedOidcIssuer issuer) throws Exception {
+        var missing = submit(host, null, "SELECT 1");
+        assertThat(missing.statusCode()).isEqualTo(401);
+        assertThat(missing.body()).doesNotContain("TENANT-0001");
+        assertThat(submit(host, "Bearer unsigned-token", "SELECT 1").statusCode()).isEqualTo(401);
+        var response = submit(host, "Bearer " + issuer.token("pangrova", true, "lake-owner"), "SELECT 1");
+        assertThat(response.statusCode()).as(response.body()).isEqualTo(429);
+        assertThat(response.body()).contains("TENANT-0001", "USER_ERROR", "quota exceeded")
+                .doesNotContain("COORDINATOR-0001");
+    }
+
+    public static void requireAdmission(CoordinatorBootstrap host, SignedOidcIssuer issuer) throws Exception {
+        assertAdmissionThenWorkerFailure(host.getQueryManager(),
+                submit(host, "Bearer " + issuer.token("pangrova", true, "lake-owner"), "SELECT 1"));
     }
 
     private HttpResponse<String> submit(boolean authenticated) throws Exception {
+        return submit(coordinator, authenticated ? authorizationHeader() : null, "SELECT 1");
+    }
+
+    private static HttpResponse<String> submit(CoordinatorBootstrap host, String auth, String sql) throws Exception {
         var request = HttpRequest.newBuilder()
-                .uri(URI.create("http://localhost:" + coordinator.getHttpPort() + "/v1/query/submit"))
+                .uri(URI.create("http://127.0.0.1:" + host.getHttpPort() + "/v1/query/submit"))
                 .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString("{\"query\":\"SELECT 1\"}"));
-        if (authenticated) request.header("Authorization", authorizationHeader());
+                .POST(HttpRequest.BodyPublishers.ofString("{\"query\":\"" + sql + "\"}"));
+        if (auth != null) request.header("Authorization", auth);
         return HttpClient.newHttpClient().send(request.build(), HttpResponse.BodyHandlers.ofString());
     }
 }

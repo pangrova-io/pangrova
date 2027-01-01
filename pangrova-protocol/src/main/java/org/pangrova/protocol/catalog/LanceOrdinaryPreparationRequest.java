@@ -60,6 +60,10 @@ public final class LanceOrdinaryPreparationRequest {
     public String workerIncarnation() {
         return WorkerExecutionIdentity.from(request.getOrdinaryTargetWorker()).incarnationId();
     }
+    public LanceOrdinaryFileAuthority.FrozenStageCatalog frozenCatalog() {
+        return LanceOrdinaryFileAuthority.FrozenStageCatalog.from(catalog());
+    }
+
     public org.pangrova.protocol.v2.CatalogExecutionBinding catalog() {
         return request.getOutputBinding().getLance().getCatalog();
     }

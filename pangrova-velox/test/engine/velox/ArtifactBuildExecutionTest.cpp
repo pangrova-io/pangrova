@@ -25,7 +25,7 @@
 #include "TestMemoryHelper.h"
 #include "capabilities/artifact/ArtifactWorkReportState.h"
 #include "capabilities/artifact/GeneratedValueSegment.h"
-#include "engine/resource/ImmutableArtifactCache.h"
+#include "engine/resource/artifact/cache/ImmutableArtifactCache.h"
 #include "engine/resource/ExactObjectRoute.h"
 #include "capabilities/artifact/ImmutableArtifactWriter.h"
 #include "capabilities/artifact/RowLocatorSidecar.h"
@@ -1199,22 +1199,26 @@ TEST_F(ArtifactBuildExecutionTest, FinalizesGlobalBm25StatisticsInNative) {
   config.task.report_state =
       std::make_shared<artifact::ArtifactWorkReportState>();
 
-  auto sink = std::make_shared<ArtifactBuildNode>("artifact-build-final",
-                                                  config, values);
-  auto query_context = facebook::velox::core::QueryCtx::create(
-      pangrova::jni::globalExecutor().get(),
-      facebook::velox::core::QueryConfig({{"require_function_registry_snapshot", "true"}},
-          facebook::velox::exec::FunctionRegistrySnapshot::capture()));
-  auto task = facebook::velox::exec::Task::create(
-      "artifact-build-final-execution-test",
-      facebook::velox::core::PlanFragment{sink}, 0, std::move(query_context),
-      facebook::velox::exec::Task::ExecutionMode::kParallel,
-      [](facebook::velox::RowVectorPtr, bool,
-         facebook::velox::ContinueFuture*) {
-        return facebook::velox::exec::BlockingReason::kNotBlocked;
-      });
-  task->start(1);
-  task->taskCompletionFuture().wait();
+  auto execute = [&](const std::string& task_name) {
+    auto sink = std::make_shared<ArtifactBuildNode>("artifact-build-final",
+                                                    config, values);
+    auto query_context = facebook::velox::core::QueryCtx::create(
+        pangrova::jni::globalExecutor().get(),
+        facebook::velox::core::QueryConfig({{"require_function_registry_snapshot", "true"}},
+            facebook::velox::exec::FunctionRegistrySnapshot::capture()));
+    auto task = facebook::velox::exec::Task::create(
+        task_name,
+        facebook::velox::core::PlanFragment{sink}, 0, std::move(query_context),
+        facebook::velox::exec::Task::ExecutionMode::kParallel,
+        [](facebook::velox::RowVectorPtr, bool,
+           facebook::velox::ContinueFuture*) {
+          return facebook::velox::exec::BlockingReason::kNotBlocked;
+        });
+    task->start(1);
+    task->taskCompletionFuture().wait();
+    return task;
+  };
+  auto task = execute("artifact-build-final-execution-test");
   ASSERT_FALSE(task->error()) << task->errorMessage();
 
   auto report = config.task.report_state->snapshot();
@@ -1232,6 +1236,23 @@ TEST_F(ArtifactBuildExecutionTest, FinalizesGlobalBm25StatisticsInNative) {
   EXPECT_EQ(statistics.documentCount(), 5);
   EXPECT_EQ(statistics.documentFrequency("alpha"), 3);
   EXPECT_EQ(statistics.documentFrequency("gamma"), 3);
+  // Even warm-cache reductions allocate a bounded reader per shard and a replay buffer.
+  const auto peak = report->usage().peak_native_memory_bytes();
+  EXPECT_GT(peak, config.input_objects.size() * sizeof(protocol::v2::ArtifactObject));
+  EXPECT_LE(peak, config.task.max_input_bytes);
+  EXPECT_EQ(report->usage().spill_bytes(), report->outputs(0).size_bytes());
+
+  // An otherwise identical finalization with its own operation has to obey its own grant.
+  // Warming the cache must not let the merge use a standalone/unaccounted allocation.
+  config.task.max_input_bytes = 1;
+  config.task.page_id = "page-final-too-small";
+  config.output.set_work_unit_id(config.task.page_id);
+  config.output.set_idempotency_key("job-4:page-final-too-small:generation-3");
+  config.task.report_state = std::make_shared<artifact::ArtifactWorkReportState>();
+  auto denied = execute("artifact-build-final-underfunded-execution-test");
+  ASSERT_TRUE(denied->error());
+  EXPECT_NE(denied->errorMessage().find("memory grant"), std::string::npos);
+  EXPECT_FALSE(config.task.report_state->snapshot().has_value());
 }
 
 }  // namespace

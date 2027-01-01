@@ -4,6 +4,7 @@ import os
 import sys
 
 from pangrova import Client
+from pangrova.dataset_tensor import DatasetTensorLayout, DatasetVariableTensorLayout
 from pangrova.dataset_client import (
     get_snapshot_dataset_manifest,
     iter_dataset_tensor_batches,
@@ -55,6 +56,25 @@ def verify_source_proof(client_factory, manifest):
     return terminal.query_id
 
 
+def verify_tensor_layouts(fixed, variable):
+    """Compare to the SQL fixture, even for an empty result or a zero-byte cell."""
+    expected = {
+        "tensor": DatasetTensorLayout("tensor", "float32", (2, 2), ("height", "width"), "big", "mm", 16),
+        "empty_tensor": DatasetTensorLayout("empty_tensor", "uint8", (0,), ("points",), "little", "1", 0),
+    }
+    if len(fixed) != len(expected) or {layout.column: layout for layout in fixed} != expected:
+        raise AssertionError("Fixed tensor declaration differs from the original SQL layout")
+    if variable != (DatasetVariableTensorLayout(
+            "variable_tensor", "tensor_shape", "float32", ("height", "width"), "big", "mm"),):
+        raise AssertionError("Variable tensor declaration differs from the original SQL layout")
+
+
+def verify_tensor_view(tensor, dtype):
+    # Scalar equality alone cannot distinguish float widths, byte order or the dtype of a zero-byte view.
+    if tensor.dtype.str != dtype or tensor.flags.writeable or not tensor.flags.c_contiguous:
+        raise AssertionError("Tensor view lost its original dtype, byte order, C layout or readonly storage")
+
+
 def verify(manifest_sha, source, snapshot, expected_rows="3", source_proof="false"):
     expected_rows = int(expected_rows)
     if expected_rows not in (0, 3) or source_proof not in ("false", "true") or (source_proof == "true" and expected_rows != 3):
@@ -70,10 +90,7 @@ def verify(manifest_sha, source, snapshot, expected_rows="3", source_proof="fals
             or tuple((entry.source_id, entry.format, entry.snapshot) for entry in manifest.source_versions)
             != ((source, source_format, snapshot),)):
         raise AssertionError("Tensor read did not bind the original connector snapshot")
-    layouts = {layout.column: layout for layout in manifest.tensor_columns}
-    if (list(sorted(layouts)) != ["empty_tensor", "tensor"] or layouts["tensor"].unit != "mm"
-            or layouts["tensor"].axes != ("height", "width")):
-        raise AssertionError("Tensor unit or axis order changed")
+    verify_tensor_layouts(manifest.tensor_columns, manifest.variable_tensor_columns)
     if expected_rows == 0:
         from pyarrow import types
         with connect() as client:
@@ -102,8 +119,10 @@ def verify(manifest_sha, source, snapshot, expected_rows="3", source_proof="fals
                         raise AssertionError("SQL NULL became an empty tensor")
                     observed.append(None)
                 else:
-                    if empty is None or empty.shape != (0,) or tensor.flags.writeable or tensor.shape != (2, 2):
+                    if empty is None or empty.shape != (0,) or tensor.shape != (2, 2):
                         raise AssertionError("Tensor view changed shape, empty extent, or ownership")
+                    verify_tensor_view(tensor, ">f4")
+                    verify_tensor_view(empty, "|u1")
                     observed.append(tuple(tensor.flat))
     # Row order is unspecified; compare exact data, null count, and absence of the later fourth row.
     expected = [(0.0, 1.0, -2.5, 3.25), (9.0, 0.0, 8.0, 7.0)] if expected_rows else []
@@ -111,11 +130,6 @@ def verify(manifest_sha, source, snapshot, expected_rows="3", source_proof="fals
     if (len(observed) != expected_rows or observed.count(None) != expected_nulls
             or sorted(row for row in observed if row is not None) != expected):
         raise AssertionError("Native Flight tensor values differ from the original SQL fixtures")
-    variable, = manifest.variable_tensor_columns
-    if (variable.column, variable.shape_column, variable.axes, variable.unit, variable.byte_order) != (
-        "variable_tensor", "tensor_shape", ("height", "width"), "mm", "big",
-    ):
-        raise AssertionError("Variable tensor declaration differs from the published original")
     variable_values = []
     nulls = 0
     with iter_dataset_variable_tensor_batches(connect, manifest, timeout=60) as batches:
@@ -124,8 +138,7 @@ def verify(manifest_sha, source, snapshot, expected_rows="3", source_proof="fals
                 if tensor is None:
                     nulls += 1
                 else:
-                    if tensor.flags.writeable:
-                        raise AssertionError("Variable tensor view must be readonly")
+                    verify_tensor_view(tensor, ">f4")
                     variable_values.append((tensor.shape, tuple(tensor.flat)))
     expected_variable = [
         ((1, 4), (0.0, 1.0, -2.5, 3.25)),

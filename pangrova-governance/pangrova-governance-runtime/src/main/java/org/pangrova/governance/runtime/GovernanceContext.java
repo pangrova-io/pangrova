@@ -73,13 +73,6 @@ public class GovernanceContext implements AutoCloseable {
         // Stop actual quality producers before joining the lineage consumer.
         ResourceCloser.closeAll(null, () -> {
             if (securityPolicy != null) columnTagService.removeListener(securityPolicy);
-        }, cronScheduler::close, this::closeLineage);
-    }
-
-    private void closeLineage() {
-        lineageEmitter.close();
-        if (lineageEmitter.shutdownTimedOut()) {
-            throw new IllegalStateException("Governance lineage owner has not actually terminated");
-        }
+        }, cronScheduler::close, lineageEmitter::closeAndJoin);
     }
 }

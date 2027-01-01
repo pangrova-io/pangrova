@@ -49,7 +49,8 @@ class TenantQueryGuardTest {
         store.createTenant(activeTenant("t-active", 10));
         store.addUserToTenant("t-active", "alice", TenantRole.MEMBER);
 
-        var result = guard.checkAndResolve(identity("alice"));
+        var result = guard.resolveActiveTenant(identity("alice"));
+        guard.requireQuota(result);
 
         assertThat(result.tenantId()).isEqualTo("t-active");
         assertThat(result.tenant().quota().maxConcurrentQueries()).isEqualTo(10);
@@ -59,7 +60,7 @@ class TenantQueryGuardTest {
     void unmappedUserDeniedWithFailClose() {
         UserIdentity unknown = identity("nobody");
 
-        assertThatThrownBy(() -> guard.checkAndResolve(unknown))
+        assertThatThrownBy(() -> guard.resolveActiveTenant(unknown))
                 .isInstanceOf(AuthorizationDeniedException.class)
                 .satisfies(ex -> {
                     PangrovaException ae = (PangrovaException) ex;
@@ -72,7 +73,7 @@ class TenantQueryGuardTest {
 
     @Test
     void nullIdentityDeniedWithFailClose() {
-        assertThatThrownBy(() -> guard.checkAndResolve(null))
+        assertThatThrownBy(() -> guard.resolveActiveTenant(null))
                 .isInstanceOf(AuthorizationDeniedException.class)
                 .satisfies(ex -> {
                     PangrovaException ae = (PangrovaException) ex;
@@ -87,7 +88,7 @@ class TenantQueryGuardTest {
         store.createTenant(suspendedTenant("t-suspended"));
         store.addUserToTenant("t-suspended", "bob", TenantRole.MEMBER);
 
-        assertThatThrownBy(() -> guard.checkAndResolve(identity("bob")))
+        assertThatThrownBy(() -> guard.resolveActiveTenant(identity("bob")))
                 .isInstanceOf(TenantQuotaExceededException.class)
                 .hasMessageContaining("SUSPENDED");
     }
@@ -100,7 +101,7 @@ class TenantQueryGuardTest {
                 tenant.createdAt(), tenant.createdBy()));
         store.addUserToTenant("t-deleted", "bob", TenantRole.MEMBER);
 
-        assertThatThrownBy(() -> guard.checkAndResolve(identity("bob")))
+        assertThatThrownBy(() -> guard.resolveActiveTenant(identity("bob")))
                 .isInstanceOf(TenantQuotaExceededException.class)
                 .hasMessageContaining("DELETED");
     }
@@ -113,7 +114,8 @@ class TenantQueryGuardTest {
         TenantQueryGuard guardWithUsage = new TenantQueryGuard(
                 resolver, quotaChecker, tenantId -> new TenantUsage(1, 0, 0L, 0L));
 
-        assertThatThrownBy(() -> guardWithUsage.checkAndResolve(identity("charlie")))
+        var resolved = guardWithUsage.resolveActiveTenant(identity("charlie"));
+        assertThatThrownBy(() -> guardWithUsage.requireQuota(resolved))
                 .isInstanceOf(TenantQuotaExceededException.class)
                 .hasMessageContaining("quota exceeded");
     }

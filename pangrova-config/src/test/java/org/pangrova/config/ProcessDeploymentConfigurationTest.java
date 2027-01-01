@@ -30,9 +30,7 @@ class ProcessDeploymentConfigurationTest {
 
     @Test
     void productionCoordinatorTemplateBindsTheSameInternalSecretAsWorkers() throws Exception {
-        var environment = Map.of("PANGROVA_DB_HOST", "postgres",
-                "PANGROVA_DB_USERNAME", "metadata_reader",
-                "PANGROVA_DB_PASSWORD", "a-metadata-password-with:reserved&characters",
+        var environment = Map.of(
                 "PANGROVA_INTERNAL_AUTH_SECRET", "a-cluster-secret-with-at-least-32-bytes",
                 "PANGROVA_COORDINATOR_ID", "e2e-coordinator");
         var config = PangrovaConfiguration.fromYamlWithEnvOverride(
@@ -40,12 +38,8 @@ class ProcessDeploymentConfigurationTest {
         assertThat(config.getString(CoordinatorOptions.INTERNAL_AUTH_SECRET))
                 .isEqualTo(environment.get("PANGROVA_INTERNAL_AUTH_SECRET"));
         assertThat(config.getString(CoordinatorOptions.COORDINATOR_ID)).isEqualTo("e2e-coordinator");
-        assertThat(config.getString(CoordinatorOptions.METADATA_JDBC_URL))
-                .isEqualTo("jdbc:postgresql://postgres:5432/pangrova_meta");
-        assertThat(config.getString(CoordinatorOptions.METADATA_JDBC_USERNAME))
-                .isEqualTo(environment.get("PANGROVA_DB_USERNAME"));
-        assertThat(config.getString(CoordinatorOptions.METADATA_JDBC_PASSWORD))
-                .isEqualTo(environment.get("PANGROVA_DB_PASSWORD"));
+        assertThat(config.toMap()).doesNotContainKeys("metadata.jdbc-url", "metadata.jdbc-username",
+                "metadata.jdbc-password", "metadata.catalog-seed-directory");
         assertThat(config.getBoolean(CoordinatorOptions.INDEXING_ENABLED)).isFalse();
         assertThat(config.getString(CoordinatorOptions.INDEX_BASE_PATH))
                 .isEqualTo("/var/lib/pangrova/indexes");
@@ -60,13 +54,10 @@ class ProcessDeploymentConfigurationTest {
     }
 
     @Test
-    void productionTemplateDoesNotSilentlyDiscardAMissingDatabasePassword() {
-        var environment = Map.of("PANGROVA_DB_HOST", "postgres",
-                "PANGROVA_DB_USERNAME", "metadata_reader",
-                "PANGROVA_INTERNAL_AUTH_SECRET", "a-cluster-secret-with-at-least-32-bytes",
-                "PANGROVA_COORDINATOR_ID", "e2e-coordinator");
+    void productionTemplateRequiresTheInternalAuthenticationSecret() {
+        var environment = Map.of("PANGROVA_COORDINATOR_ID", "e2e-coordinator");
         assertThatThrownBy(() -> YamlConfigLoader.load(productionTemplate("coordinator.yml"), environment))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("PANGROVA_DB_PASSWORD");
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("PANGROVA_INTERNAL_AUTH_SECRET");
     }
 
     @Test

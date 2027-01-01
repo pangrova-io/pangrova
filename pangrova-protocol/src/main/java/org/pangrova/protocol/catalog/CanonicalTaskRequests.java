@@ -1,9 +1,11 @@
 package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.protocol.execution.identity.TaskAttemptIdentity;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.source.IcebergEqualityReadContract;
 import org.pangrova.protocol.source.enums.ExactSourceLocatorKind;
+import org.pangrova.protocol.substrait.GeneratedInputWitnessReadContract;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.resource.StageResourceGrants;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
@@ -21,7 +23,6 @@ import org.pangrova.protocol.v2.CdcWriteOperation;
 import org.pangrova.protocol.v2.ExecutionCallbackContext;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.protocol.v2.ShufflePartitionPublication;
-import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskReportOrigin;
 import org.pangrova.protocol.v2.TaskState;
@@ -40,7 +41,7 @@ public final class CanonicalTaskRequests {
     /** Private whole-source selections rely on the independently qualified original Worker.
      * Generic task cloning must not substitute another process without the original stage planner. */
     public static boolean requiresOriginalWorkerPlacement(TaskRequest task) {
-        return GeneratedInputWitnessReadContract.directLeaf(task).isPresent()
+        return GeneratedInputWitnessReadContract.directLeaf(task.getSubstraitPlan()).isPresent()
                 || task.getSplitsList().stream().anyMatch(ExternalLanceReadQualification::isCandidate)
                 || task.getSplitsList().stream().anyMatch(split -> split.hasExternalPaimonRead())
                 || IcebergEqualityReadContract.containsCandidate(task)
@@ -142,7 +143,7 @@ public final class CanonicalTaskRequests {
             throw new IllegalArgumentException("Callback task authority is absent or contains unknown fields");
         }
         CanonicalProtocolIdentity.validate(context.getProtocol());
-        validateAttempt(context.getAttempt());
+        TaskAttemptIdentity.requireValid(context.getAttempt());
         requireSecurityContext(context.getSecurity());
         requireDeadline(context.getDeadlineEpochMs());
         StageResourceGrants.validate(context.getResourceGrant());
@@ -163,7 +164,7 @@ public final class CanonicalTaskRequests {
             throw new IllegalArgumentException("Source preparation authority is incomplete");
         }
         CanonicalProtocolIdentity.validate(request.getProtocol());
-        validateAttempt(request.getAttempt());
+        TaskAttemptIdentity.requireValid(request.getAttempt());
         requireSecurityContext(request.getSecurity());
         StageResourceGrants.validateSourcePreparation(request.getResourceGrant());
         requireDeadline(request.getDeadlineEpochMs());
@@ -188,7 +189,7 @@ public final class CanonicalTaskRequests {
             throw new IllegalArgumentException("Network tasks must not contain Worker-local storage bindings");
         }
         CanonicalProtocolIdentity.validate(request.getProtocol());
-        validateAttempt(request.getAttempt());
+        TaskAttemptIdentity.requireValid(request.getAttempt());
         requireTaskKind(request);
         if (request.getExecutionOptions().getWrite().getOutputBinding().getLance()
                 .getOriginalInputAllocation().hasRetainedFile()) {
@@ -477,39 +478,6 @@ public final class CanonicalTaskRequests {
                 "TaskRequest shuffle execution binding is incomplete or inconsistent");
     }
 
-    /** Validates the original task attempt identity before use. */
-    public static void validateAttempt(TaskAttemptId attempt) {
-        if (attempt.getQueryOrJobId().isBlank()
-                || attempt.getTaskId().isBlank()
-                || attempt.getPlanEpoch() <= 0
-                || attempt.getFencingToken() <= 0
-                || attempt.getControlEpoch() <= 0
-                || attempt.getStageId() < 0 || attempt.getPartitionId() < 0 || attempt.getAttemptId() < 0
-                || !attempt.getUnknownFields().asMap().isEmpty()) {
-            throw incompleteAttempt();
-        }
-        validateExecutionOwner(attempt);
-        if (attempt.hasWorkerExecutionIdentity()) {
-            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity.from(attempt.getWorkerExecutionIdentity());
-        }
-    }
-
-    private static void validateExecutionOwner(
-            org.pangrova.protocol.v2.TaskAttemptId attempt) {
-        if (!attempt.hasExecutionOwner()
-                || attempt.getExecutionOwner().getOwnerId().isBlank()
-                || attempt.getExecutionOwner().getOwnerIncarnation().isBlank()
-                || attempt.getExecutionOwner().getFencingToken() <= 0
-                || !attempt.getExecutionOwner().getUnknownFields().asMap().isEmpty()) {
-            throw incompleteAttempt();
-        }
-    }
-
-    private static IllegalArgumentException incompleteAttempt() {
-        return new IllegalArgumentException(
-                "TaskRequest attempt and execution-owner identity are incomplete");
-    }
-
     private static void validateUniqueBindings(TaskRequest request) {
         HashSet<String> planNodeIds = new HashSet<>();
         for (OperatorBinding binding : request.getOperatorBindingsList()) {
@@ -766,6 +734,11 @@ public final class CanonicalTaskRequests {
     /** The full original task contract is required for retained export stages, never the task kind alone. */
     public static void requireTaskReadersSupported(TaskRequest request) {
         PaimonAcceptedSnapshotReadContract.requireTask(request);
+        if (MaterializationTaskContract.requireIfPrivate(request)) return;
+        if (org.pangrova.protocol.catalog.MaterializationReaderTaskContract.isCandidate(request)) {
+            org.pangrova.protocol.catalog.MaterializationReaderTaskContract.prefix(request);
+            return;
+        }
         if (request.getSplitsList().stream().anyMatch(NativeLanceExtentPartitionCodec::isCandidate)) {
             NativeLanceExtentPartitionCodec.requireTask(request);
             return;
@@ -801,9 +774,10 @@ public final class CanonicalTaskRequests {
             return;
         }
         if (PaimonOssLogicalReadContract.containsCandidate(request)) {
-            // Only canonical shape is checked at the network boundary. The selected Worker
-            // independently verifies its installed release before lending any local credential.
-            PaimonOssLogicalReadContract.requireTask(request);
+            // The Worker verifies its installation separately before lending any local credential.
+            if (request.getTaskKind()==org.pangrova.protocol.v2.TaskKind.TASK_KIND_WRITE) {
+                PaimonOssLogicalReadContract.fixedMutationInputs(request);
+            } else PaimonOssLogicalReadContract.requireTask(request);
             return;
         }
         boolean retained = (request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT

@@ -23,25 +23,48 @@ final class WorkerBootstrapCleanup {
     void close(
             WorkerBootstrapConfig config,
             WorkerTelemetryInitializer observability) {
+        drain(config, observability, steps);
+        releaseIncarnation();
+    }
+
+    void closeForProcessExit(WorkerBootstrapConfig config, WorkerTelemetryInitializer observability) {
+        // An unknown remote outcome must retain custody, but cannot prevent a locally drained
+        // process from stopping its SDK before static destruction. Keep both failures if needed.
+        var retirement = new WorkerCleanupSteps();
+        retirement.attempt(() -> {
+            drain(config, observability, retirement);
+            if (refs.nativeAllocationListener() != null) {
+                org.pangrova.worker.jni.NativeRuntime.finalizeNativeProcess();
+            }
+        });
+        retirement.requireSuccess();
+        releaseIncarnation();
+    }
+
+    private void drain(WorkerBootstrapConfig config, WorkerTelemetryInitializer observability,
+            WorkerCleanupSteps retirement) {
         steps.attempt(this::closeCdc);
-        // Stop accepting work first, but keep heartbeating through the drain.
-        // Stopping the heartbeat before draining made the Coordinator declare
-        // this worker dead once coordinator.worker.heartbeat-timeout elapsed,
-        // which failed every in-flight query the drain was trying to finish.
+        // Keep the hard lease alive while local tasks drain.
+        steps.attempt(() -> WorkerHeartbeatBootstrap.beginDrain(refs, retirement));
         steps.attempt(() -> WorkerHttpBootstrap.stopHttp(refs));
         steps.attempt(() -> WorkerShutdownSequence.drainTasks(refs.worker(), refs.taskManager()));
         steps.attempt(this::closeTasks);
         steps.requireSuccess();
-        closePendingWorkerBackends();
-        steps.attempt(this::closeHeartbeat);
-        steps.attempt(() -> WorkerHeartbeatBootstrap.deregister(refs, config.workerId()));
+        steps.attempt(refs::closeMaterializationReadRole);
         steps.requireSuccess();
-        steps.attempt(this::closeRegistrationClient);
+        closePendingWorkerBackends();
+        retirement.then(() -> WorkerHeartbeatBootstrap.deregister(refs, config.workerId()));
+        steps.attempt(this::closeHeartbeat);
+        steps.requireSuccess();
+        retirement.then(this::closeMetaMembership);
         steps.requireSuccess();
         steps.attempt(this::closeWriter);
         steps.attempt(() -> NativeFunctionBootstrap.close(refs));
         steps.requireSuccess();
         WorkerResourceBootstrap.releaseResources(refs, observability);
+    }
+
+    private void releaseIncarnation() {
         if (refs.admissionIncarnation() != null) {
             refs.admissionIncarnation().closeAfterDrain(() -> {});
             refs.setAdmissionIncarnation(null);
@@ -52,13 +75,13 @@ final class WorkerBootstrapCleanup {
         WorkerHeartbeatBootstrap.stopHeartbeat(refs);
     }
 
-    private void closeRegistrationClient() {
-        var client = refs.registrationClient();
-        if (client == null) {
+    private void closeMetaMembership() {
+        var membership = refs.metaMembership();
+        if (membership == null) {
             return;
         }
-        client.close();
-        refs.setRegistrationClient(null);
+        membership.close();
+        refs.setMetaMembership(null);
     }
 
     private void closeTasks() {

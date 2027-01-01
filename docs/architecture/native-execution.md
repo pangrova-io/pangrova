@@ -71,14 +71,10 @@ present invalid grant. Worker registration bounds every port field to 0–65535;
 the existing zero representation is retained without changing endpoint startup
 rules.
 
-Worker registration carries the unchanged canonical v2 capability inventory in
-its JSON control envelope. Only an authenticated internal service POST to
-`/v1/workers/register` receives the protocol's inclusive 4 MiB encoded-inventory
-bound plus 64 KiB of envelope metadata. Both declared length and streamed bytes
-are limited. Public SQL and other control routes retain their existing request
-limits; a route name or caller-supplied bearer header alone cannot grant the
-registration allowance. This aligns the transport with the existing inventory
-contract rather than removing the ingress bound or adding an AI-specific proto.
+The Worker publishes its canonical v2 Native capability inventory during
+MetaServer registration. The Coordinator uses that process-bound inventory
+for placement. Public HTTP endpoints cannot register a Worker or supply
+a replacement inventory.
 
 The planner places a hash exchange on grouping columns **before** a grouped
 Aggregate, or a singleton exchange before a global Aggregate. An unbounded
@@ -236,6 +232,16 @@ Planner and Coordinator create a canonical `TaskRequest`; Worker admission
 validates it before JNI passes the same serialized contract to Native.
 Connector-specific read bindings and split metadata are carried by that task
 contract, not by a second copy of a protobuf definition in this document.
+
+#### Generated input witness reads
+
+The protocol generation package validates the published artifact pair and
+its byte budget. The Substrait reader recognizes a direct leaf from the plan
+bytes without invoking task admission. The Coordinator and Worker both use
+`GeneratedInputWitnessAdmission.requireOriginal` to check the complete task,
+its execution owner, exact Worker and resource assignment. The Worker
+validates the actual local paths before attaching the private read marker.
+A request received with a preexisting local marker is rejected.
 
 ### 5.4 Current JNI Boundary
 
@@ -597,8 +603,8 @@ checks the Velox Arrow ExternalProject, the AWS dependency prefix and the Velox
 SDK. Excluding other Thrift archives and FBThrift's `libtransport.a` from archive
 globs keeps one C++ transport implementation for Parquet. Linux Release and
 sanitizer bootstraps omit DuckDB because the corresponding Velox test utilities
-are disabled. On macOS the Native test runner prepares the PostgreSQL fixture
-image with its own timeout before timing fresh Lance broker startup.
+are disabled. The Native test runner supplies each CTest invocation with a
+fresh, process-owned loopback versioned artifact S3 HTTPS fixture.
 
 Linux production images reuse repository-owned dependency layers whose build
 inputs BuildKit validates. macOS SDK reuse requires the same inputs, runner

@@ -19,7 +19,7 @@ import org.yaml.snakeyaml.constructor.SafeConstructor;
 /** Immutable deployment configuration for one shuffle-service process. */
 public record ShuffleServiceConfig(
         Server server,
-        Database database,
+        Meta meta,
         ObjectStorage objectStorage,
         Security security,
         Limits limits) {
@@ -37,7 +37,7 @@ public record ShuffleServiceConfig(
 
     public ShuffleServiceConfig {
         require(server, "server");
-        require(database, "database");
+        require(meta, "meta");
         require(objectStorage, "objectStorage");
         require(security, "security");
         require(limits, "limits");
@@ -67,27 +67,30 @@ public record ShuffleServiceConfig(
 
     static ShuffleServiceConfig from(Map<String, Object> root) {
         Map<String, Object> server = section(root, "server");
-        Map<String, Object> database = section(root, "database");
+        Map<String, Object> meta = section(root, "meta");
         Map<String, Object> objectStorage = section(root, "object-storage");
         Map<String, Object> security = section(root, "security");
         Map<String, Object> limits = optionalSection(root, "limits");
-        validateSections(root, server, database, objectStorage, security, limits);
-        return build(server, database, objectStorage, security, limits);
+        validateSections(root, server, meta, objectStorage, security, limits);
+        return build(server, meta, objectStorage, security, limits);
     }
 
     private static void validateSections(
             Map<String, Object> root,
             Map<String, Object> server,
-            Map<String, Object> database,
+            Map<String, Object> meta,
             Map<String, Object> objectStorage,
             Map<String, Object> security,
             Map<String, Object> limits) {
         rejectUnknown(root, Set.of(
-                "server", "database", "object-storage", "security", "limits"), "root");
+                "server", "meta", "object-storage", "security", "limits"), "root");
         rejectUnknown(server, Set.of(
                 "port", "advertised-host", "tls-identity", "endpoints"), "server");
-        rejectUnknown(database, Set.of(
-                "jdbc-url", "username", "password-file", "maximum-pool-size"), "database");
+        rejectUnknown(meta, Set.of(
+                "host", "port", "tls-identity", "cluster-incarnation", "group-id",
+                "custody-epoch", "custody-revision", "custody-authority-epoch",
+                "execution-epoch", "execution-revision", "execution-authority-epoch",
+                "actor-id", "process-incarnation", "enrollment-revision", "request-timeout-ms"), "meta");
         rejectUnknown(objectStorage, Set.of(
                 "bucket", "prefix", "region", "endpoint", "path-style-access",
                 "replication-enabled", "api-call-timeout-seconds",
@@ -103,7 +106,7 @@ public record ShuffleServiceConfig(
 
     private static ShuffleServiceConfig build(
             Map<String, Object> server,
-            Map<String, Object> database,
+            Map<String, Object> meta,
             Map<String, Object> objectStorage,
             Map<String, Object> security,
             Map<String, Object> limits) {
@@ -113,11 +116,13 @@ public record ShuffleServiceConfig(
         List<Endpoint> endpoints = endpoints(server, host, port, tlsIdentity);
         return new ShuffleServiceConfig(
                 new Server(port, host, tlsIdentity, endpoints),
-                new Database(
-                        string(database, "jdbc-url"),
-                        string(database, "username"),
-                        Path.of(string(database, "password-file")),
-                        optionalInteger(database, "maximum-pool-size", 32)),
+                new Meta(string(meta, "host"), integer(meta, "port"), string(meta, "tls-identity"),
+                        string(meta, "cluster-incarnation"), string(meta, "group-id"),
+                        revision(meta, "custody-epoch"), revision(meta, "custody-revision"),
+                        revision(meta, "custody-authority-epoch"), revision(meta, "execution-epoch"),
+                        revision(meta, "execution-revision"), revision(meta, "execution-authority-epoch"),
+                        string(meta, "actor-id"), string(meta, "process-incarnation"),
+                        revision(meta, "enrollment-revision"), Duration.ofMillis(integer(meta, "request-timeout-ms"))),
                 new ObjectStorage(
                         string(objectStorage, "bucket"),
                         optionalString(objectStorage, "prefix", "pangrova/shuffle"),
@@ -335,17 +340,38 @@ public record ShuffleServiceConfig(
                 && (end == -1 || end > start);
     }
 
-    /** PostgreSQL connection configuration; the password is read from a mounted file. */
-    public record Database(
-            String jdbcUrl,
-            String username,
-            Path passwordFile,
-            int maximumPoolSize) {
-        public Database {
-            if (jdbcUrl == null || !jdbcUrl.startsWith("jdbc:postgresql:")
-                    || username == null || username.isBlank()
-                    || passwordFile == null || maximumPoolSize <= 0) {
-                throw new IllegalArgumentException("invalid PostgreSQL configuration");
+    private static long revision(Map<String, Object> values, String name) {
+        var value = values.get(name);
+        if (value instanceof Integer || value instanceof Long || value instanceof java.math.BigInteger) {
+            try {
+                return new java.math.BigInteger(value.toString()).longValueExact();
+            } catch (ArithmeticException invalid) {
+                throw new IllegalArgumentException(name + " must be an exact 64-bit integer", invalid);
+            }
+        }
+        throw new IllegalArgumentException(name + " must be an exact 64-bit integer");
+    }
+
+    /** Enrolled Shuffle process and both authoritative routes on one MetaServer group. */
+    public record Meta(String host, int port, String tlsIdentity, String clusterIncarnation, String groupId,
+                       long custodyEpoch, long custodyRevision, long custodyAuthorityEpoch, long executionEpoch,
+                       long executionRevision, long executionAuthorityEpoch, String actorId, String processIncarnation,
+                       long enrollmentRevision, Duration requestTimeout) {
+        public Meta {
+            if (!validEndpointIdentity(host, port, tlsIdentity) || requestTimeout == null
+                    || requestTimeout.isNegative() || requestTimeout.isZero()
+                    || requestTimeout.compareTo(Duration.ofMillis(Integer.MAX_VALUE)) > 0) {
+                throw new IllegalArgumentException("invalid MetaServer endpoint or request timeout");
+            }
+            for (var value : new String[]{host, tlsIdentity, clusterIncarnation, groupId, actorId, processIncarnation}) {
+                if (value == null || value.isBlank() || !value.equals(value.strip())
+                        || value.chars().anyMatch(Character::isISOControl)) {
+                    throw new IllegalArgumentException("invalid MetaServer identity");
+                }
+            }
+            for (var version : new long[]{custodyEpoch, custodyRevision, custodyAuthorityEpoch, executionEpoch,
+                    executionRevision, executionAuthorityEpoch, enrollmentRevision}) {
+                if (version <= 0) throw new IllegalArgumentException("MetaServer revisions must be positive");
             }
         }
     }

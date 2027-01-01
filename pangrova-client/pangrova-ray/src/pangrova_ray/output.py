@@ -3,9 +3,8 @@ from importlib.metadata import version
 
 from ray.data import Datasink
 
-from pangrova.integrations import submit_stage_output_with_authority
-from pangrova.integrations._stage_authority import require_stage_output_authority
-from pangrova.integrations._receipt_roster import StageReceiptRoster
+from pangrova.integrations import (StageReceiptRoster, require_stage_output_authority,
+                                  submit_stage_output_with_authority)
 from pangrova.stage import StageClient
 
 

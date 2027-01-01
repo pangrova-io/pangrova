@@ -21,7 +21,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * Performance baseline tests measuring median/maximum observed latency for representative SQL workloads.
  *
- * <p>Excluded from default CI runs via {@code @Tag("performance")}.
+ * <p>CI verifies fixture contents and leaves {@code latency-baseline} measurements to manual runs.
  * Run explicitly with {@code -Dgroups=performance} or a dedicated profile.
  *
  * <p>Thresholds are generous baselines, not strict SLAs. They exist to detect
@@ -136,6 +136,7 @@ class SqlLatencyBaselineTest extends SqlE2ETestBase {
     class ConstantExpression {
 
         @Test
+        @Tag("latency-baseline")
         @DisplayName("SELECT 1+2 — max < 500ms")
         void constantExprLatency() {
             assertLatency("constant-expr", "SELECT 1+2", 500);
@@ -147,13 +148,19 @@ class SqlLatencyBaselineTest extends SqlE2ETestBase {
     class MetadataQuery {
 
         @Test
-        @DisplayName("SHOW TABLES — max < 1000ms")
-        void showTablesLatency() {
+        @DisplayName("SHOW TABLES returns the loaded fixture")
+        void showTablesContent() {
             String sql = "SHOW TABLES FROM " + CATALOG + "." + SCHEMA;
             assertThat(sqlRunner.execute(sql))
                     .extracting(row -> row.getString("table_name"))
                     .containsExactlyInAnyOrderElementsOf(TestDataGenerator.getSchemas().keySet());
-            assertLatency("metadata", sql, 1000);
+        }
+
+        @Test
+        @Tag("latency-baseline")
+        @DisplayName("SHOW TABLES — max < 1000ms")
+        void showTablesLatency() {
+            assertLatency("metadata", "SHOW TABLES FROM " + CATALOG + "." + SCHEMA, 1000);
         }
     }
 
@@ -162,6 +169,7 @@ class SqlLatencyBaselineTest extends SqlE2ETestBase {
     class SimpleScan {
 
         @Test
+        @Tag("latency-baseline")
         @DisplayName("SELECT * FROM orders LIMIT 100 — max < 2000ms")
         void scanWithLimitLatency() {
             // Reduced iterations to avoid native SIGABRT from repeated execution
@@ -175,6 +183,7 @@ class SqlLatencyBaselineTest extends SqlE2ETestBase {
     class Aggregation {
 
         @Test
+        @Tag("latency-baseline")
         @DisplayName("SELECT COUNT(*) FROM orders — max < 3000ms")
         void countAggregationLatency() {
             // Reduced iterations to avoid native SIGABRT from repeated execution
@@ -188,6 +197,7 @@ class SqlLatencyBaselineTest extends SqlE2ETestBase {
     class JoinQuery {
 
         @Test
+        @Tag("latency-baseline")
         @DisplayName("orders JOIN customer — max < 5000ms")
         void joinLatency() {
             String sql = "SELECT o_orderkey, o_totalprice, c_name "
@@ -218,6 +228,7 @@ class SqlLatencyBaselineTest extends SqlE2ETestBase {
                 + "ORDER BY l_returnflag, l_linestatus";
 
         @Test
+        @Tag("latency-baseline")
         @DisplayName("TPC-H Q1 pricing summary — max < 10000ms")
         void tpchQ1Latency() {
             long[] latencies = measureLatencies(TPCH_Q1);
@@ -250,6 +261,7 @@ class SqlLatencyBaselineTest extends SqlE2ETestBase {
                 + "ORDER BY revenue DESC";
 
         @Test
+        @Tag("latency-baseline")
         @DisplayName("TPC-H Q5 local supplier volume — max < 15000ms")
         void tpchQ5Latency() {
             long[] latencies = measureLatencies(TPCH_Q5);
@@ -283,6 +295,7 @@ class SqlLatencyBaselineTest extends SqlE2ETestBase {
                 + "ORDER BY nation, o_year DESC";
 
         @Test
+        @Tag("latency-baseline")
         @DisplayName("TPC-H Q9 product type profit — max < 20000ms")
         void tpchQ9Latency() {
             long[] latencies = measureLatencies(TPCH_Q9);
@@ -299,6 +312,7 @@ class SqlLatencyBaselineTest extends SqlE2ETestBase {
     class InsertQuery {
 
         @Test
+        @Tag("latency-baseline")
         @DisplayName("INSERT INTO ... VALUES — max < 3000ms")
         void insertLatency() {
             // Create a scratch table for insert benchmarking
@@ -342,6 +356,7 @@ class SqlLatencyBaselineTest extends SqlE2ETestBase {
     class DdlQuery {
 
         @Test
+        @Tag("latency-baseline")
         @DisplayName("CREATE TABLE / DROP TABLE — max < 2000ms")
         void ddlLatency() {
             // Warmup

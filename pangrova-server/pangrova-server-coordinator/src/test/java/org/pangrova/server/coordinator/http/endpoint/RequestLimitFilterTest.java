@@ -10,7 +10,6 @@ import org.pangrova.common.client.error.ErrorDetail;
 import org.pangrova.security.authentication.AuthenticationManager;
 import org.pangrova.server.coordinator.http.endpoint.catalog.response.CatalogRestResponse;
 import org.pangrova.server.coordinator.http.request.RequestLimitConfig;
-import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -63,23 +62,23 @@ class RequestLimitFilterTest {
     }
 
     @Test
-    void registrationAcceptsCanonicalInventoryEnvelopeButOtherRoutesKeepOriginalLimit() throws IOException {
+    void reportAcceptsBoundedEnvelopeButOtherRoutesKeepOriginalLimit() throws IOException {
         int bodyBytes = MAX_SIZE + 1;
-        StubRequestContext registration = new StubRequestContext("/v1/workers/register");
-        authenticatedInternal(registration);
-        registration.setContentLength(bodyBytes);
-        registration.setEntityStream(new ByteArrayInputStream(new byte[bodyBytes]));
-        filter.filter(registration);
-        assertThat(registration.isAborted()).isFalse();
-        assertThat(registration.getEntityStream().readAllBytes()).hasSize(bodyBytes);
+        StubRequestContext report = new StubRequestContext("/v1/task/status-report");
+        authenticatedInternal(report);
+        report.setContentLength(bodyBytes);
+        report.setEntityStream(new ByteArrayInputStream(new byte[bodyBytes]));
+        filter.filter(report);
+        assertThat(report.isAborted()).isFalse();
+        assertThat(report.getEntityStream().readAllBytes()).hasSize(bodyBytes);
 
-        StubRequestContext heartbeat = new StubRequestContext("/v1/worker/heartbeat");
-        heartbeat.setContentLength(bodyBytes);
-        heartbeat.setEntityStream(new ByteArrayInputStream(new byte[bodyBytes]));
-        filter.filter(heartbeat);
-        assertThat(heartbeat.getAbortedStatus()).isEqualTo(413);
+        StubRequestContext ordinary = new StubRequestContext("/v1/task/status");
+        ordinary.setContentLength(bodyBytes);
+        ordinary.setEntityStream(new ByteArrayInputStream(new byte[bodyBytes]));
+        filter.filter(ordinary);
+        assertThat(ordinary.getAbortedStatus()).isEqualTo(413);
 
-        StubRequestContext otherMethod = new StubRequestContext("/v1/workers/register");
+        StubRequestContext otherMethod = new StubRequestContext("/v1/task/status-report");
         otherMethod.setMethod("PUT");
         otherMethod.setContentLength(bodyBytes);
         filter.filter(otherMethod);
@@ -110,15 +109,15 @@ class RequestLimitFilterTest {
     }
 
     @Test
-    void registrationBodyBoundAppliesToDeclaredAndStreamingLengths() throws IOException {
-        int exact = WorkerRegistrationRequest.MAX_REGISTRATION_BODY_BYTES;
-        StubRequestContext declaredTooLarge = new StubRequestContext("v1/workers/register");
+    void reportBodyBoundAppliesToDeclaredAndStreamingLengths() throws IOException {
+        int exact = TaskStatusReport.MAX_HTTP_BODY_BYTES;
+        StubRequestContext declaredTooLarge = new StubRequestContext("v1/task/status-report");
         authenticatedInternal(declaredTooLarge);
         declaredTooLarge.setContentLength(exact + 1);
         filter.filter(declaredTooLarge);
         assertThat(declaredTooLarge.getAbortedStatus()).isEqualTo(413);
 
-        StubRequestContext unknownLength = new StubRequestContext("v1/workers/register");
+        StubRequestContext unknownLength = new StubRequestContext("v1/task/status-report");
         authenticatedInternal(unknownLength);
         unknownLength.setEntityStream(new ByteArrayInputStream(new byte[exact + 1]));
         filter.filter(unknownLength);
@@ -131,7 +130,7 @@ class RequestLimitFilterTest {
                 () -> unknownLength.getEntityStream().read())
                 .isInstanceOf(jakarta.ws.rs.WebApplicationException.class);
 
-        StubRequestContext exactLength = new StubRequestContext("v1/workers/register");
+        StubRequestContext exactLength = new StubRequestContext("v1/task/status-report");
         authenticatedInternal(exactLength);
         exactLength.setEntityStream(new ByteArrayInputStream(new byte[exact]));
         filter.filter(exactLength);

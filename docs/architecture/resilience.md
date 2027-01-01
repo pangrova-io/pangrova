@@ -172,6 +172,18 @@ matching slot, and decrements the tenant count. A write recovery handoff keeps b
 uncertain transaction acknowledgement leaves any committed slot discoverable through the same
 execution anchor. [PostgreSQL INSERT](https://www.postgresql.org/docs/16/sql-insert.html) · [PostgreSQL WITH](https://www.postgresql.org/docs/16/queries-with.html)
 
+In the Rust MetaServer execution domain, a TaskWindow transitions explicitly
+through reserve, dispatch, complete and cancel with shared durable operation
+receipts. A stale operation receipt, wrong worker incarnation bound to a
+dispatch, wrong owner fence or wrong execution-scope fence is answered with a
+typed receipt or unavailable reason and never overwrites committed state.
+Heartbeat absence is not drain evidence: cancellation is terminal only with
+proven worker drain, completion records the actual drain state, and quota
+remains charged to the execution budget until drain or terminal custody is
+proven. Restart replays the exact committed window and receipts; it never
+releases resources from a timer or assumes completion from a maximum index or
+completion count.
+
 A submission resolves its authenticated membership and active tenant together.
 The Coordinator looks up the resolved tenant's local occupancy directly. A
 registered query leaves the queued count on its first transition out of

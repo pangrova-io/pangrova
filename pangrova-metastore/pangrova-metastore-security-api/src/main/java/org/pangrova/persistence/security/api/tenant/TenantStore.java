@@ -2,6 +2,7 @@ package org.pangrova.persistence.security.api.tenant;
 
 import org.pangrova.common.api.annotation.Experimental;
 
+import org.pangrova.security.api.authorization.AuthorizationPublication;
 import org.pangrova.security.api.tenant.ResolvedTenantContext;
 import org.pangrova.security.api.tenant.Tenant;
 import org.pangrova.security.api.enums.TenantRole;
@@ -19,7 +20,7 @@ import java.util.Optional;
  * tenant resolves as absent. Authorization callers must still reject inactive tenants.
  */
 @Experimental
-public interface TenantStore {
+public interface TenantStore extends AuthorizationPublication.Participant {
 
     /**
      * Atomically authorizes the actor's current OWNER/ADMIN membership in the exact ACTIVE

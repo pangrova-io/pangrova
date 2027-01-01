@@ -137,6 +137,43 @@ class QueryOwnershipRegistryTest {
     }
 
     @Test
+    void protectedRemoteDrainRetriesOnlyTheRenewedOriginalGrant() {
+        var fixture = new Fixture();
+        var first = fixture.acquire("q1");
+        assertThat(fixture.registry.releaseDrainedQuery(first, true)).isFalse();
+        assertThat(fixture.registry.localAnchor("q1")).contains(first);
+        fixture.store.clock.advance(Duration.ofSeconds(10));
+        assertThat(fixture.registry.renewOwned(OWNER, PROCESS)).isTrue();
+        var renewed = fixture.registry.localAnchor("q1").orElseThrow();
+        assertThat(renewed.expiresAt()).isAfter(first.expiresAt());
+
+        fixture.store.remoteDrainReady = true;
+        var otherGrant = new ExecutionAnchor("q1", OWNER, PROCESS, first.fencingToken(),
+                first.acquiredAt().plusSeconds(1), first.expiresAt());
+        assertThat(fixture.registry.releaseDrainedQuery(otherGrant, true)).isFalse();
+        assertThat(fixture.registry.localAnchor("q1")).contains(renewed);
+        assertThat(fixture.registry.releaseDrainedQuery(first, true)).isTrue();
+        assertThat(fixture.registry.localAnchor("q1")).isEmpty();
+        assertThat(fixture.store.backend.isQueryRetired("q1")).isTrue();
+    }
+
+    @Test
+    void localDrainHandedToRecoveryDoesNotKeepAnActiveRegistryGrant() {
+        var fixture = new Fixture();
+        var first = fixture.acquire("q1");
+        assertThat(fixture.registry.releaseLocallyDrainedQuery(first, Optional.of(grant -> {
+            assertThat(fixture.store.backend.yield(grant)).isTrue();
+            return false;
+        }))).isFalse();
+        assertThat(fixture.registry.localAnchor("q1")).isEmpty();
+        assertThat(fixture.registry.isQueryRetired("q1")).isFalse();
+        var next = fixture.registry.claimExpired(OWNER, PROCESS, 1).get(0);
+        assertThat(next.fencingToken()).isGreaterThan(first.fencingToken());
+        assertThat(fixture.registry.releaseDrainedQuery(first, true)).isFalse();
+        assertThat(fixture.registry.localAnchor("q1")).contains(next);
+    }
+
+    @Test
     void staleReceiptCannotReinsertReleasedAnchorOrOverwriteReacquisition() {
         var fixture = new Fixture();
         var first = fixture.acquire("q1");
@@ -185,6 +222,7 @@ class QueryOwnershipRegistryTest {
         private Runnable afterRelease = () -> { };
         private Runnable beforeYieldOwned = () -> { };
         private int currentReads;
+        private boolean remoteDrainReady;
 
         @Override
         public Optional<ExecutionAnchor> tryAcquire(String executionId, String ownerId,
@@ -204,6 +242,13 @@ class QueryOwnershipRegistryTest {
             boolean released = backend.release(anchor);
             afterRelease.run();
             return released;
+        }
+
+        @Override
+        public boolean releaseDrainedQuery(ExecutionAnchor anchor, boolean remoteShuffle) {
+            return (!remoteShuffle || remoteDrainReady)
+                    && backend.current(anchor.executionId()).filter(anchor::equals).isPresent()
+                    && backend.release(anchor);
         }
 
         @Override

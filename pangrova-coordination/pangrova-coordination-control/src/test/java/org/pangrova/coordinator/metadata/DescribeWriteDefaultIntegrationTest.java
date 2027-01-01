@@ -37,8 +37,6 @@ import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 import org.pangrova.parser.api.ast.statement.DescribeTableStatement;
 import org.pangrova.parser.syntax.AntlrSqlParser;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.persistence.table.postgresql.provider.PostgresTableStoreFactory;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.lifecycle.QueryStateMachine;
@@ -51,7 +49,6 @@ import org.pangrova.security.api.policy.UserRoleAssignment;
 import org.pangrova.security.mask.ColumnMaskingProcessor;
 import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;
 import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.security.mask.InMemoryEnrichedColumnMaskStore;
 import org.pangrova.testing.testkit.security.policy.InMemoryRoleStore;
 import org.pangrova.testing.testkit.security.policy.StaticGrantStore;
@@ -76,7 +73,6 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import javax.sql.DataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.pangrova.coordinator.result.CoordinatorResultTestAccess.streamedRoot;
@@ -102,18 +98,18 @@ class DescribeWriteDefaultIntegrationTest {
 
     @Test
     void exactSelectedWriteDefaultsAreVisibleWithoutReadingRows() throws Exception {
-        verify(MigratedPostgres.create(), warehouse);
+        verify(warehouse);
     }
 
-    static void verify(DataSource db, Path warehouse) throws Exception {
-        var directory = new PostgresCatalogDeploymentRepository(db);
+    static void verify(Path warehouse) throws Exception {
+        var directory = new org.pangrova.coordinator.testinfra.TestCatalogDeployments();
         Path ice = Files.createDirectory(warehouse.resolve("iceberg"));
         var descriptor = new CatalogDescriptor("ice", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
                 Map.of("type", "hadoop", "warehouse", ice.toString()), "", Set.of(TENANT));
         directory.saveCatalogDescriptor(descriptor);
         try (var sdk = new HadoopCatalog(new Configuration(), ice.toString()); var results = new Results()) {
             var iceberg = new IcebergMetadata(sdk, "ice");
-            var registry = new CatalogRegistry(new PostgresTableStoreFactory().create(Optional.of(db)), directory,
+            var registry = new CatalogRegistry(org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores(), directory,
                     current -> new MetadataHandle(current, iceberg), null, null);
             try {
                 registry.initialize();
@@ -235,7 +231,8 @@ class DescribeWriteDefaultIntegrationTest {
             var factory = new MetadataExecutionFactory(Map.of(DescribeTableStatement.class, task));
             var dispatcher = new StatementDispatcher(new StatementDispatcherContext(service, List.of(factory),
                     List.of(), access));
-            var dispatch = dispatcher.executeDirect(statement, state, context.queryId(), context);
+            var dispatch = dispatcher.tryDispatch(state, statement, context.queryId(), context)
+                    .toCompletableFuture().join();
             assertThat(dispatch).isNotNull();
             assertThat(state.status().state()).isEqualTo(QueryState.FINISHED);
             assertThat(state.status().disposition()).isEqualTo(ResultDisposition.STREAM);

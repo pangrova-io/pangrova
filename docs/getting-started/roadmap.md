@@ -133,7 +133,7 @@ and data at their original keys, then queried two snapshots and verified the
 rows in each. This covers whole Parquet data files. Delete files,
 index-assisted reads and lifecycle qualification remain open.
 
-Paimon's read-only `metastore=pangrova` catalog on versioned S3 serves
+Paimon's read-only `type=meta` catalog on versioned S3 serves
 current and retained main-branch append snapshots. Public SQL returned the
 same rows as the Paimon SDK for two snapshots after every current object was
 replaced. Removing an original data version caused the historical query to
@@ -495,7 +495,7 @@ history, original gates and external compatibility throughout.
 | Continuous queries | Interval, affected-key and snapshot CDC refresh paths are wired through the public Native CTAS route for qualified exact Iceberg grouping aggregates. Watermark, cross-source ordering and wider connector coverage still need qualification; see [streaming](../architecture/streaming.md). |
 | Model metadata | Durable dependency reservations and lifecycle reconciliation for configured models |
 | Paimon catalog and system tables | Public SQL reads all 12 partition statistics columns for current and historical filesystem snapshots. Deletion-vector indexes, mixed bucket counts, additional partition key encodings and external catalog partition properties need qualification. |
-| Session and catalog | PostgreSQL startup seeds and durable session revisions exist; complete receipt compaction, independent-host recovery and supported Native execution remain open. See [sessions](../sql-reference/session.md). |
+| Session and catalog | MetaServer persists session revisions and SET receipts. Receipt compaction, independent-host recovery and Native execution with selected sessions still require qualification. See [sessions](../sql-reference/session.md). |
 | Partition-scoped reclustering | Iceberg v2 admits constrained identity and aligned year/month/day DATE or microsecond TIMESTAMP ranges; local staging/publication/journal coverage does not prove independent-host or mixed-version rollout. See [maintenance](../sql-reference/maintenance.md#recluster-table). |
 | Iceberg CDC | Bounded stable identity partition mutations have qualified local cohorts; transformed/evolved partitions and further source ordering require independent evidence. |
 | SQL retrieval and engine performance | Eligible query shapes, exact correctness, measured Native/Velox acceleration |

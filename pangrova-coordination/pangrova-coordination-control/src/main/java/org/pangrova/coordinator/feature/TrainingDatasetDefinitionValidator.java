@@ -658,6 +658,19 @@ final class TrainingDatasetDefinitionValidator {
     }
 
     OutputSchema verifyCompiled(Definition definition, AuthorizedRelation relation) {
+        return verifyCompiled(definition, relation, FeatureExportBindings.NONE);
+    }
+
+    /** Verifies the same protected graph with the model bindings its own owner already resolved. */
+    OutputSchema verifyCompiled(Definition definition, AuthorizedRelation relation,
+            FeatureExportBindingAdmission admission) {
+        return verifyCompiled(definition, relation,
+                java.util.Objects.requireNonNull(admission, "admission").resolve(relation));
+    }
+
+    OutputSchema verifyCompiled(Definition definition, AuthorizedRelation relation,
+            FeatureExportBindings bindings) {
+        java.util.Objects.requireNonNull(bindings, "bindings");
         var expected = definition.sourceSnapshots().keySet();
         var observed = relation.sources().stream().map(source -> source.qualifiedName())
                 .collect(java.util.stream.Collectors.toSet());
@@ -670,7 +683,8 @@ final class TrainingDatasetDefinitionValidator {
             boolean deferGenerated = generatedExportConfigured
                     && definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED && expected.size() == 1
                     && relation.stageGraph().stages().size() == 1 && relation.stageGraph().transfers().isEmpty();
-            FeatureExportStageGraph.requireAdmitted(relation.stageGraph(), expected, deferGenerated);
+            FeatureExportStageGraph.requireAdmitted(relation.stageGraph(), expected, deferGenerated,
+                    bindings.stages(), bindings.models());
             if (definition.strategy() == TrainingDatasetReadStrategy.SNAPSHOT && expected.size() == 1
                     && (!relation.splitIndependent() || relation.stageGraph().stages().size() != 1
                         || !relation.stageGraph().transfers().isEmpty())) {

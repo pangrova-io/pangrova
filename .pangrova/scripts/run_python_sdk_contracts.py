@@ -19,6 +19,7 @@ CORE_SUITES = frozenset({
     "test_torch_collective_owner.py",
     "test_torch_collective_network.py",
     "test_storage_acceleration_authority.py", "test_storage_acceleration_mount_preflight.py",
+    "test_verified_media_cache.py", "test_verified_media_read_hook.py", "test_replica_media_cache.py",
     "test_external_training_framework_examples.py", TRAINING_CASES_SUITE,
     "test_multimodal_temporal_live.py", "test_multimodal_derivation_plan.py",
     "test_multimodal_typed_snapshot.py",

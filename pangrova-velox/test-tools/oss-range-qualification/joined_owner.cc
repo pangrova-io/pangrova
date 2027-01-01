@@ -1,7 +1,7 @@
 #include "JoinedOssOwnerFixture.h"
 #include "OrdinaryOssReadFixture.h"
 #include "engine/resource/ExactRangePlan.h"
-#include "engine/resource/ScopedVersionReadLease.h"
+#include "engine/resource/storage/lease/ScopedVersionReadLease.h"
 #include "engine/resource/oss/OssScopedVersionReader.h"
 
 #include <algorithm>

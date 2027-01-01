@@ -18,6 +18,9 @@ import org.pangrova.protocol.v2.CapabilityRef;
 import org.pangrova.protocol.v2.ArtifactBinding;
 import org.pangrova.protocol.v2.OperatorBinding;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
+import org.pangrova.generation.api.publication.GenerationManifest;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver.ResolvedRead;
 import java.util.Optional;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.ExecutionMode;
@@ -63,10 +66,43 @@ public final class GeneratedAnnIndexInputResolver {
         this.measurements = Objects.requireNonNull(measurements);
     }
 
+    /** Exact generated data and publisher selected by the accepted CREATE INDEX operation. */
+    public record Held(ResolvedRead publication, GenerationManifest manifest, GenerationDispatchSpec dispatch,
+            CatalogExecutionBinding catalog, MeasurementAuthority measurements) {
+        public Held {
+            Objects.requireNonNull(publication);
+            Objects.requireNonNull(measurements);
+            Objects.requireNonNull(catalog);
+            if (!manifest.jobId().equals(dispatch.jobId()) || !manifest.tenantId().equals(dispatch.tenantId())
+                    || !publication.definitionSnapshot().equals(dispatch.authorizationScope().definitionSnapshot())) {
+                throw new IllegalArgumentException("Generated ANN publisher changed");
+            }
+        }
+    }
+
     DurableIndexBuildSubmission.GeneratedIndexInput prepare(String tenant, QualifiedTableName table,
             String snapshot, String target, ConnectorReadSelection selected, NativeSourceIdentity physical,
             String catalogDeployment, List<GenerationSplit> frozenSplits, CapabilityRef annBuild) {
         var source = table.toString();
+        var splits = frozenSplits.stream().map(GeneratedAnnIndexInputResolver::decode).toList();
+        var publication = publications.prepareDurableTemplate(tenant, source, target, snapshot, splits, selected)
+                .orElseThrow(() -> new IllegalStateException("Generated ANN has no original complete publication"));
+        publications.requireDurableOutput(tenant, publication, splits);
+        var template = publication.artifact();
+        var manifest = jobs.findPublishedGeneration(tenant, template.getArtifactId(), template.getGeneration(),
+                snapshot).orElseThrow(() ->
+                        new IllegalStateException("Generated ANN original publication disappeared"));
+        var publisher = jobs.loadAuthorizedDispatchSpec(tenant, manifest.jobId());
+        return qualify(tenant, table, snapshot, target, selected, physical, catalogDeployment, annBuild,
+                publication, manifest, publisher, measurements);
+    }
+
+    static DurableIndexBuildSubmission.GeneratedIndexInput qualify(String tenant, QualifiedTableName table,
+            String snapshot, String target, ConnectorReadSelection selected, NativeSourceIdentity physical,
+            String catalogDeployment, CapabilityRef annBuild, ResolvedRead publication, GenerationManifest manifest,
+            GenerationDispatchSpec publisher, MeasurementAuthority measurements) {
+        var source = table.toString();
+        var template = publication.artifact();
         var declared = GeneratedColumnMetadataCodec.decode(
                 selected.declaration().requireExactDeclaration().properties()).getDefinitionsList().stream()
                 .filter(definition -> target.equals(definition.getTargetColumn())
@@ -77,20 +113,11 @@ public final class GeneratedAnnIndexInputResolver {
             throw new IllegalStateException("Generated ANN requires the exact original ASYNC embedding column");
         }
         var definition = declared.get(0);
-        var splits = frozenSplits.stream().map(GeneratedAnnIndexInputResolver::decode).toList();
-        var publication = publications.prepareDurableTemplate(tenant, source, target, snapshot, splits, selected)
-                .orElseThrow(() -> new IllegalStateException("Generated ANN has no original complete publication"));
-        publications.requireDurableOutput(tenant, publication, splits);
-        var template = publication.artifact();
-        var manifest = jobs.findPublishedGeneration(tenant, template.getArtifactId(), template.getGeneration(),
-                snapshot).orElseThrow(() ->
-                        new IllegalStateException("Generated ANN original publication disappeared"));
         if (!Sha256Digests.equalSha256(template.getReadEpoch(), manifest.manifestSha256())
                 || manifest.dependencySet().nativeSourceIdentity(source, snapshot).filter(physical::equals)
                         .isEmpty()) {
             throw new IllegalStateException("Generated ANN original publication changed physical owner");
         }
-        var publisher = jobs.loadAuthorizedDispatchSpec(tenant, manifest.jobId());
         var graph = publisher.stageGraph();
         var models = graph.modelSnapshots().stream()
                 .filter(model -> model.logicalName().equals(definition.getLogicalModelName())).toList();

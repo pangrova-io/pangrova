@@ -58,8 +58,10 @@ Catalog replacement and pending rename also reject reads.
 
 Coordinator-to-worker control calls carry an `X-Internal-Auth` header verified
 against a shared secret on each worker.
-Worker registration, heartbeat and task reports authenticate to the Coordinator
-with the same secret as a Bearer token; it does not grant client SQL permissions.
+Workers authenticate task reports with the internal Bearer token.
+Registration and renewal require the enrolled Worker certificate on the
+MetaServer mTLS channel. The internal secret grants neither membership
+nor client SQL privileges.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
@@ -126,6 +128,13 @@ options unset for deployments that do not use the original-task receipt route.
   registration. An incomplete ledger cannot supply a pin. Re-enroll the new pair and restart the Coordinator to load it. Do not copy enrollment
   from a task request. A receipt requires a live registration **and** an already-issued task;
   neither an enrollment nor a successful TLS handshake substitutes for those authorities.
+
+When the private FILE listener uses MetaServer membership, the Worker must present its
+Meta-enrolled leaf on that listener. For each file receipt, publication proof or completion,
+the Coordinator checks the roster pin and the exact live registration, then calls
+`VerifyWorkerPrivatePeer` with purpose `EXISTING_FILE_CUSTODY`. A revoked leaf, changed process,
+expired lease or unavailable authority blocks the operation. The original task and publication
+checks still apply. This check does not enable the listener or provision its durable owners.
 
 ### Verified multipart training exports
 

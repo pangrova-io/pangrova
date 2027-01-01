@@ -17,7 +17,7 @@ import org.pangrova.parser.api.ast.statement.CreateTableStatement;
 import org.pangrova.parser.api.ast.statement.DropCatalogStatement;
 import org.pangrova.parser.api.ast.statement.DropTableStatement;
 import org.pangrova.parser.api.ast.type.DataTypeSpec;
-import org.pangrova.coordination.api.membership.CoordinatorSnapshot;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -57,16 +57,17 @@ class DdlLeadershipGuardTest {
         // Set up leader coordinator
         leaderService = new HighAvailabilityCoordinationService(lease, new org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore());
         leaderService.setCoordinatorRegistry(registry, LEADER_HOST, LEADER_PORT);
-        leaderService.tryBecomeLeader(LEADER_ID);
-
-        // Register leader in the coordinator registry with LEADER role
-        registry.register(new CoordinatorSnapshot(
-                LEADER_ID, LEADER_HOST, LEADER_PORT,
-                "LEADER", 1, System.currentTimeMillis(), System.currentTimeMillis()));
+        leaderService.start(LEADER_ID);
 
         // Set up standby coordinator (shares the same lease backend)
         standbyService = new HighAvailabilityCoordinationService(lease, new org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore());
         standbyService.setCoordinatorRegistry(registry, "standby-host", 8081);
+    }
+
+    @AfterEach
+    void close() {
+        standbyService.close();
+        leaderService.close();
     }
 
     // --- DDL rejection on non-leader ---
@@ -194,6 +195,20 @@ class DdlLeadershipGuardTest {
             return;
         }
         throw new AssertionError("Expected DdlNotOnLeaderException");
+    }
+
+    @Test
+    void staleLeaderRegistrationCannotRedirectAfterControlTakeover() {
+        var original = lease.currentHolder("coordinator_leader").orElseThrow();
+        assertThat(lease.release(original.leaseKey(), LEADER_ID, original.epoch())).isTrue();
+        assertThat(lease.tryAcquire(original.leaseKey(), "replacement", java.time.Duration.ofSeconds(30))).isPresent();
+        assertThat(registry.liveLeaderRegistration(LEADER_ID, original.epoch()).orElseThrow().coordinatorId())
+                .isEqualTo(LEADER_ID);
+
+        var guard = new DdlLeadershipGuard(standbyService, STANDBY_ID);
+        assertThatThrownBy(() -> guard.requireLeaderForDdl(createTableStatement()))
+                .isInstanceOfSatisfying(DdlNotOnLeaderException.class,
+                        failure -> assertThat(failure.getLeaderEndpoint()).isNull());
     }
 
     @Test

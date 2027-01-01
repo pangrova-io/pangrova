@@ -64,6 +64,50 @@ class S3ExactVersionReclaimTest {
     }
 
     @Test
+    void pendingRetirementOnlyObservesTheOriginalNeverReissuesDelete() throws Exception {
+        try (var fixture = new Fixture()) {
+            var accessor = fixture.scopedAccessor();
+            var original = fixture.location.exactRevision("data", "old-version", fixture.data.length);
+            String digest = Sha256Digests.sha256Hex(fixture.data);
+            assertThat(accessor.observeRevisionAbsence(fixture.location, original, digest, () -> {})).isEmpty();
+            assertThatThrownBy(() -> accessor.observeRevisionAbsence(fixture.location, original,
+                    "a".repeat(64), () -> {})).hasMessageContaining("checksum differs");
+            assertThat(fixture.oldExists).isTrue();
+
+            fixture.oldExists = false;
+            var proof = accessor.observeRevisionAbsence(fixture.location, original, digest, () -> {}).orElseThrow();
+            assertThat(proof.revision()).isEqualTo(original);
+            assertThat(proof.checksumSha256()).isEqualTo(digest);
+            assertThat(proof.observation()).isEqualTo(ExactObjectReclaimObservation.ALREADY_ABSENT);
+            assertThat(proof.absenceReason()).isEqualTo(ExactObjectAbsenceReason.NO_SUCH_VERSION);
+            assertThat(fixture.calls).hasSize(3).containsOnly("GET versionId=old-version");
+            assertThat(fixture.replacementExists).isTrue();
+        }
+    }
+
+    @Test
+    void pendingRetirementRejectsUnknownAbsenceAndOwnerLossAfterGet() throws Exception {
+        try (var fixture = new Fixture()) {
+            var accessor = fixture.scopedAccessor();
+            var original = fixture.location.exactRevision("data", "old-version", fixture.data.length);
+            String digest = Sha256Digests.sha256Hex(fixture.data);
+            fixture.oldExists = false;
+            fixture.missingCode = "NoSuchBucket";
+            assertThatThrownBy(() -> accessor.observeRevisionAbsence(fixture.location, original, digest, () -> {}))
+                    .isInstanceOf(RuntimeException.class);
+            fixture.missingCode = "NoSuchVersion";
+            fixture.deleteMarker = true;
+            assertThatThrownBy(() -> accessor.observeRevisionAbsence(fixture.location, original, digest, () -> {}))
+                    .isInstanceOf(RuntimeException.class);
+            fixture.deleteMarker = false;
+            assertThatThrownBy(() -> accessor.observeRevisionAbsence(fixture.location, original, digest, () -> {
+                if (fixture.calls.size() > 2) throw new IllegalStateException("retired owner");
+            })).hasMessage("retired owner");
+            assertThat(fixture.calls).hasSize(3).containsOnly("GET versionId=old-version");
+        }
+    }
+
+    @Test
     void checksumMismatchAndMissingReceiptNeverDelete() throws Exception {
         try (var fixture = new Fixture()) {
             assertThatThrownBy(() -> fixture.scopedAccessor().reclaimRevision(fixture.location,

@@ -733,8 +733,20 @@ class FileClient:
             finally:
                 stream.close()
 
+    def _verified_range(self, request: VerifiedFileRangeRequest) -> VerifiedFileRange:
+        digest = hashlib.sha256()
+        payload = bytearray()
+        with self.open_range(request.version, start=request.start, stop=request.stop) as chunks:
+            for chunk in chunks:
+                digest.update(chunk)
+                payload.extend(chunk)
+        if len(payload) != request.stop - request.start or digest.hexdigest() != request.sha256:
+            raise ProtocolError("FILE byte range did not match its expected digest and length")
+        return VerifiedFileRange(request, bytes(payload))
+
     def iter_verified_ranges(self, requests: Iterable[VerifiedFileRangeRequest], *,
-                             byte_budget: int = _MAX_CHUNK_BYTES) -> Iterator[VerifiedFileRange]:
+                             byte_budget: int = _MAX_CHUNK_BYTES, media_cache=None
+                             ) -> Iterator[VerifiedFileRange]:
         """Read a bounded batch with no unverified payload delivery.
 
         Preflight every request before I/O. Each result has its own fresh FILE
@@ -743,9 +755,19 @@ class FileClient:
         at a time. A fault stops iteration without retry, substituting the
         current version, or yielding that interval. Earlier completed results
         remain valid; application progress must be committed by the caller.
+
+        The optional explicit ``VerifiedMediaRead`` hook opts into the verified
+        media cache for these exact ranges. Its caller-owned binding supplies
+        tenant, store, schema, ACL and retention generations; misses and cached
+        handle reads recheck its authorization. The default ``None`` keeps the
+        original authorization and exact range read path unchanged.
         """
         if type(byte_budget) is not int or not 1 <= byte_budget <= _MAX_CHUNK_BYTES:
             raise ValueError("FILE batch byte budget must be between 1 byte and 8 MiB")
+        if media_cache is not None:
+            from .integrations.cache import VerifiedMediaRead
+            if not isinstance(media_cache, VerifiedMediaRead):
+                raise TypeError("FILE media cache hook must be one explicit VerifiedMediaRead")
         batch = tuple(islice(iter(requests), _MAX_VERIFIED_RANGE_REQUESTS + 1))
         if not 1 <= len(batch) <= _MAX_VERIFIED_RANGE_REQUESTS:
             raise ValueError("FILE batch requires between 1 and 256 ranges")
@@ -757,15 +779,21 @@ class FileClient:
             raise ValueError("FILE batch exceeds its exact byte budget")
 
         for request in batch:
-            digest = hashlib.sha256()
-            payload = bytearray()
-            with self.open_range(request.version, start=request.start, stop=request.stop) as chunks:
-                for chunk in chunks:
-                    digest.update(chunk)
-                    payload.extend(chunk)
-            if len(payload) != request.stop - request.start or digest.hexdigest() != request.sha256:
+            if media_cache is None:
+                yield self._verified_range(request)
+                continue
+            from .integrations.cache import file_range_identity, read_verified_media
+            identity = file_range_identity(media_cache.binding, request)
+            payload = read_verified_media(
+                identity,
+                loader=lambda _: self._verified_range(request).data,
+                authorize=media_cache.authorize,
+                cache=media_cache.cache,
+            )
+            if (len(payload) != request.stop - request.start
+                    or hashlib.sha256(payload).hexdigest() != request.sha256):
                 raise ProtocolError("FILE byte range did not match its expected digest and length")
-            yield VerifiedFileRange(request, bytes(payload))
+            yield VerifiedFileRange(request, payload)
 
     @contextmanager
     def open_checkpoint(self, checkpoint: FileRangeCheckpoint, *,
@@ -1029,16 +1057,16 @@ class SeekableFileReader(io.RawIOBase):
     def _available(self) -> int:
         return max(0, self._length - self._position)
 
-    def _bounded_count(self, size: int) -> int:
+    def _bounded_count(self, size: int | None) -> int:
         self._require_open()
-        size = index(size)
+        size = -1 if size is None else index(size)
         available = self._available()
         count = available if size < 0 else min(size, available)
         if count > self._max_read_bytes:
             raise ValueError("FILE read exceeds the configured byte bound; use bounded reads or open_range")
         return count
 
-    def read(self, size: int = -1) -> bytes:
+    def read(self, size: int | None = -1) -> bytes:
         count = self._bounded_count(size)
         start = self._position
         if count and count <= self._window_bytes - start % self._window_bytes:
@@ -1069,11 +1097,11 @@ class SeekableFileReader(io.RawIOBase):
                     self._copy(selected)
                 return count
 
-    def readline(self, size: int = -1) -> bytes:
+    def readline(self, size: int | None = -1) -> bytes:
         # A default line read is bounded by the line, not the remainder of
         # the object. Explicit sizes retain the same bound as read(size).
         self._require_open()
-        size = index(size)
+        size = -1 if size is None else index(size)
         count = self._bounded_count(self._max_read_bytes if size < 0 else size)
         start = self._position
         data = bytearray()

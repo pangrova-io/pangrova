@@ -88,8 +88,7 @@ class PipelineIntegrationTest {
         taskStatusReceiver = new TaskStatusReceiver(
                 TaskStatusReceiverContext.withoutSpeculation(queryManager, taskTracker, workerManager, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal()));
         coordinatorHttpServer = new CoordinatorHttpServer(0, new CoordinatorHttpServerContext(
-                taskStatusReceiver, queryManager, TRACING_FILTER, null, null, null, null, null, null, null, null,
-                () -> 1L, null, null, null, null, null, null, null, null, null, null, null));
+                taskStatusReceiver, queryManager, TRACING_FILTER, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null));
         coordinatorHttpServer.start();
 
         var dagEngine = orchestrator.dagEngine();

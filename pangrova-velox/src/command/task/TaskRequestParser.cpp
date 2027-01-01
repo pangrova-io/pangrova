@@ -1,3 +1,4 @@
+#include "lance/LanceSqlReadPurpose.h"
 #include "lance/LanceRetainedBlobResultOperator.h"
 #include "lance/LanceClosureProfile.h"
 #include "capabilities/artifact/GeneratedInputWitnessReadOperator.h"
@@ -967,11 +968,20 @@ bool qualifiedPaimonOssLogicalRead(const proto::TaskRequest& request, std::strin
   const auto original = std::find_if(splits.begin(), splits.end(), isPaimonOssLogicalRead);
   if (original == splits.end()) return false;
   const auto& grant = request.resource_grant();
-  if (originalAdmissionDigest.size() != 32 || request.task_kind() != proto::TASK_KIND_READ ||
+  const auto& write = request.execution_options().write();
+  const bool fixedMutation = request.task_kind() == proto::TASK_KIND_WRITE;
+  const bool sameFixedOutput = fixedMutation && request.execution_options().has_write() &&
+      (write.write_mode() == "DELETE" || write.write_mode() == "MERGE") &&
+      write.output_binding().has_connector() &&
+      write.output_binding().connector().catalog().SerializeAsString() == original->catalog().SerializeAsString() &&
+      write.output_binding().connector().output_handle().type_url() == "pangrova.io/connector/paimon/output-handle" &&
+      write.target_table() == original->source_id() && original->catalog().connector_provider() == "paimon" &&
+      grant.object_store_write_bytes() > 0 && grant.spill_bytes() > 0;
+  if (originalAdmissionDigest.size() != 32 ||
+      !(sameFixedOutput || (request.task_kind() == proto::TASK_KIND_READ && !request.execution_options().has_write())) ||
       request.has_worker_local_copy_input() || request.has_cdc_ingest() || request.has_compaction_stage() ||
-      request.execution_options().has_write() || request.operator_bindings_size() != 0 ||
-      grant.native_memory_bytes() <= 0 || grant.object_store_read_bytes() <= 0) {
-    throw std::invalid_argument("Original Paimon OSS logical read requires the existing READ task grant");
+      request.operator_bindings_size() != 0 || grant.native_memory_bytes() <= 0 || grant.object_store_read_bytes() <= 0) {
+    throw std::invalid_argument("Expected an original Paimon read or the same separately issued fixed-key writer");
   }
   const auto& catalog = original->catalog();
   const auto& root = original->paimon_exact_table_root();
@@ -979,7 +989,10 @@ bool qualifiedPaimonOssLogicalRead(const proto::TaskRequest& request, std::strin
   const auto& local = pangrova::resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
       catalog, request.security().tenant_id(), root);
   const auto& marker = local.qualified_paimon_oss_logical_read();
-  if (!local.has_oss() || local.has_s3() || !local.has_qualified_paimon_oss_logical_read() ||
+  if (marker.has_original_fixed_mutation_approval_sha256() != fixedMutation ||
+      (fixedMutation && (marker.original_fixed_mutation_approval_sha256().size() != 32 ||
+       marker.original_fixed_mutation_approval_sha256().find_first_not_of(char(0)) == std::string::npos)) ||
+      !local.has_oss() || local.has_s3() || !local.has_qualified_paimon_oss_logical_read() ||
       local.has_ordinary_oss_write_policy() || local.has_qualified_lance_oss_blob_read() ||
       local.has_qualified_lance_oss_blob_write() || local.has_qualified_lance_scalar_read() ||
       local.has_qualified_lance_official_index_read() || local.has_qualified_lance_realtime_history_read() ||
@@ -1178,9 +1191,272 @@ const proto::ObjectStoreExecutionBinding* qualifiedIcebergEqualityRead(
   return &local;
 }
 
+// Worker-local only. Meta selected the source and the initial output head together.
+// Keep this purpose distinct from ordinary reads, literal writes and exports.
+bool qualifiedMaterializationRead(const proto::TaskRequest& request, std::string_view admission) {
+  const auto& bindings = request.worker_local_storage_bindings();
+  if (std::none_of(bindings.begin(), bindings.end(),
+          [](const auto& binding) { return binding.has_qualified_materialization_read(); })) {
+    return false;
+  }
+  const auto& attempt = request.attempt();
+  const auto& grant = request.resource_grant();
+  if (bindings.size() != 1 || admission.size() != 32 ||
+      request.task_kind() != proto::TASK_KIND_WRITE || !request.execution_options().has_write() ||
+      attempt.query_or_job_id().empty() || attempt.stage_id() != 0 || attempt.partition_id() != 0 ||
+      request.has_worker_local_copy_input() || request.has_copy_source_staging_command_sha256() ||
+      request.has_worker_local_generated_input_witness_read() || request.has_worker_local_retained_file() ||
+      !request.exchange_inputs().empty() || !request.operator_bindings().empty() ||
+      request.has_cdc_ingest() || request.has_compaction_stage() || !request.source_manifest_sha256().empty() ||
+      grant.object_store_read_bytes() == 0 || grant.object_store_write_bytes() == 0) {
+    throw std::invalid_argument("Materialization requires one original submitted read and write");
+  }
+
+  const auto& local = bindings.Get(0);
+  const auto& marker = local.qualified_materialization_read();
+  const auto& write = request.execution_options().write();
+  const auto& output = write.output_binding().connector();
+  const auto validDigest = [](const auto& bytes) {
+    return bytes.size() == 32 && bytes.find_first_not_of('\0') != std::string::npos;
+  };
+  const bool empty = !marker.empty_source_declaration_sha256().empty();
+  const bool nativeRoster = !marker.native_input_roster_sha256().empty();
+  const bool intervalRoster = !marker.interval_input_roster_sha256().empty();
+  if (empty ? (nativeRoster || intervalRoster || request.splits_size() != 0 || marker.source_snapshot_id() != 0 ||
+                   !marker.source_scope_sha256().empty() || !validDigest(marker.empty_source_declaration_sha256()))
+            : (intervalRoster ? (nativeRoster || marker.source_snapshot_id() != 0 || !marker.source_scope_sha256().empty() ||
+                   request.splits_size() < 2 || request.splits_size() > 512 || !validDigest(marker.interval_input_roster_sha256()))
+               : nativeRoster ? (request.splits_size() > 512 || !validDigest(marker.native_input_roster_sha256()) ||
+                   (request.splits_size() == 0 && (marker.source_snapshot_id() <= 0 || !marker.source_scope_sha256().empty())))
+                 : request.splits_size() != 1)) {
+    throw std::invalid_argument("No-snapshot materialization evidence cannot confer a scan");
+  }
+  std::vector<const google::protobuf::FieldDescriptor*> fields;
+  local.GetReflection()->ListFields(local, &fields);
+  if (!local.GetReflection()->GetUnknownFields(local).empty() ||
+      !marker.GetReflection()->GetUnknownFields(marker).empty() ||
+      std::any_of(fields.begin(), fields.end(), [](const auto* field) {
+        return field->number() > proto::ObjectStoreExecutionBinding::kS3FieldNumber &&
+            field->number() != proto::ObjectStoreExecutionBinding::kQualifiedMaterializationReadFieldNumber;
+      }) ||
+      !local.has_s3() || local.tenant_id() != request.security().tenant_id() ||
+      local.catalog().SerializeAsString() != output.catalog().SerializeAsString()) {
+    throw std::invalid_argument("Materialization differs from its original local catalog");
+  }
+  if (nativeRoster) {
+    std::string roster("PANGROVA-MATERIALIZATION-NATIVE-ROSTER-V17");
+    roster.push_back('\0');
+    auto append32=[&roster](uint32_t value){
+      for(int shift=24;shift>=0;shift-=8) roster.push_back(static_cast<char>((value>>shift)&0xff));
+    };
+    append32(static_cast<uint32_t>(request.splits_size()));
+    std::unordered_set<std::string> members;
+    for(const auto& split:request.splits()){
+      const auto bytes=split.SerializeAsString();
+      append32(static_cast<uint32_t>(bytes.size()));
+      roster.append(bytes);
+      if(!members.emplace(split.opaque_location()).second) {
+        throw std::invalid_argument("Native materialization contains a repeated original member");
+      }
+    }
+    if(!constantTimeEqual(marker.native_input_roster_sha256(),sha256(roster.data(),roster.size()))) {
+      throw std::invalid_argument("Native materialization lost its complete original task roster");
+    }
+  }
+  int intervalTargetStart = 0;
+  if (intervalRoster) {
+    const auto& base = request.splits(0);
+    const auto privatePrefix = output.catalog().catalog_name() + ".__pangrova_materializations.__pangrova_mat_";
+    const auto privateSchema = output.catalog().catalog_name() + ".__pangrova_materializations.";
+    if (base.source_id().rfind(privatePrefix, 0) != 0) {
+      throw std::invalid_argument("Original interval lacks its private base generation");
+    }
+    while (intervalTargetStart < request.splits_size() &&
+           request.splits(intervalTargetStart).source_id() == base.source_id()) ++intervalTargetStart;
+    if (intervalTargetStart == 0 || intervalTargetStart == request.splits_size()) {
+      throw std::invalid_argument("Original interval requires two physical source roles");
+    }
+    const auto& target = request.splits(intervalTargetStart);
+    if (target.source_id().rfind(privateSchema, 0) == 0 ||
+        target.iceberg_exact_table_root() == base.iceberg_exact_table_root()) {
+      throw std::invalid_argument("Original interval target differs from its ordinary source role");
+    }
+    std::string roster("PANGROVA-MATERIALIZATION-INTERVAL-TASK-ROSTER-V17");
+    roster.push_back('\0');
+    auto append32 = [&roster](uint32_t value) {
+      for (int shift = 24; shift >= 0; shift -= 8) roster.push_back(static_cast<char>((value >> shift) & 0xff));
+    };
+    std::unordered_set<std::string> members;
+    std::unordered_set<std::string> ids;
+    auto appendRole = [&](char role, int begin, int end) {
+      const auto& first = request.splits(begin);
+      roster.push_back(role);
+      append32(static_cast<uint32_t>(end - begin));
+      for (int i = begin; i < end; ++i) {
+        const auto& split = request.splits(i);
+        if (split.source_id() != first.source_id() || split.iceberg_exact_table_root() != first.iceberg_exact_table_root() ||
+            split.file_detail().iceberg().snapshot_id() != first.file_detail().iceberg().snapshot_id() ||
+            split.exact_source_revision().scope_sha256() != first.exact_source_revision().scope_sha256() ||
+            !members.emplace(split.opaque_location()).second || !ids.emplace(split.split_id()).second) {
+          throw std::invalid_argument("Original interval role lost an exact physical member");
+        }
+        const auto bytes = split.SerializeAsString();
+        append32(static_cast<uint32_t>(bytes.size())); roster.append(bytes);
+      }
+    };
+    appendRole(3, 0, intervalTargetStart);
+    appendRole(1, intervalTargetStart, request.splits_size());
+    if (!constantTimeEqual(marker.interval_input_roster_sha256(), sha256(roster.data(), roster.size()))) {
+      throw std::invalid_argument("Original interval lost its exact role roster");
+    }
+  }
+  for (int i = 0; i < request.splits_size(); ++i) {
+    const auto& split = request.splits(i);
+    const auto& first = request.splits(intervalRoster && i >= intervalTargetStart ? intervalTargetStart : 0);
+    const auto& file = split.file_detail();
+    const auto& revision = split.exact_source_revision();
+    if (local.catalog().SerializeAsString() != split.catalog().SerializeAsString() ||
+      split.source_id()!=first.source_id() || split.iceberg_exact_table_root()!=first.iceberg_exact_table_root() ||
+      !split.has_iceberg_exact_table_root() || split.has_external_iceberg_read() ||
+      revision.provider() != proto::ExactObjectRevisionRef::PROVIDER_S3 ||
+      file.file_format() != proto::FILE_FORMAT_PARQUET || !file.index_eval_hints().empty() ||
+      (!nativeRoster && !intervalRoster && !split.partition_values().empty()) || file.has_split_constraint() ||
+      file.read_unit_case() != proto::FileSplitDetail::READ_UNIT_NOT_SET ||
+      file.iceberg().read_mode() != proto::ICEBERG_READ_MODE_SNAPSHOT || !file.iceberg().delete_files().empty() ||
+      (intervalRoster ? (file.iceberg().snapshot_id() <= 0 || !validDigest(revision.scope_sha256()) ||
+            split.start_offset() != 0 || revision.size_bytes() <= 0 || split.length() != revision.size_bytes() ||
+            first.file_detail().iceberg().snapshot_id() != file.iceberg().snapshot_id() ||
+            first.exact_source_revision().scope_sha256() != revision.scope_sha256())
+          : (marker.source_snapshot_id() <= 0 || marker.source_snapshot_id() != file.iceberg().snapshot_id() ||
+            marker.source_scope_sha256().size() != 32 || marker.source_scope_sha256() != revision.scope_sha256()))) {
+      throw std::invalid_argument("Materialization source differs from its original S3 member");
+    }
+  }
+
+  const auto& query = attempt.query_or_job_id();
+  const auto target = output.catalog().catalog_name() + ".__pangrova_materializations.__pangrova_mat_" +
+      hex(sha256(query.data(), query.size())).substr(0, 32);
+  const auto binding = write.output_binding().SerializeAsString();
+  if (write.write_mode() != "INSERT" || write.target_table() != target ||
+      write.file_format() != proto::FILE_FORMAT_PARQUET || !write.partition_spec().empty() ||
+      output.catalog().connector_provider() != "iceberg" ||
+      output.output_handle().type_url() != "pangrova.io/connector/iceberg/output-handle" ||
+      output.output_handle().write_column_names().empty() ||
+      !validDigest(marker.approval_sha256()) || !validDigest(marker.target_metadata_sha256()) ||
+      !constantTimeEqual(marker.task_sha256(), std::string(admission)) ||
+      !constantTimeEqual(marker.output_binding_sha256(), sha256(binding.data(), binding.size()))) {
+    throw std::invalid_argument("Materialization differs from the admitted private sink");
+  }
+  return true;
+}
+
+// Local enrichment is valid only for the exact signed/network request. Prove
+// that removing the two local fields yields that *same complete* request;
+// stable row IDs, all fragments and the actual RLS/Mask plan stay in the seal.
+void requireProtectedLanceTask(const proto::TaskRequest& request, std::string_view admission) {
+  const auto hasPrivate = [](const auto& split) {
+    const auto& p = split.file_detail().scan_partition();
+    return pangrova::lance::hasSqlRead(p);
+  };
+  if (std::none_of(request.splits().begin(), request.splits().end(), hasPrivate)) return;
+  if (admission.size() != 32 || request.task_kind() != proto::TASK_KIND_READ ||
+      request.splits_size() > 256 || request.worker_local_storage_bindings_size() != 1 ||
+      !request.attempt().has_worker_execution_identity() || request.attempt().stage_id() != 0 ||
+      request.attempt().partition_id() != 0 || !request.execution_options().direct_result_output() ||
+      request.execution_options().has_write() || request.has_worker_local_copy_input() ||
+      request.has_worker_local_generated_input_witness_read() || request.has_worker_local_retained_file() ||
+      request.has_compaction_stage() || request.has_cdc_ingest() || request.has_lance_oss_tensor_snapshot() ||
+      request.exchange_inputs_size() != 0 || request.operator_bindings_size() != 0 ||
+      request.resource_grant().object_store_read_bytes() == 0 || request.resource_grant().object_store_write_bytes() != 0 ||
+      request.ByteSizeLong() > 16U * 1024 * 1024) throw std::invalid_argument("Invalid protected SQL task authority");
+  const auto& first = request.splits(0);
+  const auto& original = first.file_detail().scan_partition();
+  const auto& local = resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
+      first.catalog(), request.security().tenant_id(), first.opaque_location());
+  proto::ObjectStoreExecutionBinding plain;
+  *plain.mutable_catalog() = first.catalog();
+  *plain.mutable_s3() = local.s3();
+  plain.set_tenant_id(request.security().tenant_id());
+  plain.set_warehouse_uri(local.warehouse_uri());
+  if (!local.has_s3() || plain.SerializeAsString() != local.SerializeAsString() ||
+      !first.opaque_location().starts_with("s3://") || !first.opaque_location().ends_with("/" + first.data_object_id() + ".lance")) {
+    throw std::invalid_argument("Protected SQL storage has a different provider, role, scope or source");
+  }
+  const auto& h = original.accepted_snapshot();
+  const auto purpose = pangrova::lance::sqlReadPurpose(original);
+  pangrova::lance::visitSqlRead(original,[&](const auto& proof) {
+  const auto positive = [](const std::string& d) { return d.size() == 32 &&
+      std::any_of(d.begin(), d.end(), [](char c){ return c != 0; }); };
+  const auto& pin = pangrova::lance::sqlReadPin(original);
+  const bool blobQuality = purpose == pangrova::lance::SqlReadPurpose::Quality && pin[4] == 5;
+  if (
+      !constantTimeEqual(proof.issued_task_sha256(), std::string(admission)) || !positive(proof.worker_evidence_sha256()) ||
+      !positive(h.exact_revision_scope_sha256()) || h.exact_revision_scope_sha256() != proof.exact_revision_scope_sha256() ||
+      h.catalog().SerializeAsString() != first.catalog().SerializeAsString() || h.tenant_id() != request.security().tenant_id() ||
+      h.table_id() != first.data_object_id() || h.table_id() != proof.physical_id() || h.table_generation() == 0 ||
+      h.table_generation() != proof.generation() || h.dataset_uri() != proof.dataset_uri() || h.dataset_uri() != first.opaque_location() ||
+      h.version() == 0 || h.version() != proof.version() || std::to_string(h.version()) != first.source_snapshot() ||
+      h.membership_id() != hex(pin.substr(61,32)) || h.manifest_sha256().digest() != pin.substr(93,32) ||
+      h.manifest_sha256().SerializeAsString() != original.manifest_sha256().SerializeAsString() ||
+      h.physical_schema_sha256().SerializeAsString() != original.physical_schema_sha256().SerializeAsString() ||
+      !proof.has_original_manifest() || proof.original_manifest().relative_path() != h.manifest_relative_path() ||
+      proof.original_manifest().content_sha256().SerializeAsString() != h.manifest_sha256().SerializeAsString() ||
+      h.size_bytes() == 0 || h.size_bytes() != proof.original_manifest().revision().size_bytes() || h.size_bytes() > 8U*1024*1024 ||
+      proof.original_data_size() < 1 || proof.original_data_size() > 256 || (purpose!=pangrova::lance::SqlReadPurpose::Protected ? proof.source_fields_size() != 0 : proof.source_fields_size() < 1 || proof.source_fields_size() > 256) ||
+      proof.physical_projection_size() < 1 || proof.physical_projection_size() > 257 || proof.ByteSizeLong()>128U*1024 ||
+      (static_cast<int>(h.closure_profile()) != ((pin[4] == 2 || blobQuality) ? 2 : 0))) {
+    throw std::invalid_argument("Protected SQL original source differs from Worker physical evidence");
+  }
+  std::unordered_set<std::string> paths;
+  auto member = [&](const auto& r, bool manifest) {
+    if (!r.has_revision() || !paths.insert(r.relative_path()).second || !positive(r.content_sha256().digest()) ||
+        r.content_sha256().algorithm() != proto::Checksum::ALGORITHM_SHA256 ||
+        (!manifest && (!r.relative_path().starts_with("data/") || !r.relative_path().ends_with(".lance"))) ||
+        r.revision().scope_sha256() != h.exact_revision_scope_sha256() ||
+        r.revision().provider() != proto::ExactObjectRevisionRef::PROVIDER_S3) {
+      throw std::invalid_argument("Protected SQL cannot read another object class or provider version");
+    }
+    (void)resource::requireRetainedExactObjectRoute(r.revision(), h.dataset_uri() + "/" + r.relative_path(),
+        h.catalog(), h.dataset_uri(), resource::ExactObjectRouteProfile::ManagedSource, local, h.tenant_id());
+  };
+  member(proof.original_manifest(),true);
+  for(const auto& r:proof.original_data()) member(r,false);
+  proto::TaskRequest network=request;network.clear_worker_local_storage_bindings();
+  const auto expectedHead = h.SerializeAsString(), expectedProof = proof.SerializeAsString();
+  uint64_t previous=0;bool hasPrevious=false;
+  for(auto& s:*network.mutable_splits()){
+    const auto& f=s.file_detail().scan_partition();
+    if(s.file_detail().file_format()!=proto::FILE_FORMAT_LANCE || !s.file_detail().has_scan_partition() ||
+       !f.has_accepted_snapshot() || !pangrova::lance::hasSqlRead(f) || pangrova::lance::sqlReadPurpose(f) != purpose || f.has_external_lance() || f.has_exact_read_receipts() ||
+       f.accepted_snapshot().SerializeAsString()!=expectedHead || pangrova::lance::visitSqlRead(f,[](const auto& v){return v.SerializeAsString();})!=expectedProof ||
+       pangrova::lance::sqlReadPin(f)!=pin || s.source_id()!=first.source_id() || s.source_snapshot()!=first.source_snapshot() ||
+       s.data_object_id()!=first.data_object_id() || s.opaque_location()!=first.opaque_location() || s.start_offset()!=0 || s.length()!=0 ||
+       s.connector_id()!="lance" || s.catalog().SerializeAsString()!=first.catalog().SerializeAsString() ||
+       f.manifest_sha256().SerializeAsString()!=original.manifest_sha256().SerializeAsString() ||
+       f.physical_schema_sha256().SerializeAsString()!=original.physical_schema_sha256().SerializeAsString() ||
+       (hasPrevious && f.partition_id()<=previous)) throw std::invalid_argument("Changed signed protected fragment roster");
+    hasPrevious=true;previous=f.partition_id();
+    auto* stripped=s.mutable_file_detail()->mutable_scan_partition();
+    stripped->clear_accepted_snapshot();
+    if(purpose==pangrova::lance::SqlReadPurpose::Quality)stripped->clear_lance_quality_read();
+    else if(purpose==pangrova::lance::SqlReadPurpose::Ordinary)stripped->clear_ordinary_lance_scalar_read();
+    else stripped->clear_protected_lance_scalar_read();
+  }
+  const auto size=network.ByteSizeLong();std::string bytes(size,'\0');
+  {
+    google::protobuf::io::ArrayOutputStream output(bytes.data(),static_cast<int>(size));
+    google::protobuf::io::CodedOutputStream coded(&output);coded.SetSerializationDeterministic(true);
+    if(!network.SerializeToCodedStream(&coded)||coded.HadError())throw std::invalid_argument("Invalid protected task canonical bytes");
+  }
+  if(!constantTimeEqual(sha256(bytes.data(),bytes.size()),std::string(admission)))throw std::invalid_argument("Original protected SQL seal changed");
+  });
+}
+
 SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& request,
     std::string_view originalAdmissionDigest, bool paimonOssLogicalRead, bool icebergEqualityRead,
-    bool managedOssParquetRead) {
+    bool managedOssParquetRead, bool materializationRead) {
+  const bool protectedLance = split.file_detail().has_scan_partition() &&
+      pangrova::lance::hasSqlRead(split.file_detail().scan_partition());
   // Fixed-PK MOR and MOW are logical READs, not retained physical export/compute qualification.
   if ((pangrova::split::hasPaimonExactMembers(split) || pangrova::split::hasPaimonExactDeletionVector(split)
           || pangrova::split::requiresPaimonExactMorReader(split)
@@ -1191,7 +1467,7 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
   // The ordinary DWIO path opens current keys and caches by path. It cannot
   // honor an exact provider revision, even if the file length still matches.
   if (pangrova::split::requiresExactSourceReader(split) &&
-      ((request.task_kind() != proto::TASK_KIND_READ && !retainedExportStage(request) &&
+      ((request.task_kind() != proto::TASK_KIND_READ && !materializationRead && !retainedExportStage(request) &&
         !(managedOssParquetRead && request.task_kind() == proto::TASK_KIND_BACKGROUND_BUILD)) ||
        !(split.has_iceberg_exact_table_root() || split.has_paimon_exact_table_root()) ||
        (split.exact_source_revision().provider() != proto::ExactObjectRevisionRef::PROVIDER_S3 &&
@@ -1671,7 +1947,7 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
         "Metadata JSON split requires typed system table detail");
   }
   if (config.file_format == split::FileFormatType::LANCE) {
-    if (detail.has_scan_partition() && !pangrova::lance::closure_profile::legacy(detail.scan_partition())) {
+    if (!protectedLance && detail.has_scan_partition() && !pangrova::lance::closure_profile::legacy(detail.scan_partition())) {
       throw std::invalid_argument("Extent-pack partition requires a qualified original reader");
     }
     if (!split.has_catalog() || split.start_offset() != 0) {
@@ -1834,7 +2110,7 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
         || detail.scan_partition().physical_schema_sha256().digest().size() != 32) {
       throw std::runtime_error("Lance DataSplit requires exact catalog and manifest partition, not a byte range");
     }
-    if (detail.has_scan_partition() && !pangrova::lance::closure_profile::legacy(detail.scan_partition())) {
+    if (!protectedLance && detail.has_scan_partition() && !pangrova::lance::closure_profile::legacy(detail.scan_partition())) {
       const auto& partition = detail.scan_partition();
       const auto& accepted = partition.accepted_snapshot();
       const auto& receipts = partition.exact_read_receipts();
@@ -3550,6 +3826,26 @@ void requireTypedExtentScalarGroup(const proto::TaskRequest& request) {
   };
   for (const auto& split : request.splits()) {
     const auto& partition = split.file_detail().scan_partition();
+    // requireProtectedLanceTask already checked this roster against the complete
+    // signed network request. Its exact local DATA receipts cannot be mixed with
+    // the generic extent role or used to open any Blob attachment.
+    if (pangrova::lance::hasSqlRead(source)) {
+      if (!typed(split) || !pangrova::lance::hasSqlRead(partition) || partition.has_exact_read_receipts() ||
+          !partitions.insert(partition.partition_id()).second) {
+        throw std::invalid_argument("Changed signed extent SQL partition");
+      }
+      const auto purpose = pangrova::lance::sqlReadPurpose(partition);
+      const auto mode = pangrova::lance::sqlReadPin(partition)[4];
+      if (!((purpose == pangrova::lance::SqlReadPurpose::Protected && mode == 2) ||
+            (purpose == pangrova::lance::SqlReadPurpose::Quality && mode == 5))) {
+        throw std::invalid_argument("Wrong signed extent SQL purpose");
+      }
+      pangrova::lance::visitSqlRead(partition, [&](const auto& proof) {
+        consume(proof.original_manifest());
+        for (const auto& object : proof.original_data()) consume(object);
+      });
+      continue;
+    }
     const auto& receipts = partition.exact_read_receipts();
     if (!typed(split) || !pangrova::lance::closure_profile::extentScalarPartition(partition, true) ||
         split.file_detail().file_format() != proto::FILE_FORMAT_LANCE ||
@@ -3575,6 +3871,7 @@ void requireTypedExtentScalarGroup(const proto::TaskRequest& request) {
 
 executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
     std::string_view originalAdmissionDigest = {}) {
+  requireProtectedLanceTask(request, originalAdmissionDigest);
   requireOriginalOssTensorTask(request, originalAdmissionDigest);
   requireTypedExtentScalarGroup(request);
   validateWorkerCopyInput(request);
@@ -3619,6 +3916,7 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
   config.substrait_plan.assign(
       request.substrait_plan().begin(), request.substrait_plan().end());
 
+  const bool materializationRead = qualifiedMaterializationRead(request, originalAdmissionDigest);
   const bool managedOssParquetRead = qualifiedManagedOssParquetRead(request, originalAdmissionDigest);
   requireRetainedExportReadBudget(request, managedOssParquetRead);
   for (const auto& local : request.worker_local_storage_bindings()) {
@@ -3655,7 +3953,7 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
       acceptedPaimonMetadataBytes += bytes;
     }
     auto parsed = parseSplit(split, request, originalAdmissionDigest, paimonOssLogicalRead,
-        icebergEqualityStorage != nullptr, managedOssParquetRead);
+        icebergEqualityStorage != nullptr, managedOssParquetRead, materializationRead);
     const auto& detail = split.file_detail();
     if (detail.system_table().kind() == proto::SystemTableSplitDetail::PAIMON_ACCEPTED_FILES) {
       const auto [entry, added] = paimonManifestVersions.emplace(split.source_id(), split.source_snapshot());

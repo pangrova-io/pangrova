@@ -18,6 +18,20 @@ class ProcessIncarnationStoreTest {
     @TempDir Path directory;
 
     @Test
+    void firstPublicationIncludesTheFirstIdentityAfterDiscardingAnIncompletePreparation() throws Exception {
+        var pending = directory.resolve("incarnations.pending");
+        Files.write(pending, new byte[] {1, 2, 3});
+        var process = ProcessIncarnationStore.open(directory);
+        try {
+            assertThat(pending).doesNotExist();
+            assertThat(ProcessIncarnationStore.readPublishedIdentity(directory)).isEqualTo(process.identity());
+            assertThat(process.retiredIncarnations()).isEmpty();
+        } finally {
+            process.closeAfterDrain(() -> {});
+        }
+    }
+
+    @Test
     void joinedShutdownRetiresOnlyKnownIncarnations() throws Exception {
         var first = ProcessIncarnationStore.open(directory);
         var old = first.identity();
@@ -79,6 +93,33 @@ class ProcessIncarnationStoreTest {
                     .hasMessageContaining("already claimed");
         } finally {
             store.closeAfterDrain(() -> {});
+        }
+    }
+
+    @Test
+    void originalStageCustodyIsPrivateAndCannotFollowForeignSymlink() throws Exception {
+        var store = ProcessIncarnationStore.open(directory);
+        try {
+            Path path = store.claimOriginalStagePositiveAckDirectory();
+            assertThat(path.toRealPath().getParent()).isEqualTo(directory.toRealPath());
+            assertThat(Files.getPosixFilePermissions(path)).isEqualTo(
+                    java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));
+            assertThatThrownBy(store::claimOriginalStagePositiveAckDirectory)
+                    .hasMessageContaining("already claimed");
+        } finally {
+            store.closeAfterDrain(() -> {});
+        }
+        Path custody = directory.resolve("original-stage-positive-ack");
+        Files.delete(custody);
+        Path unrelated = Files.createTempDirectory(directory, "unrelated");
+        Files.createSymbolicLink(custody, unrelated);
+        var replacement = ProcessIncarnationStore.open(directory);
+        try {
+            assertThatThrownBy(replacement::claimOriginalStagePositiveAckDirectory)
+                    .isInstanceOf(java.io.IOException.class).hasMessageContaining("Invalid original Stage custody");
+            assertThat(Files.isSymbolicLink(custody)).isTrue();
+        } finally {
+            replacement.closeAfterDrain(() -> {});
         }
     }
 

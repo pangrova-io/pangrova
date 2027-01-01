@@ -16,12 +16,12 @@ class CoordinatorMaintenanceCompositionTest {
         var config = config(CoordinatorDeploymentRole.QUERY, false);
         try (var modules = new ModuleIntegrationBootstrap()) {
             var lease = new InMemoryDistributedLease();
-            modules.setDistributedLease(lease);
+            modules.bindTableMaintenanceLease(lease);
             modules.setCatalogRegistry(catalogs);
 
             var owner = modules.controlledMaintenance(catalogs, config.coordinatorId());
-            modules.startStreaming(config, null);
-            assertThat(modules.getDistributedLease()).isSameAs(lease);
+            modules.startStreaming(config, () -> null);
+            assertThat(modules.tableMaintenanceLease()).isSameAs(lease);
             assertThat(modules.getMaintenanceScheduler()).isNull();
             assertThat(modules.controlledMaintenance(catalogs, config.coordinatorId())).isSameAs(owner);
         }
@@ -34,13 +34,13 @@ class CoordinatorMaintenanceCompositionTest {
         for (boolean queryFirst : new boolean[] {true, false}) {
             try (var modules = new ModuleIntegrationBootstrap()) {
                 var lease = new InMemoryDistributedLease();
-                modules.setDistributedLease(lease);
+                modules.bindTableMaintenanceLease(lease);
                 modules.setCatalogRegistry(catalogs);
-                if (!queryFirst) modules.startStreaming(config, null);
+                if (!queryFirst) modules.startStreaming(config, () -> null);
                 var owner = modules.controlledMaintenance(catalogs, config.coordinatorId());
-                if (queryFirst) modules.startStreaming(config, null);
+                if (queryFirst) modules.startStreaming(config, () -> null);
 
-                assertThat(modules.getDistributedLease()).isSameAs(lease);
+                assertThat(modules.tableMaintenanceLease()).isSameAs(lease);
                 assertThat(modules.getMaintenanceScheduler()).isNotNull();
                 assertThat(modules.controlledMaintenance(catalogs, config.coordinatorId())).isSameAs(owner);
             }
@@ -54,10 +54,10 @@ class CoordinatorMaintenanceCompositionTest {
         var lease = new InMemoryDistributedLease();
         var modules = new ModuleIntegrationBootstrap();
         try (modules) {
-            modules.setDistributedLease(lease);
+            modules.bindTableMaintenanceLease(lease);
             modules.controlledMaintenance(catalogs, "coordinator");
-            modules.setDistributedLease(lease);
-            assertThatThrownBy(() -> modules.setDistributedLease(new InMemoryDistributedLease()))
+            modules.bindTableMaintenanceLease(lease);
+            assertThatThrownBy(() -> modules.bindTableMaintenanceLease(new InMemoryDistributedLease()))
                     .isInstanceOf(IllegalStateException.class);
             assertThatThrownBy(() -> modules.setCatalogRegistry(otherCatalogs))
                     .isInstanceOf(IllegalStateException.class);
@@ -74,10 +74,10 @@ class CoordinatorMaintenanceCompositionTest {
         return new CoordinatorBootstrapConfig(
                 new CoordinatorBootstrapConfig.CoreConfig("coordinator", 0,
                         CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS, role, "127.0.0.1"),
-                new CoordinatorBootstrapConfig.FeatureFlags(false, false, false, streaming,
+                new CoordinatorBootstrapConfig.FeatureFlags(false, false, streaming,
                         false, false, false, false),
                 CoordinatorBootstrapConfig.QueryConfig.defaults(),
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null, null);
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null);
     }
 }

@@ -2,15 +2,12 @@ package org.pangrova.testing.integration.e2e.connector;
 
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
-import org.pangrova.metadata.testinfra.TableWriteAuthorityFixture;
 
-import org.pangrova.testing.integration.control.ai.ModelAuthorityFixtures;
 
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.lance.LanceTableHandle;
-import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
@@ -51,7 +48,7 @@ class LanceSqlPublicationE2ETest extends PangrovaE2ETestBase {
         var rows = executeQuery("SELECT id, name, score FROM " + name + " ORDER BY id");
         assertThat(rows).extracting(row -> List.of(row.getLong("id"), row.getString("name"), row.getDouble("score")))
                 .containsExactly(List.of(1L, "alice", 1.25), List.of(2L, "bob", 2.5));
-        var journal = new JdbcWriteCommitJournal(stateStoreDataSource());
+        var journal = connectorWriteJournal();
         var intent = journal.getEntry(response.queryId()).orElseThrow();
         assertThat(intent.state()).isEqualTo(WriteCommitState.COMMITTED);
         assertThat(intent.publication()).isNotNull();
@@ -155,21 +152,15 @@ class LanceSqlPublicationE2ETest extends PangrovaE2ETestBase {
     }
 
     private static org.pangrova.connector.api.metadata.AcceptedSourceSnapshot snapshot(LanceTableHandle table) {
-        var descriptor = metadataBootstrap.catalogRegistry().getCatalog(CATALOG).getDescriptor();
-        var authority = new org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog(stateStoreDataSource(),
-                new org.pangrova.connector.api.metadata.SourceCatalogDeployment(
-                        descriptor.name(), descriptor.incarnationId(), descriptor.revision()),
-                execution -> e2eCoordinationForTest().requireExecutionAnchor(execution),
-                new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence(),
-                ModelAuthorityFixtures.models(),
-                                TableWriteAuthorityFixture.create()::requireCurrent);
-        var key = new org.pangrova.connector.api.metadata.SourceTableKey(table.tenantId(), table.table());
-        var actual = authority.load(key).orElseThrow();
-        assertThat(actual.tableId()).isEqualTo(table.tableId());
-        var selector = new org.pangrova.connector.api.metadata.SourceTableState(actual.key(), actual.tableId(),
-                actual.datasetUri(), actual.generation(), actual.revision(), table.version(), actual.rows(),
-                actual.schemaSha256(), actual.payload());
-        return authority.snapshot(selector).reference();
+        var session = authenticatedCatalogSession(CATALOG);
+        var metadata = metadataBootstrap.catalogRegistry().getCatalog(CATALOG).getMetadata(session);
+        var selected = metadata.bindRead(session, table);
+        metadata.validateReadBinding(session, selected);
+        var original = metadata.retainedPublication(session, selected).orElseThrow();
+        assertThat(original.tableId()).isEqualTo(table.tableId());
+        assertThat(original.version()).isEqualTo(table.version());
+        assertThat(original.datasetUri()).isEqualTo(table.datasetUri());
+        return original;
     }
 
     private static String uniqueTable() { return "sql_" + UUID.randomUUID().toString().replace("-", ""); }

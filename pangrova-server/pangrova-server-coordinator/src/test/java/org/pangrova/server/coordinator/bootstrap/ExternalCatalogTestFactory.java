@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.common.client.query.PublicQuerySettingSchema;
 import org.pangrova.connector.api.constants.ConnectorFactoryContract;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.enums.ConnectorRole;
@@ -24,6 +25,12 @@ import java.util.Set;
 /** Packaged by ExternalCatalogRolesIntegrationTest. Its resource comes only from its plugin JAR. */
 public final class ExternalCatalogTestFactory implements ConnectorFactory {
     @Override public String getName() { return "external-test"; }
+    @Override
+    public java.util.Map<String, PublicQuerySettingSchema.Rule> publicQuerySettings(
+            PublicQuerySettingSchema.CatalogResourceBounds bounds) {
+        return java.util.Map.of();
+    }
+
     @Override public int apiVersion() { return ConnectorFactoryContract.CURRENT_API_VERSION; }
     @Override public Set<ConnectorRole> roles() { return Set.of(ConnectorRole.WORKER, ConnectorRole.COORDINATOR); }
 

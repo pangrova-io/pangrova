@@ -2408,7 +2408,53 @@ file {
     field { name: "exact_read_receipts" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LancePartitionReadReceipts" json_name: "exactReadReceipts" }
     field { name: "visible_rows" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "visibleRows" proto3_optional: true }
     field { name: "external_lance" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExternalLanceReadRegistration" json_name: "externalLance" }
+    field { name: "protected_lance_sql_pin" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "protectedLanceSqlPin" }
+    field { name: "protected_lance_scalar_read" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ProtectedLanceScalarRead" json_name: "protectedLanceScalarRead" }
+    field { name: "ordinary_lance_scalar_pin" number: 11 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "ordinaryLanceScalarPin" }
+    field { name: "ordinary_lance_scalar_read" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OrdinaryLanceScalarRead" json_name: "ordinaryLanceScalarRead" }
+    field { name: "lance_quality_pin" number: 13 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "lanceQualityPin" }
+    field { name: "lance_quality_read" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OrdinaryLanceScalarRead" json_name: "lanceQualityRead" }
     oneof_decl { name: "_visible_rows" }
+  }
+  message_type {
+    name: "ProtectedLanceScalarRead"
+    field { name: "dataset_uri" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "datasetUri" }
+    field { name: "physical_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "physicalId" }
+    field { name: "generation" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "generation" }
+    field { name: "version" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "version" }
+    field { name: "exact_revision_scope_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "exactRevisionScopeSha256" }
+    field { name: "original_manifest" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "originalManifest" }
+    field { name: "original_data" number: 7 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "originalData" }
+    field { name: "physical_projection" number: 8 label: LABEL_REPEATED type: TYPE_STRING json_name: "physicalProjection" }
+    field { name: "issued_task_sha256" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "issuedTaskSha256" }
+    field { name: "worker_evidence_sha256" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "workerEvidenceSha256" }
+    field { name: "source_fields" number: 11 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ProtectedLanceScalarRead.Field" json_name: "sourceFields" }
+    nested_type {
+      name: "Field"
+      field { name: "name" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "name" }
+      field { name: "id" number: 2 label: LABEL_OPTIONAL type: TYPE_INT32 oneof_index: 0 json_name: "id" proto3_optional: true }
+      oneof_decl { name: "_id" }
+    }
+  }
+  message_type {
+    name: "OrdinaryLanceScalarRead"
+    field { name: "dataset_uri" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "datasetUri" }
+    field { name: "physical_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "physicalId" }
+    field { name: "generation" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "generation" }
+    field { name: "version" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "version" }
+    field { name: "exact_revision_scope_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "exactRevisionScopeSha256" }
+    field { name: "original_manifest" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "originalManifest" }
+    field { name: "original_data" number: 7 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "originalData" }
+    field { name: "physical_projection" number: 8 label: LABEL_REPEATED type: TYPE_STRING json_name: "physicalProjection" }
+    field { name: "issued_task_sha256" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "issuedTaskSha256" }
+    field { name: "worker_evidence_sha256" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "workerEvidenceSha256" }
+    field { name: "source_fields" number: 11 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OrdinaryLanceScalarRead.Field" json_name: "sourceFields" }
+    nested_type {
+      name: "Field"
+      field { name: "name" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "name" }
+      field { name: "id" number: 2 label: LABEL_OPTIONAL type: TYPE_INT32 oneof_index: 0 json_name: "id" proto3_optional: true }
+      oneof_decl { name: "_id" }
+    }
   }
   message_type {
     name: "ExternalLanceReadRegistration"
@@ -3506,6 +3552,19 @@ file {
     field { name: "qualified_managed_oss_parquet_read" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedManagedOssParquetRead" json_name: "qualifiedManagedOssParquetRead" }
     field { name: "qualified_generated_value_output" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedGeneratedValueOutput" json_name: "qualifiedGeneratedValueOutput" }
     field { name: "qualified_generated_values_reads" number: 22 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedGeneratedValuesRead" json_name: "qualifiedGeneratedValuesReads" }
+    field { name: "qualified_materialization_read" number: 23 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedMaterializationRead" json_name: "qualifiedMaterializationRead" }
+  }
+  message_type {
+    name: "QualifiedMaterializationRead"
+    field { name: "task_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "taskSha256" }
+    field { name: "approval_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "approvalSha256" }
+    field { name: "target_metadata_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "targetMetadataSha256" }
+    field { name: "output_binding_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "outputBindingSha256" }
+    field { name: "source_snapshot_id" number: 5 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "sourceSnapshotId" }
+    field { name: "source_scope_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "sourceScopeSha256" }
+    field { name: "empty_source_declaration_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "emptySourceDeclarationSha256" }
+    field { name: "native_input_roster_sha256" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "nativeInputRosterSha256" }
+    field { name: "interval_input_roster_sha256" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intervalInputRosterSha256" }
   }
   message_type {
     name: "QualifiedGeneratedValuesRead"
@@ -3594,6 +3653,8 @@ file {
     name: "QualifiedPaimonOssLogicalRead"
     field { name: "task_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "taskSha256" }
     field { name: "scope_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "scopeSha256" }
+    field { name: "original_fixed_mutation_approval_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "originalFixedMutationApprovalSha256" proto3_optional: true }
+    oneof_decl { name: "_original_fixed_mutation_approval_sha256" }
   }
   message_type {
     name: "QualifiedLanceRealtimeHistoryRead"
@@ -5495,6 +5556,33 @@ file {
     field { name: "delete_selection" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceDeleteSelection" json_name: "deleteSelection" }
     field { name: "original_oss_blob_location" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOssBlobLocationRequest" json_name: "originalOssBlobLocation" }
     field { name: "original_schema_authorization_scope" number: 18 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalSchemaAuthorizationScope" }
+    field { name: "quality_manifest" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceQualityManifestInput" json_name: "qualityManifest" }
+    field { name: "ordinary_scalar_manifest" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceScalarManifestInput" json_name: "ordinaryScalarManifest" }
+    field { name: "protected_manifest_input" number: 19 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceProtectedManifestInput" json_name: "protectedManifestInput" }
+  }
+  message_type {
+    name: "LanceQualityManifestInput"
+    field { name: "original_child_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "originalChildId" }
+    field { name: "original_parent_acceptance_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalParentAcceptanceSha256" }
+    field { name: "original_quality_pin" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalQualityPin" }
+    field { name: "manifest_document" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "manifestDocument" }
+    field { name: "coordinator_approval" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "coordinatorApproval" }
+  }
+  message_type {
+    name: "LanceScalarManifestInput"
+    field { name: "original_query_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "originalQueryId" }
+    field { name: "original_acceptance_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalAcceptanceSha256" }
+    field { name: "original_scalar_pin" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalScalarPin" }
+    field { name: "manifest_document" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "manifestDocument" }
+    field { name: "coordinator_approval" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "coordinatorApproval" }
+  }
+  message_type {
+    name: "LanceProtectedManifestInput"
+    field { name: "original_query_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "originalQueryId" }
+    field { name: "original_acceptance_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalAcceptanceSha256" }
+    field { name: "original_policy_pin" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalPolicyPin" }
+    field { name: "manifest_document" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "manifestDocument" }
+    field { name: "coordinator_approval" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "coordinatorApproval" }
   }
   message_type {
     name: "DatasetScanPartitionsResult"
@@ -5651,8 +5739,22 @@ file {
     field { name: "include_input_arrow_schema" number: 6 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "includeInputArrowSchema" }
     field { name: "managed_blob_columns" number: 8 label: LABEL_REPEATED type: TYPE_STRING json_name: "managedBlobColumns" }
     field { name: "schema_profile" number: 9 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceDatasetSchemaProfile" json_name: "schemaProfile" }
+    field { name: "event_genesis" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceEventGenesisRequest" json_name: "eventGenesis" }
     reserved_range { start: 7 end: 8 }
     reserved_name: "managed_blob_column"
+  }
+  message_type {
+    name: "LanceEventGenesisRequest"
+    field { name: "intent_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
+    field { name: "transaction_uuid" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "transactionUuid" }
+    field { name: "timestamp_millis" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "timestampMillis" }
+    field { name: "metadata_budget_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "metadataBudgetBytes" }
+    field { name: "schema_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "schemaSha256" }
+    field { name: "execution_id" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "execution_owner" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "control_epoch" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "target_worker_id" number: 9 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "targetWorkerId" }
+    field { name: "target_worker" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "targetWorker" }
   }
   message_type {
     name: "DatasetSchemaFingerprintResult"
@@ -5660,6 +5762,12 @@ file {
     field { name: "input_arrow_schema_ipc" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "inputArrowSchemaIpc" }
     field { name: "input_arrow_schema_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "inputArrowSchemaSha256" }
     field { name: "managed_blob_target_schema_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "managedBlobTargetSchemaSha256" }
+    field { name: "event_genesis" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceEventGenesisResult" json_name: "eventGenesis" }
+  }
+  message_type {
+    name: "LanceEventGenesisResult"
+    field { name: "manifest_bytes" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "manifestBytes" }
+    field { name: "transaction_bytes" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "transactionBytes" }
   }
   message_type {
     name: "DistributedWriteFragment"
@@ -5830,6 +5938,8 @@ file {
     field { name: "command_type" number: 3 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.RuntimeCommandType" json_name: "commandType" }
     field { name: "payload" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".google.protobuf.Any" json_name: "payload" }
     field { name: "worker_local_storage_bindings" number: 5 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ObjectStoreExecutionBinding" json_name: "workerLocalStorageBindings" }
+    field { name: "original_blob_read_control_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "originalBlobReadControlSha256" proto3_optional: true }
+    oneof_decl { name: "_original_blob_read_control_sha256" }
   }
   message_type {
     name: "RuntimeCommandResponse"
@@ -6311,6 +6421,7 @@ file {
     field { name: "member" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobStageInventory.Member" json_name: "member" }
     field { name: "inventory_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "inventorySha256" }
     field { name: "acknowledged_revision" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExactObjectRevisionRef" json_name: "acknowledgedRevision" }
+    field { name: "original_meta_verifier" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "originalMetaVerifier" }
   }
   message_type {
     name: "LanceBlobStageMemberResult"

@@ -1,13 +1,13 @@
 package org.pangrova.testing.integration.catalog;
 
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
+import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.coordinator.metadata.OrdinaryPublicationStorage;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceOrdinaryFinalObjects;
 import org.pangrova.protocol.catalog.LanceOrdinaryFinalObjects.Recorded;
@@ -15,10 +15,8 @@ import org.pangrova.protocol.catalog.LanceOrdinaryFinalObjects.Slot;
 import org.pangrova.protocol.catalog.LanceOrdinaryPublicationInvocation;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.protocol.http.OrdinaryInitialCandidate;
-import org.pangrova.testing.testkit.PostgresCommitWireFault;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
 
-import javax.sql.DataSource;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.List;
@@ -27,23 +25,28 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Actual old coordinator yields only after the real final manifest provider ACK is durably retained. */
-final class OrdinaryPublicationRecoveryQualification {
-    private final DataSource db;
+final class OrdinaryPublicationRecoveryQualification implements AutoCloseable {
+    private final IndexQualificationAuthority host;
     private final OrdinaryPublicationStorage physical;
-    private final PostgresCommitWireFault fault;
+    private IndexQualificationAuthority successor;
+    private ManagedSourceCatalog reopened;
+
+    LanceOrdinaryFileOwnerIntegrationTest.Original reopened(LanceOrdinaryFileOwnerIntegrationTest.Original original) {
+        return new LanceOrdinaryFileOwnerIntegrationTest.Original(original.descriptor(), original.output(),
+                java.util.Objects.requireNonNull(reopened), original.task(), original.location(), original.exchange(),
+                original.worker(), original.actor());
+    }
     private final AtomicReference<ExecutionAnchor> yielded = new AtomicReference<>();
 
-    OrdinaryPublicationRecoveryQualification(DataSource db, OrdinaryPublicationStorage physical,
-            PostgresCommitWireFault fault) {
-        this.db = db;
+    OrdinaryPublicationRecoveryQualification(IndexQualificationAuthority host, OrdinaryPublicationStorage physical) {
+        this.host = host;
         this.physical = physical;
-        this.fault = fault;
     }
 
     void transfer(CatalogDescriptor catalog, LanceOrdinaryFinalObjects.Session original,
             LanceOrdinaryFinalObjects.Candidate candidate) throws IOException {
         String manifest = original.original().publication().reservation().manifestRelativePath();
-        var anchors = new JdbcExecutionAnchorStore(db);
+        var anchors = host.anchors();
         var owner = anchors.current(original.original().issuance().executionId()).orElseThrow();
         // A test-only stop at the true synchronous ACK boundary. The provider submits normally,
         // and the original durable ACK is committed before the normal owner yields its lease.
@@ -57,15 +60,12 @@ final class OrdinaryPublicationRecoveryQualification {
             @Override public void start(Slot slot) { original.start(slot); }
             @Override public void acknowledge(Slot slot, ExactObjectRevision revision) {
                 boolean finalManifest = slot.output().relativePath().equals(manifest);
-                if (finalManifest) {
-                    fault.armCommitResponseLoss();
-                    fault.allowReconciliation();
-                }
                 original.acknowledge(slot, revision);
                 if (finalManifest) {
                     assertThat(original.acknowledged(slot)).isEqualTo(revision);
                     assertThat(yielded.compareAndSet(null, owner)).isTrue();
                     assertThat(anchors.yield(owner)).isTrue();
+                    throw new IllegalStateException("Original Coordinator stopped before replying to ACK");
                 }
             }
             @Override public ExactObjectRevision acknowledged(Slot slot) { return original.acknowledged(slot); }
@@ -79,23 +79,29 @@ final class OrdinaryPublicationRecoveryQualification {
 
     boolean interrupted() { return yielded.get() != null; }
 
-    record Recovered(JdbcManagedSourceCatalog catalog, PreparedSourcePublication prepared) {}
+    @Override
+    public void close() throws Exception {
+        if (successor != null) successor.close();
+    }
+
+    record Recovered(ManagedSourceCatalog catalog, PreparedSourcePublication prepared) {}
 
     /** Genuine replacement execution owner, original exact two versions, no new provider submission. */
     Recovered recover(LanceOrdinaryFileOwnerIntegrationTest.Original original,
             SourcePublicationReservation reservation, OrdinaryInitialCandidate actualCandidate,
-            OssVersionedObjectFixture wire) throws IOException {
+            OssVersionedObjectFixture wire) throws Exception {
         var previous = java.util.Objects.requireNonNull(yielded.get());
-        var anchor = new JdbcExecutionAnchorStore(db).tryAcquire(reservation.executionId(), "recovery-coordinator",
-                "new-instance", Duration.ofMinutes(5)).orElseThrow();
+        if (successor != null) throw new IllegalStateException("Coordinator already replaced");
+        successor = host.successor(previous);
+        var anchor = successor.acquire(reservation.executionId(), Duration.ofMinutes(5));
+        assertThat(anchor.ownerId().equals(previous.ownerId())
+                && anchor.ownerIncarnation().equals(previous.ownerIncarnation())).isFalse();
         assertThat(anchor.fencingToken()).isGreaterThan(previous.fencingToken());
-        var catalog = new JdbcManagedSourceCatalog(db, original.catalog().deployment(), ignored -> anchor,
-                new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence(),
-                new org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority(),
-                new org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority(
-                        new org.pangrova.metadata.security.MetadataTableControlPolicyProjections()));
-        assertThat(catalog.preparedOrdinaryPublication(reservation)).isEmpty();
-        var decision = catalog.recoverOrdinaryFinalObjects(reservation);
+        var catalog = successor.select(anchor);
+        assertThat(catalog.deployment()).isEqualTo(original.catalog().deployment());
+        var files = (LanceOrdinaryFileAuthority) catalog;
+        assertThat(files.preparedOrdinaryPublication(reservation)).isEmpty();
+        var decision = files.recoverOrdinaryFinalObjects(reservation);
         assertThat(decision.originalInvocation()).isTrue();
         var session = decision.recoverable().orElseThrow();
         var plan = session.plan();
@@ -112,6 +118,7 @@ final class OrdinaryPublicationRecoveryQualification {
             assertThat(wire.requests()).anyMatch(request -> request.method().equals("GET")
                     && request.path().equals(path) && request.query().equals("versionId=" + revision.versionId()));
         }
+        reopened = catalog;
         return new Recovered(catalog, sealed);
     }
 }

@@ -1,0 +1,8 @@
+apiVersion: v2
+name: pangrova-meta
+description: Isolated zero-PG Pangrova Meta candidate deployment (not production cutover)
+type: application
+version: 0.1.0
+kubeVersion: ">=1.32.0-0"
+appVersion: "0.1.0"
+home: https://github.com/pangrova-io/pangrova

@@ -28,7 +28,7 @@ import org.pangrova.testing.testkit.ContainerTestBase;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Real PG/plugin/SDK/Calcite/split chain; does not claim Native execution or distributed E2E. */
+/** Real catalog/plugin/SDK/Calcite/split chain; does not claim Native execution or distributed E2E. */
 class PlanningDerivedReadIntegrationTest extends ContainerTestBase {
     @TempDir Path warehouse;
 

@@ -1,90 +1,39 @@
 # Development
 
-Validation is proportional to a change's blast radius. Commands are in
-`build-pipeline.md`; test policy is in `testing.md`; CI selection is in `ci-gates.md`.
+Start with the repository [working agreement](../../AGENTS.md). Identify the
+owner, intended behavior and the smallest example that distinguishes success
+from failure. Check `.pangrova/modules.yaml` when crossing a module boundary.
+Keep ordinary design choices in the owning code and review them in context.
 
-## Before Editing
+## Local diagnostics
 
-- Read the target, its nearest tests and the worktree state; preserve unrelated changes.
-- Trace callers before changing a public API, SPI, configuration key, protobuf field
-  or JNI signature, and check dependency direction in `architecture.md` for
-  cross-module changes.
-- Identify the cheapest check that could disprove the change.
+Choose a tool only when it answers a question raised by the change. These are
+available under `.pangrova/scripts/`. They are not a checklist for each edit.
 
-## Implementation
+| Question | Tools |
+|---|---|
+| Ownership and API placement | `check-module-manifest.sh`, `check-spi-annotations.sh`, `check-native-boundaries.sh` |
+| Naming or placeholder code | `check_domain_names.py`, `detect-dead-stubs.sh` |
+| Documentation and test references | `check-doc-class-refs.sh`, `check-doc-behaviour-coverage.py`, `check-e2e-truthfulness.sh` |
+| Local paths or generated artifacts | `check-environment-specific-info.sh`, `check-dev-artifacts.sh` |
 
-- Stay within the requested ownership boundary and use established abstractions.
-- Fix causes. Do not hide symptoms with silent fallback, broad exception handling,
-  warning suppression, retries or longer timeouts.
-- Change both sides of protobuf and JNI contracts together; never hand-edit generated
-  sources.
-- Add or update tests when observable behavior changes.
+Use [Checkstyle and SpotBugs](build-pipeline.md) for focused Java review.
+Use `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets`
+in the Rust workspace for formatting and lint diagnostics. Run
+`bash .pangrova/setup.sh --check` when changing instruction discovery.
 
-## Selecting Validation
+## Integration
 
-### During development
+Reuse setup through a private environment file. Record the revision, inputs,
+toolchain, selected cases, exit status and log location once. Reuse results
+when source, dependencies, configuration, environment and selection match.
+Avoid polling CI. For a failed command keep its exit status and full log.
+Start with `python3 -B .pangrova/scripts/ci_failure_summary.py "$log"`, then
+inspect the relevant lines and rerun only the affected path after a fix.
 
-1. Group related implementation, callers, tests and documentation across
-   contributors into a local batch. Individual edits, local commits and subtask
-   handoffs do not trigger a test cycle or push. Check sooner when a result
-   would change the design or unblock another contributor.
-2. Once the batch is testable, run the smallest relevant checks, such as a lint
-   check, contract test or focused unit test. Compile alone when execution needs
-   the assembled runtime. Record the remaining coverage for integration.
-3. The primary agent combines overlapping test selections and assigns one owner
-   per shared build or suite. Share verified outputs for identical inputs. Avoid
-   competing builds in the same directory and duplicate copies of large caches.
+Bind [final checks](ci-gates.md) to the accepted revision. Report business
+cutover, removal of obsolete code and dependencies, and production acceptance separately. Verify
+real callers and runtime dependencies before declaring a backend retired.
 
-### At integration
-
-Before the final commit, freeze the combined candidate and run the selected
-local checks, including required E2E. Select coverage from the whole diff,
-including earlier batches. Run each required suite once per applicable platform,
-configuration and artifact set. Use the broader run to cover included checks
-when the environment and selection match.
-
-- Cover the owning module and relevant repository gates. Include dependent modules
-  or the full reactor for shared APIs, parent POMs, dependency management, protocol
-  or cross-module changes. Tooling and documentation edits alone need only their
-  own checks, even under a Native directory.
-- JNI, protobuf, Native packaging and execution-boundary changes need Native build
-  and tests, fresh packaging, Java consumers and affected E2E/smoke coverage.
-  Native memory, ownership, JNI or concurrency changes also need ASan. Java-only
-  concurrency uses stress/race tests. Repeat timing-sensitive tests after
-  concurrency or flakiness fixes.
-- Include E2E and smoke for changes affecting startup, planning/execution,
-  transport, serialization, Native loading or deployment connectivity. Group
-  these checks at integration across all affected paths.
-- Full production regression remains required for runtime/build/test PRs before
-  merge, protected-branch pushes and releases. Run it locally for broad execution
-  changes or when focused checks cannot cover the affected boundaries. The full
-  reactor includes E2E and activation smoke. Preserve the separate process and
-  linked OSS selections in `build-pipeline.md`.
-
-After a fix, retest the failure first. Changes to code, tests, fixtures, build
-inputs or runtime configuration invalidate the affected results. Verify that
-the final commit matches the tested inputs. When pushing, send the batch
-together for full review validation. Require all selected gates on the final
-revision before merge, even when local checks passed.
-
-## Failure Triage
-
-- Capture the concrete error and reproduce it with the smallest command.
-- Separate change-caused failures from baseline or environment failures with
-  evidence; fix only what blocks validation of the requested change.
-- Retries must not turn an intermittent failure into a pass. Keep unaffected passing
-  evidence and rerun the failed or newly affected scope after a relevant correction.
-- Report a missing prerequisite such as Docker as a blocker. Never claim a check
-  passed if it did not run.
-
-## Completion
-
-- Review the diff for scope creep, dead code, secrets, machine paths and generated
-  files.
-- For every new or changed feature, check the affected pages under `docs/` and add
-  or update user workflows, SQL/API contracts, configuration, architecture and
-  operational content in the same change. Undocumented behavior is incomplete.
-- Run `.pangrova/scripts/clean-dev-artifacts.sh` and confirm
-  `.pangrova/scripts/check-dev-artifacts.sh` passes.
-- Report changed files, checks executed with results, and verified blockers, linking
-  long logs.
+Use the publication manifest and sidebar for new public pages. Keep temporary
+records outside `docs/`. Clean only artifacts you own after writers finish.

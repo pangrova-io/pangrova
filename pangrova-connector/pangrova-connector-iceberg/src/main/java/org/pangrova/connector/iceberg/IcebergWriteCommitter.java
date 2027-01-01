@@ -66,8 +66,9 @@ final class IcebergWriteCommitter {
             ((org.apache.iceberg.HasTableOperations) IcebergDeclarationCommit.bind(
                     catalog, icebergTable, handle)).operations().current();
         }
-        IcebergCollectedFragments collected =
-                IcebergFragmentParser.collectAllFragments(icebergTable, handle, fragments);
+        IcebergCollectedFragments collected = context != null && context.publication() != null
+                ? managedAppend(icebergTable, handle, fragments, context)
+                : IcebergFragmentParser.collectAllFragments(icebergTable, handle, fragments);
         boolean cdc = context != null && context.cdcSource() != null;
         requireCdcFragment(handle, fragments, collected, cdc);
         // A CDC empty range publishes its own exact marker through the ordinary task.
@@ -86,6 +87,33 @@ final class IcebergWriteCommitter {
         }
         LOG.info("event=distributed_write_committed table={}.{}", handle.schemaName(), handle.tableName());
         return new DistributedWriteCompletion(completion, emptyInsert, committedRows(handle, collected));
+    }
+
+    /** Only unwrap after the commit fingerprint over the complete original receipt has been checked. */
+    private static IcebergCollectedFragments managedAppend(Table table, IcebergOutputTableHandle handle,
+            List<byte[]> fragments, DistributedWriteCommitContext context) {
+        context.publication().requireCommit(context);
+        if (fragments.size() != 1 || !IcebergOutputTableHandle.MODE_INSERT.equals(handle.writeMode())) {
+            throw new IllegalArgumentException("Managed INSERT requires one exact Worker append");
+        }
+        var fragment = fragments.get(0);
+        if (context.cdcSource() != null && org.pangrova.protocol.catalog.IcebergEmptyAppendReceipt.isEnvelope(fragment)) {
+            var empty = org.pangrova.protocol.catalog.IcebergEmptyAppendReceipt.decode(fragment);
+            if (!empty.seal().getAttempt().getQueryOrJobId().equals(context.executionId())) {
+                throw new SecurityException("Empty CDC receipt differs from the admitted execution");
+            }
+            return new IcebergCollectedFragments("APPEND", List.of(), List.of());
+        }
+        var receipt = org.pangrova.protocol.catalog.IcebergWorkerWriteReceipt.decode(fragment);
+        var selected = IcebergFragmentParser.collectOriginalOrdinary(table, handle, List.of(receipt.sdkFragment()),
+                org.pangrova.protocol.catalog.enums.IcebergPublicationOperation.APPEND);
+        if (!receipt.seal().getAttempt().getQueryOrJobId().equals(context.executionId())
+                || selected.dataFiles().size() != 1 || !selected.deleteFiles().isEmpty()
+                || !selected.dataFiles().get(0).location().equals(receipt.object().uri())
+                || selected.dataFiles().get(0).fileSizeInBytes() != receipt.object().revision().sizeBytes()) {
+            throw new IllegalArgumentException("Managed INSERT fragment differs from its storage acknowledgement");
+        }
+        return selected;
     }
 
     /**

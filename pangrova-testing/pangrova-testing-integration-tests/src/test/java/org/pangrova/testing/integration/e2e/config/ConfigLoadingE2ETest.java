@@ -2,6 +2,7 @@ package org.pangrova.testing.integration.e2e.config;
 
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.config.constants.CoordinatorOptions;
+import org.pangrova.config.constants.MetaDeploymentOptions;
 import org.pangrova.config.YamlConfigLoader;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
 import org.junit.jupiter.api.BeforeEach;
@@ -24,7 +25,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * <p>Writes a custom YAML file, loads it via {@link YamlConfigLoader},
  * builds an {@link PangrovaConfiguration}, and verifies all config values
- * (feature flags, JDBC URL, timeouts) match the YAML values.
+ * (feature flags, MetaServer endpoint, timeouts) match the YAML values.
  *
  * <p>Implements: R9.4
  */
@@ -62,7 +63,7 @@ class ConfigLoadingE2ETest extends SqlE2ETestBase {
         @Test
         @DisplayName("All feature flags match YAML values")
         void featureFlagsMatchYaml() {
-            assertThat(config.getBoolean(CoordinatorOptions.METADATA_ENABLED)).isTrue();
+            assertThat(config.getOptional(MetaDeploymentOptions.HOST)).contains("testhost");
             assertThat(config.getBoolean(CoordinatorOptions.GOVERNANCE_ENABLED)).isFalse();
             assertThat(config.getBoolean(CoordinatorOptions.RESILIENCE_ENABLED)).isTrue();
             assertThat(config.getBoolean(CoordinatorOptions.STREAMING_ENABLED)).isFalse();
@@ -98,18 +99,18 @@ class ConfigLoadingE2ETest extends SqlE2ETestBase {
     }
 
     // -----------------------------------------------------------------------
-    // Metadata JDBC configuration
+    // MetaServer configuration
     // -----------------------------------------------------------------------
 
     @Nested
-    @DisplayName("Metadata JDBC Values")
-    class MetadataJdbcValues {
+    @DisplayName("MetaServer Values")
+    class MetaServerValues {
 
         @Test
-        @DisplayName("Metadata JDBC URL matches YAML")
-        void metadataJdbcUrlMatchesYaml() {
-            assertThat(config.getString(CoordinatorOptions.METADATA_JDBC_URL))
-                    .isEqualTo("jdbc:postgresql://testhost:5432/pangrova_meta");
+        @DisplayName("MetaServer host matches YAML")
+        void metaServerHostMatchesYaml() {
+            assertThat(config.getString(MetaDeploymentOptions.HOST))
+                    .isEqualTo("testhost");
         }
 
     }
@@ -194,8 +195,7 @@ class ConfigLoadingE2ETest extends SqlE2ETestBase {
                     .isEqualTo(8080);
             assertThat(minConfig.getBoolean(CoordinatorOptions.SECURITY_ENABLED))
                     .isFalse();
-            assertThat(minConfig.getBoolean(CoordinatorOptions.METADATA_ENABLED))
-                    .isTrue();
+            assertThat(minConfig.getOptional(MetaDeploymentOptions.HOST)).isEmpty();
         }
     }
 
@@ -215,9 +215,10 @@ class ConfigLoadingE2ETest extends SqlE2ETestBase {
                   worker:
                     heartbeat-timeout: 60s
                     max-retry: 5
+                meta:
+                  client:
+                    host: testhost
                 metadata:
-                  enabled: true
-                  jdbc-url: jdbc:postgresql://testhost:5432/pangrova_meta
                   cache:
                     l1-max-size: 20000
                     l1-ttl: 120s

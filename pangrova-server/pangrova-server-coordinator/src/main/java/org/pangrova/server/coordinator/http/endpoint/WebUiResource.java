@@ -69,10 +69,10 @@ public final class WebUiResource {
             throw new IllegalArgumentException(
                     "pageToken must be between 0 and " + QueryRegistry.MAX_PAGE_OFFSET);
         }
-        String principal = AuthenticationFilter.queryPrincipal(requestContext);
+        var access = QueryResource.caller(requestContext).select(queryManager);
         int effectivePageSize = Math.max(1, Math.min(pageSize, MAX_PAGE_SIZE));
         var page = queryManager.pageStateMachines(
-                state -> state.isOwnedBy(principal), pageToken, effectivePageSize);
+                access::permits, pageToken, effectivePageSize);
         List<QuerySummary> summaries = page.entries().stream()
                 .map(entry -> toQuerySummary(entry.getKey(), entry.getValue()))
                 .toList();
@@ -81,6 +81,7 @@ public final class WebUiResource {
         if (nextOffset < page.totalMatches()) {
             response.header("X-Next-Page-Token", nextOffset);
         }
+        access.requireCurrent();
         return response.build();
     }
 
@@ -95,13 +96,13 @@ public final class WebUiResource {
                     Response.Status.SERVICE_UNAVAILABLE));
             return;
         }
-        String principal = AuthenticationFilter.queryPrincipal(requestContext);
+        var caller = QueryResource.caller(requestContext);
         var owner = queryManager.getStateMachine(queryId);
-        if (!history && owner == null && queries != null && queries.relay(queryId, principal,
+        if (!history && owner == null && queries != null && queries.relay(queryId, caller,
                 QueryPeerOperation.PROFILE, null, requestContext, response)) {
             return;
         }
-        var profile = queryProfileService.getVisibleProfile(queryId, principal, owner, history);
+        var profile = queryProfileService.getVisibleProfile(queryId, caller.select(queryManager), owner, history);
         if (profile.isEmpty()) {
             response.resume(new NotFoundException("No profile for query: " + queryId));
             return;

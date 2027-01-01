@@ -7,14 +7,24 @@ import org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAncho
 import org.pangrova.coordinator.query.task.write.WriteCommitFencer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class WriteCommitFencingTest {
 
     @Test
-    void eachCoordinatorOwnsItsProcessLocalWriteJournal() {
-        assertThat(WriteCommitComponentFactory.createJournal(null)).isNotSameAs(WriteCommitComponentFactory.createJournal(null));
+    void missingAuthorityCannotConstructACommitJournalOrFencer() {
+        assertThatThrownBy(() -> WriteCommitComponentFactory.createFencer(null))
+                .isInstanceOf(NullPointerException.class).hasMessage("coordinationService");
+        assertThatThrownBy(() -> WriteCommitComponentFactory.managedJournal(null))
+                .isInstanceOf(NullPointerException.class).hasMessage("Meta journal");
     }
 
+    @Test
+    void sqlCommitAssemblyHasNoDatabaseOrQuarantineEntryPoint() {
+        assertThat(WriteCommitComponentFactory.class.getDeclaredMethods())
+                .extracting(java.lang.reflect.Method::getName)
+                .doesNotContain("createJournal", "createQuarantineStore", "createRecoveryService");
+    }
 
     @Test
     void nonControlLeaderCanCommitWithItsOwnExecutionAnchor() {

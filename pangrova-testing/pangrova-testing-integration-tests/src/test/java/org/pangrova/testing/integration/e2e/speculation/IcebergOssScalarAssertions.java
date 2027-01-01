@@ -13,11 +13,9 @@ import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.indexing.api.strategy.IndexStrategyProvider;
 import org.pangrova.indexing.codec.data.IndexSerializer;
 import org.pangrova.indexing.codec.data.TypeSerializerRegistry;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergOriginalWriteReads.Prepared;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
 
-import javax.sql.DataSource;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.HashMap;
@@ -41,10 +39,11 @@ final class IcebergOssScalarAssertions {
     private IcebergOssScalarAssertions() {}
 
     static void verify(IndependentLocalProcesses processes, OssVersionedObjectFixture wire,
-            OssObjectStoreAccessorProvider stores, Prepared head, Map<String, RetainedIcebergSnapshot.Member> inventory,
+            OssObjectStoreAccessorProvider stores, ProcessMetaAuthority.IcebergHead head, Map<String, RetainedIcebergSnapshot.Member> inventory,
             String root, Map<String, List<Long>> expected) throws Exception {
-        var db = processes.metadataDataSource();
-        var config = head.declaration().properties();
+        var declaration = processes.sourceDeclaration("lake");
+        assertThat(declaration.deployment()).isEqualTo(head.deployment());
+        var config = declaration.properties();
         var options = CatalogStorageRoutingContract.originalOssEncryptionOptions(config);
         assertThat(options).containsEntry("sse-type", "AES256").containsEntry("path-style-access", "true");
         var location = ObjectLocation.forRoot("scalar-index", StorageType.OSS, root,
@@ -54,7 +53,7 @@ final class IcebergOssScalarAssertions {
         try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
             sql.execute("CREATE INDEX " + NAME + " ON lake.db.docs (id) USING HASH");
             initial = await("OSS hash publication").atMost(60, TimeUnit.SECONDS)
-                    .until(() -> published(db, head, root, expected), Objects::nonNull);
+                    .until(() -> published(processes, head, root, expected), Objects::nonNull);
             visible(sql, true);
         }
         var build = List.copyOf(wire.requests());
@@ -75,7 +74,7 @@ final class IcebergOssScalarAssertions {
         assertThat(processes.coordinatorPid()).isNotEqualTo(originalPid);
         try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
             visible(sql, true);
-            var reopened = published(db, head, root, expected);
+            var reopened = published(processes, head, root, expected);
             assertThat(reopened).isEqualTo(initial);
             verifyContents(reopened, location, stores, wire, expected);
             var indexes = reopened.files().values().stream().map(Artifact::revision).toList();
@@ -87,7 +86,7 @@ final class IcebergOssScalarAssertions {
                     data.versionId(), "id", 22L, 22L);
             sql.execute("DROP INDEX " + NAME + " ON lake.db.docs");
             visible(sql, false);
-            assertThat(published(db, head, root, expected)).isNull();
+            assertThat(published(processes, head, root, expected)).isNull();
         }
         assertThat(processes.reports().forwardingFailures()).isEmpty();
     }
@@ -105,66 +104,35 @@ final class IcebergOssScalarAssertions {
         }
     }
 
-    private static Publication published(DataSource db, Prepared head, String root,
-            Map<String, List<Long>> expected) throws SQLException {
-        var identity = head.parent().identity();
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT d.index_id,d.generation,g.manifest_sha256,g.object_count,g.row_count AS total_rows,
-                       m.data_file_path,m.index_file_path,m.checksum,m.index_size_bytes,m.row_count,m.snapshot_token,
-                       p.iceberg_fingerprint,r.provider,r.scope_sha256,r.object_key,r.version_id,r.size_bytes,r.sha256
-                FROM index_descriptors d JOIN index_generation_manifests g USING (index_id,generation)
-                JOIN index_file_mappings m USING (index_id,generation)
-                JOIN index_scalar_snapshot_pins p USING (index_id,generation)
-                JOIN iceberg_catalog_publications a ON a.fingerprint=p.iceberg_fingerprint
-                JOIN scalar_index_object_revisions r ON r.index_id=d.index_id AND r.artifact_path=m.index_file_path
-                    AND r.descriptor_ref=d.index_id AND r.tenant_id=d.tenant_id AND r.catalog_name=d.catalog_name
-                    AND r.schema_name=d.schema_name AND r.table_name=d.table_name AND r.released_at IS NULL
-                    AND r.data_file_path=m.data_file_path AND r.generation=d.generation
-                    AND r.attempt_owner=p.attempt_owner
-                WHERE d.tenant_id=? AND d.index_name=? AND d.index_type='HASH' AND d.catalog_name='lake'
-                    AND d.schema_name='db' AND d.table_name='docs' AND d.state='READY' AND g.state='ACTIVE'
-                    AND g.source_snapshot=? AND p.source_snapshot=g.source_snapshot AND p.tenant_id=d.tenant_id
-                    AND a.snapshot_id=? AND encode(a.membership_sha256,'hex')=?
-                """)) {
-            query.setString(1, ProcessSecurityAuthority.TENANT);
-            query.setString(2, NAME);
-            query.setString(3, Long.toString(identity.snapshot()));
-            query.setLong(4, identity.snapshot());
-            query.setString(5, identity.membershipDigest());
-            try (var rows = query.executeQuery()) {
-                if (!rows.next()) return null;
-                var index = rows.getString("index_id");
-                var manifest = rows.getString("manifest_sha256");
-                var fingerprint = rows.getString("iceberg_fingerprint");
-                int generation = rows.getInt("generation");
-                assertThat(manifest).matches("[a-f0-9]{64}");
-                assertThat(fingerprint).matches("[a-f0-9]{64}");
-                assertThat(rows.getLong("object_count")).isEqualTo(expected.size());
-                assertThat(rows.getLong("total_rows")).isEqualTo(expected.values().stream().mapToInt(List::size).sum());
-                var files = new HashMap<String, Artifact>();
-                do {
-                    assertThat(rows.getString("manifest_sha256")).isEqualTo(manifest);
-                    assertThat(rows.getString("iceberg_fingerprint")).isEqualTo(fingerprint);
-                    assertThat(rows.getString("snapshot_token")).isEqualTo(Long.toString(identity.snapshot()));
-                    String data = rows.getString("data_file_path");
-                    assertThat(expected).containsKey(data);
-                    assertThat(rows.getLong("row_count")).isEqualTo(expected.get(data).size());
-                    assertThat(rows.getString("provider")).isEqualTo("OSS");
-                    var revision = new ExactObjectRevision(StorageType.OSS, rows.getString("scope_sha256"),
-                            rows.getString("object_key"), rows.getString("version_id"), rows.getLong("size_bytes"));
-                    assertThat(rows.getString("index_file_path")).startsWith(root + "/")
-                            .isEqualTo("oss://" + BUCKET + "/" + revision.objectKey());
-                    assertThat(revision.sizeBytes()).isBetween(1L, 1024L * 1024)
-                            .isEqualTo(rows.getLong("index_size_bytes"));
-                    var checksum = rows.getString("checksum");
-                    assertThat(rows.getString("sha256")).isEqualTo(checksum);
-                    assertThat(files.put(data, new Artifact(revision, checksum))).isNull();
-                } while (rows.next());
-                assertThat(files.keySet()).isEqualTo(expected.keySet());
-                assertThat(files.values()).extracting(Artifact::revision).doesNotHaveDuplicates();
-                return new Publication(index, generation, manifest, fingerprint, Map.copyOf(files));
-            }
+    private static Publication published(IndependentLocalProcesses processes, ProcessMetaAuthority.IcebergHead head,
+            String root, Map<String, List<Long>> expected) throws Exception {
+        var access = processes.stageAuthority();
+        var selected = access.meta().originalOssHash(access.coordinator(), NAME, head);
+        if (selected.isEmpty()) return null; // Observed current catalog directory; refusal is an exception, never absence.
+        var accepted = selected.orElseThrow();
+        var publication = accepted.publication();
+        assertThat(accepted.selectedHead()).isEqualTo(head.digest());
+        assertThat(publication.epoch()).isPositive();
+        assertThat(publication.files()).hasSize(expected.size());
+        var files = new HashMap<String, Artifact>();
+        long rows = 0;
+        for (var mapping : publication.files()) {
+            var data = mapping.data();
+            assertThat(expected).containsKey(data);
+            assertThat(mapping.rows()).isEqualTo(expected.get(data).size());
+            rows = Math.addExact(rows, mapping.rows());
+            var revision = mapping.original();
+            assertThat(revision.provider()).isEqualTo(StorageType.OSS);
+            assertThat(mapping.artifact()).startsWith(root + "/").isEqualTo("oss://" + BUCKET + "/" + revision.objectKey());
+            assertThat(revision.matchesLocation(mapping.artifact(), revision.sizeBytes())).isTrue();
+            assertThat(revision.sizeBytes()).isBetween(1L, 1024L * 1024);
+            assertThat(files.put(data, new Artifact(revision, mapping.sha256()))).isNull();
         }
+        assertThat(rows).isEqualTo(expected.values().stream().mapToLong(List::size).sum());
+        assertThat(files.keySet()).isEqualTo(expected.keySet());
+        assertThat(files.values()).extracting(Artifact::revision).doesNotHaveDuplicates();
+        return new Publication(publication.index().toString(), publication.generation(), accepted.manifest(),
+                accepted.selectedHead(), Map.copyOf(files));
     }
 
     private static void verifyContents(Publication published, ObjectLocation location,

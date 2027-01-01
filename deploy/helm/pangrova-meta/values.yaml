@@ -1,0 +1,59 @@
+# This independent candidate chart never switches the existing Pangrova runtime.
+candidateOnly: false
+# Exact independently qualified Meta container artifact, not a mutable tag.
+image: ""
+allowSingleVoter: false
+# Independently provisioned public trust anchor, not read from manifest Secret.
+operatorSignerSha256Hex: ""
+# Each voter has a unique, explicitly issued credential/config Secret.
+# No cluster membership or process identity is derived from a Pod ordinal.
+# profile: root (default) or remote for standalone non-root target-group hosts.
+# mode: root serve, fresh-root, resume-root, root-recover; remote serve,
+# fresh-target, resume-target (explicit operator choice).
+# fresh/resume-target also require bootstrapTargetSecret with the signed target
+# bootstrap and decimal root-created term/node/index inputs.
+voters: []
+# Every provider destination must be explicitly admitted at network layer.
+# Used only by root profile releases.
+provider:
+  cidrs: []
+  port: 443
+# Root peer hosts reachable by a standalone remote-only profile release.
+# Explicit host /32 or /128 entries only; required for profile: remote.
+rootPeers:
+  cidrs: []
+  port: 9402
+dns:
+  namespace: kube-system
+  podLabels:
+    k8s-app: kube-dns
+# Exact provider-admin callback workload only; general client I/O is not enabled.
+# Actual mTLS/application role is still required on the user/admin listener.
+providerCallback:
+  namespace: ""
+  podLabels: {}
+resources:
+  requests:
+    cpu: "1"
+    memory: 1Gi
+  limits:
+    cpu: "2"
+    memory: 2Gi
+storage:
+  size: 20Gi
+  storageClassName: ""
+terminationGracePeriodSeconds: 180
+
+# Readiness probes use real authenticated MetaServer application reads:
+# - root profile: meta-server probe-ready over the user listener with an enrolled
+#   read-only probe certificate; probeReady.root must be supplied by the operator
+#   and each voter supplies probeTlsServerName + probeServerLeafSha256Hex.
+# - remote profile: meta-server probe-remote-ready over the pinned root peer
+#   placement read; pending/unqualified placements fail closed.
+# Liveness/startup use only the local peer listener and never require quorum.
+probeReady:
+  timeoutMs: 2000
+# Explicit authorized client workloads allowed to call the root user listener
+# (port 9403). Each selector requires namespace + podLabels; empty means no
+# generic client ingress.
+clients: []

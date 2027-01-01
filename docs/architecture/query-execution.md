@@ -120,10 +120,15 @@ The SDK retains a recovered outcome on its query handle and does not resubmit
 the SQL.
 
 Query planning, scheduling, running and finishing states live in the owning
-Coordinator's status projection. The query journal commits admission and the
-terminal outcome, including its lineage when configured. The JDBC journal
-commits each owned lineage fact in the query event transaction. The observer
-publishes lineage for an in-memory journal through its configured emitter.
+Coordinator's status projection. The MetaServer query journal retains
+admission and terminal evidence. A profile reads the exact terminal record
+under the submitting principal and current tenant membership. The Coordinator
+does not publish a second query audit record to a separate database.
+Dataset lineage uses that same owner and terminal evidence, checks dataset
+roles before applying the page limit, and rejects requests outside 1–100
+results. The optional external lineage backend receives frozen events through
+the MetaServer delivery queue.
+
 An explicit historical
 lookup can show `QUEUED` until the outcome commits. Active status, result
 readiness and operator progress come from the live owner.
@@ -217,11 +222,20 @@ reservation requires separate exit proof. The successor keeps the anchor
 and tenant slot in this case. A committed write row remains available while
 the SQL execution is active, even after deferred work acknowledges it.
 
-Before publishing a terminal state in remote Shuffle mode, the Coordinator
-seals cleanup with one database call. The function locks the exact live execution
-anchor and then reads the scope in a fresh PostgreSQL snapshot. A registration
-that finished while the seal waited is included in the owner check. An expired
-or superseded grant stops local terminal publication. [PostgreSQL function volatility](https://www.postgresql.org/docs/16/xfunc-volatility.html)
+The remote Shuffle recovery path keeps the original SQL acceptance and
+idempotency key unchanged. An explicit-key ordinary read can transfer
+terminal authority to its exact replacement only after the owner seals
+Shuffle and Meta verifies the original tenant, admission, proof and task
+roster. Each prior window must be released. Each successor window also
+requires its own exit receipt. A recovery lease alone cannot start more
+work or authorize a write.
+
+The terminal event records the successor separately from the first
+Coordinator. Meta checks the live successor at reservation, provider start,
+verification and commit. A previous starter can acknowledge only its
+original transfer. A lost response requires looking up the original
+operation. Snapshot recovery verifies both historical actors and keeps an
+unfinished transfer pending.
 
 Terminal Worker reports and query outcome inserts use the original execution grant in
 the same statement that records the event. Journal retirement also checks that
@@ -282,21 +296,31 @@ the statement publishes its control-plane result. Synchronous callers await the
 same completion. Cancellation and the existing deadline settle the owned
 execution and leave physical cleanup with the task and query owners.
 
-If a Paimon write is fenced before catalog publication begins, the abort
-registers a staging cleanup obligation on the original journal fingerprint.
-The abort proves that the output can never become visible. The existing
-Worker and Coordinator exit check records the exact execution token that
-proves staging has stopped. Local retirement can record the same proof from
-its completed drain. The proof and staged object receipts survive execution
-retirement together. The same transaction makes observed staging eligible
-for a separate cleanup lease. Query retirement can return its task, Shuffle,
-and tenant resources after the handoff. File release has its own completion
-record for the exact fingerprint. Coordinators subscribe before discovering
-pending work, then claim by committed notification or lease deadline. An
-empty queue does not require periodic database queries. A Coordinator that
-cannot access the original namespace defers its own claim while giving peers
-immediate eligibility. After interruption, another claim can start when the
-lease expires, including after retirement of the execution anchor.
+For managed literal INSERT into an unpartitioned Iceberg v2 table on versioned
+S3, the Coordinator seals one Worker attempt and budgets its local spool through
+`coordinator.task.spill.max-bytes`. The Worker stages the Parquet file under
+`worker.spill.directory` and returns a receipt binding the attempt, object
+version, byte length and SHA-256. A rejecting quality gate preserves this
+receipt in its protected measurement. The original owner may reclaim only
+that version after MetaServer records the failed terminal and all writers
+exit. It rechecks the selected table head, object route, execution grant and
+digest first. Cancellation, an uncertain publication or loss of the original
+owner leaves the object in place.
+
+A qualified private Iceberg writer checks its release scope on both the
+Coordinator and the Worker. The Worker uses the smaller of the deployment
+spool limit and the task grant. Its mTLS request names only the registered task
+and seal. The Coordinator rechecks that Worker process, the active SQL owner
+and the current MetaServer table before returning the accepted metadata receipt.
+The Worker rejects a different version, digest or location. This role grants
+no CDC publication rights.
+
+The MetaServer SQL host does not start a PostgreSQL staging listener. An
+unconfirmed Paimon publication retains its original staging evidence until
+an authorized recovery owner verifies the publication barrier, the execution
+token and physical exit of every writer. Query retirement alone never permits
+file removal. Remote Shuffle requires a dedicated cleanup authority at startup.
+Without one the Coordinator rejects that role before opening dispatch.
 
 For observed SDK files in the same Linux local storage namespace, the cleanup
 holder verifies identity before unlinking.
@@ -416,11 +440,19 @@ catalog handle before admitting the read. The checks bracket both snapshot bindi
 and split enumeration. A physical identity mismatch still follows the table
 control quarantine path.
 
-`QueryBootstrap` creates the published-artifact reader and obtains the generated-value
-reader from `QueryMaterializationFactory`. It passes both readers explicitly into
-Query/DAG construction. Dispatch borrows the readers independently of whether index
-pruning is enabled. Storage connections, current authorization, transaction fencing
-and publication facts retain their existing owners.
+A generation role supplies the job, stage, exchange, multipart, submission and
+publication stores as one unit. The Coordinator shares the stage store between
+dispatch and Worker reports and uses the same publication source for generated
+reads and training exports. Readers are passed into Query and DAG construction
+independently of index pruning.
+
+The generated-value owner checks the protected read policies, tenant, write
+privileges, declaration and model contracts before allocating output. The SQL
+dispatcher uses that owner's decision. The names in the approved model versions
+must match the declaration exactly. A missing, duplicated or substituted version
+prevents the receipt from being issued. The default MetaServer SQL host does
+not supply a Generation role. A release requiring one fails at startup until
+its owner is installed. Managed table INSERT retains its own original approval.
 
 The Coordinator owns `StageSplitSource` and the stage binder. Their inputs include
 live Planner and session types. Published generation binding resolves resource
@@ -433,10 +465,11 @@ from DDL command handling.
 
 SQL session defaults are not authentication sessions or tenant-wide preferences.
 An explicitly opened client session has a server-issued UUID, authenticated
-tenant/principal scope, finite database-clock lifetime, and a monotonic revision.
-V184 places the head and immutable revisions in the existing PostgreSQL query
-persistence domain. A revision records the exact accepted `SET` query ID and
-assignment; the head advance and receipt commit atomically. A competing
+tenant/principal scope, a lifetime measured by the MetaServer command clock
+and a monotonic revision. MetaServer's source authority owns the head and
+immutable revisions. A revision records the exact accepted `SET` query ID and
+assignment. The state machine commits the head advance and receipt atomically.
+A competing
 assignment against the same revision fails; a retry with the same query ID and
 assignment returns the original revision, even after a later assignment or
 closure. No closed identity is reopened.
@@ -446,23 +479,25 @@ resolves current authenticated tenant membership, reads that exact active
 revision, and freezes the effective properties (stored defaults overridden by
 the qualified per-request values) before dispatch. The durable query acceptance
 fingerprint includes the resolved tenant, session ID and revision. The existing
-query journal retains only the qualified effective defaults and identity;
-matching retained acceptance replays without rereading a stale session. Subsequent
+query journal retains only the qualified effective defaults and identity.
+A matching retained acceptance can replay without rereading a stale
+session while the original Coordinator remains Ready. After it retires,
+the signed receipt can recover the drained terminal state. Subsequent
 `SET` or close does not affect an already admitted read. The current allowed
 properties are `catalog`, `schema`, `timezone`, and `locale`. Generic or
 authority-bearing request properties are not persisted. `SET` is a distinct
 session operation, not catalog DDL or a cluster-wide cache invalidation.
 
-The query composition root creates one PostgreSQL session authority only when
-metadata, authenticated tenant resolution, signed peer routing and the durable
-statement process owner are present. It shares that authority across exact
-query admission, the SET metadata task and the HTTP lifecycle resource.
-New active heads are serialized under tenant quota locks; exact open replay
-and immutable assignment receipts do not consume capacity. A bounded logical
-replay deadline retains historical identity markers rather than reissuing keys.
+The SQL host requires an authenticated tenant, signed peer routing, a durable
+statement process owner and the selected MetaServer membership. Query admission,
+the SET task and the HTTP lifecycle resource share the same session authority.
+MetaServer checks issuer enrollment and tenant membership when applying a
+command. The tenant roster limits active sessions. An exact replay does not
+open another session. Source record and receipt storage have separate limits.
 
-Local integration executes real HTTP and Coordinator Arrow Flight SET results
-with two signed, authenticated Coordinators and durable execution retirement.
+The two-host integration scenario exercises HTTP and Arrow Flight SET
+results with independently enrolled Coordinators. The second host checks
+that recovering the signed terminal does not reserve or commit another SET.
 Stateless SET retains its original explicit unsupported response. Physical
 receipt compaction, independent-host/crash behavior and Native data execution
 with selected sessions remain release qualification work.
@@ -726,6 +761,15 @@ declared non-null result type is preserved across stage exchange schemas.
 
 ### 3.2 Exchange Types
 
+The Coordinator, query journal and Shuffle service use the same
+`org.pangrova.protocol.shuffle.codec` records to identify an original adaptive
+layout and its bounded set of compute writers. These records carry no
+Worker grant. Before deriving an attempt digest, the Shuffle intent uses
+`execution.identity.TaskAttemptIdentity` to validate the task and its
+execution owner. Admission seals, result reads and runtime filter delivery
+apply the same identity checks. Each operation still enforces its own
+placement and grant requirements.
+
 Live query fragmentation caps exchange partition cohorts by the schedulable
 worker count and the per-worker task limit before assigning partition IDs.
 This keeps the plan's exchange identity aligned with dispatch capacity; a
@@ -979,17 +1023,22 @@ publication routing and generic immutable read binding live in `pangrova-generat
 branch; query-side retrieval planning selects the capability and handles permitted exact-plan
 fallback. Task-local materialization still verifies the exact source object coverage and checksum.
 
-AI Control owns the catalog export request; the persistence transaction adapter is exposed by
-`persistence.ai.postgresql.controlplane.DataCatalogStores` as a catalog-export port. Process assembly supplies
-the real job-submission transaction provider explicitly; the AI factory has no default Metadata
-lookup. It inserts the generic build and Feature View/Training Dataset association on one
-connection, and rolls back both on failure. Generic job/stage/exchange ports currently belong to
-Persistence API; actual PostgreSQL implementations belong to Persistence JDBC, with injected
-authority, execution fence, current roles and publication candidate ports. Their target per-domain
-API/provider split remains in progress. Core depends on neither the JDBC provider nor Coordinator.
-Current-authority and domain-publication adapters still remain
-in Metadata pending their owner migration. This does not yet remove the startup
-dependency on Indexing.
+AI Control owns the catalog export request. The Coordinator installs
+`CoordinatorDataCatalog.Stores` once with the feature catalog, export build
+store and Training Dataset lifecycle store. Feature View and Training Dataset
+statements require that installation, the Generation owner and a catalog.
+The Training Dataset service also checks that access control is installed.
+Both services can operate without an active Indexing scheduler. A qualified
+Dataset release or external replica configuration fails startup if the
+durable Dataset owner is missing. Qualified synchronous generated writes
+require Indexing and the publication journal.
+
+When Indexing is enabled, the Generation owner must also supply index metadata,
+build claims and the publication router. The router sends vector and text
+indexes to the index publisher, generated columns to the generated-value
+publisher and tabular exports to the export publisher. It rejects unknown
+output types. Selecting a MetaServer deployment alone does not enable these
+publication services.
 
 Materialization lifecycle writes and reader-pin acquisition share the
 materialization JDBC transaction helper. Pin acquisition still locks the generation
@@ -1122,9 +1171,30 @@ acknowledgement. `TaskSubmission.task` carries one typed v2 `TaskRequest`.
 Private COPY submissions use the Worker mutual-TLS listener and carry the
 original canonical bytes and scoped ticket in `TaskSubmission.copy`. The
 Worker keeps the ticket outside the Native request. HTTP admission verifies the
-immutable task structure and plan checksum in Worker Java. The HTTP adapter
-retains the validated submission and its typed callback context together through
-task routing and Native task creation. Admission checks a compaction task against its
+immutable task structure and plan checksum in Worker Java. When Meta hard
+membership is configured, the Coordinator first registers the exact original
+SourceAuthority task selection through the one selected Meta mTLS channel,
+uploading only the immutable logical write-binding and request frames to the
+configured source frame provider route and binding the canonical seal, Worker
+execution identity, execution owner fence and control epoch; MetaServer
+independently validates the original source, ACL, catalog, admission, subject,
+anchor, Worker qualification and frame policy before persisting the task
+plan/frames/partition/task. Worker admission then verifies the canonical
+original task seal through Meta's task-selection authority using the exact
+current Ready lease and binds the returned original control epoch; legacy
+deployments keep the control epoch handshake. Unavailable, denied, stale or
+mismatched coordinator-side selection fails closed before network dispatch. The
+Worker entry point implements the local membership and admission interfaces
+through one `WorkerMetaSession` in the server bootstrap module. That session
+pins the enrolled leaf before resolving the registry and owns the same
+authenticated channel for membership, telemetry and task verification.
+An unresolved registration keeps admission closed. Shutdown retains the
+channel and process ledger until the original outcome is resolved and any
+registered member retires after the physical task drain. Resolution never
+resends registration.
+
+The HTTP adapter retains the validated submission and its typed callback context
+together through task routing and Native task creation. Admission checks a compaction task against its
 JVM preparation grant. Relational execution and callbacks crossing JNI require a
 positive Native memory grant. For retained reads, admission checks the
 reader against the whole task, including the physical source projection and the
@@ -1701,20 +1771,30 @@ dependent cleanup are available, the owner
 releases pins, execution ownership, tenant admission, and the local query
 lifetime. Failures and rejected dispatch remain eligible for bounded retry.
 
-Remote Shuffle freezes the verified nonempty output counts, bytes, and rows
-with each winning producer attempt. A replacement changes the winner, its
-statistics, and the allocation version in the same transaction. Finalization
-uses the paged batch inventory once to build the ordered manifest. Publication
-then checks contiguous producer coverage and partition totals from the frozen
-winner rows in one statement. Empty outputs are still explicitly published.
+Remote Shuffle stores the accepted batch inventory in MetaServer. Each write
+window covers one exact producer attempt for up to one second and up to 128
+batches. Immutable object writes run outside the metadata transaction. Publishing
+a complete window consumes the original reservation and appends its contiguous
+batches in one conditional update. Replaying an accepted batch must reproduce its
+length, row count and checksum. Changed attempts, sequence gaps and expired
+reservations cannot advance the inventory.
+
+The inventory records the selected attempt for each producer partition. Replacing
+a winner requires a higher attempt number and fencing token. The allocation
+version advances with the winner change. Finalization checks the selected version,
+all expected producers and the precise manifest of each partition, including
+empty outputs. Manifest objects need matching acknowledgements. Readers derive
+the ordered manifest from the same frozen batch metadata after a restart. The
+encoded inventory is limited to 8 MiB per allocation. An over-budget update
+leaves the prior revision visible.
 
 Large outputs also publish contiguous intervals of complete batches. The
 manifest writer targets 64 MiB per interval and retains at most 32 intervals,
 with remaining batches included in the final interval. Each interval records
 its absolute start and exclusive end, bytes, rows, and canonical digest.
 Small outputs that fit before the first split or manifest leaf boundary build
-only the whole-partition digest. Publication and replay retain the same range
-index in the partition row.
+only the whole-partition digest. Publication and replay derive the same range
+index from the immutable sequence of winning batches.
 
 The gRPC reader can request an exact published interval alongside its resume
 cursor. Admission checks that evidence in the same partition lookup, before

@@ -1,17 +1,22 @@
 package org.pangrova.server.coordinator.http.endpoint;
 
 import jakarta.ws.rs.Consumes;
+import jakarta.ws.rs.ForbiddenException;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.POST;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.QueryParam;
+import jakarta.ws.rs.container.ContainerRequestContext;
+import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import org.pangrova.persistence.catalog.api.source.LanceSnapshotRegistry;
+import org.pangrova.security.api.identity.UserIdentity;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Function;
 
 /**
  * JAX-RS resource exposing external Lance snapshot registration.
@@ -24,19 +29,27 @@ import java.util.Objects;
 @Produces(MediaType.APPLICATION_JSON)
 public final class LanceSnapshotResource {
 
-    private final LanceSnapshotRegistry registry;
+    private final Function<UserIdentity, LanceSnapshotRegistry> registry;
 
-    public LanceSnapshotResource(LanceSnapshotRegistry registry) {
+    public LanceSnapshotResource(Function<UserIdentity, LanceSnapshotRegistry> registry) {
         this.registry = Objects.requireNonNull(registry, "registry");
+    }
+
+    private LanceSnapshotRegistry authorized(ContainerRequestContext context) {
+        if (context == null || !(context.getProperty(AuthenticationFilter.USER_IDENTITY_PROPERTY)
+                instanceof UserIdentity user) || user.principal() == null || user.principal().isBlank()) {
+            throw new ForbiddenException("Authenticated snapshot producer required");
+        }
+        return registry.apply(user);
     }
 
     /** Lists registered snapshots for a dataset. */
     @GET
-    public Response listSnapshots(@QueryParam("dataset") String dataset) {
+    public Response listSnapshots(@QueryParam("dataset") String dataset, @Context ContainerRequestContext context) {
         if (dataset == null || dataset.isBlank()) {
             throw new IllegalArgumentException("dataset query parameter is required");
         }
-        var snapshots = registry.listByDataset(dataset);
+        var snapshots = authorized(context).listByDataset(dataset);
         return Response.ok(SnapshotListResponse.from(snapshots)).build();
     }
 
@@ -48,14 +61,14 @@ public final class LanceSnapshotResource {
      * every other endpoint instead of a resource-local shape it has to special-case.</p>
      */
     @POST
-    public Response registerSnapshot(SnapshotRegistrationRequest request) {
+    public Response registerSnapshot(SnapshotRegistrationRequest request, @Context ContainerRequestContext context) {
         if (request == null) {
             throw new IllegalArgumentException("request body is required");
         }
         LanceSnapshotRegistry.RegisteredSnapshot snapshot = LanceSnapshotRegistry.RegisteredSnapshot.fromExternal(
                 request.datasetUri(), request.version(), request.manifestPath(),
                 request.manifestSha256(), request.schemaSha256());
-        LanceSnapshotRegistry.RegisteredSnapshot persisted = registry.register(snapshot);
+        LanceSnapshotRegistry.RegisteredSnapshot persisted = authorized(context).register(snapshot);
         return Response.status(Response.Status.CREATED)
                 .entity(SnapshotResponse.from(persisted)).build();
     }

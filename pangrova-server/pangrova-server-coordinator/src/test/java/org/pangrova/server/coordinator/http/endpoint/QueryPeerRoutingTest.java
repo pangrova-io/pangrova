@@ -45,12 +45,13 @@ class QueryPeerRoutingTest {
             var ticket = routing.issue(owner, queryId, principal).routeTicket();
             var reply = new CompletableFuture<Response>();
             var observation = new QueryPeerRouting.Observation(0, 0, QueryWaitTarget.NEXT_VERSION, null);
-            assertThat(routing.forward(ticket, queryId, principal, ingress,
+            assertThat(routing.forward(ticket, queryId, principal, "tenant-a", ingress,
                     QueryPeerOperation.STATE, observation, capture(reply))).isTrue();
             assertThat(reply.get(5, TimeUnit.SECONDS).getStatus()).isEqualTo(503);
             assertThat(observed.get(5, TimeUnit.SECONDS)).satisfies(command -> {
                 assertThat(command.queryId()).isEqualTo(queryId);
                 assertThat(command.principal()).isEqualTo(principal);
+                assertThat(command.tenantClaim()).isEqualTo("tenant-a");
                 assertThat(command.incarnation()).isEqualTo("current");
             });
         } finally {

@@ -15,7 +15,6 @@
 #include "engine/compat/NativeFeatureDetection.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "capabilities/artifact/GeneratedValueSegment.h"
-#include "engine/resource/ImmutableArtifactCache.h"
 #include "capabilities/artifact/RowLocatorSidecar.h"
 #include "engine/executor/NativeUnsupportedFeatureException.h"
 #include "engine/velox/connector/PangrovaTableHandle.h"

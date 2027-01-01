@@ -13,7 +13,7 @@
 
 #include "TestTempDirectory.h"
 #include "vector/diskann/DiskAnnBuilder.h"
-#include "engine/resource/ParsedArtifactCache.h"
+#include "engine/resource/artifact/cache/ParsedArtifactCache.h"
 #include "vector/diskann/DiskAnnIndexCache.h"
 
 namespace pangrova::vector::diskann::test {

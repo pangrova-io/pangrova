@@ -1,0 +1,325 @@
+syntax = "proto3";
+
+package pangrova.protocol.meta.v1;
+option java_package = "org.pangrova.protocol.meta.v1";
+option java_multiple_files = true;
+
+import "pangrova/protocol/meta/v1/meta_types.proto";
+import "pangrova/protocol/meta/v1/meta_rpc_common.proto";
+import "pangrova/protocol/meta/v1/meta_worker.proto";
+
+message CoordinatorRegistration {
+  CoordinatorProcessIdentity identity = 1;
+  string host = 2;
+  optional uint32 http_port = 3;
+  optional string capabilities = 4;
+}
+
+message CoordinatorRegister {
+  CoordinatorRegistration registration = 1;
+  CoordinatorProcessFence expected = 2;
+  optional int64 lease_millis = 3;
+}
+
+message CoordinatorRenew {
+  CoordinatorProcessFence expected = 1;
+  optional int64 lease_millis = 2;
+}
+
+message CoordinatorBeginDrain { CoordinatorProcessFence expected = 1; }
+
+message CoordinatorRetire { CoordinatorProcessFence expected = 1; }
+
+message CoordinatorMembershipMutationRequest {
+  ReadRoute route = 1;
+  bytes operation_id = 2;
+  bytes intent_sha256 = 3;
+  AnchorInstant absolute_deadline = 4;
+  bytes original_certificate_sha256 = 5;
+  optional uint64 original_enrollment_revision = 6;
+  oneof action {
+    CoordinatorRegister register = 7;
+    CoordinatorRenew renew = 8;
+    CoordinatorBeginDrain begin_drain = 9;
+    CoordinatorRetire retire = 10;
+    CoordinatorMarkReady mark_ready = 11;
+    CoordinatorCommitInvalidation commit_invalidation = 12;
+  }
+}
+
+enum CoordinatorMemberLifecycle {
+  COORDINATOR_MEMBER_LIFECYCLE_UNSPECIFIED = 0;
+  COORDINATOR_MEMBER_REGISTERED = 1;
+  COORDINATOR_MEMBER_READY = 2;
+  COORDINATOR_MEMBER_DRAINING = 3;
+  COORDINATOR_MEMBER_RETIRED = 4;
+}
+
+message CoordinatorMembershipReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  AnchorInstant original_deadline = 3;
+  optional uint64 applied_revision = 4;
+  CoordinatorProcessFence fence = 5;
+  CoordinatorMemberLifecycle lifecycle = 6;
+  bytes registration_sha256 = 7;
+  optional uint64 registration_revision = 8;
+  AnchorInstant expires_at = 9;
+  optional int64 member_version = 10;
+}
+
+message CoordinatorMembershipOutcome {
+  enum Rejection {
+    REJECTION_UNSPECIFIED = 0;
+    PERMISSION_DENIED = 1;
+    STALE_ROUTE = 2;
+    CLOCK_REGRESSION = 3;
+    CONFLICT = 4;
+    FENCED = 5;
+    INVALID_TRANSITION = 6;
+    CAPACITY = 7;
+    BASELINE_SUPERSEDED = 8;
+  }
+  Rejection reason = 1;
+}
+
+message CoordinatorMembershipMutationResponse {
+  oneof result {
+    CoordinatorMembershipReceipt receipt = 1;
+    CoordinatorMembershipOutcome rejected = 2;
+    WorkerUnavailable unavailable = 3;
+  }
+}
+
+// The default enrollment read is strictly local. Endpoint selection requires
+// the current Ready caller and the exact target incarnation on the same cut.
+message ReadCoordinatorEnrollmentRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+  CoordinatorEndpointSelection endpoint = 3;
+}
+
+message CoordinatorEndpointSelection {
+  CoordinatorProcessFence requester = 1;
+  CoordinatorProcessIdentity target = 2;
+}
+
+// Address evidence only. Leadership and its epoch belong to the independent
+// control election and must be verified on both sides of this read.
+message CurrentCoordinatorEndpoint {
+  WorkerReadCut cut = 1;
+  CoordinatorProcessFence requester = 2;
+  CoordinatorProcessFence target = 3;
+  string host = 4;
+  optional uint32 http_port = 5;
+  optional int64 last_heartbeat_ms = 6;
+  optional int64 registered_at_ms = 7;
+  optional int64 last_processed_invalidation_id = 8;
+  // From the same Ready cut as target, for exact original-owner replay.
+  bytes target_certificate_sha256 = 9;
+  optional uint64 target_enrollment_revision = 10;
+}
+
+message CurrentCoordinatorEnrollment {
+  ReadRoute route = 1;
+  bytes certificate_sha256 = 2;
+  optional uint64 enrollment_revision = 3;
+  CoordinatorProcessIdentity identity = 4;
+  RaftLogId root_applied = 5;
+  AnchorInstant observed_at = 6;
+  // Same cut and logical ID as the authenticated enrollment. An expired or
+  // retired member still supplies the exact registration CAS fence. This does
+  // not attest to liveness, physical exit, or permission to replace it.
+  oneof member {
+    CoordinatorProcessFence member_fence = 7;
+    CoordinatorMemberAbsent member_absent = 8;
+  }
+}
+
+// Only a verified point read can establish absence. An unset member is unknown.
+message CoordinatorMemberAbsent {}
+
+message ReadCoordinatorEnrollmentResponse {
+  oneof result {
+    CurrentCoordinatorEnrollment enrollment = 1;
+    WorkerUnavailable unavailable = 2;
+    CurrentCoordinatorEndpoint endpoint = 3;
+  }
+}
+
+message ResolveCoordinatorMembershipRequest {
+  CoordinatorMembershipMutationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+
+message CoordinatorMembershipMissing {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  RaftLogId applied = 3;
+  AnchorInstant observed_at = 4;
+}
+
+message ResolveCoordinatorMembershipResponse {
+  oneof result {
+    CoordinatorMembershipReceipt receipt = 1;
+    CoordinatorMembershipMissing missing = 2;
+    WorkerUnavailable unavailable = 3;
+  }
+}
+
+service CoordinatorMembershipService {
+  rpc ReadCoordinatorEnrollment(ReadCoordinatorEnrollmentRequest) returns (ReadCoordinatorEnrollmentResponse);
+  rpc MutateCoordinatorMembership(CoordinatorMembershipMutationRequest) returns (CoordinatorMembershipMutationResponse);
+  rpc ResolveCoordinatorMembership(ResolveCoordinatorMembershipRequest) returns (ResolveCoordinatorMembershipResponse);
+  rpc ReadCoordinatorCatalogBaseline(ReadCoordinatorCatalogBaselineRequest) returns (ReadCoordinatorCatalogBaselineResponse);
+  rpc ReadCoordinatorCatalogInvalidation(ReadCoordinatorCatalogInvalidationRequest) returns (ReadCoordinatorCatalogInvalidationResponse);
+  rpc ReadCoordinatorCatalogConfigPolicy(ReadCoordinatorCatalogConfigPolicyRequest) returns (ReadCoordinatorCatalogConfigPolicyResponse);
+}
+
+// Immutable complete original catalog roster observation. The exact current
+// selected group must still hold the same dense invalidation watermark at
+// readiness commit; the seal is not general authorization.
+message CoordinatorCatalogBaseline {
+  ReadRoute catalog_route = 1;
+  RaftLogId applied = 2;
+  optional uint64 generation = 3;
+  optional uint64 activation_version = 4;
+  WorkerWatchPosition newest = 5;
+  optional uint64 registration_revision = 6;
+  bytes registration_sha256 = 7;
+  optional uint64 catalog_count = 8;
+  bytes catalog_roster_sha256 = 9;
+}
+
+message CoordinatorMarkReady {
+  CoordinatorProcessFence expected = 1;
+  CoordinatorCatalogBaseline baseline = 2;
+  bytes completed_seal = 3;
+}
+
+message CoordinatorCatalogInvalidationProgress {
+  ReadRoute catalog_route = 1;
+  RaftLogId applied = 2;
+  optional uint64 generation = 3;
+  optional uint64 activation_version = 4;
+  WorkerWatchPosition from = 5;
+  WorkerWatchPosition to = 6;
+  bytes events_sha256 = 7;
+  optional uint32 event_count = 8;
+  optional uint64 registration_revision = 9;
+  bytes registration_sha256 = 10;
+}
+
+message CoordinatorCommitInvalidation {
+  CoordinatorProcessFence expected = 1;
+  CoordinatorCatalogInvalidationProgress progress = 2;
+  bytes completed_seal = 3;
+}
+
+message ReadCoordinatorCatalogBaselineRequest {
+  ReadRoute registry_route = 1;
+  CoordinatorProcessFence expected = 2;
+  AnchorInstant absolute_deadline = 3;
+  optional uint32 max_page_records = 4;
+  optional uint32 max_response_bytes = 5;
+  oneof start {
+    StartWorkerList fresh = 6;
+    bytes page_token = 7;
+  }
+}
+
+message CoordinatorCatalogRecord {
+  string catalog_name = 1;
+  string catalog_incarnation = 2;
+  optional uint64 descriptor_revision = 3;
+  bytes descriptor_sha256 = 4;
+  // Exact canonical original compact descriptor (immutable config ref, not
+  // the provider credentials or an inferred configuration).
+  bytes canonical_catalog_cell = 5;
+}
+
+message CoordinatorCatalogBaselineComplete {
+  CoordinatorCatalogBaseline baseline = 1;
+  bytes completed_seal = 2;
+}
+
+message CoordinatorCatalogBaselinePage {
+  WorkerReadCut cut = 1;
+  repeated CoordinatorCatalogRecord catalogs = 2;
+  oneof continuation {
+    bytes next_page_token = 3;
+    CoordinatorCatalogBaselineComplete complete = 4;
+  }
+}
+
+message ReadCoordinatorCatalogBaselineResponse {
+  oneof result {
+    CoordinatorCatalogBaselinePage page = 1;
+    WorkerResyncRequired resync_required = 2;
+    WorkerUnavailable unavailable = 3;
+  }
+}
+
+message ReadCoordinatorCatalogInvalidationRequest {
+  ReadRoute registry_route = 1;
+  CoordinatorProcessFence expected = 2;
+  AnchorInstant absolute_deadline = 3;
+  optional uint32 max_response_bytes = 4;
+}
+
+message CoordinatorCatalogInvalidationRecord {
+  WorkerWatchPosition position = 1;
+  string catalog_name = 2;
+  string catalog_incarnation = 3;
+  optional uint64 descriptor_revision = 4;
+  bytes descriptor_sha256 = 5;
+  bytes canonical_event = 6;
+}
+
+message CoordinatorCatalogInvalidationPage {
+  WorkerReadCut cut = 1;
+  repeated CoordinatorCatalogInvalidationRecord events = 2;
+  CoordinatorCatalogInvalidationProgress progress = 3;
+  bytes completed_seal = 4;
+  repeated CoordinatorCatalogRecord affected_catalogs = 5;
+}
+
+message ReadCoordinatorCatalogInvalidationResponse {
+  oneof result {
+    CoordinatorCatalogInvalidationPage page = 1;
+    WorkerResyncRequired resync_required = 2;
+    WorkerUnavailable unavailable = 3;
+  }
+}
+
+// Actual selected original catalog config provider role, independently
+// signed at inactive source provisioning. This read does not grant storage
+// access, return credentials or authorize arbitrary provider reads.
+message ReadCoordinatorCatalogConfigPolicyRequest {
+  ReadRoute registry_route = 1;
+  CoordinatorProcessFence expected = 2;
+  AnchorInstant absolute_deadline = 3;
+}
+
+message CoordinatorCatalogConfigPolicy {
+  enum Provider {
+    PROVIDER_UNSPECIFIED = 0;
+    S3 = 1;
+    OSS = 2;
+  }
+  Provider provider = 1;
+  bytes scope_sha256 = 2;
+  string key_prefix = 3;
+  bytes provider_policy_sha256 = 4;
+  bytes source_scope_policy_sha256 = 5;
+  bytes qualification_sha256 = 6;
+  bytes acceptance_sha256 = 7;
+  WorkerReadCut cut = 8;
+}
+
+message ReadCoordinatorCatalogConfigPolicyResponse {
+  oneof result {
+    CoordinatorCatalogConfigPolicy policy = 1;
+    WorkerUnavailable unavailable = 2;
+  }
+}

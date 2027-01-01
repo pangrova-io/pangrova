@@ -5,11 +5,41 @@ description: "Dynamic Table SQL and scheduling behavior on the shared materializ
 
 # Dynamic Table refresh
 
-This document describes the implemented Dynamic Table refresh behavior. The
-shared kernel, object model, publication protocol, dependency graph, and query
-rewrite are documented in
-[Query optimization §2](query-optimization.md#2-materialized-view); this page
-only restates the Dynamic Table-specific SQL and scheduling surface.
+## SQL declarations on MetaServer
+
+A dedicated QUERY Coordinator can declare a Dynamic Table or Materialized
+View over a single managed Iceberg table. The defining query can project
+unaliased columns or all columns from one fully qualified source. The
+Coordinator checks the selected snapshot, field IDs and current access.
+Filtered or masked inputs and expressions that require additional planning
+are rejected.
+
+```sql
+CREATE DYNAMIC TABLE lake.sales.order_projection
+    AS SELECT id FROM lake.sales.orders;
+SHOW DYNAMIC TABLES;
+ALTER DYNAMIC TABLE lake.sales.order_projection SUSPEND;
+DESCRIBE DYNAMIC TABLE lake.sales.order_projection;
+ALTER DYNAMIC TABLE lake.sales.order_projection RESUME;
+DROP DYNAMIC TABLE lake.sales.order_projection;
+```
+
+The source authority must grant purpose bit 256 for materialization
+definitions. Creating a definition also requires the selected protected
+object route and a separately enrolled definition provider. The object
+holds the SQL, principal and groups, source identities and refresh settings.
+MetaServer records its exact version and digest. The tenant, catalog
+incarnation, schema and object name identify a single directory entry.
+The entry binds an incarnation, the original definer and source table UUIDs.
+Concurrent requests cannot reserve the same name as an existing table or
+materialization. Dropping and recreating a name starts a new incarnation.
+
+The definer can inspect an accepted declaration with current access.
+`CREATING` and `SUSPENDED` are possible before the first refresh. Neither
+has a readable generation, and resuming returns to `CREATING`. The initial acknowledgement confirms admission.
+The Coordinator submits eligible manual and scheduled refreshes to the
+query dispatcher. Authorized readers can inspect refresh history,
+dependencies and metadata retirement through the same MetaServer directory.
 
 ## Implemented execution path {#production-path}
 
@@ -28,9 +58,9 @@ remain retained; an unavailable release proof is not a physical-cleanup receipt.
 
 ![CREATE / ALTER ... REFRESH](../../website/static/img/diagrams/generated/dynamic-table-manual-full-refresh-01-da09093c6a.svg)
 
-Every statement goes through the kernel; no DDL or refresh path writes a
-physical generation directly, and no coordinator process holds the published
-state in memory. Queries and `SHOW` / `DESCRIBE` read only the published head.
+Kernel operations publish a physical generation through the authority.
+Queries can consume only a published head. Metadata commands can inspect a
+pending definition without granting access to unpublished data.
 Direct SQL access to the internal namespace is rejected during authorization;
 `SHOW SCHEMAS` omits the internal schema, and `SHOW TABLES` / `DESCRIBE` on the
 internal schema or a generation fail closed.
@@ -89,11 +119,12 @@ DROP DYNAMIC TABLE iceberg.sales.orders_rollup CASCADE;
   incremental strategy applies to the definition. Append-only, partition
   replacement, affected-key, and snapshot CDC are registered. Partition
   replacement requires a partition-aligned definition and a connector-proven
-  change set; affected-key and snapshot CDC require an exact single-source
-  Iceberg grouping aggregate on an official JDBC catalog with local
-  HadoopFileIO and declared required identifier fields.
-- `REFRESH_MODE = CDC` selects the snapshot CDC strategy for the same qualified
-  grouping aggregate; `WAREHOUSE` and `WITH` properties are rejected.
+  change set. For manual and scheduled MetaServer refreshes, affected-key and snapshot CDC
+  require a single managed Iceberg grouping aggregate, required identifier
+  fields and retained native membership at both endpoints.
+- `REFRESH_MODE = CDC` selects snapshot CDC even if the strategy is omitted
+  or set to `AUTO`. A conflicting explicit strategy is rejected. The initial
+  generation is a full aggregate. Later refreshes must prove the exact key set.
 - For scheduled tables, `SUSPEND` pauses scheduling and rejects explicit refreshes
   until `RESUME`. It does not remove the published head: both existing and new
   direct SQL readers use the same committed generation with their own reader
@@ -112,7 +143,39 @@ INSERT. A first commit or table replacement that changes either selection
 rejects the refresh. Once the selected read is bound, later appends cannot
 enter that generation. The Worker commits an empty candidate with a real
 manifest, and subsequent rows become visible only after another refresh.
-An empty identity cannot serve as an incremental snapshot boundary.
+An empty declaration has no incremental snapshot boundary. For append-only
+identity projections, affected-key groups and snapshot CDC groups, a first
+direct append to the same table and original
+declaration supplies the first positive snapshot. MetaServer verifies the
+previous published generation, retained source, original append receipt,
+table identity and current head. The connector reopens that exact snapshot,
+checks its parentless first append and verifies the complete archive.
+An append-only projection preserves duplicate rows. Grouped strategies also
+verify required, unique identifiers across all original rows under the same
+read budget as later intervals. The Worker computes the original projection
+or aggregate over that single snapshot. History records this calculation as
+`FULL`. A second append before the first refresh, a different table or a
+missing original receipt fails this check. Subsequent changes require the
+normal signed interval and two positive endpoints.
+
+A downstream refresh can also pin a published upstream generation whose positive
+Iceberg snapshot has no data files. The Worker verifies the original reader pin,
+the exact metadata revision and the complete SDK membership before it executes
+one write task with no input splits. Its signed dependency window binds the
+empty roster, the positive snapshot and the private sink. Completion requires
+one finished work unit and zero file-source reports. A missing manifest, a
+partial roster or an expired pin fails the refresh.
+
+For a scheduled full refresh, MetaServer must also find the accepted occurrence
+and its live maintenance lease in the same view. The declaration must name one
+physical input. Its tenant, catalog incarnation, schema, table, UUID and
+authorization revision must still match. A missing read or failed lookup
+cannot establish an empty source. For a table without a snapshot, the Worker receives the zero-split writer
+only with the independently verified first-declaration proof and the original
+scheduled request. After publication, `SHOW MATERIALIZATION REFRESH HISTORY`
+records the scheduled execution. The superseded generation enters
+`SHOW MATERIALIZATION GC HISTORY` with decision `DEFER` and state `PENDING`
+while retention and reader clearance remain outstanding.
 
 - The definition revision, its captured session defaults, and the definer
   identity are immutable; a later refresh re-plans the stored definition under
@@ -151,38 +214,17 @@ An empty identity cannot serve as an incremental snapshot boundary.
 Scheduled refreshes run on the bounded refresh executor. Each one enters
 ordinary query admission under its stored definer and tenant, obtains a
 journaled execution grant and advances to planning before CTAS dispatch.
-The scheduler waits for publication before settling the lease. A tenant
-mismatch, rejected admission or failed write cannot acknowledge a refresh.
+The maintenance holder discovers due occurrences under its live process
+identity and elected epoch. It submits each stored occurrence with its
+original query identity. A takeover must reconcile that identity before
+advancing the schedule. A tenant mismatch, rejected admission or failed
+write cannot acknowledge a refresh.
 
 `SHOW` and `DESCRIBE` report the published revision, refresh strategy, schedule
-state, target lag, and published generation. The maintenance tick is
-leader-gated. Scheduled refreshes claim independent due schedules in a bounded pool
-(four concurrent callbacks by default, including queued admissions), independently
-of the control-plane executor that processes attempt reconciliation, source-pin
-sweeping, and GC in that order. A new callback rechecks the elected epoch before
-its claim and before refresh admission. If leadership ends after claiming but
-before entry, the existing lease remains for ordinary expiry and replay; no
-refresh outcome is invented. Shutdown seals admission and joins entered callbacks.
-A due claim returns the persisted schedule row from its versioned update,
-including database timestamp precision. The ordinary
-sweeper has no eligible holds without positive original authority; the original retained-read release lifecycle
-remains distinct and exact. Recovery resumes from the published head rather
-than treating a process timeout as a release receipt.
-A refresh callback can complete after its schedule lease expires or is revoked.
-The scheduler distinguishes that callback outcome from durable schedule
-settlement and reports a lost claim without recording success, backoff or
-deferral for the stale lease. Reclaiming the same due window reuses its command
-identity and reconciles any already-published generation.
-The reconciliation scan visits at most 64 active attempt IDs per maintenance tick,
-including live or otherwise ineligible rows, before reading exact commit evidence
-for eligible attempts. V291 persists an immutable-ID sweep cursor and upper bound;
-a failure on one attempt cannot indefinitely prevent later attempts from being
-visited. A restarted Coordinator resumes the acknowledged cursor, and an incomplete
-page can be reobserved. The cursor is scheduling state only: existing execution
-fences, exact publication evidence, recovery probes and original physical drain
-obligations remain authoritative. Attempts without evidence remain eligible for
-reconciliation under the existing recovery conditions; an expired execution lease
-does not discard evidence already recorded by a writer.
+state, target lag, and published generation. The maintenance process uses
+separate timers for refresh admission and metadata retirement. Both require
+the current elected epoch and retain the original operation on an unknown
+outcome. A process timeout alone never releases a generation.
 
 ### Distributed recovery scheduler
 
@@ -213,21 +255,18 @@ rewrite in isolation.
 
 ## Refresh strategy provider lifecycle
 
-The Coordinator installs materialization SQL handlers through `MaterializationDdlRegistrar`.
-Query-serving Coordinators bind the shared execution authority before assembling the
-statement dispatcher. They install Dynamic Table, Materialized View, and Continuous
-Query handlers before opening the HTTP listener. Scheduled refresh, recovery, and
-garbage collection start after coordination starts and remain scoped to the control leader.
-
-During registration its class loader discovers `org.pangrova.materialization.api.refresh.RefreshStrategyFactory`
+Query-serving Coordinators install the Dynamic Table, Materialized View and
+Continuous Query handlers before opening the HTTP listener. A declaration
+does not start the refresh scheduler or load a strategy. A kernel executing
+native refreshes must discover `org.pangrova.materialization.api.refresh.RefreshStrategyFactory`
 services. A provider JAR lists one public factory per algorithm in
 `META-INF/services/org.pangrova.materialization.api.refresh.RefreshStrategyFactory`.
 Each factory supplies its API version, persisted `RefreshKind` and a thread-safe, resource-free strategy.
 A registry validates versions and unique kinds before constructing strategies, checks each product against
 the declared kind and strategy ID, and shares it across its SQL handlers. FULL is required to create
 the initial generation. The bundled provider also implements APPEND_ONLY, PARTITION_REPLACE,
-AFFECTED_KEY and snapshot CDC; keyed strategies require exact retained Iceberg snapshots on a
-qualified JDBC catalog deployment.
+AFFECTED_KEY and snapshot CDC. Keyed strategies require exact retained Iceberg snapshots.
+The MetaServer SQL path binds these through the managed Iceberg authority.
 
 A pinned incremental strategy must be installed and supported by the planned definition. For automatic
 incremental refresh the kernel tries partition replacement before append-only, independently of provider
@@ -266,9 +305,9 @@ passes its planned aggregate column mapping to the catalog's connector. The
 proof uses directly exposed **source** grouping columns, not projection aliases.
 A missing or different grouping, mismatched retained endpoint, or unsupported
 per-source capability stops planning before SQL execution. Both strategies are
-registered and qualified through the public Native CTAS path for exact
-single-source Iceberg grouping aggregates on official JDBC catalogs with local
-HadoopFileIO and declared required identifier fields.
+registered for single-source Iceberg grouping aggregates with declared required
+identifier fields. The managed path obtains the source UUID, catalog incarnation,
+head revision and membership from MetaServer for the requesting definer.
 
 All change-set verification now receives the two actual retained endpoint
 values from the attempt, not only a serialized plan. The connector checks
@@ -428,15 +467,64 @@ original target and current original-definer authorization; the registered
 strategy must produce the same canonical SQL and plan digest. Unqualified
 row filters or masks reject this cohort. The admission records the verified
 connector interval plan/proof and its strategy version independently of
-affected-key membership. Nonempty membership consumes exact target and base
-snapshot scans; empty membership consumes only the original base, but all three
-physical holds still require positive drain and release. Ordinary immutable
+affected-key membership. The MetaServer dual-scan task requires nonempty
+membership and exact target and base snapshot scans. An empty change set is
+rejected before acquiring interval holds. Acquired holds for all three roles
+require positive drain and release. Ordinary immutable
 snapshot fences cannot be substituted with an append-range reading the same
 upper snapshot. Cloud execution requires separate qualification.
 Row filters or column masks remain excluded until affected keys can be proven
 under the same policy transformations. Affected-key and CDC are registered for
 qualified exact single-source Iceberg grouping aggregates; other sources fail
-closed before execution.
+closed before execution. The private retained interval for a keyed kind carries
+the exact typed grouping-key membership (ordered field identities and canonical
+tuples) next to its SDK interval commitment. Append-only and partition
+replacement records keep their original bytes, and a keyed interval whose
+membership is absent, unsorted, non-canonical, bound to other endpoints or
+relabelled under the other grouped kind is rejected by Meta. The private
+interval planner derives the grouping field selection from the original
+grouped definition. Grouped definition validation now runs through the real
+SQL planner and derives the output schema from the original query. Meta's
+retained original endpoint observation supplies the exact grouped membership
+at preparation time, and the connector independently re-proves it over the two
+held endpoints; a connector that cannot prove that membership is refused at
+the interval planner.
+
+For manual and scheduled refreshes, the Coordinator verifies the signed field IDs, names
+and types against the source. It verifies output names, order and types against
+the physical base generation using that generation's own field IDs. A
+different source UUID, changed grouping membership, changed read policy, row
+filter or masked column prevents the refresh from using the archived rows.
+The statement freezes the base complement and the grouped target predicate
+together with the interval evidence before reserving the new physical table.
+The Worker independently rechecks the exact endpoint membership and both
+predicates. The seed and publication carry the same interval commitment under
+the original query owner. The new head becomes visible only after MetaServer
+accepts the publication. The existing head stays visible on refusal.
+
+This path requires a single direct source, no SQL `WHERE` filter and distinct
+before and target snapshots. Both physical inputs need verified file rosters.
+When the connector proves an empty key set, the Worker still verifies both
+scans. The base predicate retains every group and the target predicate selects
+none. Publication advances the source endpoint without changing result rows.
+Missing evidence, identical snapshots and omitted affected keys are rejected.
+
+A scheduled refresh binds the original occurrence to the definer, declaration
+incarnation, definition revision, object epoch, active generation and ACL
+revision. The scheduled issuer signs the interval preparation once. The seed,
+Worker read and publication must reference that preparation and the exact
+retained endpoints. MetaServer checks the active maintenance holder and the
+occurrence lease again at commit. This grant cannot issue foreground SQL or
+refresh a different declaration.
+
+For a scheduled full refresh over an upstream materialization, the same
+occurrence signs one dependency write. It names the downstream definition and
+the exact logical input at the original publication cut. MetaServer verifies
+the direct dependency, upstream incarnation, access and reader pin before
+authorizing the private output. The Worker reads that pinned generation, even
+if its underlying source has been updated separately. An ordinary foreground
+reader cannot supply this grant.
+
 
 V228 extends the original retained execution to single-source Iceberg
 `APPEND_ONLY`. Source TARGET
@@ -469,56 +557,38 @@ The schema check and the protected INSERT resolve the quoted logical base
 in the UNION ALL branches under the admitted publication. The planner keeps
 the logical identity for authorization and the physical generation for the
 scan. It preserves duplicate rows, aliases and set-level ordering and limits.
-The local packaged SQL checks cover a single Worker with PostgreSQL and
-Iceberg. Multi-Worker and cloud deployments require separate qualification.
 
-The elected Coordinator's existing materialization maintenance loop also
-processes original V204-positive retained-read releases. Each generation GC
-pass removes at most 1,024 expired query-lease rows, separately from physical
-generation collection; refresh-attempt reader pins are never removed by this
-expiry sweep. The existing generation collector visits at most 16 ordered
-metadata pages (at most 1,024 potential collection rows per page), subject to
-the configured collection count. A durable cursor advances even through protected
-rows or ordinary failed drops; it revisits them next sweep. Every physical drop
-still uses the original retention, reference, ledger and collection checks.
+### Retiring private generation metadata
 
-For a committed Iceberg output, collection requires the original commit capture
-and its matching plan admission. The original tenant must have an active
-`MANAGED` creation record for the physical table that predates or coincides
-with the commit. Linked and observed tables remain outside automatic
-collection. The live catalog deployment, table UUID,
-root, schema and current snapshot must match the admitted output. The only
-Iceberg reference must be the `main` branch at that snapshot. A tag or another
-branch protects the table even when it names the same snapshot as `main`.
+After a generation has been superseded or retired for at least 24 hours,
+the elected Coordinator scans one deferred generation per tick. The cursor
+can advance past a protected generation. Restarting the scan preserves all
+durable retirement decisions. Refresh discovery and collection use different
+page selectors and reject a response for the other purpose.
 
-A missing table, changed head or protected reference leaves the generation
-uncollected and records a failed attempt. The connector refreshes metadata
-after checking retained manifests and rejects a concurrent metadata change.
-The catalog purge uses the table name and cannot atomically compare metadata
-at deletion time. Keep external writers and reference updates out of the
-reserved materialization namespace during collection.
+MetaServer checks the original capture, tenant, table UUID, deployment, head,
+maintenance term and authorization revision when granting a removal. Active
+readers, reverse dependencies, retained references, an unsettled refresh or
+missing terminal evidence block collection. For an incremental refresh,
+the target, previous snapshot and physical base must match the frozen roster.
+All three must share one terminal release receipt and revision, with every
+reverse hold removed. The Coordinator also derives the
+expected private root from the serving catalog, tenant and original execution.
+It accepts only the signed metadata URI and exact S3 version within that root.
 
-A failed or abandoned candidate that never reached plan admission follows a
-separate path. Its original write capability and managed creation record must
-identify the same reserved table, creator, tenant, deployment and attempt
-window. Any execution history, missing registration, changed version or prior
-Iceberg metadata prevents automatic cleanup. Connectors with a retained output
-hold still require their own exact selection and release evidence.
+Each of the two private Iceberg metadata files requires its own issuance.
+The initial metadata must be confirmed absent before MetaServer can select
+the final metadata. Only the initial `ENTERED` reply can grant a removal.
+A replayed receipt or a lost reply leaves only a status lookup and an exact,
+read-only absence check. A version still present remains pending. The
+Coordinator never submits a second removal to resolve an uncertain first one.
 
-The maintenance log distinguishes visited rows from eligible generations. It shares the
-existing per-tick capacity with ordinary source-pin reclamation (alternating
-the extra slot for an odd capacity). The retained member cursor is bounded
-and advances past a failed member, wrapping on a later tick. Pending pages
-are scheduling hints only: every role still commits its exact original V205
-intent under the database's readiness checks, obtains the connector's actual
-exact-operation receipt and confirms the same intent. A temporarily
-unavailable source does not prevent later independently ready members from
-being examined, and the physical base reader stays protected until every
-original member is positively confirmed. Lost acknowledgements and peer
-maintenance workers replay the same durable intent; neither elapsed time,
-a missing query, nor a logical failure is evidence of release. The existing
-local official SDK release capability remains the limiting provider scope;
-no public Native route or physical data deletion is introduced.
+`SHOW MATERIALIZATION GC HISTORY` preserves the original deferral time and
+reports the latest update separately. `COLLECT / PENDING` covers an issued
+version or an outstanding second version. `COLLECT / APPLIED` means both
+metadata versions have confirmed absence. Data files, manifest membership,
+shared artifacts and abandoned candidates without this proof remain retained.
+No prefix deletion or catalog purge by table name is authorized.
 
 A failure before protected plan admission does not automatically mean that a
 retained allocation never issued work. V230 records a new original allocation

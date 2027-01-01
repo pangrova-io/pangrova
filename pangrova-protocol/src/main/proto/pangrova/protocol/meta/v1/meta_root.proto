@@ -1,0 +1,380 @@
+syntax = "proto3";
+
+package pangrova.protocol.meta.v1;
+option java_package = "org.pangrova.protocol.meta.v1";
+option java_multiple_files = true;
+
+import "pangrova/protocol/meta/v1/meta_types.proto";
+import "pangrova/protocol/meta/v1/meta_directory.proto";
+import "pangrova/protocol/meta/v1/meta_execution.proto";
+import "pangrova/protocol/meta/v1/meta_rpc_common.proto";
+
+// The original current root administrator is derived from verified mTLS
+// leaf DER and a fresh root quorum read, never a caller actor field.
+enum RootEnrollmentRole {
+  ROOT_ENROLLMENT_ROLE_UNSPECIFIED = 0;
+  ROOT_ENROLLMENT_ROLE_COORDINATOR = 1;
+  ROOT_ENROLLMENT_ROLE_WORKER = 2;
+  ROOT_ENROLLMENT_ROLE_ADMINISTRATOR = 3;
+  ROOT_ENROLLMENT_ROLE_AUTHENTICATION_ISSUER = 4;
+  ROOT_ENROLLMENT_ROLE_BACKUP_PROVIDER = 5;
+  ROOT_ENROLLMENT_ROLE_SHUFFLE = 6;
+  ROOT_ENROLLMENT_ROLE_CATALOG_CONFIG_PROVIDER = 7;
+  ROOT_ENROLLMENT_ROLE_QUERY_JOURNAL_PROVIDER = 8;
+  ROOT_ENROLLMENT_ROLE_SEMANTIC_DEFINITION_PROVIDER = 9;
+  ROOT_ENROLLMENT_ROLE_QUALITY_RESULT_PROVIDER = 10;
+  ROOT_ENROLLMENT_ROLE_TASK_WINDOW = 11;
+}
+
+message RootEnrollActor {
+  bytes certificate_sha256 = 1;
+  RootEnrollmentRole role = 2;
+  string logical_id = 3;
+  string process_incarnation = 4;
+  optional string worker_admission_domain_id = 5;
+  repeated bytes allowed_scope_ids = 6;
+  optional uint64 registry_authority_epoch = 7;
+  optional string qualified_worker_pool_id = 8; // Worker role only, admin-qualified process identity.
+}
+
+message RootRevokeActor {
+  bytes certificate_sha256 = 1;
+  optional uint64 expected_enrollment_revision = 2;
+}
+
+message RootAcquireRecoveryAnchor {
+  optional int64 lease_millis = 1;
+}
+
+message RootRenewRecoveryAnchor {
+  optional int64 lease_millis = 1;
+  optional int64 expected_fencing_token = 2;
+}
+
+message RootRecoveryActorFence {
+  string execution_id = 1;
+  string owner_id = 2;
+  string owner_incarnation = 3;
+  optional int64 fencing_token = 4;
+}
+
+message RootSnapshotRoleIssue {
+  RootRecoveryActorFence anchor = 1;
+  optional uint32 capabilities = 2;
+  AnchorInstant expires_at = 3;
+}
+
+message RootSnapshotRoleRevoke {}
+
+message RootSnapshotRoleChange {
+  optional bytes expected_role_sha256 = 1;
+  oneof action {
+    RootSnapshotRoleIssue issue = 2;
+    RootSnapshotRoleRevoke revoke = 3;
+    RootSnapshotRecoveryRoleIssue issue_recovery = 4;
+    RootSnapshotScopedArchiveRoleIssue issue_scoped_archive = 6;
+    RootSnapshotScopedArchiveRevoke revoke_scoped_archive = 7;
+    RootSnapshotFloorRoleIssue issue_floor_advance = 8;
+  }
+  ReadRoute target_route = 5;
+}
+
+message RootSnapshotTarget {
+  bytes cluster_incarnation = 1;
+  bytes group_id = 2;
+  optional uint64 node_id = 3;
+  optional uint64 storage_generation = 4;
+}
+
+message RootSnapshotGrantIssue {
+  RaftLogId maximum_target = 1;
+  AnchorInstant expires_at = 2;
+}
+
+message RootSnapshotGrantRevoke {}
+
+message RootSnapshotGrantChange {
+  RootSnapshotTarget target = 1;
+  RootRecoveryActorFence anchor = 2;
+  bytes expected_role_sha256 = 3;
+  optional bytes expected_grant_sha256 = 4;
+  oneof action {
+    RootSnapshotGrantIssue issue = 5;
+    RootSnapshotGrantRevoke revoke = 6;
+    RootSnapshotRecoveryGrantIssue issue_recovery = 7;
+    RootSnapshotScopedArchiveGrantIssue issue_scoped_archive = 9;
+    RootSnapshotScopedArchiveRevoke revoke_scoped_archive = 10;
+    RootSnapshotFloorGrantIssue issue_floor_advance = 11;
+  }
+  ReadRoute target_route = 8;
+}
+
+message RootRecoveryMutationRequest {
+  ReadRoute route = 1;
+  // Required for actor and anchor operations. Scope-role and node-grant
+  // changes use their original exact selected preimage replay authority.
+  optional bytes operation_id = 2;
+  AnchorInstant absolute_deadline = 3;
+  oneof action {
+    RootEnrollActor enroll = 4;
+    RootRevokeActor revoke = 5;
+    RootAcquireRecoveryAnchor acquire = 6;
+    RootRenewRecoveryAnchor renew = 7;
+    RootSnapshotRoleChange role = 8;
+    RootSnapshotGrantChange grant = 9;
+    ProvisionRootScope provision_scope = 12;
+  }  // Exact immutable original administrator identity from the self-only
+  // current root actor read. Mandatory for actor/anchor operation identity.
+  optional bytes original_admin_certificate_sha256 = 10;
+  optional uint64 original_admin_enrollment_revision = 11;
+}
+
+message RootActorMutationReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  optional uint64 applied_revision = 3;
+  AnchorInstant original_deadline = 4;
+  bytes certificate_sha256 = 5;
+  optional bool active = 6;
+}
+
+message RootRecoveryAnchorMutationReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  optional uint64 applied_revision = 3;
+  AnchorInstant original_deadline = 4;
+  CurrentExecutionAnchor anchor = 5;
+  optional int64 anchor_version = 6;
+}
+
+message RootSnapshotControlReceipt {
+  optional uint64 applied_revision = 1;
+  optional uint64 record_revision = 2;
+  bytes record_sha256 = 3;
+  optional bool replay = 4;
+}
+
+message RootRecoveryMutationResponse {
+  oneof result {
+    RootActorMutationReceipt actor = 1;
+    RootRecoveryAnchorMutationReceipt anchor = 2;
+    RootSnapshotControlReceipt snapshot = 3;
+    RootRecoveryUnavailable unavailable = 4;
+    RootScopeProvisionReceipt scope = 5;
+  }
+}
+
+message ResolveRootRecoveryOperationRequest {
+  // Exact original actor/anchor action, including its original mutation
+  // deadline and operation id. The current immutable actor enrollment
+  // reconstructs the same stable intent without admitting new work.
+  RootRecoveryMutationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+
+message RootRecoveryOperationMissing {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  RaftLogId applied = 3;
+}
+
+message ResolveRootRecoveryOperationResponse {
+  oneof result {
+    RootActorMutationReceipt actor = 1;
+    RootRecoveryAnchorMutationReceipt anchor = 2;
+    RootRecoveryOperationMissing missing = 3;
+    RootRecoveryUnavailable unavailable = 4;
+    RootScopeProvisionReceipt scope = 5;
+  }
+}
+
+message ReadRootRecoveryActorRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+}
+
+message CurrentRootRecoveryActor {
+  ReadRoute route = 1;
+  bytes certificate_sha256 = 2;
+  optional uint64 enrollment_revision = 3;
+  string logical_id = 4;
+  string process_incarnation = 5;
+  RaftLogId applied = 6;
+  AnchorInstant observed_at = 7;
+}
+
+message ReadRootRecoveryActorResponse {
+  oneof result {
+    CurrentRootRecoveryActor actor = 1;
+    RootRecoveryUnavailable unavailable = 2;
+  }
+}
+
+// Signed emergency administration is a distinct operator intent, not
+// ordinary current-admin mutation. Actual mTLS leaf is supplied by ingress.
+message SignedRootEmergencyIntent {
+  bytes canonical_body = 1;
+  bytes operator_public_key = 2;
+  bytes detached_signature = 3;
+}
+
+message RecoverRootAdministratorRequest { SignedRootEmergencyIntent original = 1; }
+
+message ResolveRootAdministratorRecoveryRequest {
+  SignedRootEmergencyIntent original = 1;
+  AnchorInstant absolute_deadline = 2;
+}
+
+message RootEmergencyRecoveryReceipt {
+  bytes canonical_receipt = 1;
+  // Actual full committed/applied observation; receipt retains original
+  // applied revision and stable operation identity.
+  RaftLogId observed_applied = 2;
+}
+
+message RootEmergencyRecoveryResponse {
+  oneof result {
+    RootEmergencyRecoveryReceipt receipt = 1;
+    RootRecoveryUnavailable unavailable = 2;
+  }
+}
+
+service RootRecoveryControlService {
+  rpc ReadRootRecoveryActor(ReadRootRecoveryActorRequest) returns (ReadRootRecoveryActorResponse);
+  rpc ReadRootScopeStatus(ReadRootScopeStatusRequest) returns (ReadRootScopeStatusResponse);
+  rpc ReadRootSnapshotSlot(ReadRootSnapshotSlotRequest) returns (ReadRootSnapshotSlotResponse);
+  rpc MutateRootRecovery(RootRecoveryMutationRequest) returns (RootRecoveryMutationResponse);
+  rpc ResolveRootRecoveryOperation(ResolveRootRecoveryOperationRequest) returns (ResolveRootRecoveryOperationResponse);
+  rpc RecoverRootAdministrator(RecoverRootAdministratorRequest) returns (RootEmergencyRecoveryResponse);
+  rpc ResolveRootAdministratorRecovery(ResolveRootAdministratorRecoveryRequest) returns (RootEmergencyRecoveryResponse);
+}
+
+message RootSnapshotRecoveryRoleIssue {
+  RootScopeRecoveryAttempt attempt = 1;
+  RootRecoveryActorFence anchor = 2;
+  AnchorInstant expires_at = 3;
+}
+
+message RootSnapshotRecoveryGrantIssue {
+  RootScopeRecoveryAttempt attempt = 1;
+  RaftLogId maximum_target = 2;
+  AnchorInstant expires_at = 3;
+}
+
+message RootSnapshotRoleSlot {}
+
+message ReadRootSnapshotSlotRequest {
+  ReadRoute root_route = 1;
+  ReadRoute target_route = 2;
+  AnchorInstant absolute_deadline = 3;
+  oneof slot {
+    RootSnapshotRoleSlot role = 4;
+    RootSnapshotTarget grant = 5;
+  }
+  oneof expected_pending {
+    RootScopeRecoveryAttempt expected_attempt = 6;
+    RootFloorAdvanceAttempt expected_floor_advance = 7;
+  }
+  // Present only as true for an explicit active, non-root terminal role.
+  // Absent preserves the historical slot read, including its wire encoding.
+  optional bool include_archive_selection = 8;
+}
+
+message RootSnapshotOrdinaryVersion {}
+
+message RootSnapshotRootOrdinaryVersion {}
+
+message RootFloorAdvanceAttempt { RaftLogId created = 1; bytes pending_sha256 = 2; }
+
+message RootSnapshotFloorRoleIssue { RootFloorAdvanceAttempt attempt = 1; RootRecoveryActorFence anchor = 2; AnchorInstant expires_at = 3; }
+
+message RootSnapshotFloorGrantIssue { RootFloorAdvanceAttempt attempt = 1; RaftLogId maximum_target = 2; AnchorInstant expires_at = 3; }
+
+message RootSnapshotQualifiedAdvanceVersion {
+  RootFloorAdvanceAttempt attempt = 1;
+  RaftLogId floor = 2;
+  RaftLogId activated = 3;
+  bytes proof_sha256 = 4;
+}
+
+message RootSnapshotQualifiedVersion {
+  RootScopeRecoveryAttempt attempt = 1;
+  RaftLogId floor = 2;
+  RaftLogId activated = 3;
+  bytes proof_sha256 = 4;
+}
+
+message RootSnapshotRoleVersion { optional uint32 capabilities = 1; }
+
+message RootSnapshotGrantVersion {
+  RootSnapshotTarget target = 1;
+  RaftLogId maximum_target = 2;
+  bytes role_sha256 = 3;
+}
+
+message RootSnapshotSlotVersion {
+  bytes record_sha256 = 1;
+  RaftLogId issued = 2;
+  RaftLogId changed = 3;
+  AnchorInstant expires_at = 4;
+  optional bool active = 5;
+  bytes certificate_sha256 = 6;
+  oneof usage {
+    RootSnapshotOrdinaryVersion ordinary = 7;
+    RootScopeRecoveryAttempt pending = 8;
+    RootSnapshotQualifiedVersion qualified = 9;
+    RootScopedArchiveAuthority scoped_ordinary = 12;
+    RootSnapshotRootOrdinaryVersion root_ordinary = 13;
+    RootFloorAdvanceAttempt pending_advance = 14;
+    RootSnapshotQualifiedAdvanceVersion qualified_advance = 15;
+  }
+  oneof details {
+    RootSnapshotRoleVersion role = 10;
+    RootSnapshotGrantVersion grant = 11;
+  }
+}
+
+message RootSnapshotSlotObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  oneof slot {
+    RootSnapshotRoleSlot role = 4;
+    RootSnapshotTarget grant = 5;
+  }
+  // Both absent means the exact selected slot had no record at this cut.
+  // This never proves that an in-flight previous proposal cannot commit.
+  RootSnapshotSlotVersion current = 6;
+  RootSnapshotSlotVersion pending = 7;
+  RootSnapshotSlotVersion ordinary_scoped = 8;
+  // Both fields are required on a successful explicit selection and absent
+  // otherwise. They describe this cut and confer no grant. A role issue
+  // compares the full policy record separately from the witness config.
+  RootScopedArchiveAuthority scoped_archive = 9;
+  optional bytes policy_record_sha256 = 10;
+}
+
+message ReadRootSnapshotSlotResponse {
+  oneof result {
+    RootSnapshotSlotObservation observation = 1;
+    RootRecoveryUnavailable unavailable = 2;
+  }
+}
+
+message RootSnapshotScopedArchiveRoleIssue {
+  RootRecoveryActorFence anchor = 1;
+  optional uint32 capabilities = 2;
+  AnchorInstant expires_at = 3;
+  RootScopedArchiveAuthority witness = 4;
+  bytes expected_policy_sha256 = 5;
+}
+
+message RootSnapshotScopedArchiveGrantIssue {
+  RaftLogId maximum_target = 1;
+  AnchorInstant expires_at = 2;
+  RootScopedArchiveAuthority witness = 3;
+}
+
+message RootSnapshotScopedArchiveRevoke {
+  RootScopedArchiveAuthority witness = 1;
+}

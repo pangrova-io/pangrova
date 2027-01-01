@@ -5,8 +5,14 @@ import org.pangrova.scheduler.api.resource.SpillBudget;
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.ai.api.model.AiModelCatalogDescriptor;
+import org.pangrova.ai.api.model.AiModelKind;
 import org.pangrova.ai.control.embedding.ConcurrentMapEmbeddingModelRegistry;
 import org.pangrova.ai.control.embedding.EmbeddingModelRegistry;
+import org.pangrova.ai.control.exception.EmbeddingRegistryAccessDeniedException;
+import org.pangrova.ai.control.model.AiModelExecutionAdmission;
+import org.pangrova.ai.control.model.AiModelRegistry;
+import org.pangrova.coordinator.testinfra.InMemoryAiModelRegistry;
 import org.pangrova.ai.control.embedding.ModelUpdateRequest;
 import org.pangrova.ai.control.exception.ModelNotFoundException;
 import org.pangrova.scheduler.api.exception.NoAvailableWorkerException;
@@ -223,6 +229,89 @@ class DefaultWorkerSelectorModelResolutionTest {
     }
 
     @Test
+    void generationResolutionUsesRegisteredModelAndRefusesMissingWrongKindAndDrift() {
+        CapabilityRef required = BuiltInCapabilityCatalog.aiTextGenerationPlanRef();
+        CapabilityRef advertised = required.toBuilder()
+                .setImplementationBuildId("native-build-a")
+                .build();
+        ModelAvailability availability = model(
+                "catalog.chat", "v7", signature(1), advertised, validLimits());
+        WorkerManager workers = workerManager();
+        workers.registerWorker(worker("worker-a", availability));
+        UserIdentity admin = new UserIdentity(
+                "admin", Set.of("ai_admin"), null, Instant.now());
+        UserIdentity unauthorized = new UserIdentity(
+                "other", Set.of("other"), null, Instant.EPOCH);
+        InMemoryAiModelRegistry empty =
+                InMemoryAiModelRegistry.modelGrantRegistry("admin");
+
+        // Presence in the registry is authoritative: a missing registration is permanent, not
+        // transient worker absence, and an ungranted caller learns neither existence nor absence.
+        assertThatThrownBy(() -> selector(workers, null, empty).resolveExactModel(
+                "catalog.chat", required, admin))
+                .isInstanceOf(ModelNotFoundException.class)
+                .isNotInstanceOf(NoAvailableWorkerException.class);
+        assertThatThrownBy(() -> selector(workers, null, empty).resolveExactModel(
+                "catalog.chat", required, unauthorized))
+                .isInstanceOf(EmbeddingRegistryAccessDeniedException.class)
+                .isNotInstanceOf(ModelNotFoundException.class);
+
+        empty.create(generationDescriptor("catalog.chat", AiModelKind.AI_COMPLETE, "v7", 1,
+                validLimits().getMaxOutputTokens(), 0, validLimits().getMaxBatchItems()), admin);
+        assertThat(selector(workers, null, empty).resolveExactModel(
+                "catalog.chat", required, admin))
+                .isEqualTo(availability);
+        assertThatThrownBy(() -> selector(workers, null, empty).resolveExactModel(
+                "catalog.chat", required, unauthorized))
+                .isInstanceOf(EmbeddingRegistryAccessDeniedException.class);
+
+        // A stale deployment fence or foreign kind remains a permanent refusal.
+        InMemoryAiModelRegistry stale = InMemoryAiModelRegistry.modelGrantRegistry("admin");
+        stale.create(generationDescriptor("catalog.chat", AiModelKind.AI_COMPLETE, "v8", 2,
+                validLimits().getMaxOutputTokens(), 0, validLimits().getMaxBatchItems()), admin);
+        assertThatThrownBy(() -> selector(workers, null, stale).resolveExactModel(
+                "catalog.chat", required, admin))
+                .isInstanceOf(PangrovaException.class)
+                .isNotInstanceOf(NoAvailableWorkerException.class)
+                .hasMessageContaining("does not match catalog revision");
+
+        InMemoryAiModelRegistry wrongKind = InMemoryAiModelRegistry.modelGrantRegistry("admin");
+        wrongKind.create(generationDescriptor("catalog.chat", AiModelKind.MULTIMODAL, "v7", 1,
+                validLimits().getMaxOutputTokens(), 4096, validLimits().getMaxBatchItems()), admin);
+        assertThatThrownBy(() -> selector(workers, null, wrongKind).resolveExactModel(
+                "catalog.chat", required, admin))
+                .isInstanceOf(PangrovaException.class)
+                .isNotInstanceOf(NoAvailableWorkerException.class)
+                .hasMessageContaining("registered as MULTIMODAL");
+    }
+
+    @Test
+    void generationResolutionValidatesRegisteredLimitsAndMultimodalKind() {
+        CapabilityRef required = BuiltInCapabilityCatalog.aiMultimodalGenerationPlanRef();
+        CapabilityRef advertised = required.toBuilder()
+                .setImplementationBuildId("native-build-a")
+                .build();
+        CapabilityLimits limits = validLimits().toBuilder().setMaxMediaBytes(4096).build();
+        ModelAvailability availability = model(
+                "catalog.vision", "v3", signature(3), advertised, limits);
+        WorkerManager workers = workerManager();
+        workers.registerWorker(worker("worker-a", availability));
+        UserIdentity admin = new UserIdentity(
+                "admin", Set.of("ai_admin"), null, Instant.now());
+        InMemoryAiModelRegistry registry =
+                InMemoryAiModelRegistry.modelGrantRegistry("admin");
+        registry.create(generationDescriptor("catalog.vision", AiModelKind.MULTIMODAL, "v3", 3,
+                limits.getMaxOutputTokens(), 4096, limits.getMaxBatchItems()), admin);
+
+        assertThat(selector(workers, null, registry).resolveExactModel(
+                "catalog.vision", required, admin)).isEqualTo(availability);
+        assertThatThrownBy(() -> selector(workers, null, registry).resolveExactModel(
+                "catalog.vision", BuiltInCapabilityCatalog.aiTextGenerationPlanRef(), admin))
+                .isInstanceOf(PangrovaException.class)
+                .hasMessageContaining("registered as MULTIMODAL");
+    }
+
+    @Test
     void zeroWorkCohortCannotTradeAnExactModelForMemoryCapacity() {
         var capability = BuiltInCapabilityCatalog.aiTextGenerationPlanRef().toBuilder()
                 .setImplementationBuildId("native-build-a").build();
@@ -243,18 +332,42 @@ class DefaultWorkerSelectorModelResolutionTest {
     }
 
     private static DefaultWorkerSelector selector(WorkerManager workers) {
-        return selector(workers, null);
+        return selector(workers, null, null);
     }
 
     private static DefaultWorkerSelector selector(
             WorkerManager workers, EmbeddingModelRegistry registry) {
+        return selector(workers, registry, null);
+    }
+
+    private static DefaultWorkerSelector selector(
+            WorkerManager workers, EmbeddingModelRegistry registry, AiModelRegistry aiRegistry) {
         return new DefaultWorkerSelector(
                 workers,
                 new TaskScheduler(new LoadBalancedStrategy(), ignoredTenantForPlacement -> java.util.Optional.of("default")),
                 null,
                 new SpillBudget(0),
                 registry,
+                aiRegistry,
                 modelAuthority(true));
+    }
+
+    private static AiModelCatalogDescriptor generationDescriptor(
+            String name, AiModelKind kind, String deploymentVersion, int signatureMarker,
+            long maxOutputTokens, long maxMediaBytes, int maxBatchSize) {
+        return new AiModelCatalogDescriptor(
+                name, kind,
+                new AiModelCatalogDescriptor.ProviderRoute(
+                        "openai-compatible", "https://example.test/v1", "vault://key"),
+                new AiModelCatalogDescriptor.GenerationContract(
+                        "upstream-model", List.of("text-generation"),
+                        Math.toIntExact(maxOutputTokens), maxMediaBytes),
+                new AiModelCatalogDescriptor.ServingLimits(maxBatchSize, 100),
+                0,
+                new AiModelCatalogDescriptor.DeploymentFence(
+                        deploymentVersion,
+                        HexFormat.of().formatHex(
+                                signature(signatureMarker).toByteArray())));
     }
 
     /** Placement without the model authority fails closed; with it the exact deployment resolves. */

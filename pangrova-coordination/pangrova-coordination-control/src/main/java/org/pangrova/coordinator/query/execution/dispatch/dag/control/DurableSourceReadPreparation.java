@@ -6,6 +6,7 @@ import org.pangrova.protocol.catalog.CanonicalTaskRequests;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
+import org.pangrova.generation.api.identity.GenerationJobKey;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException;
 import org.pangrova.generation.api.exception.GenerationSourceUnsupportedException;
@@ -20,7 +21,9 @@ import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 
 import java.time.Clock;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Function;
@@ -42,12 +45,27 @@ public final class DurableSourceReadPreparation {
         List<DataSplit> plan(GenerationJob job, List<ReadCandidate> candidates);
     }
 
+    /** Only an ordinary S3 Lance export may request the page-bound evidence. */
+    public static boolean ordinaryS3Lance(DataSplit split) {
+        return split.getOpaqueLocation().startsWith("s3://")
+                && split.getFileDetail().getFileFormat() == org.pangrova.protocol.v2.FileFormat.FILE_FORMAT_LANCE
+                && split.getFileDetail().getScanPartition().hasAcceptedSnapshot();
+    }
+
+    /** Present only for a terminal Generation page. A compute stage cannot borrow its reader. */
+    public record ExportPage(String workUnitId, long fence) {
+        public ExportPage {
+            if (workUnitId.isBlank() || fence <= 0) throw new IllegalArgumentException("Missing export lease");
+        }
+    }
+
     /** A bound stage projection and the original immutable scan, within its actual attempt deadline. */
     public record ReadCandidate(DataSplit split, NativeDatasetReadPlanCodec.PhysicalProjection projection,
-            long deadline) {
+            long deadline, Optional<ExportPage> page) {
         public ReadCandidate {
             split = DataSplit.newBuilder(Objects.requireNonNull(split, "split")).build();
             Objects.requireNonNull(projection, "projection");
+            Objects.requireNonNull(page, "page");
             if (deadline <= 0) throw new IllegalArgumentException("Missing original task deadline");
         }
 
@@ -106,7 +124,8 @@ public final class DurableSourceReadPreparation {
             throw new IllegalStateException("Retained source dispatch window crosses original stage kinds");
         }
         var candidates = new ArrayList<ReadCandidate>();
-        for (var request : exactTasks) collectReceiptCandidates(request, candidates);
+        var pages = new HashSet<String>();
+        for (var request : exactTasks) collectReceiptCandidates(job, request, pages, candidates);
         var qualified = retainedInventory(job, kind);
         if (qualified.isEmpty()) {
             // Preserve the original private metadata-only qualification until the independent release is admitted.
@@ -262,7 +281,8 @@ public final class DurableSourceReadPreparation {
                 && !partition.getAcceptedSnapshot().getExactRevisionScopeSha256().isEmpty();
     }
 
-    private static void collectReceiptCandidates(SubmitTaskRequest request, List<ReadCandidate> candidates) {
+    private static void collectReceiptCandidates(GenerationJob job, SubmitTaskRequest request,
+            Set<String> pages, List<ReadCandidate> candidates) {
         var task = request.taskRequest();
         var retained = task.getSplitsList().stream().filter(DurableSourceReadPreparation::needsExactManifest).toList();
         if (retained.isEmpty()) return;
@@ -271,9 +291,24 @@ public final class DurableSourceReadPreparation {
             var projection = task.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
                     ? NativeDatasetReadPlanCodec.physicalExportProjection(plan, task.getOperatorBindingsList())
                     : NativeDatasetReadPlanCodec.physicalProjection(plan);
+            Optional<ExportPage> page = Optional.empty();
+            if (task.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
+                    && retained.stream().anyMatch(DurableSourceReadPreparation::ordinaryS3Lance)) {
+                var output = org.pangrova.protocol.catalog.GenerationTaskContract.output(task);
+                var key = new GenerationJobKey(job.tenantId(), job.jobId());
+                // A page may own many splits, but only one task may present it in this window.
+                if (!key.executionId().equals(task.getAttempt().getQueryOrJobId())
+                        || !job.artifactId().equals(output.getArtifactId())
+                        || !job.stagingGeneration().equals(output.getGeneration())
+                        || !pages.add(output.getWorkUnitId())) {
+                    throw new GenerationSourceUnqualifiedException(
+                            "Foreign or repeated retained export page");
+                }
+                page = Optional.of(new ExportPage(output.getWorkUnitId(), task.getAttempt().getFencingToken()));
+            }
             for (var split : retained) {
                 projection.requireSplit(split);
-                candidates.add(new ReadCandidate(split, projection, task.getDeadlineEpochMs()));
+                candidates.add(new ReadCandidate(split, projection, task.getDeadlineEpochMs(), page));
             }
         } catch (com.google.protobuf.InvalidProtocolBufferException | IllegalArgumentException invalid) {
             throw new GenerationSourceUnqualifiedException(

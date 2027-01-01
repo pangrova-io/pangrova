@@ -7,18 +7,107 @@ description: "Apache Paimon connector configuration"
 
 Configure the Paimon connector for streaming lakehouse tables.
 
-Distributed commit retries remain inside the Paimon SDK, which tracks snapshot
-commit identity. If that operation throws, the connector does not restart it
-based on words such as "conflict" in the exception message: a lost publication
-response may still represent a committed snapshot. Recovery must reconcile the
-durable commit fingerprint before replay; an exception alone does not prove
-that staged files are safe to delete. If an ordinary write loses the PostgreSQL
-commit reply for an object receipt, the host checks the original staging
-slot with current permissions. Only the original immutable version can
-confirm the receipt. An unresolved write cannot start a second upload.
-During compaction, if PostgreSQL commits
-an object's acknowledgement but its response is lost, the coordinator checks
-the durable staging slot for that exact object version before continuing.
+## Register an empty table through MetaServer
+
+On a QUERY Coordinator, open an authenticated SQL session for a tenant
+with access to a managed Paimon catalog. The catalog must use Pangrova’s
+internal authority and a standard storage binding. The caller needs
+`CREATE_TABLE` covering the target schema. A grant on a previous table
+with the same name cannot authorize a new declaration.
+
+```sql
+CREATE TABLE lake.sales.orders (id BIGINT, payload BIGINT);
+SHOW SCHEMAS IN lake;
+SHOW TABLES IN lake.sales;
+DESCRIBE TABLE lake.sales.orders;
+ALTER TABLE lake.sales.orders ADD COLUMN score BIGINT;
+DESCRIBE TABLE lake.sales.orders;
+```
+
+Use a fully qualified name. The connector generates schema zero using
+the Paimon SDK. The serialized schema must fit in 48 KiB. MetaServer
+records it together with the table name, UUID and reserved warehouse
+root in one operation. An explicit `VARCHAR(n)` or `CHAR(n)` is recorded in
+the native Paimon schema and shown by `DESCRIBE TABLE` as `VARCHAR(n)`.
+`CHAR` is a variable-length alias in Pangrova SQL; it does not add padding.
+Without a declared length, `VARCHAR`, `CHAR` and `STRING` stay unbounded.
+This applies to new declarations; existing SDK schemas are not rewritten.
+Reuse the original request key if the reply
+is lost. A new request for an occupied name fails.
+
+`DESCRIBE TABLE` requires `SELECT` covering the schema. Before the first
+snapshot, a user with `ALTER` on that scope can add one nullable `BIGINT`
+column without a default to schema zero. This publishes schema one in
+MetaServer, preserving the UUID and warehouse root. Concurrent changes
+check the original declaration and current authorization revision at
+commit. A stale request cannot replace a newer schema.
+
+Listing checks current visibility separately. The schema appears once
+an authorized table is present. Registration alone creates no warehouse
+object and grants no permission to publish a snapshot. The write and
+compaction examples below require their own publication authority.
+
+For a first insert, MetaServer checks `SELECT`, `ALTER` and `INSERT` on
+the target schema. Planning binds the table UUID, the applied schema
+revision and the authorization revision to this statement. A changed
+schema, tenant or execution owner invalidates that selection. The quality
+gate rejects a first write when required rules cannot be evaluated on the
+unpublished table. Passing these checks does not publish a snapshot. The
+SDK writer must still return the original authorized commit evidence.
+
+## Snapshot publication and recovery
+
+For managed INSERT, configure the Paimon write role and a
+versioned storage location. The Coordinator checks the original schema,
+tenant, writer and table permissions before accepting the elected Worker
+result. An active write quality rule blocks publication.
+
+MetaServer records the original write before the SDK prepares a snapshot.
+Each metadata upload requires a fresh start grant. A lost acknowledgement
+can be resolved only against its original request, with the same execution
+and current permissions. Keep staged files until the outcome is known.
+Do not repeat the upload or infer failure from an exception.
+
+A successful nonempty first INSERT creates snapshot 1. The Coordinator
+returns the SDK row count after the publication and query receipt are
+confirmed. A subsequent INSERT uses the exact published snapshot as its
+parent. A verified zero-row INSERT returns zero and leaves the current
+snapshot unchanged. Before the first publication the schema remains
+available through `DESCRIBE`. Concurrent attempts to publish against the
+same parent cannot both advance the table.
+
+### Count a published append file
+
+For an S3 table containing one append-only Parquet file, the managed
+foreground reader accepts a full-table count.
+
+```sql
+SELECT COUNT(*) FROM lake.sales.orders;
+```
+
+The deployment must authorize the original catalog and its Worker route.
+Before creation, include a signed `aclPaimonRead` entry for the tenant,
+catalog incarnation and revision, table name, SDK schema fingerprint,
+principal, direct roles and authorization revision. This entry permits
+unmasked access only for a subject who also has `SELECT` on the schema.
+The first creation consumes the entry and binds it to the UUID and schema
+digest. Recreating the same name, changing the schema or revoking access
+invalidates the selection.
+
+A count requires a published snapshot. The Worker must confirm the
+same plan and file version that MetaServer authorized. An unpublished
+schema, multiple input files or a logical merge cannot produce a partial
+count through this path.
+
+### Recover compaction
+
+A qualified compaction Worker can access only the recorded source and
+its assigned group. During recovery the Coordinator reopens the original
+plan, Worker receipts and verified object versions. A new lease holder can
+publish a sealed proposal. Preparing metadata for the first time requires
+a separate recovery grant. If preparation started but no sealed proposal
+is available, keep the original files and investigate the unresolved
+operation before scheduling further work.
 
 For fixed-bucket merge-on-write compaction, Paimon 2.1.1 can replace a
 bucket’s deletion-vector index with a single `ADD` entry. This includes an
@@ -30,7 +119,7 @@ A newly accepted Paimon table exposes its schema and zero rows before its first 
 
 ## Fixed-bucket append with separate compaction
 
-In a versioned S3 catalog with `metastore=pangrova`, enroll the signed
+In a versioned S3 catalog with `type=meta`, enroll the signed
 Paimon write role and the ordinary Paimon compaction workers. Specify a
 positive bucket count, an explicit bucket key and `write-only=true` for
 an unpartitioned Parquet table without a primary key.
@@ -183,7 +272,7 @@ with the current snapshot to inspect the physical file and record counts.
 
 ## Inserting into a managed LOOKUP table
 
-In a versioned S3 catalog with `metastore=pangrova`, use the signed
+In a versioned S3 catalog with `type=meta`, use the signed
 Paimon write role and the usual table creation and insert permissions.
 Declare the fixed primary key and all four options shown below to separate
 the level-zero writer from background compaction.
@@ -298,7 +387,7 @@ permission to create a dynamic table or ingest new rows.
 
 ## Write-only fixed primary keys
 
-In a versioned S3 catalog with `metastore=pangrova`, register the signed
+In a versioned S3 catalog with `type=meta`, register the signed
 Paimon write role and the catalog's independent
 [merge-on-write compaction role](../../configuration/coordinator.md).
 The following declaration explicitly separates ingestion from visibility.
@@ -370,7 +459,7 @@ WITH (
 ```
 
 For reads of ordinary append-only tables in a versioned S3 warehouse enrolled in Pangrova’s
-authoritative Paimon catalog, use `metastore=pangrova`, the literal
+authoritative Paimon catalog, use `type=meta`, the literal
 `s3://` warehouse, and the deployment’s `native.storage.s3.*` settings.
 The first accepted main-branch append publishes the first physical snapshot. An ordinary
 `SELECT` reads the selected committed snapshot. `FOR VERSION AS OF` reads the
@@ -391,10 +480,13 @@ For fixed primary keys with deletion vectors, choose
 
 A Training Dataset using the `SNAPSHOT` strategy can reference one accepted
 snapshot from this serving catalog. Set the fully qualified table and snapshot
-ID in `source_snapshots`. Publishing acquires a durable hold on that publication.
-Opening the Dataset checks current source access and streams the selected rows
-over Flight. Later appends do not change the Dataset. Retirement releases its
-hold after retention expires and admitted readers drain. See the
+ID in `source_snapshots`. MetaServer records the source hold and its owner
+index with the Dataset version. That hold binds the table UUID, snapshot,
+publication reference and commit fingerprint. Opening the Dataset rechecks
+the original publication against the current catalog, role and schema policy.
+Later appends leave this selection unchanged. A replacement table under the
+same name cannot inherit the hold. Retirement releases the owner after
+retention expires and admitted readers drain. See the
 [Dataset read strategy](../../architecture/training-dataset-read-adr.md).
 
 This serving catalog has no SQL write methods. Provisioning and append CAS

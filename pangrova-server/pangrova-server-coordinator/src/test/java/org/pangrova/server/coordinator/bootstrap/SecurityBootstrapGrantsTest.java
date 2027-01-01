@@ -1,11 +1,20 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.file.api.exception.FileStorageException;
+import org.pangrova.security.mask.ColumnMaskingProcessor;
+import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;
+import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
+import org.pangrova.testing.testkit.security.mask.EmptyColumnMaskStore;
+import org.pangrova.testing.testkit.security.policy.InMemoryRoleStore;
+import org.pangrova.testing.testkit.security.policy.MutableGrantStore;
+import org.pangrova.testing.testkit.security.rowfilter.EmptyRowPolicyStore;
+
+import java.nio.file.Path;
 import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.coordinator.query.execution.dispatch.task.storage.ShowStorageProfilesTask;
 import org.pangrova.query.api.session.QuerySession;
-import org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry;
 import org.pangrova.common.exception.BootstrapFailedException;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.policy.GroupRoleMapping;
@@ -13,14 +22,9 @@ import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.policy.PrivilegeGrant;
 import org.pangrova.security.api.policy.Role;
 import org.pangrova.security.api.policy.UserRoleAssignment;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
 import org.pangrova.parser.api.ast.statement.ShowStorageProfilesStatement;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.api.exception.AccessDeniedException;
-import org.pangrova.filesystem.api.profile.StorageProfile;
-import org.pangrova.common.enums.StorageType;
-import org.pangrova.testing.testkit.ContainerTestBase;
 
 import java.time.Instant;
 import java.util.Map;
@@ -30,61 +34,44 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Production bootstrap reads the shared PostgreSQL role and grant authority on every check. */
-class SecurityBootstrapGrantsTest extends ContainerTestBase {
+class SecurityBootstrapGrantsTest {
+    @TempDir Path directory;
+
     @Test
     void droppedProfileRevokesReadGrantBeforeSameNameRecreation() throws Exception {
-        var source = SharedPostgresContainer.migratedDataSource("profile_read_recreation");
-        var roles = new JdbcRoleStore(source);
-        roles.createRole(Role.of("reader"));
-        roles.grantRoleToUser(UserRoleAssignment.of("alice", "reader"));
-        var grants = new JdbcGrantStore(source);
-        var registry = new JdbcStorageProfileRegistry(source);
-        registry.createIfAbsent(new StorageProfile("incoming", StorageType.S3,
-                "old-bucket", "", "", "", Map.of(), Map.of()));
-        grants.addGrant(PrivilegeGrant.of("reader", Privilege.READ_STORAGE_PROFILE,
-                "STORAGE_PROFILE", "incoming", null, null, null));
-        var bootstrap = new SecurityBootstrap(config(), source, org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore::new,
-                    org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore::new);
-        try {
-            bootstrap.start();
+        try (var fixture = new ProfileGrantFixture(directory)) {
+            var meta = fixture.meta;
+            var reader = meta.authorization();
             var alice = user("alice", Set.of());
-            assertThatCode(() -> bootstrap.accessControl().checkCanReadStorageProfile(alice, "incoming"))
+            assertThat(fixture.create("incoming", "old-bucket")).isTrue();
+            var original = meta.profiles().getCurrentRevision("incoming").orElseThrow();
+            meta.change("incoming", true);
+            assertThatCode(() -> reader.checkCanReadStorageProfile(alice, "incoming"))
                     .doesNotThrowAnyException();
-            assertThat(registry.unregister("incoming")).isTrue();
-            assertThat(registry.createIfAbsent(new StorageProfile("incoming", StorageType.S3,
-                    "new-bucket", "", "", "", Map.of(), Map.of()))).isTrue();
-            assertThatThrownBy(() -> bootstrap.accessControl().checkCanReadStorageProfile(alice, "incoming"))
+            assertThat(meta.profiles().unregister("incoming")).isTrue();
+            assertThat(fixture.create("incoming", "new-bucket")).isTrue();
+            assertThat(meta.profiles().getCurrentRevision("incoming").orElseThrow().incarnationId())
+                    .isNotEqualTo(original.incarnationId());
+            assertThatThrownBy(() -> reader.checkCanReadStorageProfile(alice, "incoming"))
                     .isInstanceOf(AuthorizationDeniedException.class);
-        } finally {
-            bootstrap.shutdown();
         }
     }
 
     @Test
     void profileVisibilityReadsPersistentGrantsAndPropagatesAuthorityOutage() throws Exception {
-        var source = SharedPostgresContainer.migratedDataSource("profile_visibility");
-        var roles = new JdbcRoleStore(source);
-        roles.createRole(Role.of("profile-viewer"));
-        roles.grantRoleToUser(UserRoleAssignment.of("alice", "profile-viewer"));
-        var grants = new JdbcGrantStore(source);
-        var registry = new JdbcStorageProfileRegistry(source);
-        assertThat(registry.createIfAbsent(new StorageProfile("visible", StorageType.S3,
-                "visible-bucket", "", "", "", Map.of(), Map.of()))).isTrue();
-        assertThat(registry.createIfAbsent(new StorageProfile("hidden", StorageType.S3,
-                "hidden-bucket", "", "", "", Map.of(), Map.of()))).isTrue();
-        grants.addGrant(PrivilegeGrant.of("profile-viewer", Privilege.VIEW_STORAGE_PROFILE,
-                "STORAGE_PROFILE", "visible", null, null, null));
-        var bootstrap = new SecurityBootstrap(config(), source, org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore::new,
-                    org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore::new);
-        try {
-            bootstrap.start();
+        try (var fixture = new ProfileGrantFixture(directory)) {
+            var meta = fixture.meta;
+            var reader = meta.authorization();
+            var registry = meta.profiles();
+            assertThat(fixture.create("visible", "visible-bucket")).isTrue();
+            assertThat(fixture.create("hidden", "hidden-bucket")).isTrue();
+            meta.change(true, "STORAGE_PROFILE", "visible", "reader", "VIEW_STORAGE_PROFILE");
             var session = new QuerySession("profile-show", Map.of(), user("alice", Set.of()), "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
                     new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
                     java.util.Map.of(), false, java.util.OptionalLong.empty(),
                     java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
             var execution = new StatementExecutionContext(null, session.queryId(), session);
-            var task = new ShowStorageProfilesTask(registry, bootstrap.accessControl());
+            var task = new ShowStorageProfilesTask(registry, reader);
             var show = new ShowStorageProfilesStatement();
             assertThatThrownBy(() -> new ShowStorageProfilesTask(registry, null).execute(show, execution))
                     .isInstanceOf(AccessDeniedException.class);
@@ -93,55 +80,47 @@ class SecurityBootstrapGrantsTest extends ContainerTestBase {
                     .isInstanceOf(AccessDeniedException.class);
             assertThat(task.execute(show, execution).rows())
                     .extracting(row -> row.getRaw("name")).containsExactly("visible");
-            grants.revokeGrants("profile-viewer", Privilege.VIEW_STORAGE_PROFILE, "visible", null, null);
+            meta.change(false, "STORAGE_PROFILE", "visible", "reader", "VIEW_STORAGE_PROFILE");
             assertThat(task.execute(show, execution).rows()).isEmpty();
-            grants.addGrant(PrivilegeGrant.of("profile-viewer", Privilege.MANAGE_STORAGE_PROFILE,
-                    "STORAGE_PROFILE", "visible", null, null, null));
+            meta.change(true, "STORAGE_PROFILE", "visible", "reader", "MANAGE_STORAGE_PROFILE");
             assertThat(task.execute(show, execution).rows())
                     .extracting(row -> row.getRaw("name")).containsExactly("visible");
-            assertThatThrownBy(() -> bootstrap.accessControl()
+            assertThatThrownBy(() -> reader
                     .checkCanReadStorageProfile(user("alice", Set.of()), "visible"))
                     .isInstanceOf(AuthorizationDeniedException.class);
-            grants.addGrant(PrivilegeGrant.of("profile-viewer", Privilege.READ_STORAGE_PROFILE,
-                    "STORAGE_PROFILE", "visible", null, null, null));
-            assertThatCode(() -> bootstrap.accessControl()
+            meta.change(true, "STORAGE_PROFILE", "visible", "reader", "READ_STORAGE_PROFILE");
+            assertThatCode(() -> reader
                     .checkCanReadStorageProfile(user("alice", Set.of()), "visible"))
                     .doesNotThrowAnyException();
-            assertThatThrownBy(() -> bootstrap.accessControl()
+            assertThatThrownBy(() -> reader
                     .checkCanReadStorageProfile(user("alice", Set.of()), "hidden"))
                     .isInstanceOf(AuthorizationDeniedException.class);
-            grants.revokeGrants("profile-viewer", Privilege.READ_STORAGE_PROFILE, "visible", null, null);
-            assertThatThrownBy(() -> bootstrap.accessControl()
+            meta.change(false, "STORAGE_PROFILE", "visible", "reader", "READ_STORAGE_PROFILE");
+            assertThatThrownBy(() -> reader
                     .checkCanReadStorageProfile(user("alice", Set.of()), "visible"))
                     .isInstanceOf(AuthorizationDeniedException.class);
-            try (var connection = source.getConnection(); var statement = connection.createStatement()) {
-                statement.execute("ALTER TABLE security_grants RENAME TO unavailable_profile_grants");
-            }
+            meta.closeAuthority();
             assertThatThrownBy(() -> task.execute(show, execution))
-                    .isInstanceOf(IllegalStateException.class).hasMessage("Failed listing grants for effective roles")
-                    .hasRootCauseInstanceOf(java.sql.SQLException.class);
-            assertThatThrownBy(() -> bootstrap.accessControl()
-                    .checkCanReadStorageProfile(user("alice", Set.of()), "visible"))
-                    .isInstanceOf(IllegalStateException.class).hasMessage("Failed listing grants for effective roles")
-                    .hasRootCauseInstanceOf(java.sql.SQLException.class);
-        } finally {
-            bootstrap.shutdown();
+                    .isInstanceOf(FileStorageException.class).hasMessageContaining("unavailable");
+            assertThatThrownBy(() -> reader.checkCanReadStorageProfile(user("alice", Set.of()), "visible"))
+                    .isInstanceOf(FileStorageException.class);
         }
     }
 
     @Test
-    void directRolesAndExplicitGroupMappingsReadCurrentGrantsAcrossCoordinators() throws Exception {
-        var source = SharedPostgresContainer.migratedDataSource("rbac_bootstrap");
-        var roles = new JdbcRoleStore(source);
+    void directRolesAndExplicitGroupMappingsReadCurrentGrantsAcrossCoordinators() {
+        var roles = new InMemoryRoleStore();
         roles.createRole(Role.of("reader"));
         roles.grantRoleToUser(UserRoleAssignment.of("alice", "reader"));
         roles.mapGroupToRole(GroupRoleMapping.of("directory-analysts", "reader"));
-        var grants = new JdbcGrantStore(source);
+        var grants = new MutableGrantStore();
         grants.addGrant(PrivilegeGrant.of("reader", Privilege.SELECT, "TABLE", "lake", "public", "facts", null));
-        var first = new SecurityBootstrap(config(), source, org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore::new,
-                    org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore::new);
-        var second = new SecurityBootstrap(config(), source, org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore::new,
-                    org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore::new);
+        var first = new SecurityBootstrap(config(), () -> new DynamicRbacAccessControl(grants, roles,
+                new RowLevelSecurityFilter(new EmptyRowPolicyStore()),
+                new ColumnMaskingProcessor(new EmptyColumnMaskStore())));
+        var second = new SecurityBootstrap(config(), () -> new DynamicRbacAccessControl(grants, roles,
+                new RowLevelSecurityFilter(new EmptyRowPolicyStore()),
+                new ColumnMaskingProcessor(new EmptyColumnMaskStore())));
         try {
             first.start();
             second.start();
@@ -166,26 +145,26 @@ class SecurityBootstrapGrantsTest extends ContainerTestBase {
     }
 
     @Test
-    void missingGrantColumnPreventsStartupOnAnEmptyAuthority() throws Exception {
-        var source = SharedPostgresContainer.migratedDataSource("rbac_startup_column");
-        try (var connection = source.getConnection(); var statement = connection.createStatement()) {
-            statement.execute("ALTER TABLE security_grants RENAME COLUMN granted_at TO missing_granted_at");
+    void unavailableAuthorityPreventsStartupEvenOnAnEmptyRegistry() throws Exception {
+        try (var fixture = new ProfileGrantFixture(directory)) {
+            fixture.meta.closeAuthority();
+            var bootstrap = new SecurityBootstrap(config(), () -> {
+                var reader = fixture.meta.authorization();
+                reader.checkCanViewStorageProfile(user("alice", Set.of()), "incoming");
+                return reader;
+            });
+            assertThatThrownBy(bootstrap::start).isInstanceOf(BootstrapFailedException.class)
+                    .hasCauseInstanceOf(FileStorageException.class);
+            assertThat(bootstrap.isHealthy()).isFalse();
+            assertThat(bootstrap.accessControl()).isNull();
         }
-        var bootstrap = new SecurityBootstrap(config(), source,
-                org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore::new,
-                org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore::new);
-        assertThatThrownBy(bootstrap::start).isInstanceOf(BootstrapFailedException.class)
-                .hasRootCauseInstanceOf(java.sql.SQLException.class);
-        assertThat(bootstrap.isHealthy()).isFalse();
-        assertThat(bootstrap.accessControl()).isNull();
     }
 
     @Test
-    void missingDatasourceFailsStartupAndClearsAuthentication() {
-        var bootstrap = new SecurityBootstrap(config(), null, org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore::new,
-                    org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore::new);
+    void missingAuthorityFailsStartupAndClearsAuthentication() {
+        var bootstrap = new SecurityBootstrap(config(), () -> null);
         assertThatThrownBy(bootstrap::start).isInstanceOf(BootstrapFailedException.class)
-                .hasRootCauseMessage("Security requires the authoritative PostgreSQL datasource");
+                .hasRootCauseMessage("accessControl");
         assertThat(bootstrap.isHealthy()).isFalse();
         assertThat(bootstrap.authenticationManager()).isNull();
         assertThat(bootstrap.accessControl()).isNull();
@@ -193,35 +172,22 @@ class SecurityBootstrapGrantsTest extends ContainerTestBase {
 
     @Test
     void storeReadFailureCannotRetainAnEarlierGrant() throws Exception {
-        var source = SharedPostgresContainer.migratedDataSource("rbac_read_failure");
-        var roles = new JdbcRoleStore(source);
-        roles.createRole(Role.of("reader"));
-        roles.grantRoleToUser(UserRoleAssignment.of("alice", "reader"));
-        new JdbcGrantStore(source).addGrant(
-                PrivilegeGrant.of("reader", Privilege.SELECT, "TABLE", "lake", "public", "facts", null));
-        var bootstrap = new SecurityBootstrap(config(), source, org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore::new,
-                    org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore::new);
-        try {
-            bootstrap.start();
+        try (var fixture = new ProfileGrantFixture(directory)) {
+            var reader = fixture.meta.authorization();
+            assertThat(fixture.create("incoming", "incoming-bucket")).isTrue();
+            fixture.meta.change("incoming", true);
             var alice = user("alice", Set.of());
-            assertThatCode(() -> bootstrap.accessControl().checkCanSelectFromTable(alice, "lake", "public", "facts"))
-                    .doesNotThrowAnyException();
-            try (var connection = source.getConnection(); var statement = connection.createStatement()) {
-                statement.execute("ALTER TABLE security_grants RENAME TO unavailable_grants");
-            }
-            assertThatThrownBy(() -> bootstrap.accessControl().checkCanSelectFromTable(
-                    alice, "lake", "public", "facts")).isInstanceOf(IllegalStateException.class)
-                    .hasMessage("Failed listing grants for effective roles")
-                    .hasRootCauseInstanceOf(java.sql.SQLException.class);
-        } finally {
-            bootstrap.shutdown();
+            reader.checkCanReadStorageProfile(alice, "incoming");
+            fixture.meta.closeAuthority();
+            assertThatThrownBy(() -> reader.checkCanReadStorageProfile(alice, "incoming"))
+                    .isInstanceOf(FileStorageException.class);
         }
     }
 
     @Test
     void securityDisabledHasNoAuthority() {
-        var bootstrap = new SecurityBootstrap(CoordinatorBootstrapConfig.withDefaults("unsecured", 0), null, org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore::new,
-                    org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore::new);
+        var bootstrap = new SecurityBootstrap(CoordinatorBootstrapConfig.withDefaults("unsecured", 0),
+                () -> { throw new AssertionError("Disabled security requested grants"); });
         bootstrap.start();
         assertThat(bootstrap.accessControl()).isNull();
     }
@@ -233,10 +199,10 @@ class SecurityBootstrapGrantsTest extends ContainerTestBase {
     private static CoordinatorBootstrapConfig config() {
         return new CoordinatorBootstrapConfig(
                 new CoordinatorBootstrapConfig.CoreConfig("secured", 0, 30_000, org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole.COMBINED, "0.0.0.0"),
-                new CoordinatorBootstrapConfig.FeatureFlags(false, true, false, false, false, false, false, false),
+                new CoordinatorBootstrapConfig.FeatureFlags(false, true, false, false, false, false, false),
                 CoordinatorBootstrapConfig.QueryConfig.defaults(),
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null,
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
                 CoordinatorBootstrapConfig.SecurityConfig.noop(), null);
     }
 }

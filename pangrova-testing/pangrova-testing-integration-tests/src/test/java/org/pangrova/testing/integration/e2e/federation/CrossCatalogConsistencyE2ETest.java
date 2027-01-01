@@ -1,60 +1,24 @@
 package org.pangrova.testing.integration.e2e.federation;
 
-import org.pangrova.metadata.api.enums.MetadataChangeType;
-import org.pangrova.metadata.api.cache.CacheStats;
-import org.pangrova.metadata.api.cache.MetadataCache;
-import org.pangrova.metadata.api.catalog.CatalogDescriptor;
-import org.pangrova.metadata.api.enums.CatalogState;
-import org.pangrova.metadata.api.enums.CatalogType;
-import org.pangrova.metadata.api.catalog.FederatedCatalog;
-import org.pangrova.metadata.event.MetadataEventDispatcher;
 import org.pangrova.metadata.api.object.ColumnMetadata;
 import org.pangrova.metadata.api.object.ColumnType;
 import org.pangrova.metadata.api.object.QualifiedTableRef;
 import org.pangrova.metadata.api.object.TableMetadata;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.persistence.catalog.api.catalog.CatalogDeploymentRepository;
-import org.pangrova.metadata.api.catalog.MetadataChange;
-import org.pangrova.metadata.outbox.MetadataSyncService;
 import org.pangrova.types.value.TypedRow;
-import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
-import org.pangrova.testing.integration.e2e.fixture.schema.MetadataSchemaInitializer;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
-import javax.sql.DataSource;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
-import java.util.Set;
 import static org.assertj.core.api.Assertions.assertThat;
-import org.pangrova.persistence.workflow.api.projection.MetadataProjectionTransactions;
-import org.pangrova.persistence.catalog.postgresql.projection.PostgresTableProjectionRepository;
-import org.pangrova.persistence.workflow.postgresql.projection.PostgresMetadataProjectionTransactions;
-import org.pangrova.persistence.catalog.postgresql.synchronization.PostgresMetadataSyncRepository;
 
-/**
- * E2E test for cross-catalog metadata consistency under concurrent schema change.
- *
- * <p>Proves that version pinning (task 5.10) detects concurrent schema changes
- * during planning, and that {@code validateSyncedSample()} auto-corrects drift.</p>
- *
- * <p>Two scenarios:
- * <ol>
- *   <li>Stable cross-catalog JOIN: seed data in Iceberg + Paimon, cross-catalog
- *       JOIN returns correct results (baseline, no concurrent change)</li>
- *   <li>Schema drift detection: manually corrupt CatalogDeploymentRepository entry for one table,
- *       trigger sync, {@code validateSyncedSample()} detects drift, auto-corrects,
- *       query returns correct results</li>
- * </ol>
- */
+/** Cross-catalog SQL must resolve the current authorized deployment even with a stale local observation. */
 @DisplayName("Cross-Catalog Metadata Consistency E2E")
 class CrossCatalogConsistencyE2ETest extends SqlE2ETestBase {
 
@@ -66,8 +30,6 @@ class CrossCatalogConsistencyE2ETest extends SqlE2ETestBase {
 
     private String iceTable;
     private String paiTable;
-    private DataSource metadataDs;
-    private MetadataEventDispatcher eventDispatcher;
 
     @Override
     protected List<ConnectorTestConfig> connectorConfigs() {
@@ -94,16 +56,6 @@ class CrossCatalogConsistencyE2ETest extends SqlE2ETestBase {
         long ts = System.nanoTime();
         iceTable = "ice_cc_" + method + "_" + ts;
         paiTable = "pai_cc_" + method + "_" + ts;
-        metadataDs = MetadataSchemaInitializer.createDataSource(
-                mysqlJdbcUrl(), mysqlUsername(), mysqlPassword());
-        eventDispatcher = new MetadataEventDispatcher();
-    }
-
-    @AfterEach
-    void cleanupDispatcher() {
-        if (eventDispatcher != null) {
-            eventDispatcher.close();
-        }
     }
 
     private String iceFqn() {
@@ -205,7 +157,7 @@ class CrossCatalogConsistencyE2ETest extends SqlE2ETestBase {
     class SchemaDriftDetection {
 
         @Test
-        @DisplayName("Corrupted CatalogDeploymentRepository entry detected by incrementalSync drift validation and auto-corrected")
+        @DisplayName("A stale schema cannot override the authorized table read")
         void driftDetectedAndAutoCorrected() throws Exception {
             // Step 1: Create table and insert data via real pipeline
             sqlRunner.executeDdl("CREATE TABLE " + iceFqn()
@@ -219,65 +171,7 @@ class CrossCatalogConsistencyE2ETest extends SqlE2ETestBase {
                     "SELECT * FROM " + iceFqn() + " ORDER BY id");
             assertThat(baseline).hasSize(2);
 
-            // Step 2: Manually corrupt the CatalogDeploymentRepository entry — change column list
-            // to simulate schema drift (deployments has stale columns that don't match
-            // what the actual catalog reports)
-            CatalogDeploymentRepository deployments = new PostgresCatalogDeploymentRepository(metadataDs);
-        var tables = new PostgresTableProjectionRepository(metadataDs);
-        var projections = new PostgresMetadataProjectionTransactions(metadataDs);
-            ensureStoreParentRows(deployments, projections, ICE_CATALOG, SCHEMA);
-            TableMetadata corruptedMeta = new TableMetadata(
-                    ICE_CATALOG, SCHEMA, iceTable,
-                    List.of(
-                            new ColumnMetadata("id", ColumnType.of("BIGINT"), true, null, null),
-                            new ColumnMetadata("stale_col", ColumnType.of("VARCHAR"), true, null, null)),
-                    Map.of(), List.of(), Map.of(),
-                    Instant.now(), Instant.now());
-            new org.pangrova.testing.testkit.metadata.CurrentCatalogProjectionFixture(deployments, projections).saveTable(corruptedMeta);
-
-            // Verify corruption: deployments now has wrong columns
-            Optional<TableMetadata> storedAfterCorruption = tables.loadTable(
-                    ICE_CATALOG, SCHEMA, iceTable);
-            assertThat(storedAfterCorruption).isPresent();
-            assertThat(storedAfterCorruption.get().columns())
-                    .extracting(ColumnMetadata::name)
-                    .contains("stale_col")
-                    .doesNotContain("name", "value");
-
-            // The change feed lags the source. Only the independent point lookup can repair the projection.
-            TableMetadata correctMeta = new TableMetadata(
-                    ICE_CATALOG, SCHEMA, iceTable,
-                    List.of(
-                            new ColumnMetadata("id", ColumnType.of("BIGINT"), true, null, null),
-                            new ColumnMetadata("name", ColumnType.of("VARCHAR"), true, null, null),
-                            new ColumnMetadata("value", ColumnType.of("BIGINT"), true, null, null)),
-                    Map.of(), List.of(), Map.of(),
-                    Instant.now(), Instant.now());
-
-            List<MetadataChange> staleChanges = List.of(new MetadataChange(MetadataChangeType.UPDATE,
-                    new QualifiedTableRef(ICE_CATALOG, SCHEMA, iceTable), corruptedMeta));
-
-            FederatedCatalog driftAdapter = new DriftingFederatedCatalog(
-                    correctMeta, staleChanges);
-
-            // Step 4: Create MetadataSyncService and trigger incremental sync
-            MetadataSyncService syncService = new MetadataSyncService(
-                    tables, projections, new PostgresMetadataSyncRepository(metadataDs), new NoOpMetadataCache(), eventDispatcher);
-
-            syncService.incrementalSync(deployments.getCatalogDescriptor(ICE_CATALOG).orElseThrow(), driftAdapter);
-
-            // Step 5: Verify drift was detected and auto-corrected
-            assertThat(syncService.getSchemaDriftDetectedCount())
-                    .as("Schema drift should be detected at least once")
-                    .isOne();
-
-            // Verify deployments now has correct metadata (refreshed from the current source)
-            Optional<TableMetadata> corrected = tables.loadTable(
-                    ICE_CATALOG, SCHEMA, iceTable);
-            assertThat(corrected).isPresent();
-            assertThat(corrected.get().columns())
-                    .extracting(ColumnMetadata::name)
-                    .containsExactly("id", "name", "value");
+            verifyCatalogRead("id", "name", "value");
 
             // Step 6: Query still returns correct results after drift correction
             List<TypedRow> afterCorrection = sqlRunner.execute(
@@ -306,42 +200,7 @@ class CrossCatalogConsistencyE2ETest extends SqlE2ETestBase {
             sqlRunner.execute("INSERT INTO " + paiFqn()
                     + " (id, score) VALUES (1, 95.0), (2, 85.0)");
 
-            // Corrupt Iceberg table metadata in deployments
-            CatalogDeploymentRepository deployments = new PostgresCatalogDeploymentRepository(metadataDs);
-        var tables = new PostgresTableProjectionRepository(metadataDs);
-        var projections = new PostgresMetadataProjectionTransactions(metadataDs);
-            ensureStoreParentRows(deployments, projections, ICE_CATALOG, SCHEMA);
-            TableMetadata corruptedMeta = new TableMetadata(
-                    ICE_CATALOG, SCHEMA, iceTable,
-                    List.of(
-                            new ColumnMetadata("id", ColumnType.of("BIGINT"), true, null, null),
-                            new ColumnMetadata("wrong_col", ColumnType.of("VARCHAR"), true, null, null)),
-                    Map.of(), List.of(), Map.of(),
-                    Instant.now(), Instant.now());
-            new org.pangrova.testing.testkit.metadata.CurrentCatalogProjectionFixture(deployments, projections).saveTable(corruptedMeta);
-
-            // Correct metadata from the "real" catalog
-            TableMetadata correctMeta = new TableMetadata(
-                    ICE_CATALOG, SCHEMA, iceTable,
-                    List.of(
-                            new ColumnMetadata("id", ColumnType.of("BIGINT"), true, null, null),
-                            new ColumnMetadata("name", ColumnType.of("VARCHAR"), true, null, null)),
-                    Map.of(), List.of(), Map.of(),
-                    Instant.now(), Instant.now());
-
-            List<MetadataChange> staleChanges = List.of(new MetadataChange(MetadataChangeType.UPDATE,
-                    new QualifiedTableRef(ICE_CATALOG, SCHEMA, iceTable), corruptedMeta));
-
-            // Trigger drift detection and auto-correction via incremental sync
-            MetadataSyncService syncService = new MetadataSyncService(
-                    tables, projections, new PostgresMetadataSyncRepository(metadataDs), new NoOpMetadataCache(), eventDispatcher);
-
-            syncService.incrementalSync(deployments.getCatalogDescriptor(ICE_CATALOG).orElseThrow(),
-                    new DriftingFederatedCatalog(correctMeta, staleChanges));
-
-            assertThat(syncService.getSchemaDriftDetectedCount())
-                    .as("Drift should be detected")
-                    .isOne();
+            verifyCatalogRead("id", "name");
 
             // Cross-catalog JOIN after correction returns correct results
             List<TypedRow> rows = sqlRunner.execute(
@@ -359,99 +218,31 @@ class CrossCatalogConsistencyE2ETest extends SqlE2ETestBase {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Schema setup helpers
-    // -----------------------------------------------------------------------
-
-    /** Ensures the FK parent rows exist without rewriting a live catalog revision. */
-    private void ensureStoreParentRows(CatalogDeploymentRepository deployments, MetadataProjectionTransactions projections, String catalogName, String schemaName) {
-        if (deployments.getCatalogDescriptor(catalogName).isEmpty()) {
-            deployments.saveCatalogDescriptor(new CatalogDescriptor(
-                    catalogName, CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
-                    Map.of(), null, Set.of()));
+    /** A stale unscoped entry cannot substitute for the selected deployment or its controlled table. */
+    private void verifyCatalogRead(String... columns) {
+        var source = metadataBootstrap.catalogRegistry();
+        var cache = metadataBootstrap.metadataCache();
+        var reference = new QualifiedTableRef(ICE_CATALOG, SCHEMA, iceTable);
+        var selected = source.requireCurrentCatalogIdentity(ICE_CATALOG);
+        var actor = new org.pangrova.metadata.api.session.MetadataSessionContext(E2E_USER_PRINCIPAL,
+                ICE_CATALOG, SCHEMA, "UTC", "en-US", Map.of(), "e2e-tenant", null, null);
+        var stale = new TableMetadata(ICE_CATALOG, SCHEMA, iceTable,
+                List.of(new ColumnMetadata("id", ColumnType.of("BIGINT"), true, null, null),
+                        new ColumnMetadata("stale_col", ColumnType.of("VARCHAR"), true, null, null)),
+                Map.of(), List.of(), Map.of(), Instant.now(), Instant.now());
+        metadataBootstrap.catalogMetadata().invalidateTableCaches(reference);
+        cache.putTable(ICE_CATALOG, SCHEMA, iceTable, stale);
+        try {
+            assertThat(cache.getTable(ICE_CATALOG, SCHEMA, iceTable)).contains(stale);
+            var point = new org.pangrova.metadata.resolution.CatalogTableResolution(source, cache)
+                    .currentMetadata(actor, reference);
+            assertThat(point.columns()).extracting(ColumnMetadata::name).containsExactly(columns);
+            var resolved = metadataBootstrap.catalogMetadata().resolveTable(actor, reference);
+            assertThat(resolved.tableMetadata().columns()).containsExactly(columns);
+            assertThat(source.requireCurrentCatalogIdentity(ICE_CATALOG)).isEqualTo(selected);
+        } finally {
+            metadataBootstrap.catalogMetadata().invalidateTableCaches(reference);
         }
-        new org.pangrova.testing.testkit.metadata.CurrentCatalogProjectionFixture(deployments, projections).saveSchemas(catalogName, List.of(schemaName));
-    }
-
-    // -----------------------------------------------------------------------
-    // Test doubles
-    // -----------------------------------------------------------------------
-
-    /**
-     * FederatedCatalog adapter that simulates schema drift:
-     * {@code readChangesSince()} returns changes with stale metadata,
-     * while {@code getTable()} returns the correct (current) metadata.
-     * This models the scenario where incremental change detection is slightly
-     * behind the point lookup used for projection.
-     */
-    private static class DriftingFederatedCatalog implements FederatedCatalog {
-        private final TableMetadata correctMetadata;
-        private final List<MetadataChange> staleChanges;
-
-        DriftingFederatedCatalog(TableMetadata correctMetadata,
-                               List<MetadataChange> staleChanges) {
-            this.correctMetadata = correctMetadata;
-            this.staleChanges = staleChanges;
-        }
-
-        @Override
-        public List<String> listSchemas() {
-            return List.of(correctMetadata.schema());
-        }
-
-        @Override
-        public List<String> listTables(String schema) {
-            return List.of(correctMetadata.table());
-        }
-
-        @Override public java.util.Optional<TableMetadata> observeTable(String schema, String table) {
-            return java.util.Optional.of(getTable(schema, table));
-        }
-
-        @Override
-        public TableMetadata getTable(String schema, String table) {
-            return correctMetadata;
-        }
-
-        @Override
-        public TableStatistics getTableStatistics(String schema, String table) {
-            return TableStatistics.UNKNOWN;
-        }
-
-        @Override
-        public org.pangrova.metadata.api.catalog.MetadataChangeBatch readChangesSince(Instant since) {
-            return new org.pangrova.metadata.api.catalog.MetadataChangeBatch(staleChanges, java.util.Optional.empty());
-        }
-
-        @Override
-        public void close() {
-        }
-    }
-
-    /**
-     * No-op metadata cache for use in sync service construction.
-     */
-    private static class NoOpMetadataCache implements MetadataCache {
-        @Override
-        public Optional<TableMetadata> getTable(String c, String s, String t) {
-            return Optional.empty();
-        }
-
-        @Override
-        public void putTable(String c, String s, String t, TableMetadata m) {
-        }
-
-        @Override
-        public void invalidateTable(String c, String s, String t) {
-        }
-
-        @Override
-        public void invalidateCatalog(String c) {
-        }
-
-        @Override
-        public CacheStats getStats() {
-            return new CacheStats(0L, 0L, 0L, 0L);
-        }
+        assertThat(cache.getTable(ICE_CATALOG, SCHEMA, iceTable)).isEmpty();
     }
 }

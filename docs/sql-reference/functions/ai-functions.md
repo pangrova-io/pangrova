@@ -347,6 +347,12 @@ AI_EMBED(model VARCHAR, file FILE) → VECTOR(N) -- only for a binary-capable pr
 
 **Description:** Generates a dimensioned vector embedding for the input. The output dimension is bound from the exact model capability and must match the destination VECTOR type.
 
+On a dedicated MetaServer QUERY host, use a foreground SELECT with one
+registered model name, one nonblank literal text input and an optional
+output alias. The task admits up to 512 characters of text and requires
+the current tenant's `USAGE_MODEL` grant. File inputs, table scans and
+generated column writes require their own execution authority.
+
 **Parameters:**
 
 | Parameter | Type | Description |
@@ -650,9 +656,8 @@ Embedding models must be registered before use with `AI_EMBED` or auto-embedding
 
 ### CREATE EMBEDDING MODEL
 
-Set `embedding.enabled: true` on the Coordinator and keep
-`metadata.enabled: true` with a PostgreSQL metadata store. The catalog is
-disabled by default. Configure the matching deployment on each eligible
+Set `embedding.enabled: true` on an authenticated MetaServer QUERY
+Coordinator with tenant isolation. The registry is disabled by default. Configure the matching deployment on each eligible
 Worker before creating the model. For asynchronous generated columns,
 set `indexing.enabled: true`, `indexing.commit-listener.enabled: true`
 and `indexing.base-path` on the Coordinator. Use a maintenance-capable
@@ -669,7 +674,7 @@ CREATE EMBEDDING MODEL model_name (
     endpoint = 'endpoint_url',
     dimension = dimension_value
     [, authentication = 'bearer' | 'none']
-    [, api_key_secret = 'secret_ref']
+    [, api_key_secret = 'env://MODEL_TOKEN']
     [, max_batch_size = batch_size]
     [, max_requests_per_second = rate_limit]
     [, query_prefix = 'prefix']
@@ -687,7 +692,7 @@ CREATE EMBEDDING MODEL model_name (
 | `endpoint` | VARCHAR | Yes | HTTPS URL; anonymous HTTP is allowed only for a loopback endpoint |
 | `dimension` | INTEGER | Yes | Output vector dimensionality |
 | `authentication` | VARCHAR | No | `bearer` (default) or explicit `none` |
-| `api_key_secret` | VARCHAR | For bearer | Nonblank opaque secret reference; prohibited with `authentication = 'none'` |
+| `api_key_secret` | VARCHAR | For bearer | Opaque `scheme://key` secret reference, prohibited with `authentication = 'none'` |
 | `max_batch_size` | INTEGER | No | Maximum batch size for embedding requests |
 | `max_requests_per_second` | INTEGER | No | Rate limit (requests per second) |
 | `query_prefix` | VARCHAR | No | Prefix prepended to query text |
@@ -707,8 +712,8 @@ CREATE EMBEDDING MODEL bge_m3 (
 ```
 
 **Notes:**
-- Requires ADMIN privilege
-- Model names must be unique across the catalog
+- Requires `MANAGE_MODEL` on the named model
+- Model names must be unique within the active tenant
 - Credentials are stored as opaque secret references (never plaintext)
 - Bearer-authenticated endpoints must use HTTPS; explicit unauthenticated HTTP is limited to literal loopback hosts.
 
@@ -717,7 +722,7 @@ CREATE EMBEDDING MODEL bge_m3 (
 ### ALTER EMBEDDING MODEL
 
 **Availability:** Available through the Coordinator metadata statement path.
-Requires ADMIN privilege.
+Requires `MANAGE_MODEL` on the named model.
 
 **Synopsis:**
 
@@ -751,6 +756,16 @@ ALTER EMBEDDING MODEL bge_m3 SET (
 
 ---
 
+### Managed Iceberg declarations
+
+A managed Iceberg `CREATE TABLE` with an `ASYNC` embedding column requires
+`CREATE_TABLE` on the schema and `USAGE_MODEL` for each model. The target must
+be nullable and match the registered vector dimension. A concurrent model
+replacement or grant revocation can reject publication. Creating the table
+records its dependencies without invoking inference. Ordinary writes and CDC
+commits cannot advance the head of this generated table. Generated writes
+require separate execution authority.
+
 ### DROP EMBEDDING MODEL
 
 **Synopsis:**
@@ -759,9 +774,10 @@ ALTER EMBEDDING MODEL bge_m3 SET (
 DROP EMBEDDING MODEL model_name [CASCADE];
 ```
 
-**Description:** Currently rejected without changing the registry. Generated-column
-definitions live in connector table metadata, which cannot yet be updated atomically
-with the embedding-model registry.
+**Description:** Both forms preserve the registry and return `AI-0007` for an
+existing model. An authorized manager can distinguish a managed Iceberg reference
+from incomplete dependency coverage. Other connectors can own declarations
+outside this index. The response omits table names and counts.
 
 **Example:**
 
@@ -773,9 +789,9 @@ DROP EMBEDDING MODEL bge_m3 CASCADE;
 ```
 
 **Notes:**
-- Both forms fail with `AI-0007` and retain the model record until a durable
-  dependency authority and safe connector metadata mutation are implemented
-- Requires ADMIN privilege
+- Both forms fail with `AI-0007` and retain the model record until dependency coverage
+  and safe connector metadata updates are available for all affected tables
+- Requires `MANAGE_MODEL` on the named model
 
 ---
 
@@ -787,13 +803,105 @@ DROP EMBEDDING MODEL bge_m3 CASCADE;
 SHOW EMBEDDING MODELS;
 ```
 
-**Description:** Lists all registered embedding models visible to the current user.
+**Description:** Lists models in the current tenant for which the caller holds
+`USAGE_MODEL`, ordered by name. The directory reads at most 64 models
+in one snapshot. If the directory exceeds this bound or the read budget,
+the command fails without returning a partial list.
+
+The result columns, in order, are `name`, `provider`, `endpoint`, `dimension`,
+`max_batch_size`, `version`, `deployment_version`, and `deployment_signature_sha256`.
+The dimension, batch size, and model version are INTEGER; the other columns are
+VARCHAR. An empty result has the same column types.
 
 **Example:**
 
 ```sql
 SHOW EMBEDDING MODELS;
--- Returns: model_name, provider, endpoint, dimension, max_batch_size, max_rps, version
+```
+
+---
+
+## Native AI Model DDL
+
+Native `AI_COMPLETE` and `MULTIMODAL` models use the same `MODEL` privileges and
+exact Worker deployment fence as embedding models. The model catalog stores the
+kind, provider route, upstream model identity, capability set, generation limits
+and deployment signature; credentials remain opaque secret references.
+
+### CREATE AI MODEL
+
+**Synopsis:**
+
+```sql
+CREATE AI MODEL model_name (
+    kind = 'AI_COMPLETE' | 'MULTIMODAL',
+    provider = 'provider_type',
+    endpoint = 'endpoint_url',
+    model = 'upstream_model',
+    capabilities = 'capability[,capability...]',
+    max_output_tokens = integer
+    [, max_media_bytes = integer]
+    [, authentication = 'bearer' | 'none']
+    [, api_key_secret = 'env://MODEL_TOKEN']
+    [, max_batch_size = batch_size]
+    [, max_requests_per_second = rate_limit]
+);
+```
+
+**Description:** Registers a new native AI model configuration at version zero after
+binding it to one active Worker deployment whose advertised capability, limits and
+deployment identity match the request. `MULTIMODAL` requires a positive
+`max_media_bytes`; `AI_COMPLETE` must not declare a non-zero media-byte limit.
+Capabilities are canonicalized from the comma-separated list. When
+`max_batch_size` is omitted, the selected Worker deployment's advertised batch
+limit is recorded; `max_requests_per_second` defaults to `100`.
+
+**Example:**
+
+```sql
+CREATE AI MODEL chat_model (
+    kind = 'AI_COMPLETE',
+    provider = 'openai-compatible',
+    endpoint = 'https://models.example.test/v1/chat/completions',
+    model = 'chat-model-v1',
+    capabilities = 'json-output,text-generation',
+    max_output_tokens = 1024,
+    api_key_secret = 'vault://chat-key',
+    max_batch_size = 16,
+    max_requests_per_second = 50
+);
+```
+
+**Notes:**
+- Requires `MANAGE_MODEL` on the named model and an authenticated tenant member
+- Model names are unique across embedding, `AI_COMPLETE` and `MULTIMODAL` kinds in one tenant
+- A registered model cannot change kind, provider, upstream model identity, capabilities or media/output limits by `ALTER`
+
+### ALTER AI MODEL
+
+**Synopsis:**
+
+```sql
+ALTER AI MODEL model_name SET (
+    expected_version = integer,
+    property = value [, ...]
+);
+```
+
+**Description:** Creates the next catalog revision with optimistic concurrency and a
+new exact Worker deployment fence. `expected_version` is mandatory. Mutable
+properties are `endpoint`, `api_key_secret`, `max_batch_size` and
+`max_requests_per_second`. A stale version, missing deployment or mismatched
+advertised contract leaves the current revision unchanged.
+
+**Example:**
+
+```sql
+ALTER AI MODEL chat_model SET (
+    expected_version = 0,
+    endpoint = 'https://models.example.test/v1/chat-v2',
+    max_batch_size = 8
+);
 ```
 
 ---

@@ -823,6 +823,15 @@ to an empty list and a null child value inside a valid `STRUCT` to the child's d
 Pangrova must not claim byte-for-byte null preservation for Legacy nested data. V2.0 is the
 preferred compatibility target until a newer qualified encoder is approved.
 
+The independent local PyLance 15.0.0 / PyArrow 20.0.0 V2.2 fixture in
+`ordinary_scalar_history.py` also verifies a struct containing a fixed-size
+Float32 vector and a list of fixed-size vectors with explicitly nullable
+Float32 items. A fresh process reopens versions 1, 2, then 1 and checks the
+exact Arrow schema, nested values, empty list, duplicate IDs and row order.
+This is not managed V2.2 qualification. Required Float32 items are not
+qualified: with this SDK version, a required fixed-size-list item was reopened
+as nullable, so exact schema preservation for that declaration failed.
+
 ## Independently generated fixtures
 
 The fixtures are generated at test runtime by the pinned SDK, not by Pangrova's production
@@ -856,8 +865,8 @@ cargo \
 ```
 
 The managed SQL/JNI path remains covered by
-`LanceSqlPublicationE2ETest`, `LanceBatchReaderTest`, and
-`PaimonLanceNativeReadE2ETest`. A compatibility fixture pass does not replace those tests.
+`LanceSqlPublicationE2ETest`, `PaimonLanceNativeReadE2ETest`, and
+`NativeDatasetControlBootstrapTest`. A compatibility fixture pass does not replace those tests.
 
 ## External registration evidence
 
@@ -901,7 +910,34 @@ python pangrova-lance/sdk-tests/modern-catalog/external_observation_fixtures.py 
 ```
 
 The verifier accepts `--restored DIRECTORY` to check the two restored snapshot
-directories from a JUnit run with temporary-directory cleanup disabled.
+directories from a JUnit run with temporary-directory cleanup disabled. For each
+explicit version it verifies the exact file set and bytes, then reads that
+version's schema, fragment data files, count and rows with the same release.
+This is not a Java reader or cross-version compatibility claim.
+
+For the separate ordinary CREATE, APPEND and OVERWRITE row oracle, run
+`ordinary_scalar_history.py NEW_DIRECTORY` from the same scripts directory
+with PyLance 15.0.0 and PyArrow 20.0.0. It checks the actual manifests and data
+files before and after OVERWRITE, reopens versions 1, 2, 3, then 1, and writes
+the resulting BIGINT projections as Arrow streams. The connector test fixture
+`LanceScalarHistoryRows NEW_DIRECTORY` consumes these with Java Arrow 20.
+To verify one **existing** local restore from the original S3 process fixture
+without generating a table or exporting new data, pass its recorded manifest
+SHA-256, exact version, SQL type and expected values. For example, for the
+first INTEGER publication in `PackagedLanceS3Publication`:
+
+```sh
+python pangrova-lance/sdk-tests/modern-catalog/ordinary_scalar_history.py \
+  --restored "$RESTORED_VERSION_1" --version 1 --manifest-sha256 "$RECORDED_SHA256" \
+  --id-type int32 --ids 17 31 89 131
+```
+
+The check rejects extra files, a mismatched manifest, changed row multiplicity
+or a wrong type. It takes no provider URL or credential and never selects the
+current head. The original process fixture, not this projection, verifies the
+remote object versions and bytes.
+These readbacks test SDK semantics; neither substitutes for a public SQL run
+or for publication by the Meta-backed system.
 
 ## Production boundaries
 

@@ -1,32 +1,15 @@
 package org.pangrova.coordinator.testinfra;
 
-import org.pangrova.metadata.testinfra.TableWriteAuthorityFixture;
-
 import org.pangrova.ai.control.embedding.ConcurrentMapEmbeddingModelRegistry;
-import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority;
-import org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationStores;
-import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
 import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.policy.PrivilegeGrant;
 
 import java.util.List;
 import java.util.Set;
 
-/** Composes real model and artifact authorities for cross-domain consumer tests. */
+/** Model permissions for coordinator placement and authorization tests. */
 public final class ModelAuthorityFixtures {
-    private static final CurrentModelAuthority MODELS =
-            new JdbcCurrentModelAuthority();
-    private static final PostgresGenerationStores ARTIFACTS = new PostgresGenerationStores(MODELS, TableWriteAuthorityFixture.create());
-
     private ModelAuthorityFixtures() {}
-
-    public static CurrentModelAuthority models() {
-        return MODELS;
-    }
-
-    public static PostgresGenerationStores artifacts() {
-        return ARTIFACTS;
-    }
 
     /**
      * Builds an in-memory registry whose authority is an explicit {@code MANAGE_MODEL} plus

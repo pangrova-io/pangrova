@@ -3,21 +3,14 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.common.exception.BootstrapFailedException;
 import org.pangrova.security.authentication.AuthenticationManager;
 import org.pangrova.security.api.authentication.Authenticator;
-import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
-import org.pangrova.security.mask.ColumnMaskingProcessor;
-import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
 import org.pangrova.security.api.authorization.AccessControl;
-import org.pangrova.security.api.authorization.TableReadPolicySource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.List;
 import java.util.Map;
-import java.util.function.Function;
-
-import javax.sql.DataSource;
+import java.util.Optional;
+import java.util.function.Supplier;
 
 /**
  * Bootstraps the security subsystem (authentication, authorization, access control).
@@ -28,27 +21,43 @@ final class SecurityBootstrap {
     private static final Logger LOG = LoggerFactory.getLogger(SecurityBootstrap.class);
 
     private final CoordinatorBootstrapConfig config;
-    private final DataSource dataSource;
-    private final Function<DataSource, TableReadPolicySource> policySources;
+    private final Supplier<AccessControl> authorization;
 
     private AuthenticationManager authenticationManager;
     private AccessControl accessControl;
 
-    SecurityBootstrap(CoordinatorBootstrapConfig config, DataSource dataSource,
-            java.util.function.Function<DataSource,
-                    org.pangrova.persistence.security.api.mask.EnrichedColumnMaskStore> maskStores,
-            java.util.function.Function<DataSource,
-                    org.pangrova.persistence.security.api.rowfilter.RowPolicyStore> rowPolicyStores) {
-        this(config, dataSource, source -> TableReadPolicySource.separate(
-                new RowLevelSecurityFilter(rowPolicyStores.apply(source)),
-                new ColumnMaskingProcessor(maskStores.apply(source))));
+    SecurityBootstrap(CoordinatorBootstrapConfig config, Supplier<AccessControl> authorization) {
+        this.config = java.util.Objects.requireNonNull(config, "config");
+        this.authorization = java.util.Objects.requireNonNull(authorization, "authorization");
     }
 
-    SecurityBootstrap(CoordinatorBootstrapConfig config, DataSource dataSource,
-            Function<DataSource, TableReadPolicySource> policySources) {
-        this.config = config;
-        this.dataSource = dataSource;
-        this.policySources = java.util.Objects.requireNonNull(policySources, "policySources");
+    /** All production hosts obtain authorization from the selected Meta runtime. */
+    static SecurityBootstrap meta(CoordinatorBootstrapConfig config, Supplier<CoordinatorMetaRuntime> runtime) {
+        return meta(config, runtime, Optional.empty());
+    }
+
+    static SecurityBootstrap meta(CoordinatorBootstrapConfig config, Supplier<CoordinatorMetaRuntime> runtime,
+            Optional<MetaIcebergPlanningRead> declarations) {
+        return meta(config, runtime, declarations, Optional.empty());
+    }
+
+    static SecurityBootstrap meta(CoordinatorBootstrapConfig config, Supplier<CoordinatorMetaRuntime> runtime,
+            Optional<MetaIcebergPlanningRead> declarations, Optional<MetaExternalLanceRead> external) {
+        if (!config.tenantEnabled()) {
+            throw new IllegalStateException("Meta authorization requires tenant isolation");
+        }
+        config.requireAuthenticatedTenancy();
+        var catalogs = new CoordinatorMetaCatalogAuthority(runtime, external, declarations.map(read ->
+                new MetaPaimonRead(read.projection(), read.secrets(), config.core().pluginDirectory())), declarations.map(read ->
+                new MetaProtectedLanceRead(read.projection(), config.core().pluginDirectory())));
+        return new SecurityBootstrap(config, () -> new CoordinatorMetaAccessControl(catalogs, declarations));
+    }
+
+    CoordinatorMetaCatalogAuthority metaCatalogAuthority() {
+        if (!(accessControl instanceof CoordinatorMetaAccessControl meta)) {
+            throw new IllegalStateException("Meta catalog authorization is not active");
+        }
+        return meta.catalogAuthority();
     }
 
     void start() {
@@ -58,7 +67,7 @@ final class SecurityBootstrap {
         }
         try {
             authenticationManager = startAuthentication(config.securityConfig());
-            accessControl = buildAccessControl();
+            accessControl = java.util.Objects.requireNonNull(authorization.get(), "accessControl");
             LOG.info("Phase: security — initialized (authenticator={})",
                     config.securityConfig().requireAuthenticator().providerId());
         } catch (Exception e) {
@@ -109,17 +118,6 @@ final class SecurityBootstrap {
             }
             throw failure;
         }
-    }
-
-    private AccessControl buildAccessControl() {
-        if (dataSource == null) {
-            throw new IllegalStateException("Security requires the authoritative PostgreSQL datasource");
-        }
-        JdbcRoleStore roles = new JdbcRoleStore(dataSource);
-        JdbcGrantStore grants = new JdbcGrantStore(dataSource);
-        // A missing or unavailable authority prevents the process from serving secured traffic.
-        roles.verifyReadAuthority();
-        return new DynamicRbacAccessControl(grants, roles, policySources.apply(dataSource), roles);
     }
 
     AuthenticationManager authenticationManager() {

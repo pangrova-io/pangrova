@@ -9,26 +9,18 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.io.TempDir;
-import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry;
-import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;
-import org.pangrova.security.api.enums.Privilege;
-import org.pangrova.security.api.policy.PrivilegeGrant;
-import org.pangrova.security.api.policy.Role;
-import org.pangrova.security.api.policy.UserRoleAssignment;
-import org.pangrova.security.mask.ColumnMaskingProcessor;
-import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
-import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
-import org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore;
 import org.pangrova.file.api.enums.FileSpaceType;
+import org.pangrova.persistence.file.api.space.FileSpaceRegistry;
+import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.server.coordinator.bootstrap.MetaFileFixture;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.testing.integration.e2e.PangrovaE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Authenticated SQL -> parser/dispatch -> PostgreSQL authority -> client results. */
+/** Authenticated SQL -> parser/dispatch -> Meta authority -> client results. */
 @E2ETest
 class FileSpaceDdlE2ETest extends PangrovaE2ETestBase {
     private static final String CATALOG = "file_space_catalog";
@@ -38,10 +30,9 @@ class FileSpaceDdlE2ETest extends PangrovaE2ETestBase {
     @TempDir
     Path files;
     private String name;
-    private String role;
-    private JdbcRoleStore roles;
-    private JdbcGrantStore grants;
-    private JdbcFileSpaceRegistry registry;
+    private static final String ROLE = "file-sql-user";
+    private MetaFileFixture fileAuthority;
+    private FileSpaceRegistry registry;
 
     @Override
     protected List<ConnectorTestConfig> connectorConfigs() {
@@ -50,45 +41,22 @@ class FileSpaceDdlE2ETest extends PangrovaE2ETestBase {
     }
 
     @BeforeEach
-    void authority(TestInfo info) {
+    void authority(TestInfo info) throws Exception {
         name = "files_" + info.getTestMethod().orElseThrow().getName().toLowerCase(java.util.Locale.ROOT);
-        role = name + "_role";
-        roles = new JdbcRoleStore(stateStoreDataSource());
-        assertThat(roles.createRole(Role.of(role))).isTrue();
-        roles.grantRoleToUser(UserRoleAssignment.of(authenticatedCatalogSession(CATALOG).getUser(), role));
-        grants = new JdbcGrantStore(stateStoreDataSource());
-        grant(Privilege.CREATE_VOLUME, "VOLUME");
-        grant(Privilege.READ_VOLUME, "VOLUME");
-        grant(Privilege.MANAGE_VOLUME, "VOLUME");
-        grant(Privilege.CREATE_STAGE, "STAGE");
-        grant(Privilege.USAGE_STAGE, "STAGE");
-        grant(Privilege.READ_STAGE, "STAGE");
-        grant(Privilege.OWNER, "STAGE");
-        registry = new JdbcFileSpaceRegistry(stateStoreDataSource());
+        fileAuthority = MetaFileFixture.sql(files);
+        fileAuthority.startControlPlane(coordinatorHttpServer.getPort());
+        registry = fileAuthority.spaces();
         installAuthority();
     }
 
     private void installAuthority() {
-        configureFeatureSecurity(new DynamicRbacAccessControl(grants, roles,
-                new RowLevelSecurityFilter(new JdbcRowPolicyStore(stateStoreDataSource())),
-                new ColumnMaskingProcessor(new JdbcColumnMaskStore(stateStoreDataSource()))));
+        configureFileAuthority(fileAuthority);
     }
 
     @AfterEach
-    void cleanup() {
-        try {
-            grant(Privilege.MANAGE_VOLUME, "VOLUME");
-            grant(Privilege.OWNER, "STAGE");
-            for (String suffix : List.of("", "_renamed", "_denied")) {
-                executeDdl("DROP VOLUME IF EXISTS " + PREFIX + name + suffix);
-                executeDdl("DROP STAGE IF EXISTS " + PREFIX + name + suffix);
-            }
-        } finally {
-            try {
-                roles.dropRole(role);
-            } finally {
-                clearFeatureSecurity();
-            }
+    void cleanup() throws Exception {
+        try (var authority = fileAuthority) {
+            configureFileAuthority(null);
         }
     }
 
@@ -126,7 +94,7 @@ class FileSpaceDdlE2ETest extends PangrovaE2ETestBase {
                 + " LOCATION '" + files.toUri() + "' STORAGE_PROFILE 'external-files'";
         assertThat(executeExpectingError(ddl)).contains("CREATE_EXTERNAL_VOLUME");
         assertThat(registry.find(FileSpaceType.VOLUME, CATALOG, SCHEMA, name)).isEmpty();
-        grant(Privilege.CREATE_EXTERNAL_VOLUME, "VOLUME");
+        fileAuthority.change(true, "SCHEMA", SCHEMA, ROLE, "CREATE_EXTERNAL_VOLUME");
         executeDdl(ddl);
         executeDdl("DROP VOLUME " + PREFIX + name);
         assertThat(Files.readString(source)).isEqualTo("externally owned bytes");
@@ -138,11 +106,9 @@ class FileSpaceDdlE2ETest extends PangrovaE2ETestBase {
     }
 
     @Test
-    void revocationHidesMetadataAndRejectsMutationBeforePersistence() {
+    void revocationHidesMetadataAndRejectsMutationBeforePersistence() throws Exception {
         executeDdl("CREATE VOLUME " + PREFIX + name);
-        grants.revokeGrants(role, Privilege.CREATE_VOLUME, CATALOG, SCHEMA, "*");
-        grants.revokeGrants(role, Privilege.READ_VOLUME, CATALOG, SCHEMA, "*");
-        grants.revokeGrants(role, Privilege.MANAGE_VOLUME, CATALOG, SCHEMA, "*");
+        fileAuthority.change(false, "SCHEMA", SCHEMA, ROLE, "CREATE_VOLUME", "READ_VOLUME", "MANAGE_VOLUME");
         assertThat(executeExpectingError("CREATE VOLUME " + PREFIX + name + "_denied"))
                 .contains("CREATE_VOLUME");
         assertThat(executeExpectingError("ALTER VOLUME " + PREFIX + name + " SET COMMENT 'forged'"))
@@ -156,8 +122,7 @@ class FileSpaceDdlE2ETest extends PangrovaE2ETestBase {
 
     @Test
     void refreshPublishesWorkerMetadataAndSubpathDeletionThroughSql() throws Exception {
-        configureDurableStorageProfiles(true);
-        var profiles = new org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry(stateStoreDataSource());
+        var profiles = fileAuthority.profiles();
         String profile = name + "_profile";
         assertThat(profiles.createIfAbsent(new org.pangrova.filesystem.api.profile.StorageProfile(profile,
                 org.pangrova.common.enums.StorageType.LOCAL, files.toString(), "", "", "",
@@ -174,7 +139,7 @@ class FileSpaceDdlE2ETest extends PangrovaE2ETestBase {
                     java.nio.file.attribute.FileTime.from(modified));
             Files.writeString(root.resolve("keep.txt"), "keep");
             executeDdl("ALTER STAGE " + PREFIX + name + " REFRESH");
-            var index = new org.pangrova.persistence.file.postgresql.directory.JdbcFileDirectoryIndex(stateStoreDataSource());
+            var index = fileAuthority.directory(e2eUserIdentity());
             assertThat(index.page(stage, null, 100)).extracting(org.pangrova.filesystem.api.object.FileStat::path)
                     .containsExactly("images/old.txt", "keep.txt");
             assertThat(index.page(stage, null, 100).get(0).size()).isEqualTo(3);
@@ -188,25 +153,28 @@ class FileSpaceDdlE2ETest extends PangrovaE2ETestBase {
             installAuthority();
             assertThat(index.page(stage, null, 100)).extracting(org.pangrova.filesystem.api.object.FileStat::path)
                     .containsExactly("images/new.txt", "keep.txt");
-            grants.revokeGrants(role, Privilege.OWNER, CATALOG, SCHEMA, "*");
+            var readOnly = new UserIdentity("e2e-second-user", java.util.Set.of(),
+                    java.util.Map.of("tenant_id", e2eTenantId()), java.time.Instant.now());
+            var observer = fileAuthority.directory(readOnly);
+            assertThatThrownBy(() -> fileAuthority.authorization().checkCanManageStage(readOnly, CATALOG, SCHEMA, name))
+                    .hasMessageContaining("OWNER");
+            // OWNER is an imported right. Withdraw membership to invalidate it for the original subject.
+            fileAuthority.change(false, "TENANT", E2E_USER_PRINCIPAL, ROLE, "MEMBER");
             Files.writeString(root.resolve("unauthorized.txt"), "outside new snapshot");
             assertThat(executeExpectingError("ALTER STAGE " + PREFIX + name + " REFRESH"))
-                    .contains("OWNER");
-            assertThat(index.page(stage, null, 100)).hasSize(2);
+                    .containsIgnoringCase("tenant");
+            assertThatThrownBy(() -> index.page(stage, null, 100))
+                    .isInstanceOf(org.pangrova.common.exception.PangrovaException.class);
+            assertThat(observer.page(stage, null, 100)).extracting(org.pangrova.filesystem.api.object.FileStat::path)
+                    .containsExactly("images/new.txt", "keep.txt");
         } finally {
             profiles.unregister(profile);
-            configureDurableStorageProfiles(false);
         }
-    }
-
-    private void grant(Privilege privilege, String type) {
-        grants.addGrant(PrivilegeGrant.of(role, privilege, type, CATALOG, SCHEMA, "*", null));
     }
 
     @Test
     void managedRenameKeepsFilesAndNameReuseCannotExposeThem() throws Exception {
-        configureDurableStorageProfiles(true);
-        var profiles = new org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry(stateStoreDataSource());
+        var profiles = fileAuthority.profiles();
         String profile = name + "_profile";
         assertThat(profiles.createIfAbsent(new org.pangrova.filesystem.api.profile.StorageProfile(profile,
                 org.pangrova.common.enums.StorageType.LOCAL, files.toString(), "", "", "",
@@ -227,7 +195,7 @@ class FileSpaceDdlE2ETest extends PangrovaE2ETestBase {
                     .singleElement().satisfies(row -> assertThat(row.getRaw("name"))
                             .isEqualTo("@" + renamed + "/kept.txt"));
             Files.writeString(root.resolve("remove.txt"), "remove only this object");
-            grant(Privilege.WRITE_STAGE, "STAGE");
+            fileAuthority.change(true, "STAGE", name + "_renamed", ROLE, "WRITE_STAGE");
             assertThat(executeQuery("REMOVE @" + renamed + "/remove.txt"))
                     .singleElement().satisfies(row -> assertThat(row.getRaw("result")).isEqualTo("removed"));
             assertThat(root.resolve("remove.txt")).doesNotExist();
@@ -240,7 +208,6 @@ class FileSpaceDdlE2ETest extends PangrovaE2ETestBase {
             assertThat(Files.readString(root.resolve("kept.txt"))).isEqualTo("original namespace bytes");
         } finally {
             profiles.unregister(profile);
-            configureDurableStorageProfiles(false);
         }
     }
 }

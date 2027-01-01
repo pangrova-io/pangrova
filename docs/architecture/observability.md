@@ -580,7 +580,7 @@ graphs. The SVG endpoint responds with HTTP 501 and `UNSUPPORTED_CAPABILITY`.
 The query state machine retains the terminal audit record used by the audit sink.
 Both JSON profile routes combine that record with locally retained attempt statistics.
 The record expires with the query projection. An explicit history request reads
-the durable audit row scoped to the authenticated submitting principal.
+history scoped to the authenticated submitting principal and current tenant.
 
 ### 4.5 Query Resource Audit
 
@@ -588,14 +588,22 @@ the durable audit row scoped to the authenticated submitting principal.
 
 ### Resource audit admission and shutdown
 
-Query audit values and the admission sink live in `pangrova-query` under
-`org.pangrova.query.api.audit`; the storage port lives in `pangrova-metastore-query-api`
-under `org.pangrova.persistence.query.api.audit`. The runtime service remains
-`org.pangrova.query.audit.QueryAuditService`. Each Coordinator composes its own
-`QueryAuditServices`: admission and profile lookup
-share one `org.pangrova.persistence.query.memory.audit.InMemoryQueryAuditStore` instance.
-Independent Coordinators do not share a global cache.
-API consumers do not load the service, cache or JDBC backend.
+`QueryAuditStore` and its audit values live in `org.pangrova.query.api.audit`.
+`QueryAuditServices` wires one history reader per Coordinator. Terminal publication
+persists the audit evidence inside the
+private Query Journal object. Profile lookup reads that exact object version.
+It requires a current tenant grant, a matching accepted query and subject, and
+valid issuer and provider identities. The reader verifies the object's scope,
+version, length, digest and terminal event before using its measurements. The
+reader checks that authorization is still valid before returning a profile.
+
+The journal's terminal receipt takes priority within the smaller of the provider
+limit and 128 KiB. When complete audit and lineage evidence cannot fit, the
+receipt is preserved and the history request reports unavailable evidence.
+The terminal audit read uses the current authorization horizon. Expiration of
+the original submission replay window does not renew the ticket or revoke
+access to retained audit evidence. Operator reports and the execution graph
+remain local.
 
 Terminal query records preserve the query-owned submitting principal and resolved
 tenant for both success and failure. Anonymous rejection is explicitly attributed
@@ -619,26 +627,16 @@ terminal publication, and the same join feeds the terminal query event through
 `QueryStatistics.coordinatorFacts`, so the durable ledger and the event bus always
 observe one provenance rather than two independently assembled views.
 
-`query_audit_records` is the durable audit ledger: `QueryBootstrap` selects
-`JdbcQueryAuditStore` whenever a metadata database exists (otherwise the bounded
-in-memory store, which is log-only and loses entries at its cap and on restart), and
-`LineageResource` reads the same table. V7 originally declared every resource counter
-`NOT NULL DEFAULT 0`, so storage could not represent "never measured"; V340 adds three nullable `native_*` measurements and a separate
-nullable `commit_proven_output_rows` column. The original fields, defaults, constraints,
-historical values and split-profile table remain intact. Existing legacy values are not
-retroactively promoted to proven counters; absence remains SQL NULL in the new values.
+The Query Journal binds the admission timestamp and terminal state to one
+query ID and subject. The history reader joins the accepted pair with the
+exact terminal object. It preserves FAILED and CANCELLED separately, uses
+the retained client-safe diagnostic for a failure and leaves unmeasured
+counters absent. Query observers can consume live events without writing
+a second history record.
 
 The same provenance reaches the client: `/v1/query/profile/{queryId}/json` returns a
 `totals` object whose Native counters are `null` when unmeasured, and
 `QueryProfileSnapshot` preserves those nulls instead of coercing them to zero.
-
-`org.pangrova.persistence.query.postgresql.event.JdbcQueryEventListener` is a separate
-history sink, registered by the Coordinator assembly whenever a metadata database
-exists, so every terminal query event is written to `query_events` with its SQL text
-and only the counters the Coordinator proves. The listener has PostgreSQL and
-end-to-end coverage. Its callback logs and swallows SQL failures, so it cannot serve
-as a durable resource-usage audit ledger or replace the query journal, committed
-lineage facts, or publication authority.
 
 Metric getters intentionally expose the same registered live instrument, JVM collectors
 retain live management beans, and no-op instruments are stateless shared singletons.
@@ -838,6 +836,17 @@ All logs use a JSON structured format, making them easy to collect and query wit
 }
 ```
 
+The Coordinator emits `meta_journal_committed` after MetaServer confirms
+each accepted or terminal event. The `terminal` flag distinguishes those
+events. `meta_execution_retired` records a confirmed retirement, including
+one resolved through the original operation after a lost reply. Both events
+carry the applied revision. `meta_journal_history_read` records a read attempt
+and its purpose, even when the request fails.
+
+Correlate these events using `queryHash`, the SHA-256 digest of the UTF-8 query
+ID. A missing log entry does not establish that a write failed. Resolve an
+uncertain write through the original MetaServer receipt before proceeding.
+
 ### 7.2 Log Level Conventions
 
 | Level | Use Case | Example |
@@ -918,9 +927,9 @@ Pangrova has two complementary audit subsystems:
 | Aspect | Security Audit ([12 §6](./security.md)) | Resource Audit (§4.5) |
 |--------|---------------------------------------------|----------------------|
 | Scope | Who did what (authentication, authorization, DDL, data access) | How much was consumed (CPU, memory, I/O, shuffle) |
-| Storage | `audit_logs` table | `query_audit_records` when a metadata database exists, otherwise structured log and bounded process-local cache |
+| Storage | MetaServer immutable security events and time index | MetaServer Query Journal and exact terminal objects |
 | Key fields | principal, clientIp, sql, success, accessedObjects | stageCount, nativeAttemptCount, nativeCpuTimeMs, nativeSpilledBytes, outputRows, wallTimeMs |
-| Owner | Security audit service / Persistence JDBC | Query audit service / Persistence query backends |
+| Owner | Coordinator security audit writer / MetaServer source authority | Query audit service / Persistence query backends |
 
 The active security events and resource records use distinct contracts. Query identifiers
 allow correlation, but the process-local resource cache is not a durable SQL join source.

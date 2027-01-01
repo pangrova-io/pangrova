@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 /**
  * Reads Paimon data files via RecordReader and produces Pages of rows.
@@ -80,15 +81,7 @@ public final class PaimonPageSource implements ConnectorPageSource {
 
     @Override
     public Page getNextPage() {
-        if (finished) {
-            return null;
-        }
-        List<TypedRow> rows = readBatch();
-        if (rows.isEmpty()) {
-            finished = true;
-            return null;
-        }
-        return new Page(columnNames, rows);
+        return next(Function.identity());
     }
 
     @Override
@@ -98,16 +91,7 @@ public final class PaimonPageSource implements ConnectorPageSource {
 
     @Override
     public NativePage getNextNativePage() {
-        if (finished || preferredFormat != PageOutputFormat.NATIVE) {
-            return null;
-        }
-        List<TypedRow> rows = readBatch();
-        if (rows.isEmpty()) {
-            finished = true;
-            return null;
-        }
-        Page page = new Page(columnNames, rows);
-        return ConnectorBinaryPageCodec.fromPage(page);
+        return preferredFormat == PageOutputFormat.NATIVE ? next(ConnectorBinaryPageCodec::fromPage) : null;
     }
 
     @Override
@@ -127,13 +111,19 @@ public final class PaimonPageSource implements ConnectorPageSource {
         }
     }
 
-    private List<TypedRow> readBatch() {
+    private <T> T next(Function<Page, T> output) {
+        if (finished) return null;
         try {
-            return doReadBatch();
-        } catch (IOException e) {
+            var rows = doReadBatch();
+            return rows.isEmpty() ? null : output.apply(new Page(columnNames, rows));
+        } catch (IOException failure) {
             finished = true;
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_READ_ERROR,
-                    "Failed to read Paimon data", e);
+                    "Failed to read Paimon data", failure);
+        } catch (RuntimeException failure) {
+            // The cursor may already have consumed rows that this page could not decode or encode.
+            finished = true;
+            throw failure;
         }
     }
 
@@ -142,12 +132,10 @@ public final class PaimonPageSource implements ConnectorPageSource {
         while (rows.size() < batchSize) {
             InternalRow row = nextRow();
             if (row == null) {
+                finished = true;
                 break;
             }
             rows.add(extractRow(row));
-        }
-        if (rows.isEmpty()) {
-            finished = true;
         }
         return rows;
     }

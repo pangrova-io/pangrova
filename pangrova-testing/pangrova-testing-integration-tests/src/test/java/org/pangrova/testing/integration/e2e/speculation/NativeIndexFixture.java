@@ -4,10 +4,8 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.ExactObjectReclaimObservation;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
 import org.pangrova.server.bootstrap.NativeIndexDeploymentInputs;
@@ -166,26 +164,40 @@ final class NativeIndexFixture {
 
     private static NativeIndexDeploymentInputs.OutputSettings createCatalog(
             IndependentLocalProcesses processes, IndependentStageStorage storage) throws Exception {
-        var keys = storage.credentials().resolveCredentials();
         String endpoint = storage.sourceProfile().endpoint();
         String bucket = "s3://" + storage.sourceBucket();
-        try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
-            sql.execute("CREATE CATALOG index_store WITH ('connector'='iceberg','type'='jdbc',"
-                    + "'uri'='" + processes.hostJdbcUrl().replace("'", "''") + "','jdbc.user'='pangrova',"
-                    + "'jdbc.password'='pangrova_test','jdbc.schema-version'='V1',"
-                    + "'warehouse'='" + bucket + "/warehouse','native.storage.s3.endpoint'='" + endpoint + "',"
-                    + "'native.storage.s3.region'='us-east-1','native.storage.s3.path-style-access'='true',"
-                    + "'native.storage.s3.tls-enabled'='true','native.storage.s3.access-key'='" + keys.accessKeyId()
-                    + "','native.storage.s3.secret-key'='" + keys.secretAccessKey() + "')");
-        }
-        var descriptor = new PostgresCatalogDeploymentRepository(processes.metadataDataSource())
-                .getCatalogDescriptor("index_store").orElseThrow();
+        declareManagedCatalog(processes, storage, "index_store", "warehouse");
         return new NativeIndexDeploymentInputs.OutputSettings(ProcessSecurityAuthority.TENANT,
                 bucket + "/" + PREFIX, StorageType.S3, endpoint, "us-east-1", Map.of("path-style-access", "true"),
-                CatalogExecutionBindingFactory.from(descriptor).toByteArray(), MAX_BYTES, MAX_BYTES);
+                processes.catalogBinding("index_store").toByteArray(), MAX_BYTES, MAX_BYTES);
     }
 
-    Roles sign(Path root, LocalRuntimeArtifacts artifacts, String id, byte[] inventory) throws Exception {
+    /** These originals require a real writeable table and a separate output root; neither is a JDBC catalog. */
+    static void createSourceCatalog(IndependentLocalProcesses processes, IndependentStageStorage storage) throws Exception {
+        declareManagedCatalog(processes, storage, "spec_catalog", "native-index-source");
+        processes.command("CREATE SCHEMA IF NOT EXISTS spec_catalog.default", org.pangrova.common.client.enums.ResultProtocol.GRPC_TLS);
+    }
+
+    private static void declareManagedCatalog(IndependentLocalProcesses processes, IndependentStageStorage storage,
+            String catalog, String root) throws Exception {
+        if (!java.util.Set.of("spec_catalog", "index_store").contains(catalog)) throw new IllegalArgumentException("Not an index fixture catalog");
+        var keys = storage.credentials().resolveCredentials();
+        var endpoint = URI.create(storage.sourceProfile().endpoint());
+        if (!"https".equalsIgnoreCase(endpoint.getScheme())) throw new IllegalStateException("Expected original TLS object store");
+        processes.createCatalogViaJdbc(catalog, "CREATE CATALOG " + catalog + " WITH ('connector'='iceberg','type'='meta',"
+                + "'warehouse'=" + literal("s3://" + ("spec_catalog".equals(catalog)?storage.managedBucket():storage.sourceBucket()) + "/" + root)
+                + ",'native.storage.s3.endpoint'=" + literal(endpoint.toString())
+                + ",'native.storage.s3.region'='us-east-1','native.storage.s3.path-style-access'='true',"
+                + "'native.storage.s3.tls-enabled'='true','native.storage.s3.access-key'=" + literal(keys.accessKeyId())
+                + ",'native.storage.s3.secret-key'=" + literal(keys.secretAccessKey()) + ")");
+    }
+
+    private static String literal(String value) {
+        return "'" + value.replace("'", "''") + "'";
+    }
+
+    Roles sign(Path root, LocalRuntimeArtifacts artifacts, String id, byte[] inventory,java.util.Optional<ProcessSecurityAuthority.IndexProvision> provision) throws Exception {
+        if(retirement.isPresent()!=provision.isPresent())throw new IllegalStateException("Measured reclamation must use its original bootstrapped release signer");
         var geometry = output.geometry();
         var read = new NativeIndexDeploymentInputs.Settings(output.tenant(), output.root(), output.provider(),
                 output.endpoint(), output.region(), output.routingOptions(), output.catalogBinding(), output.readBytes(),
@@ -202,32 +214,43 @@ final class NativeIndexFixture {
                 "NATIVE_INDEX:VERSIONED_READ_V1:" + NativeIndexDeploymentInputs.readConfigurationSha256(id, geometry, REFERENCE),
                 Map.of(TrustedReleaseRole.NATIVE_INDEX_VERSIONED_READ, verified), inventory));
         var coordinatorOnly = retirement.isEmpty() ? List.<String>of()
-                : signRetirement(root, artifacts, source, inventory);
+                : signRetirement(provision.orElseThrow(), artifacts, source, inventory);
         return new Roles(root, artifacts.roleArtifact("coordinator"), List.copyOf(args), output, read, coordinatorOnly);
     }
 
-    private List<String> signRetirement(Path root, LocalRuntimeArtifacts artifacts, String source, byte[] inventory)
+    private List<String> signRetirement(ProcessSecurityAuthority.IndexProvision provision, LocalRuntimeArtifacts artifacts, String source, byte[] inventory)
             throws Exception {
-        Path owner = Files.createDirectory(root.resolve("retirement"));
+        Path owner = provision.signer().key().getParent();
+        if(!output.geometry().root().equals(provision.root()))throw new IllegalStateException("Measured storage must match original signed namespace");
         var measured = Files.write(owner.resolve("retirement-proof.json"), retirement.orElseThrow().proof);
         var digest = Sha256Digests.sha256();
         Sha256Digests.updateUtf8Frame(digest, "pangrova.native-index.retirement-configuration.v1");
         Sha256Digests.updateUtf8Frame(digest, output.geometry().sha256());
         Sha256Digests.updateUtf8Frame(digest, RETIREMENT_REF);
-        var args = new ArrayList<>(LocalReleaseEvidence.NATIVE_INDEX_RETIREMENT.signedArguments(owner, artifacts, source,
-                "NATIVE_INDEX:EXACT_RETIREMENT_V1:" + HexFormat.of().formatHex(digest.digest()),
+        var args = new ArrayList<>(LocalReleaseEvidence.NATIVE_INDEX_RETIREMENT.signedArguments(provision.signer(), artifacts, source,
+                role -> "NATIVE_INDEX:EXACT_RETIREMENT_V1:" + HexFormat.of().formatHex(digest.digest()),
                 Map.of(TrustedReleaseRole.NATIVE_INDEX_EXACT_RETIREMENT, measured), inventory));
         var settings = new NativeIndexDeploymentInputs.Settings(output.tenant(), output.root(), output.provider(),
                 output.endpoint(), output.region(), output.routingOptions(), output.catalogBinding(),
                 output.readBytes(), output.writeBytes(), RETIREMENT_REF);
         var file = Files.write(owner.resolve("retirement-settings.json"),
                 JsonMapperFactory.shared().writeValueAsBytes(settings));
-        args.addAll(List.of("--native-index-retirement-settings", file.toString()));
+        args.addAll(List.of("--native-index-retirement-settings", file.toString(),"--native-index-retirement-meta-delegate",provision.grant().toString()));
         return List.copyOf(args);
     }
 
     record Roles(Path root, Path coordinator, List<String> arguments, NativeIndexDeploymentInputs.OutputSettings output,
             NativeIndexDeploymentInputs.Settings read, List<String> coordinatorOnly) {
+        void installDelegate(ProcessMetaAuthority meta,ProcessSecurityAuthority.IndexProvision p)throws Exception{
+            var proof=org.pangrova.server.bootstrap.VerifiedRoleDeployment.verifiedNativeIndexRetirement(p.signer().key(),p.signer().deployment(),coordinator);
+            var d=Sha256Digests.sha256();Sha256Digests.updateUtf8Frame(d,"pangrova.native-index.retirement-configuration.v1");
+            Sha256Digests.updateUtf8Frame(d,output.geometry().sha256());Sha256Digests.updateUtf8Frame(d,RETIREMENT_REF);
+            var configuration=HexFormat.of().formatHex(d.digest());
+            var delegate=meta.retirementDelegate(p.coordinator(),configuration,proof.nativeIndexRetirementPayload(configuration),proof.nativeIndexRetirementSignature(configuration));
+            var delivery=Files.createTempFile(p.grant().getParent(),"retirement-grant-", ".json");
+            Files.write(delivery,JsonMapperFactory.shared().writeValueAsBytes(delegate));
+            Files.move(delivery,p.grant(),java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        }
         List<String> workerArguments() throws Exception {
             var args = new ArrayList<>(arguments);
             for (var role : List.of("output", "read")) {

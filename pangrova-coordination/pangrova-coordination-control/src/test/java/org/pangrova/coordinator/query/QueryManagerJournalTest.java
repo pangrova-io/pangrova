@@ -26,10 +26,10 @@ import org.pangrova.security.exception.TenantQuotaExceededException;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Actual PostgreSQL commit/lock and exact control/admission owners, not a Native execution test. */
+/** File commit, lock and execution ownership across query admission and cleanup. */
 @Tag("integration")
 class QueryManagerJournalTest {
-    @Test void originalSessionStringsRoundTripThroughActualPostgresWithJsonEscaping() throws Exception {
+    @Test void originalSessionStringsRoundTripThroughCommittedFilesWithJsonEscaping() throws Exception {
         try (var store = new QueryTerminalJournalFixture()) {
             String queryId = "q-\"\\\n";
             String tenant = "tenant-\"\\\n\r\t";
@@ -41,8 +41,7 @@ class QueryManagerJournalTest {
             var owner = new QueryJournalLifecycle(store.journal());
             owner.setOwner("session-issuer");
             var state = new QueryStateMachine();
-            var anchors = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(
-                    store.administrator());
+            var anchors = store.anchors();
             var anchor = anchors.tryAcquire(queryId, "session-issuer", "test-incarnation", Duration.ofMinutes(1))
                     .orElseThrow();
             owner.queued(queryId, "SELECT 1", session, state, anchor);
@@ -180,7 +179,7 @@ class QueryManagerJournalTest {
                 org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).until(fixture.store::insertWaitingOnActualLock);
                 executor.submit(() -> state.setBeforeTerminalTransition(() -> { })).get(1, TimeUnit.SECONDS);
                 assertThat(completion.isDone()).isFalse();
-                blocker.rollback();
+                blocker.close();
                 completion.get(5, TimeUnit.SECONDS);
             } finally {
                 executor.shutdown();

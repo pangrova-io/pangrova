@@ -16,9 +16,9 @@ import org.pangrova.coordinator.task.TestConnectorQuery;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
-import org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
+import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
+import org.pangrova.persistence.coordination.api.membership.WorkerRegistry;
+import org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
@@ -55,10 +55,10 @@ final class ScalarIndexSelectedReadQualification {
 
     private ScalarIndexSelectedReadQualification() {}
 
-    record ReadOwner(JdbcExecutionAnchorStore anchors, ExecutionAnchor anchor) {}
+    record ReadOwner(ExecutionAnchorStore anchors, ExecutionAnchor anchor) {}
 
-    static void verify(ActualNativeTaskFixture runtime, TaskManager tasks, JdbcWorkerRegistry registry,
-            JdbcManagedSourceCatalog catalog, CatalogDescriptor descriptor, SourceSnapshot accepted, int fieldId,
+    static void verify(ActualNativeTaskFixture runtime, TaskManager tasks, WorkerRegistry registry,
+            ManagedSourceCatalog catalog, CatalogDescriptor descriptor, SourceSnapshot accepted, int fieldId,
             ReadOwner readOwner, String secret, List<Integer> rows, int segments, boolean residual) throws Exception {
         var anchors = readOwner.anchors();
         var owner = readOwner.anchor();
@@ -66,20 +66,21 @@ final class ScalarIndexSelectedReadQualification {
         var pin = new SnapshotPinOwner("index-read:" + owner.executionId(), 0, accepted.reference().membershipId());
         var key = accepted.table().key();
         var identity = SourceRetentionIdentity.from(accepted.reference());
-        assertThat(catalog.pinObservedScalarIndex(key, accepted.reference(), "id", owner.executionId(), pin,
+        var pins = (org.pangrova.protocol.catalog.NativeObservedIndexPins) catalog;
+        assertThat(pins.pinObservedScalarIndex(key, accepted.reference(), "id", owner.executionId(), pin,
                 3 - segments)).isEmpty();
         var observedCoverage = com.google.protobuf.ByteString.EMPTY;
         if (residual) {
-            assertThat(catalog.pinObservedScalarIndex(key, accepted.reference(), "id", owner.executionId(), pin,
+            assertThat(pins.pinObservedScalarIndex(key, accepted.reference(), "id", owner.executionId(), pin,
                     segments)).isEmpty();
-            var observed = catalog.pinObservedResidualScalarIndex(
+            var observed = pins.pinObservedResidualScalarIndex(
                     key, accepted.reference(), "id", owner.executionId(), pin)
                     .orElseThrow();
             assertThat(observed.fieldId()).isEqualTo(fieldId);
             observedCoverage = observed.residualSha256();
             assertThat(observedCoverage.size()).isEqualTo(32);
         } else {
-            assertThat(catalog.pinObservedScalarIndex(key, accepted.reference(), "id", owner.executionId(), pin,
+            assertThat(pins.pinObservedScalarIndex(key, accepted.reference(), "id", owner.executionId(), pin,
                     segments)).contains(fieldId);
         }
         var held = catalog.validateRetainedSnapshot(key, identity, pin);

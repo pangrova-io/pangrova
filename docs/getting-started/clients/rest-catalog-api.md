@@ -142,28 +142,27 @@ message rather than a false success.
 
 ### Catalog tenant policy
 
-Which tenants may use a catalog is fixed when the catalog namespace is created and
-must be declared explicitly. Exactly one of these reserved properties is required:
+A catalog namespace belongs to the authenticated caller’s active tenant.
+Supply that tenant in `allowed-tenants` and specify the `connector`. The Coordinator
+rejects missing or malformed declarations. An all-tenant declaration or a list
+that extends beyond the active tenant cannot create a catalog. The declaration
+is immutable. A grant alone cannot cross this boundary.
 
-| Property | Value | Meaning |
-|----------|-------|---------|
-| `allowed-tenants` | comma-separated tenant ids | Only those tenants may use the catalog |
-| `allow-all-tenants` | `true` | Every tenant may use the catalog |
+Catalog creation, property updates and removal use a short-lived SQL session
+for the original authenticated user. The authentication proof is bound to one
+query, its tenant and revision zero of that exact session. Substituting another
+session, even at revision zero, fails. The Coordinator checks the current tenant
+and catalog permissions, submits the command through the query journal and
+closes the session after the operation. An unconfirmed result requires checking
+the current catalog before issuing another command.
 
-A request is rejected with `400` when it declares neither property, declares both,
-declares `allow-all-tenants` with any value other than `true`, or lists a blank or
-duplicated tenant in `allowed-tenants`. Both reserved keys are consumed by the tenant
-policy and never reach the connector, so they do not appear in the stored connector
-properties or in a later `GET /v1/namespaces/{namespace}`.
-
-The tenant allowlist is an independent fence from role grants: a caller still needs
-the catalog grant for the operation, and a tenant outside the allowlist cannot reach
-the catalog at all. Root namespace listing returns only the intersection of the
-caller's RBAC and tenant-allowed catalogs, and a catalog metadata read, `HEAD`, or
-schema listing from another tenant is rejected before any catalog detail is
-disclosed. The policy cannot be changed after creation —
-`POST /v1/namespaces/{namespace}/properties` rejects an update or removal of either
-reserved key with `400`. Re-scope a catalog by creating a new one.
+For catalog namespaces REST accepts the public properties `connector`, `type`,
+`catalog-type`, `warehouse`, `owner`, `comment` and `description`. Configure
+provider credentials separately. Keep user information, query strings and
+fragments out of the warehouse URI. Only `owner`, `comment` and `description`
+can be set or removed through the properties endpoint. An update that races
+a change to the selected catalog revision fails. The response omits private
+provider configuration and the tenant policy.
 
 **Examples:**
 

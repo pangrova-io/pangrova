@@ -1,7 +1,6 @@
 package org.pangrova.query.runtime;
 
 import org.pangrova.query.api.enums.SqlSessionFailureReason;
-import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.query.api.exception.IdempotencyConflictException;
 import org.pangrova.query.api.journal.QueryAcceptance;
 import org.pangrova.query.api.journal.QueryAcceptanceRequest;
@@ -11,8 +10,10 @@ import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.query.api.session.SqlSessionState;
 import org.pangrova.query.api.session.SqlSessionRevisionReader;
 import org.pangrova.query.lifecycle.QueryJournalLifecyclePort;
+import org.pangrova.query.lifecycle.TenantAdmissionPort.VerifiedTenant;
 
 import java.util.Objects;
+import org.pangrova.security.api.authentication.ForegroundAuthenticationProof;
 import java.util.Optional;
 
 /** Selects one authorized session revision before normal durable query acceptance; never owns dispatch. */
@@ -29,39 +30,42 @@ final class SqlSessionQueryAdmission {
         return store != null;
     }
 
-    Result admit(QuerySession query, QueryAcceptanceRequest rawRequest, SqlSessionState.Selection selection) {
+    Result admit(QuerySession query, QueryAcceptanceRequest rawRequest, SqlSessionState.Selection selection,
+            Optional<ForegroundAuthenticationProof> foregroundProof, String sql, VerifiedTenant tenant) {
         if (!enabled()) throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
-        var request = scopedAcceptance(rawRequest, query.tenantId(), selection);
-        var existing = retainedAcceptance(request);
-        if (existing.isPresent()) return new Result(query, request, existing);
+        var original = new SqlSessionAdmission.Request(query, selection, foregroundProof,
+                rawRequest.requestFingerprint());
+        var request = new QueryAcceptanceRequest(rawRequest.principal(), rawRequest.idempotencyKeyDigest(),
+                original.scopedRequestFingerprint(), rawRequest.ownerEndpoint(), rawRequest.explicitKey());
+        var existing = retainedAcceptance(original, query, request, sql);
+        if (existing.isPresent()) return new Result(original, query, request, existing);
+        tenant.requireQuota();
         try {
-            var admitted = query.withSqlSessionAdmission(SqlSessionAdmission.freeze(store, query, selection));
-            return new Result(admitted, request, Optional.empty());
+            var admitted = query.withSqlSessionAdmission(original.freeze(store));
+            return new Result(original, admitted, request, Optional.empty());
         } catch (SqlSessionException unavailable) {
             // Another matching acceptance may have committed before a later SET advanced the head.
-            existing = retainedAcceptance(request);
-            if (existing.isPresent()) return new Result(query, request, existing);
+            existing = retainedAcceptance(original, query, request, sql);
+            if (existing.isPresent()) return new Result(original, query, request, existing);
             throw unavailable;
         }
     }
 
-    private static QueryAcceptanceRequest scopedAcceptance(QueryAcceptanceRequest request, String tenantId,
-            SqlSessionState.Selection selection) {
-        var owner = new SqlSessionState.Owner(tenantId, request.principal());
-        String fingerprint = Sha256Digests.sha256Hex("pangrova-sql-session-v1\0" + owner.tenantId() + "\0"
-                + selection.sessionId() + "\0" + selection.revision() + "\0" + request.requestFingerprint());
-        return new QueryAcceptanceRequest(request.principal(), request.idempotencyKeyDigest(), fingerprint,
-                request.ownerEndpoint(), request.explicitKey());
-    }
-
-    private Optional<QueryAcceptance> retainedAcceptance(QueryAcceptanceRequest request) {
+    Optional<QueryAcceptance> retainedAcceptance(SqlSessionAdmission.Request original, QuerySession query,
+            QueryAcceptanceRequest request, String sql) {
         if (!request.explicitKey()) return Optional.empty();
-        var existing = journal.findAcceptance(request.principal(), request.idempotencyKeyDigest());
-        if (existing.isPresent() && !existing.orElseThrow().requestFingerprint().equals(request.requestFingerprint())) {
-            throw new IdempotencyConflictException();
+        var existing = journal.findSessionAcceptance(original, query, request, sql);
+        if (existing.isPresent()) {
+            var retained = existing.orElseThrow();
+            if (!retained.principal().equals(request.principal())
+                    || !retained.idempotencyKeyDigest().equals(request.idempotencyKeyDigest())
+                    || !retained.requestFingerprint().equals(request.requestFingerprint())) {
+                throw new IdempotencyConflictException();
+            }
         }
         return existing;
     }
 
-    record Result(QuerySession session, QueryAcceptanceRequest acceptance, Optional<QueryAcceptance> replay) {}
+    record Result(SqlSessionAdmission.Request original, QuerySession session,
+            QueryAcceptanceRequest acceptance, Optional<QueryAcceptance> replay) {}
 }

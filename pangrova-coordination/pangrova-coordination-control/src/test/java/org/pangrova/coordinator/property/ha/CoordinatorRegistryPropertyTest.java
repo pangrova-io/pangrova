@@ -7,6 +7,7 @@ import net.jqwik.api.Property;
 import net.jqwik.api.Provide;
 
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
+import org.pangrova.coordination.api.membership.CoordinatorSnapshot;
 import org.pangrova.persistence.coordination.memory.membership.InMemoryCoordinatorRegistry;
 import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
 
@@ -14,7 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Property-based tests for {@link HighAvailabilityCoordinationService}
- * coordinator registry integration.
+ * coordinator registration while a prior holder still advertises LEADER.
  *
  * <p>Each property creates its own HA service, InMemoryCoordinatorRegistry,
  * and InMemoryDistributedLease — no shared mutable state between runs.</p>
@@ -39,7 +40,7 @@ class CoordinatorRegistryPropertyTest {
 
     /**
      * For any coordinatorId and host, after start() with a fresh lease
-     * (which always wins election), getLeader() returns a snapshot with
+     * (which always wins election), currentLeaderRegistration() returns a snapshot with
      * matching coordinatorId and host.
      *
      * <p>Validates: Requirements 6.1, 6.2, 6.3, 6.6</p>
@@ -50,6 +51,8 @@ class CoordinatorRegistryPropertyTest {
             @ForAll("hosts") String host) {
 
         var registry = new InMemoryCoordinatorRegistry();
+        long now = System.currentTimeMillis();
+        registry.register(new CoordinatorSnapshot("former", "old", 8081, "LEADER", 1, now, now));
         var lease = new InMemoryDistributedLease();
         var haService = new HighAvailabilityCoordinationService(lease, new org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore());
         haService.setCoordinatorRegistry(registry, host, HTTP_PORT);
@@ -57,7 +60,7 @@ class CoordinatorRegistryPropertyTest {
         try {
             haService.start(coordinatorId);
 
-            var leader = registry.getLeader();
+            var leader = haService.currentLeaderRegistration();
             assertThat(leader).isPresent();
             assertThat(leader.get().coordinatorId()).isEqualTo(coordinatorId);
             assertThat(leader.get().host()).isEqualTo(host);
@@ -69,7 +72,7 @@ class CoordinatorRegistryPropertyTest {
     }
 
     /**
-     * For any coordinatorId, after start() then close(), getLeader()
+     * For any coordinatorId, after start() then close(), currentLeaderRegistration()
      * returns empty (coordinator unregistered).
      *
      * <p>Validates: Requirements 6.5, 7.3</p>
@@ -80,6 +83,8 @@ class CoordinatorRegistryPropertyTest {
             @ForAll("hosts") String host) {
 
         var registry = new InMemoryCoordinatorRegistry();
+        long now = System.currentTimeMillis();
+        registry.register(new CoordinatorSnapshot("former", "old", 8081, "LEADER", 1, now, now));
         var lease = new InMemoryDistributedLease();
         var haService = new HighAvailabilityCoordinationService(lease, new org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore());
         haService.setCoordinatorRegistry(registry, host, HTTP_PORT);
@@ -87,12 +92,12 @@ class CoordinatorRegistryPropertyTest {
         try {
             haService.start(coordinatorId);
             // Confirm leader is present before close
-            assertThat(registry.getLeader()).isPresent();
+            assertThat(haService.currentLeaderRegistration()).isPresent();
         } finally {
             haService.close();
         }
 
-        assertThat(registry.getLeader()).isEmpty();
+        assertThat(haService.currentLeaderRegistration()).isEmpty();
         assertThat(registry.getCoordinator(coordinatorId)).isEmpty();
     }
 
@@ -108,6 +113,8 @@ class CoordinatorRegistryPropertyTest {
             @ForAll("hosts") String host) {
 
         var registry = new InMemoryCoordinatorRegistry();
+        long now = System.currentTimeMillis();
+        registry.register(new CoordinatorSnapshot("former", "old", 8081, "LEADER", 1, now, now));
         var lease = new InMemoryDistributedLease();
         var haService = new HighAvailabilityCoordinationService(lease, new org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore());
         haService.setCoordinatorRegistry(registry, host, HTTP_PORT);

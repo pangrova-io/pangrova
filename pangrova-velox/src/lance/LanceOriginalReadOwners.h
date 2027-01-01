@@ -12,7 +12,8 @@
 #include <vector>
 
 #include "engine/resource/ExactObjectRoute.h"
-#include "engine/resource/ScopedVersionReadLease.h"
+#include "engine/resource/ExactRangePlan.h"
+#include "engine/resource/storage/lease/ScopedVersionReadLease.h"
 #include "lance_c_ffi.h"
 
 namespace pangrova::lance {

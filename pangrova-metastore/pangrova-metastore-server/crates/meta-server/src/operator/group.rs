@@ -1,0 +1,76 @@
+//! Provision or refresh a group, resolve its original receipt or inspect current state.
+use super::transport::endpoint;
+use crate::{
+    cli::{self, RootGroupOperation},
+    clock::SystemReadClock,
+    config::input::read_local,
+};
+use meta_common::hex::encode_lower;
+use meta_protocol::group::provision::MAX_ROOT_GROUP_RPC_BYTES;
+use meta_service::group::{GroupCommand, GroupOperation, GroupReply, GroupState, GroupStatus};
+use serde_json::{json, Value};
+use std::{io, path::Path};
+pub enum Output {
+    Receipt(Vec<u8>),
+    Observation(Value),
+}
+
+fn observation(status: GroupStatus) -> Value {
+    let mut value =
+        json!({"group_id":encode_lower(&status.group_id),"applied_index":status.applied.index});
+    let (name, created, manifest) = match status.state {
+        GroupState::Absent => {
+            value["state"] = json!("absent");
+            return value;
+        }
+        GroupState::Pending {
+            created,
+            manifest,
+            authorization,
+            expires_at,
+        } => {
+            value["authorization_sha256"] = json!(encode_lower(&authorization));
+            value["expires_at_epoch_second"] = json!(expires_at.epoch_second);
+            value["expires_at_nano"] = json!(expires_at.nano);
+            ("pending", created, manifest)
+        }
+        GroupState::Qualified { created, manifest } => ("qualified", created, manifest),
+    };
+    value["state"] = json!(name);
+    value["created_term"] = json!(created.term);
+    value["created_node"] = json!(created.node_id);
+    value["created_index"] = json!(created.index);
+    value["manifest_sha256"] = json!(encode_lower(&manifest));
+    value
+}
+
+pub async fn run(args: &[String]) -> io::Result<Output> {
+    let (operation, args) = cli::parse_root_group(args)?;
+    execute(operation, args).await
+}
+
+/// Execute one already parsed root-group operator command.
+pub async fn execute(
+    operation: RootGroupOperation,
+    args: crate::cli::RootGroupArgs,
+) -> io::Result<Output> {
+    let operation = match operation {
+        RootGroupOperation::Submit => GroupOperation::Submit,
+        RootGroupOperation::Resolve => GroupOperation::Resolve,
+        RootGroupOperation::Read => GroupOperation::Read,
+    };
+    let original = read_local(
+        Path::new(&args.original_intent),
+        MAX_ROOT_GROUP_RPC_BYTES,
+        false,
+    )?;
+    let request = GroupCommand::prepare(operation, &original)?;
+    let endpoint = endpoint(&args.transport)?;
+    let reply = request
+        .execute(endpoint, &SystemReadClock::default(), args.timeout)
+        .await?;
+    Ok(match reply {
+        GroupReply::Receipt(raw) => Output::Receipt(raw),
+        GroupReply::Status(status) => Output::Observation(observation(status)),
+    })
+}

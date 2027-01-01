@@ -7,6 +7,8 @@
 <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#7C3AED"/></marker>
 <marker id="arrowAmber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#D97706"/></marker>
 <marker id="arrowGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#34D399"/></marker>
+<marker id="arrowRose" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#E11D48"/></marker>
+<marker id="arrowTeal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#0D9488"/></marker>
 </defs>
 <rect width="1200" height="960" fill="url(#bg)"/>
 <g font-family="ui-sans-serif, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif">
@@ -52,7 +54,7 @@
 <rect x="190" y="796" width="820" height="84" rx="13" fill="#FFFFFF" stroke="#E2E8F0" filter="url(#shadow)"/>
 <rect x="190" y="796" width="5" height="84" rx="2.5" fill="#0D9488"/>
 <text x="210" y="824" font-size="16.5" font-weight="700" fill="#111827">External state</text>
-<text x="210" y="848" font-size="13.5" fill="#64748B">PostgreSQL · object storage · optional ZooKeeper · OTel backend</text>
+<text x="210" y="848" font-size="13.5" fill="#64748B">MetaServer · PostgreSQL · object storage · OTel backend</text>
 <line x1="60" y1="930" x2="100" y2="930" stroke="#7C3AED" stroke-width="2.4"/>
 <text x="110" y="935" font-size="12.5" fill="#64748B">control plane</text>
 <line x1="240" y1="930" x2="280" y2="930" stroke="#D97706" stroke-width="2.4" stroke-dasharray="8 6"/>

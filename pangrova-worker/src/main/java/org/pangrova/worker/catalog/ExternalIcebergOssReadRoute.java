@@ -2,6 +2,7 @@ package org.pangrova.worker.catalog;
 
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract.ExternalOssMetadataRoute;
@@ -17,7 +18,7 @@ import java.util.Map;
 
 /** Reconstructs only the immutable external OSS read route, before resolving any credential. */
 record ExternalIcebergOssReadRoute(String root, ExternalOssMetadataRoute route) {
-    private static final String PROFILE = "external-table-metadata-observation-v1";
+    private static final String PROFILE = ExternalTableMetadataFormat.OBSERVATION_PROFILE;
     private static final int MAXIMUM_CREDENTIAL_LENGTH = 4096;
 
     static ExternalIcebergOssReadRoute requireOriginal(TaskRequest original, DataSplit selected,

@@ -1,11 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.persistence.security.api.tenant.TenantStore;
-import org.pangrova.scheduler.api.exception.NoAvailableWorkerException;
-import org.pangrova.scheduler.api.placement.TenantPlacementResolver;
 import org.pangrova.scheduler.api.placement.WorkerSelectionStrategyFactory;
 import org.pangrova.scheduler.placement.TaskScheduler;
-import org.pangrova.security.api.enums.TenantStatus;
 
 import java.util.HashMap;
 import java.util.Objects;
@@ -16,12 +12,13 @@ import java.util.ServiceLoader;
 final class QueryPlacementFactory {
     private QueryPlacementFactory() {}
 
-    static TaskScheduler create(TenantStore tenantStore, String providerId) {
-        return create(tenantStore, providerId, ServiceLoader.load(WorkerSelectionStrategyFactory.class,
+    /** Meta currently attests membership and query limits without a dedicated resource pool. */
+    static TaskScheduler createShared(String providerId) {
+        return createShared(providerId, ServiceLoader.load(WorkerSelectionStrategyFactory.class,
                 QueryPlacementFactory.class.getClassLoader()));
     }
 
-    static TaskScheduler create(TenantStore tenantStore, String providerId,
+    static TaskScheduler createShared(String providerId,
             Iterable<WorkerSelectionStrategyFactory> factories) {
         var installed = new HashMap<String, WorkerSelectionStrategyFactory>();
         for (var candidate : factories) {
@@ -41,21 +38,6 @@ final class QueryPlacementFactory {
             throw new IllegalArgumentException("Unknown placement provider: " + providerId
                     + ". Installed: " + installed.keySet());
         }
-        return new TaskScheduler(Objects.requireNonNull(factory.create(), "strategy"), tenantPlacement(tenantStore));
-    }
-
-    static TenantPlacementResolver tenantPlacement(TenantStore store) {
-        if (store == null) return tenantId -> Optional.empty(); // Explicit shared-only deployment.
-        return tenantId -> {
-            if (tenantId == null || tenantId.isBlank()) {
-                throw new NoAvailableWorkerException("Tenant identity is required for placement");
-            }
-            var placement = store.getPlacement(tenantId)
-                    .orElseThrow(() -> new NoAvailableWorkerException("Unknown tenant for placement: " + tenantId));
-            if (placement.status() != TenantStatus.ACTIVE) {
-                throw new NoAvailableWorkerException("Inactive tenant for placement: " + tenantId);
-            }
-            return Optional.ofNullable(placement.resourcePool());
-        };
+        return new TaskScheduler(Objects.requireNonNull(factory.create(), "strategy"), tenantId -> Optional.empty());
     }
 }

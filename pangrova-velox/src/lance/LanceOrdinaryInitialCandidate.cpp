@@ -1,9 +1,10 @@
 #include "engine/resource/OrdinaryInitialCandidate.h"
 
 #include "engine/resource/ExactObjectRoute.h"
+#include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/OrdinaryFileAllocation.h"
 #include "engine/resource/FileContentIdentity.h"
-#include "engine/resource/StorageReadLease.h"
+#include "engine/resource/storage/lease/StorageReadLease.h"
 #include "engine/resource/OrdinaryFileProviderSession.h"
 #include "lance/LanceOriginalReadOwners.h"
 #include "lance/LanceOrdinaryAcceptedManifest.h"

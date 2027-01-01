@@ -6,6 +6,7 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.DistributedWritePublicationMetadata;
+import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority.Publication;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 
@@ -15,8 +16,15 @@ final class RequiredWritePublication {
 
     static CommittedWrite commit(WriteCommitJournal journal, ConnectorMetadata metadata, ConnectorSession session,
             ConnectorOutputTableHandle handle, WriteCommitEntry intent, long currentToken, boolean required) {
+        return commit(journal, metadata, session, handle, intent, currentToken, required, null);
+    }
+
+    static CommittedWrite commit(WriteCommitJournal journal, ConnectorMetadata metadata, ConnectorSession session,
+            ConnectorOutputTableHandle handle, WriteCommitEntry intent, long currentToken, boolean required,
+            Publication evidence) {
         var context = metadata.requiresPublicationClaim() ? journal.publicationContext(intent, currentToken)
                 : intent.commitContext();
+        if (evidence != null) context = context.withPublication(evidence);
         if (required && metadata instanceof DistributedWritePublicationMetadata publisher) {
             var publication = publisher.finishDistributedWriteWithPublication(
                     session, handle, intent.fragments(), context);

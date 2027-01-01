@@ -17,8 +17,8 @@ import org.pangrova.execution.api.stage.TaskStage;
 import org.pangrova.execution.authority.StageExecutionContext;
 import org.pangrova.execution.context.TaskRequestFactory;
 import org.pangrova.protocol.catalog.CanonicalTaskRequests;
-import org.pangrova.protocol.catalog.GeneratedInputWitnessReadContract;
-import org.pangrova.protocol.catalog.GeneratedInputWitnessTaskRole;
+import org.pangrova.protocol.substrait.GeneratedInputWitnessReadContract;
+import org.pangrova.protocol.task.admission.GeneratedInputWitnessTaskRole;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.http.TaskFileCustodyReply;
 import org.pangrova.protocol.http.TaskFileCustodyRequest;
@@ -26,6 +26,7 @@ import org.pangrova.protocol.rest.task.GeneratedInputWitnessProofWire;
 import org.pangrova.protocol.rest.task.RetainedBlobResultProofWire;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;
+import org.pangrova.protocol.task.admission.GeneratedInputWitnessAdmission;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.GeneratedInputWitnessReadDetail;
 import org.pangrova.protocol.v2.StageResourceGrant;
@@ -145,7 +146,7 @@ public final class GeneratedInputWitnessDispatchOwner {
             GeneratedInputWitnessReadDetail detail, SourceHold source) {
         source.requireCurrent();
         role.requireArtifact(detail.getArtifact());
-        GeneratedInputWitnessReadContract.requireOriginal(bound.taskRequest(), role.tenant(),
+        GeneratedInputWitnessAdmission.requireOriginal(bound.taskRequest(), role.tenant(),
                 bound.taskRequest().getSecurity().getPrincipal(), worker.workerExecutionIdentity(),
                 detail.getArtifact());
         if (state.isTerminal()
@@ -184,7 +185,7 @@ public final class GeneratedInputWitnessDispatchOwner {
             throw invalid("Generated witness has no exact currently entered original owner");
         }
         role.requireArtifact(held.detail().getArtifact());
-        GeneratedInputWitnessReadContract.requireOriginal(retained, role.tenant(),
+        GeneratedInputWitnessAdmission.requireOriginal(retained, role.tenant(),
                 held.request().taskRequest().getSecurity().getPrincipal(), peer, held.detail().getArtifact());
         return held;
     }

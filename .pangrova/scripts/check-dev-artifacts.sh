@@ -27,6 +27,12 @@ for arg in "$@"; do
 done
 
 fail=0
+for dir in io org build cmake-build-*; do
+  if [ -d "$dir" ]; then
+    printf 'ERROR: build artifacts at repository root: %s\n' "$dir" >&2
+    fail=1
+  fi
+done
 TEMP_RE='(^|/)(javac\..*\.args|\.jqwik-database|dependency-reduced-pom\.xml)$|(^|/)__pycache__/|\.pyc$'
 
 if [ -e docs/internal ] || [ -L docs/internal ]; then

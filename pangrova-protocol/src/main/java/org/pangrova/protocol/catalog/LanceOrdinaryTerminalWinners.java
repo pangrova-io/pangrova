@@ -1,5 +1,7 @@
 package org.pangrova.protocol.catalog;
 
+import java.util.Optional;
+import java.util.Comparator;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -16,6 +18,7 @@ import org.pangrova.protocol.v2.LanceWriteBinding;
 import org.pangrova.protocol.v2.LanceWriteFragment;
 import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 
 import java.util.Arrays;
@@ -56,6 +59,33 @@ public final class LanceOrdinaryTerminalWinners {
 
     private static boolean ordinary(LanceWriteBinding lance) {
         return lance.hasOrdinaryFile() && StorageObjectScope.remoteProvider(lance.getDatasetUri()).isPresent();
+    }
+
+    /** A retained attestation, not a capability to read or delete the object. */
+    public record WinningSidecar(org.pangrova.protocol.v2.TaskAttemptId attempt, long rows, ExactReceipt object) {}
+
+    /** Read only the original Winner sidecars from an already verified complete ordinary INSERT redo. */
+    public static List<WinningSidecar> originalSidecars(Intent intent) {
+        var lance = binding(intent);
+        if (!ordinary(lance) || !"INSERT".equals(intent.writeMode())
+                || !LanceOrdinaryFilePlan.matchesMode(lance, intent.writeMode())
+                || lance.getExpectedReadVersion() != intent.baseSnapshotId()
+                || intent.fragments.isEmpty() || intent.fragments.size() > LanceOrdinaryPublication.MAX_WINNERS) {
+            throw new IllegalArgumentException("Expected a bounded original ordinary INSERT cohort");
+        }
+        var seen = new HashSet<String>();
+        var revisions = new HashSet<org.pangrova.common.file.ExactObjectRevision>();
+        var sidecars = new java.util.ArrayList<WinningSidecar>(intent.fragments.size());
+        for (var bytes : intent.fragments) {
+            var winner = parse(bytes);
+            requireFragment(intent, lance, winner);
+            var original = transaction(lance, winner);
+            if (!seen.add(winner.getTaskAttempt().getTaskId()) || !revisions.add(original.revision())) {
+                throw new IllegalArgumentException("Duplicate elected original winner or sidecar");
+            }
+            sidecars.add(new WinningSidecar(winner.getTaskAttempt(), winner.getRowsWritten(), original));
+        }
+        return List.copyOf(sidecars);
     }
 
     /** Decode the complete bounded original terminal winner cohort. */
@@ -130,16 +160,38 @@ public final class LanceOrdinaryTerminalWinners {
         }
     }
 
+    /** Only the task that was actually elected can contribute its transaction. */
+    public static void requireIssued(TaskRequest task, byte[] bytes) {
+        LanceOrdinaryFilePlan.require(task);
+        var winner = parse(bytes);
+        if (!winner.getTaskAttempt().equals(task.getAttempt())) {
+            throw new SecurityException("Lance winner differs from the issued Worker attempt");
+        }
+        var binding = task.getExecutionOptions().getWrite().getOutputBinding().getLance();
+        var attempt = task.getAttempt();
+        var owner = attempt.getExecutionOwner();
+        requireFragment(attempt.getQueryOrJobId(), owner.getOwnerId(), owner.getOwnerIncarnation(),
+                owner.getFencingToken(), task.getSecurity().getTenantId(), binding, winner);
+        requireUpdatedRows(winner, new HashSet<>());
+        transaction(binding, winner);
+    }
+
     private static void requireFragment(Intent intent, LanceWriteBinding lance, LanceWriteFragment winner) {
+        requireFragment(intent.queryId(), intent.ownerId(), intent.ownerIncarnation(), intent.executionFencingToken(),
+                intent.tenantId(), lance, winner);
+    }
+
+    private static void requireFragment(String queryId, String ownerId, String incarnation, long token, String tenant,
+            LanceWriteBinding lance, LanceWriteFragment winner) {
         var attempt = winner.getTaskAttempt();
         var reference = winner.getTransaction();
         if (!winner.getUnknownFields().asMap().isEmpty() || !reference.getUnknownFields().asMap().isEmpty()
                 || winner.getContractVersion() != 2 || !winner.hasTaskAttempt()
                 || !attempt.hasWorkerExecutionIdentity() || !attempt.hasExecutionOwner()
-                || !attempt.getQueryOrJobId().equals(intent.queryId())
-                || !attempt.getExecutionOwner().getOwnerId().equals(intent.ownerId())
-                || !attempt.getExecutionOwner().getOwnerIncarnation().equals(intent.ownerIncarnation())
-                || attempt.getExecutionOwner().getFencingToken() != intent.executionFencingToken()
+                || !attempt.getQueryOrJobId().equals(queryId)
+                || !attempt.getExecutionOwner().getOwnerId().equals(ownerId)
+                || !attempt.getExecutionOwner().getOwnerIncarnation().equals(incarnation)
+                || attempt.getExecutionOwner().getFencingToken() != token
                 || !winner.getWriteId().equals(lance.getWriteId())
                 || !winner.getDatasetUri().equals(lance.getDatasetUri())
                 || winner.getOperation() != lance.getOperation()
@@ -148,7 +200,7 @@ public final class LanceOrdinaryTerminalWinners {
                 || winner.getRowsWritten() < 0 || winner.getInputBytes() < 0
                 || (winner.getRowsWritten() == 0 && winner.getInputBytes() != 0)
                 || !winner.hasTransaction() || !reference.hasExactRevision() || !reference.getS3VersionId().isEmpty()
-                || !reference.getTaskAttempt().equals(attempt) || !reference.getTenantId().equals(intent.tenantId())
+                || !reference.getTaskAttempt().equals(attempt) || !reference.getTenantId().equals(tenant)
                 || !reference.getWriteId().equals(lance.getWriteId())
                 || !reference.getGeneration().equals(lance.getGeneration())
                 || reference.getSha256().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
@@ -156,6 +208,18 @@ public final class LanceOrdinaryTerminalWinners {
                 || reference.getSizeBytes() > lance.getOrdinaryFile().getMaximumTransactionBytes()) {
             throw new IllegalStateException("Ordinary winner differs from its durable original write");
         }
+    }
+
+    private static ExactReceipt transaction(LanceWriteBinding lance, LanceWriteFragment winner) {
+        var reference = winner.getTransaction();
+        var digest = HexFormat.of().formatHex(reference.getSha256().getDigest().toByteArray());
+        var prefix = NativeWriteBinder.attemptPrefix(lance.getAllocationStagingPrefix(), winner.getTaskAttempt());
+        String relative = prefix + "/transaction-" + digest + ".pb";
+        var revision = ObjectRevisionCodec.decode(reference.getExactRevision());
+        if (!relative.equals(reference.getRelativeObjectKey()) || reference.getSizeBytes() != revision.sizeBytes()) {
+            throw new IllegalArgumentException("Unexpected Lance transaction location or size");
+        }
+        return new ExactReceipt(lance.getDatasetUri() + "/" + relative, revision, digest);
     }
 
     public record Admission(PhysicalWriteIssuance allocation, String fingerprint, long deadlineMs,
@@ -173,6 +237,14 @@ public final class LanceOrdinaryTerminalWinners {
         }
 
         public LanceWriteOperation operation() { return lance.getOperation(); }
+
+        /** Retain the original task order and operation from this elected output. */
+        public LanceOrdinaryPublication publication(SourcePublicationReservation reservation,
+                List<LanceOrdinaryPublication.Winner> winners, long timestampMs, Optional<ExactReceipt> baseManifest) {
+            var ordered = winners.stream().sorted(Comparator.comparingInt((LanceOrdinaryPublication.Winner value) ->
+                    value.attempt().getStageId()).thenComparingInt(value -> value.attempt().getPartitionId())).toList();
+            return new LanceOrdinaryPublication(reservation, ordered, timestampMs, baseManifest, operation());
+        }
 
         /** Compare the original read receipt to the separately reopened accepted catalog member. */
         public void requireBaseReceipt(ExactReceipt original) {
@@ -231,16 +303,11 @@ public final class LanceOrdinaryTerminalWinners {
             }
         }
 
+        public ExactReceipt expectedTransaction() { return transaction(lance, fragment); }
+
         /** Match the independently verified original transaction slot. */
         public void requireTransaction(ExactReceipt receipt) {
-            var reference = fragment.getTransaction();
-            var prefix = NativeWriteBinder.attemptPrefix(lance.getAllocationStagingPrefix(), fragment.getTaskAttempt());
-            String checksum = HexFormat.of().formatHex(reference.getSha256().getDigest().toByteArray());
-            String relative = prefix + "/transaction-" + checksum + ".pb";
-            if (!relative.equals(reference.getRelativeObjectKey())
-                    || !receipt.uri().equals(datasetUri() + "/" + relative) || !receipt.sha256().equals(checksum)
-                    || reference.getSizeBytes() != receipt.revision().sizeBytes()
-                    || !receipt.revision().equals(ObjectRevisionCodec.decode(reference.getExactRevision()))) {
+            if (!expectedTransaction().equals(receipt)) {
                 throw new IllegalStateException("Original ordinary TRANSACTION differs from its elected receipt");
             }
         }

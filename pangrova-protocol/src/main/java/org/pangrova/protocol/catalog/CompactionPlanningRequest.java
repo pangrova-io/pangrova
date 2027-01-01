@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.compaction.CompactionPlan;
@@ -30,6 +31,12 @@ public record CompactionPlanningRequest(ConnectorMaintenanceRun run, SourceTable
             throw new IllegalArgumentException("Original maintenance planning requires its immutable run admission");
         }
     }
+
+    public SourceCatalogDeployment deployment() {
+        return new SourceCatalogDeployment(catalog.getCatalogName(), catalog.getCatalogIncarnationId(),
+                catalog.getCatalogRevision());
+    }
+
     /** Original catalog identity and configured declaration, as recorded by the host. */
     public boolean matchesDeployment(SourceCatalogDeclaration declaration) {
         return declaration.provider().equals(catalog.getConnectorProvider())

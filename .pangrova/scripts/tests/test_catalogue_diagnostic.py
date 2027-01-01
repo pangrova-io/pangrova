@@ -42,7 +42,6 @@ class CatalogueDiagnosticControlTest(unittest.TestCase):
         for condition in ("failure() && !cancelled() && github.event_name == 'pull_request'",
                           "steps.native-cmake-build.outcome == 'success'",
                           "steps.native-catalogue-capture.outcome == 'success'",
-                          "steps.native-layout.outcome == 'success'",
                           "steps.native-jni.outcome == 'success'",
                           "steps.native-catalogue-compare.outcome == 'failure'",
                           "steps.native-catalogue-compare.outputs.catalogue-content-mismatch == 'true'"):

@@ -1,7 +1,6 @@
 package org.pangrova.coordinator.query.task;
 
 import org.pangrova.coordinator.enums.WriteRecoveryOutcome;
-import org.pangrova.persistence.file.api.enums.CopyFileClaimResult;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.security.api.enums.AuthorizedReadMode;
 
@@ -27,15 +26,13 @@ import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.coordinator.metadata.ConnectorWriteBindingFactory;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
-import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
+import org.pangrova.common.file.CopyFilePublication;
+import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.metadata.connector.ConnectorCatalogHandle;
-import org.pangrova.persistence.file.postgresql.claim.JdbcCopyFileClaimStore;
-import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
 import org.pangrova.security.api.enums.Privilege;
@@ -59,7 +56,7 @@ import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Real PostgreSQL plus Iceberg catalog recovery of an uncertain COPY publication. */
+/** Iceberg SDK recovery of an uncertain COPY publication. */
 class CopyFileCommitRecoveryIntegrationTest {
 
     private static final String EXECUTION = "copy-recovery-execution";
@@ -77,9 +74,7 @@ class CopyFileCommitRecoveryIntegrationTest {
     }
 
     @Test
-    void markerCommitBeforePostgresProofReconcilesButRollbackNeverLooksLoaded() throws Exception {
-        var source = SharedPostgresContainer.migratedDataSource("copy_recovery_iceberg");
-        var journal = new JdbcWriteCommitJournal(source);
+    void markerCommitBeforePublicationProofReconcilesButRollbackNeverLooksLoaded() throws Exception {
         var configuration = new Configuration();
         configuration.set("fs.file.impl", org.apache.hadoop.fs.RawLocalFileSystem.class.getName());
         try (var catalog = new HadoopCatalog(configuration, warehouse.toString())) {
@@ -94,7 +89,7 @@ class CopyFileCommitRecoveryIntegrationTest {
             var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg",
                     CatalogState.ACTIVE, Map.of("warehouse", warehouse.toString()), "",
                     Set.of("tenant-a"), "catalog-incarnation", 1L);
-            registry = new CatalogRegistry(memoryTableStores(), new PostgresCatalogDeploymentRepository(source),
+            registry = new CatalogRegistry(memoryTableStores(), new org.pangrova.coordinator.testinfra.TestCatalogDeployments(),
                     registered -> new ConnectorCatalogHandle(registered, connector), null, null);
             registry.register(descriptor);
             var catalogHandle = (ConnectorCatalogHandle) registry.getCatalog("lake");
@@ -111,8 +106,6 @@ class CopyFileCommitRecoveryIntegrationTest {
             CopyFileClaim claim = new CopyFileClaim("tenant-a", output.tableUuid(),
                     "s3://bucket/data/file.parquet", "version-1", "a".repeat(64), 4L,
                     "profile", "00000000-0000-0000-0000-000000000001", 1L, 0L, EXECUTION);
-            assertThat(new JdbcCopyFileClaimStore(source).claim(claim))
-                    .isEqualTo(CopyFileClaimResult.ACQUIRED);
             DataFile added = dataFile(table, "copy.parquet", 2L);
             byte[] fragment = ("[" + ContentFileParser.toJson(added, table.spec()) + "]")
                     .getBytes(StandardCharsets.UTF_8);
@@ -126,10 +119,10 @@ class CopyFileCommitRecoveryIntegrationTest {
                     WriteCommitState.PENDING, 1_000L, fragments, "INSERT", fingerprint,
                     "tenant-a", "alice", receipt, baseSnapshot, binding, fingerprint,
                     null, null, 0L, null, claim.commitBinding(), null);
-            journal.recordIntent(intent);
+            var journal = journal(intent);
 
             // The catalog commit succeeds, then the coordinator dies before writing
-            // its PostgreSQL publication proof or terminal journal state.
+            // its publication proof or terminal journal state.
             metadata.finishDistributedWrite(session, output, fragments, intent.commitContext());
             table.refresh();
             long publishedSnapshot = table.currentSnapshot().snapshotId();
@@ -145,14 +138,43 @@ class CopyFileCommitRecoveryIntegrationTest {
                     .isEqualTo(publishedSnapshot);
             table.refresh();
             assertThat(table.currentSnapshot().snapshotId()).isEqualTo(publishedSnapshot);
-            journal.markCommitted(EXECUTION);
+            var committed = intent.withState(WriteCommitState.COMMITTED, intent.timestampMs() + 1);
 
             table.manageSnapshots().rollbackTo(baseSnapshot).commit();
-            assertThat(reconciler.reconcile(journal.getEntry(EXECUTION).orElseThrow(), 0L))
+            assertThat(reconciler.reconcile(committed, 0L))
                     .isEqualTo(WriteRecoveryOutcome.QUARANTINED);
             table.refresh();
             assertThat(table.currentSnapshot().snapshotId()).isEqualTo(baseSnapshot);
         }
+    }
+
+    /** The test supplies one pending intent. Only the connector may produce its exact publication. */
+    private static WriteCommitJournal journal(WriteCommitEntry original) {
+        var evidence = new java.util.concurrent.atomic.AtomicReference<CopyFilePublication>();
+        return (WriteCommitJournal) java.lang.reflect.Proxy.newProxyInstance(
+                WriteCommitJournal.class.getClassLoader(), new Class<?>[]{WriteCommitJournal.class},
+                (proxy, method, args) -> {
+                    if ("getEntry".equals(method.getName())) {
+                        assertThat(args[0]).isEqualTo(original.queryId());
+                        return Optional.of(original);
+                    }
+                    var entry = (WriteCommitEntry) args[0];
+                    assertThat(entry.commitFingerprint()).isEqualTo(original.commitFingerprint());
+                    assertThat(entry.copyFile()).isEqualTo(original.copyFile());
+                    return switch (method.getName()) {
+                        case "requiresPublication" -> false;
+                        case "findCopyFilePublication" -> Optional.ofNullable(evidence.get());
+                        case "recordCopyFilePublication" -> {
+                            var confirmed = (CopyFilePublication) args[1];
+                            assertThat(confirmed.binding()).isEqualTo(original.copyFile());
+                            assertThat(confirmed.executionId()).isEqualTo(original.queryId());
+                            assertThat(confirmed.commitFingerprint()).isEqualTo(original.commitFingerprint());
+                            if (!evidence.compareAndSet(null, confirmed)) assertThat(evidence.get()).isEqualTo(confirmed);
+                            yield null;
+                        }
+                        default -> throw new AssertionError("Unexpected COPY call: " + method);
+                    };
+                });
     }
 
     private static DataFile dataFile(Table table, String name, long id) throws Exception {

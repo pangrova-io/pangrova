@@ -6,7 +6,7 @@ import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.metadata.DynamicFilter;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.connector.api.plugin.Connector;
+import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.connector.api.session.ConnectorSession;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -17,7 +17,7 @@ final class IcebergOriginalEmptyReadFixture {
 
     private IcebergOriginalEmptyReadFixture() {}
 
-    static Captured capture(Connector connector, ConnectorSession session, SchemaTableName name) {
+    static Captured capture(CatalogHandle connector, ConnectorSession session, SchemaTableName name) {
         var metadata = connector.getMetadata(session);
         var discovered = metadata.discoverRead(session, name);
         var bound = discovered.binder().bind(session, discovered.handle(),
@@ -39,7 +39,7 @@ final class IcebergOriginalEmptyReadFixture {
         return new Captured(discovered, bound);
     }
 
-    static void verifyAfterFirstAppend(Connector connector, ConnectorSession session, SchemaTableName name,
+    static void verifyAfterFirstAppend(CatalogHandle connector, ConnectorSession session, SchemaTableName name,
             Captured captured) {
         var metadata = connector.getMetadata(session);
         metadata.validateReadBinding(session, captured.binding());
@@ -61,9 +61,33 @@ final class IcebergOriginalEmptyReadFixture {
         var latest = fresh.binder().bind(session, fresh.handle(), null);
         assertThat(latest.state()).isEqualTo(ReadSnapshotState.SNAPSHOT);
         var target = metadata.getTableHandle(session, name);
-        assertThat(metadata.supportsOriginalSdkInsert(session, target)).isTrue();
-        assertThat(metadata.beginInsert(session, target).writeBaseSnapshotId().orElseThrow())
+        var current = metadata.beginInsert(session, target);
+        assertThat(current.tableIdentity()).isPresent();
+        assertThat(current.writeBaseSnapshotId().orElseThrow())
                 .isEqualTo(latest.snapshotId().orElseThrow());
+        var ids = new java.util.ArrayList<Long>();
+        var columns = metadata.getColumnHandles(session, target);
+        var source = connector.getSplitManager().getSplits(null, session, latest.handle(),
+                DynamicFilter.ALL, Constraint.EMPTY);
+        try {
+            while (!source.isFinished()) {
+                for (var split : source.getNextBatch(16)) {
+                    var pages = connector.getPageSourceProvider().createPageSource(null, session, split,
+                            latest.handle(), java.util.List.of(columns.get("id")), DynamicFilter.ALL);
+                    try {
+                        while (!pages.isFinished()) {
+                            var page = pages.getNextPage();
+                            if (page != null) page.rows().forEach(row -> ids.add(row.getLong("id")));
+                        }
+                    } finally {
+                        pages.close();
+                    }
+                }
+            }
+        } finally {
+            source.close();
+        }
+        assertThat(ids).containsExactlyInAnyOrder(7L, 9L);
         org.assertj.core.api.Assertions.assertThatThrownBy(() ->
                 metadata.beginInsert(session, captured.discovery().handle()))
                 .isInstanceOf(IllegalArgumentException.class)

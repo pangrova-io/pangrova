@@ -1,5 +1,7 @@
 package org.pangrova.metadata.governance;
 
+import org.pangrova.metadata.testinfra.CatalogPolicyRecords;
+import org.pangrova.metadata.testinfra.CatalogRevisions;
 import org.pangrova.governance.runtime.classification.ColumnTagAuthority;
 import org.pangrova.metadata.testinfra.TableWriteAuthorityFixture;
 
@@ -12,13 +14,9 @@ import org.pangrova.metadata.security.TableControlColumnMaskStore;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.table.api.identity.CatalogDeploymentIdentity;
-import org.pangrova.persistence.table.postgresql.policy.PostgresTablePolicyRepository;
-import org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore;
 import org.pangrova.table.ownership.TableControlService;
 import org.pangrova.table.config.TableControlSettings;
 import org.pangrova.metadata.api.object.QualifiedTableRef;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 
 import java.util.Map;
@@ -30,25 +28,24 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class MetadataTagOperationsTest {
     private TestCatalogRegistry catalogs;
-    private javax.sql.DataSource source;
     private TableControlService control;
     private ColumnTagAuthority tags;
     private final QualifiedTableRef orders = new QualifiedTableRef("cat", "db", "orders");
 
     @BeforeEach
     void setUp() throws Exception {
-        source = SharedPostgresContainer.migratedDataSource("stable_tags");
-        var metadata = new PostgresCatalogDeploymentRepository(source);
+        var metadata = new CatalogRevisions();
         var descriptor = new org.pangrova.metadata.api.catalog.CatalogDescriptor("cat",
                 org.pangrova.metadata.api.enums.CatalogType.CONNECTOR, "test",
                 org.pangrova.metadata.api.enums.CatalogState.ACTIVE, Map.of(), "", Set.of());
         metadata.saveCatalogDescriptor(descriptor);
-        catalogs = new TestCatalogRegistry(memoryTableStores(), metadata);
-        control = new TableControlService(new JdbcTableControlStore(source),
+        var stores = memoryTableStores();
+        catalogs = new TestCatalogRegistry(stores, metadata);
+        control = new TableControlService(stores.control(),
                 name -> new CatalogDeploymentIdentity(descriptor.incarnationId(), descriptor.revision()),
                 new TableControlSettings(true, true, Set.of()));
         catalogs.setTableControlService(control);
-        catalogs.setTablePolicyRepository(new PostgresTablePolicyRepository(source));
+        catalogs.setTablePolicyRepository(stores.governance());
         tags = new ColumnTagAuthority(catalogs.tableGovernance());
         create("orders");
         create("customers");
@@ -136,11 +133,11 @@ class MetadataTagOperationsTest {
 
     @Test
     void independentMaskReadersSeeCanonicalTagsWithoutEventDelivery() {
-        var persisted = new org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore(source);
+        var persisted = new CatalogPolicyRecords();
         tags.setTag(current(orders), "email", "pii_type", "PII_EMAIL", "alice");
         var first = new TableControlColumnMaskStore(catalogs.tableGovernance(), persisted);
         var peer = new TableControlColumnMaskStore(catalogs.tableGovernance(),
-                new org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore(source));
+                new CatalogPolicyRecords());
         assertThat(first.getColumnMasks("cat", "db", "orders", "email")).singleElement()
                 .satisfies(mask -> assertThat(mask.maskExpression()).isEqualTo("CASE WHEN {column} IS NULL THEN NULL ELSE '***@***' END"));
         assertThat(peer.getColumnMasks("cat", "db", "orders", "email"))
@@ -155,7 +152,7 @@ class MetadataTagOperationsTest {
         tags.events().addListener(event -> { throw new IllegalStateException("notification failed"); });
         assertThatThrownBy(() -> tags.setTag(current(orders), "email", "pii_type", "PII_EMAIL", "alice"))
                 .hasMessage("notification failed");
-        var persisted = new org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore(source);
+        var persisted = new CatalogPolicyRecords();
         assertThat(new TableControlColumnMaskStore(catalogs.tableGovernance(), persisted)
                 .getColumnMasks("cat", "db", "orders", "email")).singleElement()
                 .satisfies(mask -> assertThat(mask.maskExpression()).isEqualTo("CASE WHEN {column} IS NULL THEN NULL ELSE '***@***' END"));
@@ -163,7 +160,7 @@ class MetadataTagOperationsTest {
 
     @Test
     void authoredMasksBindAtWriteAndNeverFollowAReusedName() {
-        var persisted = new org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore(source);
+        var persisted = new CatalogPolicyRecords();
         var masks = new TableControlColumnMaskStore(catalogs.tableGovernance(), persisted);
         masks.saveColumnMask(new org.pangrova.security.api.mask.ColumnMask(0, "manual", "cat", "db", "orders",
                 "email", "'private'", java.util.List.of(), java.util.List.of(), true, null));
@@ -185,7 +182,7 @@ class MetadataTagOperationsTest {
 
     @Test
     void mandatoryClassificationCannotBeBypassedByAnAuthoredMaskExemption() {
-        var persisted = new org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore(source);
+        var persisted = new CatalogPolicyRecords();
         var masks = new TableControlColumnMaskStore(catalogs.tableGovernance(), persisted);
         masks.saveColumnMask(new org.pangrova.security.api.mask.ColumnMask(0, "authored", "cat", "db", "orders",
                 "email", "{column}", java.util.List.of(), java.util.List.of("reader"), true, null));
@@ -206,26 +203,16 @@ class MetadataTagOperationsTest {
 
     @Test
     void deferredRawReadsCannotBypassCanonicalTagsWithoutAnEventProjection() throws Exception {
-        var roles = new org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore(source);
-        roles.createRole(org.pangrova.security.api.policy.Role.of("reader"));
-        roles.grantRoleToUser(org.pangrova.security.api.policy.UserRoleAssignment.of("alice", "reader"));
-        var grants = new org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore(source);
-        grants.addGrant(org.pangrova.security.api.policy.PrivilegeGrant.of("reader",
-                org.pangrova.security.api.enums.Privilege.ALL, "TABLE", "cat", "db", "orders", null));
+        var authorization = new TableWriteAuthorityFixture(catalogs.tableGovernance(),
+                new CatalogPolicyRecords(), "orders");
         var table = new org.pangrova.connector.api.metadata.table.QualifiedTableName("cat", "db", "orders");
         var scope = org.pangrova.security.api.authorization.DeferredAuthorizationScope.raw(table, Set.of("email"), table);
-        try (var transaction = source.getConnection()) {
-            transaction.setAutoCommit(false);
-            TableWriteAuthorityFixture.create().requireCurrent(transaction, "alice", scope);
-            transaction.rollback();
-            tags.setTag(current(orders), "email", "pii_type", "PII_EMAIL", "alice");
-            assertThatThrownBy(() -> TableWriteAuthorityFixture.create().requireCurrent(transaction, "alice", scope))
-                    .hasMessageContaining("Raw artifact reads cannot bypass");
-            transaction.rollback();
-            tags.unsetTag(current(orders), "email", "pii_type");
-            TableWriteAuthorityFixture.create().requireCurrent(transaction, "alice", scope);
-            transaction.rollback();
-        }
+        authorization.requireCurrent("alice", scope);
+        tags.setTag(current(orders), "email", "pii_type", "PII_EMAIL", "alice");
+        assertThatThrownBy(() -> authorization.requireCurrent("alice", scope))
+                .hasMessageContaining("Raw artifact reads cannot bypass");
+        tags.unsetTag(current(orders), "email", "pii_type");
+        authorization.requireCurrent("alice", scope);
     }
 
     private static TableIdentity identity(String table) {

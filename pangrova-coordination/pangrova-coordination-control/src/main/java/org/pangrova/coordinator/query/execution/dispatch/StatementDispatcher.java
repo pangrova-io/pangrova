@@ -13,10 +13,9 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 
-import org.pangrova.execution.api.ownership.ExecutionAnchor;
-
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.coordinator.result.CoordinatorResultService;
@@ -41,7 +40,7 @@ public final class StatementDispatcher {
     private final CoordinatorResultService resultService;
     private final AccessControl accessControl;
     private final DdlLeadershipGuard ddlGuard;
-    private final Predicate<ExecutionAnchor> reserveCoordinatorStatement;
+    private final Predicate<QueryStateMachine> reserveCoordinatorStatement;
 
     /** Creates a statement dispatcher from its execution dependencies. */
     public StatementDispatcher(StatementDispatcherContext deps) {
@@ -50,7 +49,7 @@ public final class StatementDispatcher {
 
     /** Installs the exact durable work boundary when the Coordinator has a shared journal. */
     public StatementDispatcher(StatementDispatcherContext deps,
-            Predicate<ExecutionAnchor> reserveCoordinatorStatement) {
+            Predicate<QueryStateMachine> reserveCoordinatorStatement) {
         this.resultService = deps.resultService();
         this.reserveCoordinatorStatement = reserveCoordinatorStatement;
         this.accessControl = deps.accessControl();
@@ -113,30 +112,6 @@ public final class StatementDispatcher {
         }
     }
 
-    /**
-     * Executes a pre-parsed statement directly, bypassing SQL parsing.
-     * Used by coordinator tests that already have a parsed AST.
-     * QueryStateMachine is nullable for pure metadata operations.
-     */
-    public DispatchResult executeDirect(
-            Statement ast, QueryStateMachine sm,
-            String queryId, QuerySession session) {
-        if (!isRoutable(ast)) {
-            throw new PangrovaException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
-                    "Statement is not routable: " + ast.getClass().getSimpleName());
-        }
-        StatementExecutionFactory<?> factory = registry.get(ast.getClass());
-        if (factory == null) {
-            throw new PangrovaException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
-                    "No factory registered for: " + ast.getClass().getSimpleName());
-        }
-        PermissionChecker.check(ast, session, accessControl);
-        var context = new StatementExecutionContext(sm, queryId, session);
-        StatementResult result = executeUnchecked(factory, ast, context);
-        fireCompletionEvent(queryId, ast, result, session);
-        return toDispatchResult(result, queryId, sm);
-    }
-
     /** Registers additional factories after construction for dynamic handlers. */
     public void registerFactory(StatementExecutionFactory<?> factory) {
         registerAll(factory);
@@ -160,26 +135,33 @@ public final class StatementDispatcher {
     }
 
     @SuppressWarnings("unchecked")
-    private <T extends Statement> StatementResult executeUnchecked(
-            StatementExecutionFactory<T> factory, Statement stmt,
-            StatementExecutionContext context) {
-        return factory.execute((T) stmt, context);
-    }
-
-    @SuppressWarnings("unchecked")
     private <T extends Statement> CompletionStage<DispatchResult> startUnchecked(
             StatementExecutionFactory<T> factory, Statement stmt, StatementExecutionContext context) {
         T statement = (T) stmt;
         boolean coordinatorOwned = factory.usesCoordinatorStatementAuthority(statement);
+        CompletionStage<StatementResult> started;
         if (reserveCoordinatorStatement != null && coordinatorOwned) {
-            var anchor = context.stateMachine().journalGrant();
-            if (anchor == null || !reserveCoordinatorStatement.test(anchor)) {
+            var state = context.stateMachine();
+            var anchor = state.journalGrant();
+            if (anchor == null || !context.queryId().equals(anchor.executionId())
+                    || !reserveCoordinatorStatement.test(state)) {
                 throw new PangrovaException(PangrovaErrorCode.COORDINATOR_DISPATCH_FAILED,
                         "Coordinator statement grant no longer permits execution: " + context.queryId());
             }
+            // Cancellation may have won while the durable reservation was in flight.
+            // Enter the original query scope before invoking even a synchronous metadata task.
+            var operation = context.stateMachine().connectorAuthority().enterOperation();
+            try {
+                started = factory.start(statement, context).whenComplete((result, failure) ->
+                        ResourceCloser.closeAll(failure, operation::close));
+            } catch (RuntimeException | Error failure) {
+                ResourceCloser.closeAll(failure, operation::close);
+                throw failure;
+            }
+        } else {
+            started = factory.start(statement, context);
         }
-        return factory.start(statement, context)
-                .thenApply(result -> complete(statement, context, result, coordinatorOwned));
+        return started.thenApply(result -> complete(statement, context, result, coordinatorOwned));
     }
 
     private void fireCompletionEvent(

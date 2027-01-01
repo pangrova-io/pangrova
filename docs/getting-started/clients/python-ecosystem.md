@@ -78,6 +78,15 @@ of a selected execution worker, and does not authorize access.
   Discover bounded pages of exact locator members. Metadata cursor does not
   acknowledge consumption and physical positions are not dense ordinal IDs.
 
+The framework-neutral `open_complete_physical_shard_batches(factory, shard, schema)`
+context manager from `pangrova.integrations` streams one original physical member
+as a replayable read task. Its output uses the same `(None, None, RecordBatch)`
+tuple shape as an unordered snapshot; it does not invent global ordinals.
+Normal EOF requires the complete original member, even across several pages.
+Early close releases the read without acknowledging application progress. Use
+`open_physical_shard_pages` when the external application needs explicit page
+boundaries and its own durable consumption checkpoint.
+
 A reader revalidates the complete published manifest under current credentials
 before opening the original stream. Per-task page/row/Arrow backing-buffer
 budgets and one overall deadline bound delivery. These do not replace server
@@ -287,9 +296,17 @@ The shared narrow cross-framework fixture freezes the same ordered dataset
 identity, two Paimon/Lance source snapshots and the six BIGINT rows above
 2^53. Each adapter reads two original stable logical shards through exact
 TLS/Flight with an independent expected value and ordinal oracle, rather
-than comparing one implementation to another. Ray and Daft additionally
-exercise their actual pinned local distributed runners. This narrow exact
-data parity does not stand in for the full typed, failure and multi-host
+than comparing one implementation to another. A shared canonical Arrow-IPC
+digest helper (`tests/ecosystem_arrow_oracle.py`) normalizes batch framing and
+schema metadata for the local PyTorch, Ray and Daft fixtures. The named
+`ecosystem_fault_worker.fault_client` worker-local `Client` subclass fixture
+injects authorization revocation, mid-Flight failure, truncated Flight batch
+and lost read-close/completion acknowledgement through the real SDK reader/input paths;
+tests verify no fake success, no automatic retry and exact cursor-based
+recovery. These are local loopback fixture results, not real distributed
+runner, revision or provider failures. Ray and Daft additionally exercise
+their actual pinned local distributed runners when installed. This narrow
+exact data parity does not stand in for the full typed, failure and multi-host
 matrix.
 
 ## Application confirmation and output publication

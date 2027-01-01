@@ -29,6 +29,22 @@ public interface IcebergOriginalSdkWriteFormat {
         throw new UnsupportedOperationException("Original Iceberg CREATE role is not installed");
     }
 
+    /** Original SDK planning at the exact source-issued physical root; no external I/O. */
+    default IcebergInitialSeed initialSeed(SourceCatalogDeclaration declaration,
+            org.pangrova.connector.api.metadata.table.ConnectorTableMetadata definition,
+            IcebergInitialSeed.RootAllocation selected) {
+        throw new UnsupportedOperationException("Original selected Iceberg CREATE role is not installed");
+    }
+
+    /** Reopen the exact selected immutable private draft, never plan replacement bytes or issue provider I/O. */
+    default IcebergInitialSeed reopenInitialSeed(SourceCatalogDeclaration declaration,
+            IcebergInitialSeed.RootAllocation selected,
+            org.pangrova.connector.api.metadata.table.ConnectorTableMetadata authorizedDefinition,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity,
+            String metadataUri, String sha256, byte[] exactDraft) {
+        throw new UnsupportedOperationException("Original selected Iceberg CREATE recovery is not installed");
+    }
+
     /** Recheck the exact SDK seed against the current non-secret declaration before any physical submission. */
     default void requireInitialSeed(SourceCatalogDeclaration declaration, IcebergInitialSeed seed) {
         throw new UnsupportedOperationException("Original Iceberg CREATE role is not installed");
@@ -49,6 +65,17 @@ public interface IcebergOriginalSdkWriteFormat {
     }
 
     boolean recognizes(TaskRequest request);
+
+    /** Decide from the signed connector output only, never a table-name convention. */
+    default boolean requiresIdentityPartitionInventory(org.pangrova.protocol.v2.SerializedConnectorOutputHandle handle) {
+        return false;
+    }
+
+    /** Exact closed foreground APPEND only. Default implementations cannot mint partitioned objects. */
+    default java.util.Optional<IcebergIdentityAppendRoster> managedIdentityAppend(TaskRequest original) {
+        return java.util.Optional.empty();
+    }
+
 
     OriginalSdkWriteAdmission.Iceberg reopenWorker(TaskRequest request, SourceCatalogDeclaration declaration);
 
@@ -86,6 +113,14 @@ public interface IcebergOriginalSdkWriteFormat {
         throw new UnsupportedOperationException("Original Iceberg CDC SDK role is not installed");
     }
 
+    /** Adopt the original acknowledged Worker winners by independently reading their full exact versions.
+     * A filename, ETag, byte count or successful SDK metadata read is not sufficient. */
+    default void verifyElectedAppendObjects(IcebergOriginalWriteIntent intent, SourceCatalogDeclaration declaration,
+            CatalogWriteObjectReservation.Plan plan, Map<String, CatalogObjectMembership.Receipt> elected,
+            Map<String, String> resolvedCatalog, Runnable requireCurrent) throws java.io.IOException {
+        throw new UnsupportedOperationException("Original Iceberg Worker adoption is not installed");
+    }
+
     /** Independently verify every explicit zero-row original APPEND receipt before its no-change decision. */
     default void verifyEmptyAppend(IcebergOriginalWriteIntent intent, SourceCatalogDeclaration declaration,
             CatalogWriteObjectReservation.Plan plan) {
@@ -111,8 +146,45 @@ public interface IcebergOriginalSdkWriteFormat {
             IcebergCatalogPublication.Request request, Map<String, CatalogObjectMembership.Receipt> admitted,
             Map<String, String> resolvedCatalog) throws java.io.IOException;
 
+    /** Dedicated frozen private output; ordinary APPEND permission/empty no-change never confer this role. */
+    default void verifyPrivateMaterializationPlan(IcebergOriginalWriteIntent intent,SourceCatalogDeclaration declaration,
+            CatalogWriteObjectReservation.Plan plan,String uri) {
+        throw new UnsupportedOperationException("Original private materialization SDK writer is not installed");
+    }
+
+    /** Exact original Worker receipts, including an independently checked zero-row result. */
+    default void verifyPrivateMaterializationWinners(IcebergOriginalWriteIntent intent,SourceCatalogDeclaration declaration,
+            CatalogWriteObjectReservation.Plan plan,Map<String,CatalogObjectMembership.Receipt> elected,
+            Map<String,String> resolvedCatalog,Runnable requireCurrent) throws java.io.IOException {
+        throw new UnsupportedOperationException("Original private materialization Worker adoption is not installed");
+    }
+
+    /** The freshly authorized slot custodian stages a real positive snapshot even for a zero-row generation. */
+    default IcebergCatalogPublication.Request preparePrivateMaterialization(IcebergOriginalWriteIntent intent,
+            SourceCatalogDeclaration declaration,CatalogWriteObjectReservation.Authority authority,String originalBase,
+            Map<String,CatalogObjectMembership.Receipt> admitted,Map<String,String> resolvedCatalog,Path drafts,long spoolLimit)
+            throws java.io.IOException {
+        throw new UnsupportedOperationException("Original private materialization metadata writer is not installed");
+    }
+
+    default IcebergCatalogPublication.Evidence verifyPrivateMaterialization(IcebergOriginalWriteIntent intent,
+            SourceCatalogDeclaration declaration,CatalogWriteObjectReservation.Plan plan,IcebergCatalogPublication.Request candidate,
+            Map<String,CatalogObjectMembership.Receipt> admitted,Map<String,String> resolvedCatalog) throws java.io.IOException {
+        throw new UnsupportedOperationException("Original private materialization readback is not installed");
+    }
+
+    default org.pangrova.connector.api.write.CommittedWrite committedPrivateMaterialization(IcebergOriginalWriteIntent intent,
+            SourceCatalogDeclaration declaration,CatalogWriteObjectReservation.Plan plan) {
+        throw new UnsupportedOperationException("Original private materialization receipt is not installed");
+    }
+
     /** Called only after the original catalog CAS has accepted this elected SDK inventory. */
     org.pangrova.connector.api.write.CommittedWrite committedWrite(IcebergOriginalWriteIntent intent);
+
+    /** No writer handle, external catalog, SQL or task replay. Only independently granted exact original members. */
+    default IcebergCatalogPublication.Evidence reopenOriginalSdk(IcebergSdkReopen.Input source,IcebergSdkReopen.Reader reader,Runnable current) throws java.io.IOException{
+        throw new UnsupportedOperationException("Independent Iceberg SDK verifier is not installed");
+    }
 
     void recoverAcknowledged(SourceCatalogDeclaration declaration, Map<String, String> resolvedCatalog,
             CatalogWriteObjectReservation.Authority authority, CatalogWriteObjectReservation original)

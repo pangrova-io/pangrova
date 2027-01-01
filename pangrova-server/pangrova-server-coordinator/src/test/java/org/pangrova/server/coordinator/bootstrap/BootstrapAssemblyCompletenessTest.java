@@ -1,16 +1,14 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.testing.nativefixture.NativeWorkerMembership;
 import org.pangrova.config.file.FileStorageConfig;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.query.runtime.QueryManagerContext;
 
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
-import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -41,61 +39,11 @@ class BootstrapAssemblyCompletenessTest extends org.pangrova.server.coordinator.
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final HttpClient HTTP = HttpClient.newHttpClient();
 
-    private static com.sun.net.httpserver.HttpServer stubServer;
-    private static String stubCoordinatorUrl;
-
     private CoordinatorBootstrap coordinatorBootstrap;
     private org.pangrova.worker.bootstrap.WorkerBootstrap workerBootstrap;
 
     @org.junit.jupiter.api.io.TempDir
     java.nio.file.Path shuffleDirectory;
-
-    @BeforeAll
-    static void startStub() throws Exception {
-        stubServer = com.sun.net.httpserver.HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        stubServer.createContext("/v1/workers/register", ex -> {
-            ex.getRequestBody().readAllBytes();
-            byte[] response = "{\"status\":\"registered\",\"coordinator_epoch\":1}".getBytes();
-            ex.sendResponseHeaders(200, response.length);
-            ex.getResponseBody().write(response);
-            ex.getResponseBody().close();
-        });
-        stubServer.createContext("/v1/worker/heartbeat", ex -> {
-            ex.getRequestBody().readAllBytes();
-            byte[] response = "{\"status\":\"ok\",\"coordinator_epoch\":1}".getBytes();
-            ex.sendResponseHeaders(200, response.length);
-            ex.getResponseBody().write(response);
-            ex.getResponseBody().close();
-        });
-        stubServer.createContext("/v1/task-status/report", ex -> {
-            ex.getRequestBody().readAllBytes();
-            ex.sendResponseHeaders(200, 2);
-            ex.getResponseBody().write("ok".getBytes());
-            ex.getResponseBody().close();
-        });
-        stubServer.createContext("/v1/workers/", ex -> {
-            try (ex) {
-                ex.getRequestBody().readAllBytes();
-                if (!"DELETE".equals(ex.getRequestMethod())) {
-                    ex.sendResponseHeaders(405, -1);
-                    return;
-                }
-                byte[] response = "{\"status\":\"deregistered\",\"coordinator_epoch\":1}".getBytes(
-                        java.nio.charset.StandardCharsets.UTF_8);
-                ex.sendResponseHeaders(200, response.length);
-                ex.getResponseBody().write(response);
-            }
-        });
-        stubServer.start();
-        stubCoordinatorUrl = "http://127.0.0.1:" + stubServer.getAddress().getPort();
-    }
-
-    @AfterAll
-    static void stopStub() {
-        if (stubServer != null) {
-            stubServer.stop(0);
-        }
-    }
 
     @AfterEach
     void tearDown() {
@@ -185,11 +133,10 @@ class BootstrapAssemblyCompletenessTest extends org.pangrova.server.coordinator.
         CoordinatorBootstrapConfig config = new CoordinatorBootstrapConfig(
                 new CoordinatorBootstrapConfig.CoreConfig("coord-cb", 0, 30_000, org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole.COMBINED, "0.0.0.0"),
                 new CoordinatorBootstrapConfig.FeatureFlags(
-                        false, false, false, false, false, true, false, false),
+                        false, false, false, false, true, false, false),
                 CoordinatorBootstrapConfig.QueryConfig.defaults(),
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                null, null, null);
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null);
         coordinatorBootstrap = new CoordinatorBootstrap(withControlAuthentication(config));
         coordinatorBootstrap.start();
 
@@ -228,9 +175,7 @@ class BootstrapAssemblyCompletenessTest extends org.pangrova.server.coordinator.
     @Test
     void governanceLineageEmitterWiredWhenEnabled() throws Exception {
         try (ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap()) {
-            var source = org.pangrova.coordinator.testinfra.SharedPostgresContainer
-                    .migratedDataSource("governance_wiring");
-            wiring.startGovernance(buildAllModulesEnabled(), source, GovernanceBootstrapTestAuthority.bind(wiring, source));
+            wiring.startGovernance(buildAllModulesEnabled(), () -> LineageBackendConfiguration.createEmitter(null));
 
             assertThat(wiring.getLineageEmitter()).isNotNull();
         }
@@ -255,11 +200,10 @@ class BootstrapAssemblyCompletenessTest extends org.pangrova.server.coordinator.
         CoordinatorBootstrapConfig config = new CoordinatorBootstrapConfig(
                 new CoordinatorBootstrapConfig.CoreConfig("coord-sec", 0, 30_000, org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole.COMBINED, "0.0.0.0"),
                 new CoordinatorBootstrapConfig.FeatureFlags(
-                        false, true, false, false, false, false, false, false),
+                        false, true, false, false, false, false, false),
                 CoordinatorBootstrapConfig.QueryConfig.defaults(),
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                null, CoordinatorBootstrapConfig.SecurityConfig.noop(), null);
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), CoordinatorBootstrapConfig.SecurityConfig.noop(), null);
         coordinatorBootstrap = new CoordinatorBootstrap(withControlAuthentication(config));
         coordinatorBootstrap.start();
 
@@ -271,11 +215,10 @@ class BootstrapAssemblyCompletenessTest extends org.pangrova.server.coordinator.
         CoordinatorBootstrapConfig config = new CoordinatorBootstrapConfig(
                 new CoordinatorBootstrapConfig.CoreConfig("coord-ace", 0, 30_000, org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole.COMBINED, "0.0.0.0"),
                 new CoordinatorBootstrapConfig.FeatureFlags(
-                        false, true, false, false, false, false, false, false),
+                        false, true, false, false, false, false, false),
                 CoordinatorBootstrapConfig.QueryConfig.defaults(),
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                null, CoordinatorBootstrapConfig.SecurityConfig.noop(), null);
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), CoordinatorBootstrapConfig.SecurityConfig.noop(), null);
         coordinatorBootstrap = new CoordinatorBootstrap(withControlAuthentication(config));
         coordinatorBootstrap.start();
 
@@ -289,13 +232,10 @@ class BootstrapAssemblyCompletenessTest extends org.pangrova.server.coordinator.
     // ========================================================================
 
     @Test
-    void tenantResolverAndQuotaCheckerWiredWhenEnabled() {
-        try (ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap()) {
-            wiring.startTenant(buildAllModulesEnabled(), null);
-
-            assertThat(wiring.getTenantResolver()).isNotNull();
-            assertThat(wiring.getQuotaChecker()).isNotNull();
-        }
+    void tenantIsolationCannotUseAnUnauthenticatedDeployment() {
+        var disabled = CoordinatorBootstrapConfig.withDefaults("without-tenants", 0);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> SecurityBootstrap.meta(disabled, () -> null))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("tenant isolation");
     }
 
     // ========================================================================
@@ -305,7 +245,7 @@ class BootstrapAssemblyCompletenessTest extends org.pangrova.server.coordinator.
     @Test
     void streamingCdcRegistrationHandlerWiredWhenEnabled() {
         try (ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap()) {
-            wiring.startStreaming(buildAllModulesEnabled(), null);
+            wiring.startStreaming(buildAllModulesEnabled(), () -> null);
 
             assertThat(wiring.getCdcLifecycleManager()).isNotNull();
             assertThat(wiring.getMaintenanceScheduler()).isNotNull();
@@ -347,7 +287,8 @@ class BootstrapAssemblyCompletenessTest extends org.pangrova.server.coordinator.
     @Tag("native-required")
     void workerResourceManagerWiredAfterBootstrap() {
         workerBootstrap = org.pangrova.coordinator.testinfra.NativeWorkerLifecycleFixture.create(
-                new org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig("worker-res", 0, 0, stubCoordinatorUrl,
+                new org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig("worker-res", 0, 0,
+                        NativeWorkerMembership.UNUSED_REPORTER_URL,
                         org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS,
                         false, null, null, 0, false,
                         new org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig.RegistrationRetryConfig(1, 1, 1),
@@ -398,7 +339,8 @@ class BootstrapAssemblyCompletenessTest extends org.pangrova.server.coordinator.
     @Tag("native-required")
     void workerBootstrapWithAllComponentsStartsSuccessfully() {
         workerBootstrap = org.pangrova.coordinator.testinfra.NativeWorkerLifecycleFixture.create(
-                new org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig("worker-full", 0, 0, stubCoordinatorUrl,
+                new org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig("worker-full", 0, 0,
+                        NativeWorkerMembership.UNUSED_REPORTER_URL,
                         org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS,
                         false, null, null, 0, false,
                         new org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig.RegistrationRetryConfig(1, 1, 1),
@@ -418,7 +360,8 @@ class BootstrapAssemblyCompletenessTest extends org.pangrova.server.coordinator.
     @Tag("native-required")
     void workerBootstrapShutdownIsClean() {
         workerBootstrap = org.pangrova.coordinator.testinfra.NativeWorkerLifecycleFixture.create(
-                new org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig("worker-shutdown", 0, 0, stubCoordinatorUrl,
+                new org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig("worker-shutdown", 0, 0,
+                        NativeWorkerMembership.UNUSED_REPORTER_URL,
                         org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS,
                         false, null, null, 0, false,
                         new org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig.RegistrationRetryConfig(1, 1, 1),
@@ -442,11 +385,10 @@ class BootstrapAssemblyCompletenessTest extends org.pangrova.server.coordinator.
                         "coord-completeness", 0,
                         CoordinatorBootstrapConfig.CoreConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS, org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole.COMBINED, "0.0.0.0"),
                 new CoordinatorBootstrapConfig.FeatureFlags(
-                        false, true, false, true, true, true, true, true),
+                        false, true, true, true, true, true, true),
                 CoordinatorBootstrapConfig.QueryConfig.defaults(),
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                null, new CoordinatorBootstrapConfig.SecurityConfig(
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), new CoordinatorBootstrapConfig.SecurityConfig(
                         "OAUTH2",
                         "bootstrap-test-internal-secret", java.util.Map.of("issuerUri", issuerUri())), null);
     }

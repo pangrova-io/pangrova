@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from base64 import b64decode
+from base64 import b64decode, b64encode
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 from .client import Client, QueryBatchStream, _positive
 from ._arrow_ipc import require_ipc_output, CompleteIpcOutput, write_ipc_batches
-from .dataset_tensor import DatasetVariableTensorLayout, parse_tensor_layouts, parse_variable_tensor_layouts
+from .dataset_tensor import DatasetVariableTensorLayout, _binary_cell_views, parse_tensor_layouts, parse_variable_tensor_layouts
 from .errors import ProtocolError
 from .models import ResultEndpoint, integer, object_value, text
 from .dataset import (
@@ -746,8 +746,7 @@ def iter_dataset_tensor_batches(client_factory: Callable[[], Client], manifest: 
                     for layout in manifest.tensor_columns:
                         field = batch.column(positions[layout.column])
                         columns[layout.column] = tuple(
-                            layout.view(memoryview(scalar.as_buffer()) if scalar.is_valid else None)
-                            for scalar in field)
+                            layout.view(payload) for payload in _binary_cell_views(field))
                     yield None, None, columns
 
             with closing(views()) as batches:
@@ -777,6 +776,8 @@ def iter_dataset_variable_tensor_batches(
             for layout in layouts:
                 value_pos = stream.schema.get_field_index(layout.column)
                 shape_pos = stream.schema.get_field_index(layout.shape_column)
+                if value_pos < 0 or shape_pos < 0:
+                    raise ProtocolError("Variable tensor value or shape column is absent or ambiguous")
                 value_type = stream.schema.field(value_pos).type
                 shape_type = stream.schema.field(shape_pos).type
                 if (not (is_binary(value_type) or is_large_binary(value_type))
@@ -791,14 +792,14 @@ def iter_dataset_variable_tensor_batches(
                     columns = {}
                     for layout, value_pos, shape_pos in pairs:
                         data = []
-                        for value, shape in zip(batch.column(value_pos), batch.column(shape_pos), strict=True):
+                        for payload, shape in zip(_binary_cell_views(batch.column(value_pos)),
+                                                  batch.column(shape_pos), strict=True):
                             dimensions = None
                             if shape.is_valid:
                                 if len(shape.values) != len(layout.axes):
                                     raise ProtocolError("Variable tensor shape rank differs from its named axes")
                                 dimensions = tuple(shape.values.to_pylist())
-                            data.append(layout.view(memoryview(value.as_buffer()) if value.is_valid else None,
-                                                    dimensions))
+                            data.append(layout.view(payload, dimensions))
                         columns[layout.column] = tuple(data)
                     yield columns
 
@@ -845,13 +846,19 @@ def _empty_materialized_schema_stream(client: Client, manifest: MaterializedData
         raise ProtocolError("Invalid empty Dataset IPC encoding") from exc
     if len(payload) > max_bytes or sha256(payload).hexdigest() != evidence.get("ipcSha256"):
         raise ProtocolError("Empty Dataset IPC digest or byte size differs")
-    # Read just the schema message. Never decode a batch or silently accept another
-    # IPC stream after the terminator. Even an empty batch is not schema evidence.
+    if b64encode(payload).decode("ascii") != encoded:
+        raise ProtocolError("Expected canonical Base64 for the empty Dataset IPC schema")
+    # PyArrow also reads legacy framing. The published V1 format, like the Java
+    # reader, requires a continuation marker, one metadata message, and modern EOS.
+    continuation = b"\xff" * 4
+    if (len(payload) <= 16 or payload[:4] != continuation
+            or int.from_bytes(payload[4:8], "little") != len(payload) - 16
+            or payload[-8:] != continuation + b"\x00" * 4):
+        raise ProtocolError("Expected one framed Arrow IPC schema message followed by EOS")
     with BufferReader(payload) as source:
         try:
             message = ipc.read_message(source)
-            if (message.type != "schema" or source.tell() != len(payload) - 8
-                    or source.read(8) != b"\xff\xff\xff\xff\x00\x00\x00\x00"):
+            if message.type != "schema" or source.tell() != len(payload) - 8:
                 raise ProtocolError("Expected one Arrow IPC schema message followed by EOS")
             schema = ipc.read_schema(message)
         except (ValueError, OSError, EOFError, StopIteration) as exc:

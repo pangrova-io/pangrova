@@ -23,7 +23,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
-/** Actual PG/plugin/SDK DDL proves borrowed dispatcher identity, not production bootstrap or Native E2E. */
+/** Actual catalog/plugin/SDK DDL proves borrowed dispatcher identity, not production bootstrap or Native E2E. */
 class MetadataSharedDispatcherSdkIntegrationTest extends ContainerTestBase {
     @TempDir Path warehouse;
 

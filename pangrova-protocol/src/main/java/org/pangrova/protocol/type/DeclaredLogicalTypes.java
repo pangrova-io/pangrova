@@ -211,7 +211,11 @@ public final class DeclaredLogicalTypes {
         if (signature.parameters().size() <= index || signature.parameters().get(index).longValue() == null) {
             throw malformed(signature);
         }
-        return Math.toIntExact(signature.parameters().get(index).longValue());
+        long value = signature.parameters().get(index).longValue();
+        if (value < Integer.MIN_VALUE || value > Integer.MAX_VALUE) {
+            throw malformed(signature);
+        }
+        return (int) value;
     }
 
     private static void requireChildren(DeclaredType type, int count) {

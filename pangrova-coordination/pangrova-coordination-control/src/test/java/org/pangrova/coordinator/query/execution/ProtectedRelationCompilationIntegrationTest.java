@@ -14,7 +14,6 @@ import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.query.audit.QueryLineageCapture;
 import org.pangrova.coordinator.query.execution.security.SecurityPolicyApplier;
 import org.pangrova.coordinator.query.security.AccessControlEnforcer;
-import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.planner.analysis.PangrovaPlanner;
 import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.planner.security.ColumnMaskApplier;
@@ -30,10 +29,10 @@ import org.pangrova.security.api.mask.ColumnMask;
 import org.pangrova.security.mask.ColumnMaskingProcessor;
 import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
 import org.pangrova.security.api.rowfilter.RowPolicy;
-import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
-import org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore;
+import org.pangrova.testing.testkit.security.mask.InMemoryEnrichedColumnMaskStore;
+import org.pangrova.testing.testkit.security.policy.MutableGrantStore;
+import org.pangrova.testing.testkit.security.policy.InMemoryRoleStore;
+import org.pangrova.metadata.testinfra.CatalogPolicyRecords;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.testing.testkit.ContainerTestBase;
 
@@ -45,12 +44,12 @@ import java.util.Set;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Actual planning and PostgreSQL policy authority; not a Native execution test. */
+/** Actual planning and mutable policy authority; not a Native execution test. */
 class ProtectedRelationCompilationIntegrationTest extends ContainerTestBase {
 
-    private JdbcRowPolicyStore rowPolicies;
-    private JdbcColumnMaskStore masks;
-    private JdbcGrantStore grants;
+    private CatalogPolicyRecords rowPolicies;
+    private InMemoryEnrichedColumnMaskStore masks;
+    private MutableGrantStore grants;
     private QueryPipelineExecutor pipeline;
     private final QuerySession actor = new QuerySession(
             "protected-compilation", Map.of("catalog", "default", "schema", "default"),
@@ -61,15 +60,14 @@ class ProtectedRelationCompilationIntegrationTest extends ContainerTestBase {
 
     @BeforeEach
     void initializeAuthority() throws Exception {
-        var dataSource = SharedPostgresContainer.migratedDataSource("protected_compile");
-        var roles = new JdbcRoleStore(dataSource);
+        var roles = new InMemoryRoleStore();
         roles.createRole(Role.of("feature-reader"));
         roles.grantRoleToUser(UserRoleAssignment.of("alice", "feature-reader"));
-        grants = new JdbcGrantStore(dataSource);
+        grants = new MutableGrantStore();
         grants.addGrant(PrivilegeGrant.of("feature-reader", Privilege.SELECT,
                 "TABLE", "default", "default", "orders", null));
-        rowPolicies = new JdbcRowPolicyStore(dataSource);
-        masks = new JdbcColumnMaskStore(dataSource);
+        rowPolicies = new CatalogPolicyRecords();
+        masks = new InMemoryEnrichedColumnMaskStore();
         var authority = new DynamicRbacAccessControl(grants, roles,
                 new RowLevelSecurityFilter(rowPolicies), new ColumnMaskingProcessor(masks));
         var security = new SecurityPolicyApplier(compiler(), new AccessControlEnforcer(authority),

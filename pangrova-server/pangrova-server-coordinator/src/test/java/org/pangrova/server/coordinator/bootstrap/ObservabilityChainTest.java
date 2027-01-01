@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.testing.nativefixture.NativeWorkerMembership;
 import org.pangrova.config.file.FileStorageConfig;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -18,9 +19,7 @@ import org.pangrova.observability.sdk.tracing.otel.CurrentSpanIds;
 import org.pangrova.testing.testkit.constants.TestObservability;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.net.URI;
@@ -49,61 +48,11 @@ class ObservabilityChainTest extends org.pangrova.server.coordinator.testinfra.S
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final HttpClient HTTP = HttpClient.newBuilder().proxy(java.net.ProxySelector.of(null)).build();
 
-    private static com.sun.net.httpserver.HttpServer stubServer;
-    private static String stubCoordinatorUrl;
-
     private CoordinatorBootstrap coordinatorBootstrap;
     private WorkerBootstrap workerBootstrap;
 
     @org.junit.jupiter.api.io.TempDir
     java.nio.file.Path shuffleDirectory;
-
-    @BeforeAll
-    static void startStub() throws Exception {
-        stubServer = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
-        stubServer.createContext("/v1/workers/register", ex -> {
-            ex.getRequestBody().readAllBytes();
-            byte[] response = "{\"status\":\"registered\",\"coordinator_epoch\":1}".getBytes();
-            ex.sendResponseHeaders(200, response.length);
-            ex.getResponseBody().write(response);
-            ex.getResponseBody().close();
-        });
-        stubServer.createContext("/v1/worker/heartbeat", ex -> {
-            ex.getRequestBody().readAllBytes();
-            byte[] response = "{\"status\":\"ok\",\"coordinator_epoch\":1}".getBytes();
-            ex.sendResponseHeaders(200, response.length);
-            ex.getResponseBody().write(response);
-            ex.getResponseBody().close();
-        });
-        stubServer.createContext("/v1/task-status/report", ex -> {
-            ex.getRequestBody().readAllBytes();
-            ex.sendResponseHeaders(200, 2);
-            ex.getResponseBody().write("ok".getBytes());
-            ex.getResponseBody().close();
-        });
-        stubServer.createContext("/v1/workers/", ex -> {
-            try (ex) {
-                ex.getRequestBody().readAllBytes();
-                if (!"DELETE".equals(ex.getRequestMethod())) {
-                    ex.sendResponseHeaders(405, -1);
-                    return;
-                }
-                byte[] response = "{\"status\":\"deregistered\",\"coordinator_epoch\":1}"
-                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
-                ex.sendResponseHeaders(200, response.length);
-                ex.getResponseBody().write(response);
-            }
-        });
-        stubServer.start();
-        stubCoordinatorUrl = "http://127.0.0.1:" + stubServer.getAddress().getPort();
-    }
-
-    @AfterAll
-    static void stopStub() {
-        if (stubServer != null) {
-            stubServer.stop(0);
-        }
-    }
 
     @AfterEach
     void tearDownJUnit() {
@@ -257,7 +206,8 @@ class ObservabilityChainTest extends org.pangrova.server.coordinator.testinfra.S
     @Test
     @org.junit.jupiter.api.Tag("native-required")
     void workerBootstrapObservabilityPhaseCompletes() {
-        WorkerBootstrapConfig config = new WorkerBootstrapConfig("worker-obs-test", 0, 0, stubCoordinatorUrl,
+        WorkerBootstrapConfig config = new WorkerBootstrapConfig("worker-obs-test", 0, 0,
+                NativeWorkerMembership.UNUSED_REPORTER_URL,
                 WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS,
                 false, null, null, 0, false,
                 new WorkerBootstrapConfig.RegistrationRetryConfig(1, 1, 1), null, null,

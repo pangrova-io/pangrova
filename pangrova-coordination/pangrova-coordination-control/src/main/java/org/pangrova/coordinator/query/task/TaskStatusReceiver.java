@@ -97,7 +97,6 @@ public final class TaskStatusReceiver {
         writes.setWriteQualityGate(gate == null ? null : (parent, input) -> gate.apply(parent));
     }
 
-    /** Supplies the rows proved by the same elected attempt and immutable pre-commit intent. */
     public void setWriteQualityGateWithInput(
             BiFunction<ExecutionAnchor, Supplier<List<TypedRow>>, WriteQualityGate> gate) {
         writes.setWriteQualityGate(gate);
@@ -488,7 +487,7 @@ public final class TaskStatusReceiver {
                 report.queryId(), report.taskId(), report.workerId(), report.state(),
                 report.stageId(), report.reportSequence(), null,
                 new TaskStateEvent.ReportAuthority(owner.getOwnerIncarnation(), owner.getFencingToken()));
-        stateJournal.appendTaskEventSync(event);
+        stateJournal.observeTaskTerminal(event);
     }
 
     private static boolean isBackgroundTask(SubmitTaskRequest expectedRequest) {

@@ -2,6 +2,7 @@
 """Verify narrow evidence-backed classifications with the pinned SpotBugs Filter API."""
 
 import os
+import re
 from copy import deepcopy
 from pathlib import Path
 import subprocess
@@ -81,8 +82,47 @@ public final class ImmutableFilterBoundary {
         check(full, aiOwner, "<init>", aiParameters, "V", "taskAttempt", "[B", "EI_EXPOSE_REP2", false);
         check(full, aiOwner, "<init>", aiParameters, "V", "other", attemptType, "EI_EXPOSE_REP2", false);
         check(full, aiOwner, "<init>", aiParameters, "V", "taskAttempt", attemptType, "EI_EXPOSE_REP", false);
+        String generated = "org.pangrova.protocol.meta.v1.";
+        String generatedMessage = generated + "AnchorInstant";
+        String generatedDescriptor = generated + "MetaTypes";
+        String messageSignature = "()Lorg/pangrova/protocol/meta/v1/AnchorInstant;";
+        String descriptorSignature = "()Lcom/google/protobuf/Descriptors$FileDescriptor;";
+        command(full, generatedMessage, "getDefaultInstance", messageSignature, "MS_EXPOSE_REP", true);
+        command(full, generatedDescriptor, "getDescriptor", descriptorSignature, "MS_EXPOSE_REP", true);
+        command(full, generatedMessage, "getOther", messageSignature, "MS_EXPOSE_REP", false);
+        command(full, generatedMessage, "getDefaultInstance", "(I)Ljava/lang/Object;", "MS_EXPOSE_REP", false);
+        command(full, generatedMessage, "getDefaultInstance", messageSignature, "HARD_CODE_KEY", false);
+        command(full, generatedMessage, "getDefaultInstance", messageSignature, "SE_BAD_FIELD", false);
+        command(full, "org.pangrova.protocol.meta.v1.extra.Handwritten", "getDefaultInstance",
+                messageSignature, "MS_EXPOSE_REP", false);
+        command(full, "org.pangrova.metastore.client.MetaClient", "getDefaultInstance",
+                messageSignature, "MS_EXPOSE_REP", false);
+        command(full, "org.pangrova.metastore.api.MetaRoute", "getDescriptor",
+                descriptorSignature, "MS_EXPOSE_REP", false);
+        String strings = "Lcom/google/protobuf/LazyStringArrayList;";
+        for (String name : new String[]{"ManagedIcebergNamespaceNames", "ManagedIcebergTableNames"}) {
+            String message = generated + name;
+            candidateField(full, message, "names_", strings, "SE_BAD_FIELD", true);
+            candidateField(full, message + "$Builder", "names_", strings, "SE_BAD_FIELD", false);
+            candidateField(full, message, "namespace_", strings, "SE_BAD_FIELD", false);
+            candidateField(full, message, "names_", "Ljava/util/List;", "SE_BAD_FIELD", false);
+            candidateField(full, message, "names_", strings, "SE_BAD_FIELD_STORE", false);
+        }
+        String registration = generated + "WorkerRegistration";
+        String stage = generated + "WorkerStagePreparation";
+        candidateField(full, registration, "dataLocality_", strings, "SE_BAD_FIELD", true);
+        candidateField(full, stage, "allowedMimeTypes_", strings, "SE_BAD_FIELD", true);
+        candidateField(full, registration + "$Builder", "dataLocality_", strings, "SE_BAD_FIELD", false);
+        candidateField(full, stage + "$Builder", "allowedMimeTypes_", strings, "SE_BAD_FIELD", false);
+        candidateField(full, registration, "allowedMimeTypes_", strings, "SE_BAD_FIELD", false);
+        candidateField(full, stage, "dataLocality_", strings, "SE_BAD_FIELD", false);
+        candidateField(full, registration, "dataLocality_", "Ljava/util/List;", "SE_BAD_FIELD", false);
+        candidateField(full, stage, "allowedMimeTypes_", strings, "SE_BAD_FIELD_STORE", false);
+        candidateField(full, "org.pangrova.metastore.client.MetaClient", "dataLocality_", strings,
+                "SE_BAD_FIELD", false);
         verifyCandidatePaths(Filter.parseFilter(args[10]));
         verifyCandidatePaths(full);
+        verifyRegistryProjection(full);
         for (String line : java.nio.file.Files.readAllLines(java.nio.file.Path.of(args[4]))) {
             String[] part = line.split("\\\\|", -1);
             Filter borrowed = Filter.parseFilter(part[0]);
@@ -144,6 +184,43 @@ public final class ImmutableFilterBoundary {
         check(full, owner, "<init>", params, "V", "other", fieldType, "EI_EXPOSE_REP2", false);
     }
 
+    private static void verifyRegistryProjection(Filter filter) {
+        String owner = "org.pangrova.metastore.client.WorkerRegistryWatchProjection$";
+        String[][] rows = {
+            {"Route", "cluster", "", "com.google.protobuf.ByteString", "cluster", "com.google.protobuf.ByteString", "EI_EXPOSE_REP"},
+            {"Route", "<init>", "com.google.protobuf.ByteString,com.google.protobuf.ByteString,com.google.protobuf.ByteString,long,long,long", "void", "cluster", "com.google.protobuf.ByteString", "EI_EXPOSE_REP2"},
+            {"Route", "group", "", "com.google.protobuf.ByteString", "group", "com.google.protobuf.ByteString", "EI_EXPOSE_REP"},
+            {"Route", "<init>", "com.google.protobuf.ByteString,com.google.protobuf.ByteString,com.google.protobuf.ByteString,long,long,long", "void", "group", "com.google.protobuf.ByteString", "EI_EXPOSE_REP2"},
+            {"Route", "scope", "", "com.google.protobuf.ByteString", "scope", "com.google.protobuf.ByteString", "EI_EXPOSE_REP"},
+            {"Route", "<init>", "com.google.protobuf.ByteString,com.google.protobuf.ByteString,com.google.protobuf.ByteString,long,long,long", "void", "scope", "com.google.protobuf.ByteString", "EI_EXPOSE_REP2"},
+            {"Cursor", "sealedToken", "", "com.google.protobuf.ByteString", "sealedToken", "com.google.protobuf.ByteString", "EI_EXPOSE_REP"},
+            {"Cursor", "<init>", "org.pangrova.metastore.client.WorkerRegistryWatchProjection$Route,long,long,org.pangrova.metastore.client.WorkerRegistryWatchProjection$LogId,java.util.Optional,com.google.protobuf.ByteString", "void", "sealedToken", "com.google.protobuf.ByteString", "EI_EXPOSE_REP2"},
+            {"Lease", "staticSha256", "", "com.google.protobuf.ByteString", "staticSha256", "com.google.protobuf.ByteString", "EI_EXPOSE_REP"},
+            {"Lease", "<init>", "org.pangrova.metastore.client.WorkerRegistryWatchProjection$Fence,long,long,com.google.protobuf.ByteString,org.pangrova.metastore.client.WorkerRegistryWatchProjection$Lifecycle,java.time.Instant", "void", "staticSha256", "com.google.protobuf.ByteString", "EI_EXPOSE_REP2"},
+            {"StaticIdentity", "sha256", "", "com.google.protobuf.ByteString", "sha256", "com.google.protobuf.ByteString", "EI_EXPOSE_REP"},
+            {"StaticIdentity", "<init>", "org.pangrova.metastore.client.WorkerRegistryWatchProjection$Fence,long,com.google.protobuf.ByteString", "void", "sha256", "com.google.protobuf.ByteString", "EI_EXPOSE_REP2"},
+            {"StaticRecord", "digest", "", "com.google.protobuf.ByteString", "digest", "com.google.protobuf.ByteString", "EI_EXPOSE_REP"},
+            {"StaticRecord", "registration", "", "org.pangrova.protocol.meta.v1.WorkerRegistration", "registration", "org.pangrova.protocol.meta.v1.WorkerRegistration", "EI_EXPOSE_REP"},
+        };
+        for (String[] row : rows) {
+            String classname = owner + row[0];
+            String signature = SignatureUtil.createMethodSignature(row[2], row[3]);
+            int close = signature.indexOf(')');
+            String params = signature.substring(1, close), result = signature.substring(close + 1);
+            String fieldType = SignatureUtil.createFieldSignature(row[5]);
+            check(filter, classname, row[1], params, result, row[4], fieldType, row[6], true);
+            check(filter, classname + "Other", row[1], params, result, row[4], fieldType, row[6], false);
+            check(filter, classname, row[1] + "Other", params, result, row[4], fieldType, row[6], false);
+            check(filter, classname, row[1], params + "I", result, row[4], fieldType, row[6], false);
+            check(filter, classname, row[1], params, "[B", row[4], fieldType, row[6], false);
+            check(filter, classname, row[1], params, result, row[4] + "Other", fieldType, row[6], false);
+            check(filter, classname, row[1], params, result, row[4], "[B", row[6], false);
+            check(filter, classname, row[1], params, result, row[4], fieldType, "UNSAFE_HASH_EQUALS", false);
+        }
+        check(filter, owner + "StaticRecord", "<init>", "", "V", "registration",
+                "Lorg/pangrova/protocol/meta/v1/WorkerRegistration;", "EI_EXPOSE_REP2", false);
+    }
+
     private static void verifyCandidatePaths(Filter filter) {
         String owner = "org.pangrova.protocol.http.OrdinaryInitialCandidate";
         String field = "removedDataPaths_";
@@ -174,7 +251,7 @@ public final class ImmutableFilterBoundary {
         String type = "Ljavax/sql/DataSource;";
         for (String store : stores) {
             String owner = "org.pangrova.persistence.table.postgresql." + store;
-            check(full, owner, "<init>", type, "V", "dataSource", type, "EI_EXPOSE_REP2", true);
+            check(full, owner, "<init>", type, "V", "dataSource", type, "EI_EXPOSE_REP2", false);
             check(full, owner + "Other", "<init>", type, "V", "dataSource", type, "EI_EXPOSE_REP2", false);
             check(full, owner, "create", type, "V", "dataSource", type, "EI_EXPOSE_REP2", false);
             check(full, owner, "<init>", type + "I", "V", "dataSource", type, "EI_EXPOSE_REP2", false);
@@ -191,7 +268,7 @@ public final class ImmutableFilterBoundary {
         Filter full = Filter.parseFilter(path);
         String owner = "org.pangrova.persistence.security.postgresql.store.JdbcPolicyStoreBase";
         String signature = "(Ljavax/sql/DataSource;)V";
-        command(full, owner, "<init>", signature, "CT_CONSTRUCTOR_THROW", true);
+        command(full, owner, "<init>", signature, "CT_CONSTRUCTOR_THROW", false);
         command(full, owner + "Other", "<init>", signature, "CT_CONSTRUCTOR_THROW", false);
         command(full, owner, "create", signature, "CT_CONSTRUCTOR_THROW", false);
         command(full, owner, "<init>", "(Ljava/sql/Connection;)V", "CT_CONSTRUCTOR_THROW", false);
@@ -296,7 +373,7 @@ public final class ImmutableFilterBoundary {
         String writeParams = modelParams + "Lorg/pangrova/persistence/workflow/api/security/TableControlWriteAuthority;";
         String params = writeParams + "Lorg/pangrova/protocol/catalog/IcebergCompactionAdmission$FinalPublicationVerifier;";
         String sourceType = "Ljavax/sql/DataSource;";
-        check(full, owner, "<init>", params, "V", "dataSource", sourceType, "EI_EXPOSE_REP2", true);
+        check(full, owner, "<init>", params, "V", "dataSource", sourceType, "EI_EXPOSE_REP2", false);
         check(full, owner, "<init>", writeParams, "V", "dataSource", sourceType, "EI_EXPOSE_REP2", false);
         check(full, owner, "<init>", writeParams + "Ljava/util/function/Function;", "V", "dataSource", sourceType,
                 "EI_EXPOSE_REP2", false);
@@ -426,7 +503,52 @@ public final class ImmutableFilterBoundary {
 '''
 
 
+def verify_generated_meta_namespace(root):
+    """The filter is only valid while protoc alone owns the exact package."""
+    reserved = re.compile(r"\bpackage\s+org\s*\.\s*pangrova\s*\.\s*protocol"
+                          r"\s*\.\s*meta\s*\.\s*v1\s*;")
+    # Java translates Unicode escapes before recognizing comments and tokens.
+    # Conservatively normalize all such escapes; false positives deny only this
+    # generated-package reservation, not ordinary hand-written analysis.
+    escapes = re.compile(r"\\u+([0-9a-fA-F]{4})")
+    comments = re.compile(r"/\*.*?\*/|//[^\r\n]*", re.DOTALL)
+    for source in root.glob("**/src/main/java/**/*.java"):
+        relative = source.relative_to(root).as_posix()
+        text = escapes.sub(lambda match: chr(int(match[1], 16)), source.read_text(encoding="utf-8"))
+        text = comments.sub(" ", text)
+        if "/org/pangrova/protocol/meta/v1/" in relative or reserved.search(text):
+            raise RuntimeError(f"Handwritten Java in generated Meta v1 namespace: {source}")
+
+
+def verify_generated_meta_namespace_negative():
+    with tempfile.TemporaryDirectory(prefix="pangrova-generated-namespace-") as directory:
+        root = Path(directory)
+        source = root / "module/src/main/java/Other.java"
+        source.parent.mkdir(parents=True)
+        for declaration in ("package org.pangrova.protocol.meta.v1;",
+                            "package org /* a */ . pangrova.protocol.meta.v1;",
+                            r"p\u0061ckage org.pangrova.protocol.meta.\u00761;"):
+            source.write_text(declaration, encoding="utf-8")
+            try:
+                verify_generated_meta_namespace(root)
+            except RuntimeError:
+                continue
+            raise AssertionError(f"Handwritten declaration not rejected: {declaration}")
+        source.write_text("package org.pangrova.metastore.client;", encoding="utf-8")
+        verify_generated_meta_namespace(root)
+        reserved_path = source.parent / "org/pangrova/protocol/meta/v1/Other.java"
+        reserved_path.parent.mkdir(parents=True)
+        reserved_path.write_text("package other;", encoding="utf-8")
+        try:
+            verify_generated_meta_namespace(root)
+        except RuntimeError:
+            return
+        raise AssertionError("Reserved source path not rejected")
+
+
 def main():
+    verify_generated_meta_namespace(ROOT)
+    verify_generated_meta_namespace_negative()
     properties = ET.parse(ROOT / 'pom.xml').find('m:properties', NS)
     version = properties.find('m:spotbugs.version', NS).text
     repository = Path(os.environ.get('MAVEN_REPO_LOCAL', str(Path.home() / '.m2/repository')))
@@ -587,23 +709,20 @@ def main():
         registry_params = ','.join(('org.pangrova.persistence.table.api.provider.TableStores',
                                     deployment, 'org.pangrova.metadata.api.catalog.ConnectorHandleFactory',
                                     'org.pangrova.metadata.api.catalog.FederationHandleFactory', dispatcher))
-        sync_params = ','.join(('org.pangrova.persistence.catalog.api.projection.TableProjectionRepository',
-                               'org.pangrova.persistence.workflow.api.projection.MetadataProjectionTransactions',
-                               'org.pangrova.persistence.catalog.api.synchronization.MetadataSyncRepository',
-                               cache, dispatcher))
         registry = 'org.pangrova.metadata.catalog.registry.CatalogRegistry'
-        sync = 'org.pangrova.metadata.outbox.MetadataSyncService'
-        support = 'org.pangrova.persistence.catalog.postgresql.transaction.PostgresCatalogPersistenceBase'
         expected_projection_di = {
             (registry, registry_params, 'store', deployment),
             (registry, registry_params, 'eventDispatcher', dispatcher),
-            (sync, sync_params, 'cache', cache),
-            (sync, sync_params, 'eventDispatcher', dispatcher),
-            (support, 'javax.sql.DataSource', 'dataSource', 'javax.sql.DataSource'),
         }
+        # Never carry a retired storage suppression into a new authority.
+        for node in full_filter.getroot().iter():
+            for value in node.attrib.values():
+                name = value.replace(chr(92), '')
+                if any(key in name for key in ('.postgresql.', '.persistence.jdbc.', '.outbox.MetadataSyncService')):
+                    raise RuntimeError(f'Retired persistence suppression: {name}')
         projection_matches = [match for match in full_filter.getroot()
                               if any(child.tag.endswith('Class') and child.get('name') in
-                                     {registry, sync, support} for child in match)
+                                     {registry} for child in match)
                               and any(child.tag.endswith('Bug') and child.get('pattern') ==
                                       'EI_EXPOSE_REP2' for child in match)]
         actual_projection_di = set()
@@ -639,7 +758,7 @@ def main():
         borrowed_manifest.write_text('\n'.join(borrowed_cases), encoding='utf-8')
         jdbc_matches = [match for match in full_filter.getroot()
                         if any(child.tag.endswith('Class') and child.get('name', '').startswith(
-                            ('org.pangrova.client.jdbc.', 'org.pangrova.persistence.generation.postgresql.')) for child in match)
+                            'org.pangrova.client.jdbc.') for child in match)
                         and any(child.tag.endswith('Bug') and child.get('pattern') == 'SQL_INJECTION_JDBC'
                                 for child in match)]
         expected_jdbc = {
@@ -651,22 +770,8 @@ def main():
             for method, result in (('execute', 'boolean'), ('executeUpdate', 'int'))
             for params in ('java.lang.String,int', 'java.lang.String,int[]', 'java.lang.String,java.lang.String[]')
         }
-        expected_jdbc |= {
-            ('org.pangrova.persistence.generation.postgresql.job.PostgresGenerationOutputQueries', 'loadOutputsForPages', 'java.sql.Connection,java.lang.String,java.lang.String,java.util.List,java.lang.String', 'java.util.List'),
-            ('org.pangrova.persistence.generation.postgresql.job.PostgresGenerationOutputQueries', 'loadPublishedSourceSplits', 'java.sql.Connection,java.lang.String,java.lang.String,java.util.List', 'java.util.Map'),
-            ('org.pangrova.persistence.generation.postgresql.job.PostgresGenerationOutputQueries', 'loadSourceOutputs', 'java.sql.Connection,java.lang.String,java.lang.String,java.util.List,java.util.List', 'void'),
-            ('org.pangrova.persistence.generation.postgresql.job.PostgresGenerationOutputQueries', 'loadStoredSplits', 'java.sql.Connection,java.lang.String,java.lang.String,java.util.List,java.util.Map', 'void'),
-            ('org.pangrova.persistence.generation.postgresql.job.PostgresGenerationOutputQueries', 'loadSucceededPages', 'java.sql.Connection,java.lang.String,java.lang.String,java.util.List,java.lang.String', 'java.util.Set'),
-            ('org.pangrova.persistence.generation.postgresql.job.PostgresGenerationPageSelection', 'findPage', 'java.sql.Connection,java.lang.String,java.lang.String,java.lang.String,boolean', 'java.util.Optional'),
-            ('org.pangrova.persistence.generation.postgresql.job.PostgresGenerationPageSelection', 'selectClaimablePage', 'java.sql.Connection,org.pangrova.persistence.generation.postgresql.job.PostgresGenerationPageSelection$Selection', 'java.util.Optional'),
-            ('org.pangrova.persistence.generation.postgresql.job.PostgresGenerationPageSelection', 'selectClaimableCohort', 'java.sql.Connection,java.util.List,boolean', 'java.util.List'),
-            ('org.pangrova.persistence.generation.postgresql.exchange.PostgresGenerationStageExchangeStore', 'readLockedEvidence', 'java.sql.Connection,org.pangrova.persistence.generation.postgresql.execution.PostgresCurrentGenerationAuthority,java.lang.Integer,boolean', 'java.util.List'),
-            ('org.pangrova.persistence.generation.postgresql.job.PostgresGenerationJobStoreMappings', 'findJob', 'java.sql.Connection,java.lang.String,java.lang.String,boolean', 'java.util.Optional'),
-            ('org.pangrova.persistence.generation.postgresql.exchange.PostgresGenerationStageExchangeStore', 'findEvidence', 'java.sql.Connection,org.pangrova.generation.api.identity.GenerationJobKey,java.lang.String,boolean,boolean', 'java.util.Optional'),
-            ('org.pangrova.persistence.generation.postgresql.exchange.PostgresGenerationStageExchangeStore', 'insertEvidence', 'java.sql.Connection,org.pangrova.generation.api.identity.GenerationJobKey,java.lang.String,byte[],java.lang.String,boolean', 'void'),
-        }
         if len(jdbc_matches) != len(expected_jdbc):
-            raise RuntimeError(f'Expected {len(expected_jdbc)} exact JDBC forwarding/Artifact SQL classifications, got {len(jdbc_matches)}')
+            raise RuntimeError(f'Expected {len(expected_jdbc)} exact JDBC forwarding classifications, got {len(jdbc_matches)}')
         jdbc_cases = []
         actual_jdbc = set()
         for index, match in enumerate(jdbc_matches):
@@ -804,6 +909,7 @@ def main():
                         str(jdbc_manifest), str(ROOT / 'config/spotbugs/exclude-filter.xml'),
                         str(identity_manifest), str(metadata_manifest), str(vector_manifest),
                         str(candidate_classification)], check=True)
+    print('PASS: Meta generated singleton getters classified; seven changed boundaries and reserved namespace rejected.')
     print('PASS: generated candidate path field classified. Isolated and full filters reject six changed boundaries.')
     print('PASS: exact immutable hash classified; this Match rejects 8 changed-type/method/field/class/bug cases.')
     print('PASS: exact keytool runner classified; this Match rejects 7 class/method/signature/bug changes.')

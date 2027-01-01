@@ -35,13 +35,13 @@ public final class TenantQueryGuard {
     }
 
     /**
-     * Resolves tenant and checks quota. Returns the membership and tenant from that authority read.
+     * Resolve an active membership independently of the new execution's quota.
      * Fail-close: denies access when identity is null or has no tenant mapping.
      *
      * @throws AuthorizationDeniedException if there is no authenticated tenant membership
      * @throws TenantQuotaExceededException if quota exceeded or tenant inactive
      */
-    public ResolvedTenantContext checkAndResolve(UserIdentity identity) {
+    public ResolvedTenantContext resolveActiveTenant(UserIdentity identity) {
         if (identity == null) {
             LOG.warn("event=tenant_guard_deny reason=null_identity");
             throw new AuthorizationDeniedException(
@@ -57,7 +57,6 @@ public final class TenantQueryGuard {
         }
         ResolvedTenantContext tenant = ctx.get();
         requireActiveTenant(tenant);
-        enforceQuota(tenant);
         LOG.debug("Tenant resolved: tenantId={}, user={}", tenant.tenant().tenantId(), identity.principal());
         return tenant;
     }
@@ -69,7 +68,8 @@ public final class TenantQueryGuard {
         }
     }
 
-    private void enforceQuota(ResolvedTenantContext ctx) {
+    /** Check current usage against the same resolved tenant, without another authority read. */
+    public void requireQuota(ResolvedTenantContext ctx) {
         TenantUsage usage = usageProvider.getUsage(ctx.tenant().tenantId());
         QuotaCheckResult result = quotaChecker.checkBeforeSubmit(ctx.tenant().quota(), usage);
         if (!result.passed()) {

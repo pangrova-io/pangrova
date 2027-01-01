@@ -1,5 +1,6 @@
 package org.pangrova.query.api.session;
 
+import org.pangrova.common.client.query.SqlSessionProperties;
 import java.io.UncheckedIOException;
 import java.util.Objects;
 import java.util.Map;

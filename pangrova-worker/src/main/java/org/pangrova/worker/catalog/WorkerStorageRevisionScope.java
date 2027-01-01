@@ -244,6 +244,36 @@ public final class WorkerStorageRevisionScope {
         return sourceFileLocation(split, storage, ExactSourceReadContract.PAIMON_REVISION_PROFILE, tableRoot);
     }
 
+    /** The MRD table metadata may be opened only on the exact already selected local table route. */
+    public static ObjectLocation materializationReaderMetadata(DataSplit split, ObjectStoreExecutionBinding storage,
+            org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt receipt) {
+        var root = split.getIcebergExactTableRoot();
+        var route = sourceFileLocation(split, storage, ExactSourceReadContract.ICEBERG_REVISION_PROFILE, root);
+        var reference = receipt.revision();
+        var scheme = reference.provider().name().toLowerCase(java.util.Locale.ROOT);
+        org.pangrova.common.file.StorageObjectScope.object(scheme, root + "/metadata", receipt.uri());
+        route.requireRevisionPath(reference.provider(), reference);
+        if (!reference.matchesLocation(receipt.uri(), reference.sizeBytes())) {
+            throw new SecurityException("Materialization metadata differs from its exact admitted provider revision");
+        }
+        return route;
+    }
+
+    /** Independently verify an empty table's actual immutable metadata. No invented source split. */
+    public static ObjectLocation materializationEmptyMetadata(String root,ObjectStoreExecutionBinding storage,
+            org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt receipt) {
+        NativeStorageScopeResolver.requireLocation(storage,root);
+        var route=location(ExactSourceReadContract.ICEBERG_REVISION_PROFILE,root,storage,Map.of());
+        var ref=receipt.revision();
+        var scheme=ref.provider().name().toLowerCase(java.util.Locale.ROOT);
+        org.pangrova.common.file.StorageObjectScope.object(scheme,root+"/metadata",receipt.uri());
+        route.requireRevisionPath(ref.provider(),ref);
+        if (!ref.matchesLocation(receipt.uri(),ref.sizeBytes())) {
+            throw new SecurityException("Empty materialization metadata changed exact provider version");
+        }
+        return route;
+    }
+
     static ObjectLocation icebergEqualityFileLocation(DataSplit split, ObjectStoreExecutionBinding storage) {
         NativeStorageScopeResolver.requireLocation(storage, split.getIcebergExactTableRoot());
         return sourceFileLocation(split, storage, ExactSourceReadContract.ICEBERG_REVISION_PROFILE,

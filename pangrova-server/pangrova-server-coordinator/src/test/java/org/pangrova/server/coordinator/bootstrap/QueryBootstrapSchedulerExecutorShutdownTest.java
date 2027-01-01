@@ -1,6 +1,5 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
 
 import org.pangrova.observability.noop.NoOpTracingProvider;
 import org.junit.jupiter.api.Test;
@@ -19,14 +18,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 class QueryBootstrapSchedulerExecutorShutdownTest {
 
-    @Test
-    void shutdownTerminatesSchedulerExecutor() throws Exception {
-        CoordinatorBootstrapConfig config = CoordinatorBootstrapConfig.withDefaults("exec-shutdown-1", 0);
-        QueryBootstrap bootstrap = new QueryBootstrap(
-                config, new NoOpTracingProvider(), null, null, null,
-                new ModuleIntegrationBootstrap(), null, ModelAuthorityFixtures.models());
-
-        bootstrap.start();
+    static void checkShutdown(CoordinatorBootstrap owner) throws Exception {
+        var bootstrap = owner.runningQuery();
 
         // Force lazy creation of schedulerExecutor
         ScheduledExecutorService executor = bootstrap.schedulerExecutor();
@@ -35,7 +28,7 @@ class QueryBootstrapSchedulerExecutorShutdownTest {
         executor.execute(actualCallback::countDown);
         assertThat(actualCallback.await(3, TimeUnit.SECONDS)).isTrue();
 
-        bootstrap.shutdown();
+        owner.shutdown();
 
         assertThat(executor.isShutdown())
                 .as("schedulerExecutor should be shut down after QueryBootstrap.shutdown()")
@@ -53,7 +46,7 @@ class QueryBootstrapSchedulerExecutorShutdownTest {
         CoordinatorBootstrapConfig config = CoordinatorBootstrapConfig.withDefaults("exec-shutdown-2", 0);
         QueryBootstrap bootstrap = new QueryBootstrap(
                 config, new NoOpTracingProvider(), null, null, null,
-                new ModuleIntegrationBootstrap(), null, ModelAuthorityFixtures.models());
+                new ModuleIntegrationBootstrap());
 
         // Do NOT call start() — schedulerExecutor remains null
         // shutdown() should not throw

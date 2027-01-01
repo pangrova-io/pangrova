@@ -4,6 +4,7 @@ import org.pangrova.shuffle.server.enums.ShuffleAllocationState;
 
 import java.security.MessageDigest;
 import java.util.List;
+import java.util.UUID;
 
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.TaskAttemptId;
@@ -164,13 +165,23 @@ final class ShuffleServiceModel {
         }
     }
 
-    record PartitionPublication(FinalizedPartition partition, byte[] manifestRoot) {
+    record PartitionPublication(
+            FinalizedPartition partition,
+            byte[] manifestRoot,
+            List<UUID> nodeIds,
+            long rangeTargetBytes) {
+        PartitionPublication(FinalizedPartition partition, byte[] manifestRoot) {
+            this(partition, manifestRoot, List.of(), ShuffleReadRanges.TARGET_BYTES);
+        }
+
         PartitionPublication {
+            if (rangeTargetBytes <= 0) throw new IllegalArgumentException("Invalid shuffle range target");
             long total = Math.addExact(partition.committedLastSequence(), 1);
             if (total < 0 || manifestRoot.length != ShufflePartitionManifest.rootSize(total)) {
                 throw new IllegalArgumentException("manifest root does not match finalized partition");
             }
             manifestRoot = manifestRoot.clone();
+            nodeIds = List.copyOf(nodeIds);
         }
 
         @Override

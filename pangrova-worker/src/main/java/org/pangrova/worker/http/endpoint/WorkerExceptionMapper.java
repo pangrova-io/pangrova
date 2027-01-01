@@ -103,6 +103,10 @@ public final class WorkerExceptionMapper implements ExceptionMapper<Exception> {
         if (exception instanceof org.pangrova.worker.exception.ExecutionOwnerFenceException) {
             return 409;
         }
+        if (exception instanceof org.pangrova.worker.exception.TaskAdmissionAuthorityException authority) {
+            return authority.reason() == org.pangrova.worker.enums.TaskAdmissionAuthorityReason.DENIED
+                    ? 409 : 503;
+        }
         if (exception instanceof org.pangrova.worker.exception.TaskAdmissionException admission) {
             return switch (admission.reason()) {
                 case EXPIRED -> 408;

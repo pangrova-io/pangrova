@@ -305,11 +305,15 @@ public record IcebergCompactionAdmission(String principal, ConnectorMaintenanceR
 
     /** An SDK verified private candidate, never a catalog commit decision. */
     public record FinalCandidate(IcebergCatalogPublication.Request request, IcebergCatalogPublication.Evidence evidence,
-            IcebergCompactionTerminalEvidence terminal, String settlementSha256) {
+            IcebergCompactionTerminalEvidence terminal, String settlementSha256, String manifestListUri) {
         public FinalCandidate {
             Objects.requireNonNull(request);
             Objects.requireNonNull(evidence);
             Objects.requireNonNull(terminal);
+            if (manifestListUri == null || request.metadataUri().equals(manifestListUri)
+                    || evidence.selected().stream().noneMatch(o -> o.uri().equals(manifestListUri))) {
+                throw new IllegalArgumentException("SDK publication does not contain the current manifest list");
+            }
             Sha256Digests.requireSha256(settlementSha256, "Original Iceberg physical settlement");
             if (terminal.snapshotId() != evidence.snapshotId() || terminal.sequence() != evidence.sequence()
                     || !Sha256Digests.equalSha256(terminal.membershipDigest(), evidence.membershipDigest())) {

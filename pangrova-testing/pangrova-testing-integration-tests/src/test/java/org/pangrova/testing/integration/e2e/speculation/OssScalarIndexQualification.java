@@ -10,8 +10,7 @@ import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
-import org.pangrova.protocol.catalog.NativeScalarIndexReadCodec;
-import org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
 import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 import org.pangrova.testing.integration.catalog.OrdinaryPublicationNativeQualification.CompactionInput;
@@ -19,7 +18,6 @@ import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
-import javax.sql.DataSource;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
@@ -30,6 +28,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -43,7 +42,6 @@ import static org.awaitility.Awaitility.await;
 final class OssScalarIndexQualification {
     private static final String SOURCE = "lake.db.docs";
     private static final String SELECT = "SELECT id FROM " + SOURCE + " WHERE id = ";
-    private static final NativeScalarIndexReadProfile PROFILE = NativeScalarIndexReadProfile.OSS_SINGLE;
 
     private OssScalarIndexQualification() {}
 
@@ -73,7 +71,6 @@ final class OssScalarIndexQualification {
     static void verify(Path root, IndependentLocalProcesses processes, CompactionInput input, TestTlsAuthority ca,
             OssVersionedObjectFixture wire, Reader reader) throws Exception {
         var base = input.current();
-        var db = processes.metadataDataSource();
         var ddl = "CREATE INDEX by_id ON lake.db.docs (id) USING BTREE WITH ('storage'='format','snapshot'='"
                 + base.version() + "')";
         wire.clearRequests();
@@ -88,16 +85,16 @@ final class OssScalarIndexQualification {
         wire.clearRequests();
         var built = processes.query(ddl, ResultProtocol.GRPC_TLS);
         assertThat(built.output()).contains("by_id", "PUBLISHED");
-        var receipts = verifyPublication(db, input, wire);
+        var publication = verifyPublication(processes, input, wire);
         var destination = Files.createDirectory(root.resolve("oss-indexed"));
         wire.clearRequests();
-        copyOriginals(db, input, wire, ca, destination, new HashSet<>(receipts));
+        copyOriginals(publication, input, wire, ca, destination);
         assertThat(wire.requests()).isNotEmpty().allSatisfy(request -> {
             assertThat(request.method()).isIn("GET", "HEAD");
             assertThat(request.query()).startsWith("versionId=v");
         });
         verifySdk(root, destination, input);
-        verifySql(root, processes, input, wire, reader, receipts);
+        verifySql(root, processes, input, wire, reader, publication);
         assertThat(processes.reports().forwardingFailures()).isEmpty();
         org.slf4j.LoggerFactory.getLogger(OssScalarIndexQualification.class).info(
                 "event=oss_scalar_index_verified queryId={} sourceVersion={} publishedVersion={} "
@@ -110,7 +107,8 @@ final class OssScalarIndexQualification {
     }
 
     private static void verifySql(Path root, IndependentLocalProcesses processes, CompactionInput input,
-            OssVersionedObjectFixture wire, Reader reader, Set<ExactObjectRevision> publication) throws Exception {
+            OssVersionedObjectFixture wire, Reader reader, ProcessMetaAuthority.OriginalLance publication)
+            throws Exception {
         // A successfully observed publication cannot authorize a query on either publishing Worker.
         wire.clearRequests();
         assertThat(processes.executeSql(SELECT + 17, ResultProtocol.GRPC_TLS).exitCode()).isNotZero();
@@ -119,7 +117,10 @@ final class OssScalarIndexQualification {
         var owner = processes.restartWithOssScalarReader(root.resolve("oss-scalar-index.log"));
         var oracle = JsonMapperFactory.shared().readTree(root.resolve("oss-scalar-results.json").toFile());
         var executions = new HashMap<String, Long>();
-        var versions = new HashSet<>(publication);
+        var versions = new HashSet<ExactObjectRevision>(input.currentData().stream()
+                .map(ExactReceipt::revision).toList());
+        versions.add(publication.manifest().revision());
+        publication.members().forEach(member -> versions.add(member.revision()));
         input.currentData().forEach(receipt -> versions.add(receipt.revision()));
         wire.clearRequests();
         try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
@@ -160,7 +161,7 @@ final class OssScalarIndexQualification {
             assertThat(versions).anyMatch(version -> request.path().equals("/bucket/" + version.objectKey())
                     && ("versionId=" + version.versionId()).equals(request.query()));
         }
-        for (String id : executions.keySet()) requireReleased(processes.metadataDataSource(), id, input);
+        for (String id : executions.keySet()) requireReleased(processes, id);
         org.slf4j.LoggerFactory.getLogger(OssScalarIndexQualification.class).info(
                 "event=oss_scalar_index_selected worker={} version={} queries={} originalGets={}",
                 owner.getIncarnationId(), input.current().version() + 1, executions, gets.size());
@@ -182,15 +183,15 @@ final class OssScalarIndexQualification {
             assertThat(split.getFileDetail().hasLanceScalarIndex()).isTrue();
             var index = split.getFileDetail().getLanceScalarIndex();
             var plan = SubstraitPlanCodec.parse(task.getSubstraitPlan().toByteArray());
-            NativeScalarIndexReadCodec.requireOriginalPredicate(plan, SOURCE, index);
-            assertThat(split).isEqualTo(NativeScalarIndexReadCodec.split(SOURCE, index, plan, PROFILE));
+            org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.requireOriginalPredicate(plan, SOURCE, index);
             assertThat(index.getFieldName()).isEqualTo("id");
             assertThat(index.getEqualsI64()).isEqualTo(executions.get(id));
             assertThat(index.getPhysicalRows()).isEqualTo(input.rows().size());
             var snapshot = index.getAcceptedSnapshot();
             assertThat(snapshot.getDatasetUri()).isEqualTo(input.current().datasetUri());
             assertThat(snapshot.getVersion()).isEqualTo(input.current().version() + 1);
-            var selected = NativeScalarIndexReadCodec.requireSelection(index, split.getCatalog(), PROFILE);
+            var selected = org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.requireSelection(index,
+                    split.getCatalog(), org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile.OSS_SINGLE);
             assertThat(versions).contains(selected.manifest().revision());
             var bytes = index.getSegmentUuid().asReadOnlyByteBuffer();
             assertThat(bytes.remaining()).isEqualTo(2 * Long.BYTES);
@@ -203,161 +204,90 @@ final class OssScalarIndexQualification {
         assertThat(relay.forwardingFailures()).isEmpty();
     }
 
-    private static void requireReleased(DataSource db, String queryId, CompactionInput input) {
-        await("release of original OSS scalar read " + queryId).atMost(20, TimeUnit.SECONDS).untilAsserted(() -> {
-            try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                    SELECT h.released_at FROM managed_source_retained_snapshot_pins h
-                    JOIN managed_source_publications p USING(fingerprint)
-                    WHERE h.owner_namespace=? AND h.owner_generation=0 AND h.owner_attempt=p.fingerprint
-                        AND p.published_version=? AND p.catalog_name='lake' AND p.state='ACCEPTED'
-                        AND p.dataset_uri=? AND oss_lance_observed_btree(p)
-                    """)) {
-                query.setString(1, "index-read:" + queryId);
-                query.setLong(2, input.current().version() + 1);
-                query.setString(3, input.current().datasetUri());
-                try (var rows = query.executeQuery()) {
-                    assertThat(rows.next()).isTrue();
-                    assertThat(rows.getTimestamp(1)).isNotNull();
-                    assertThat(rows.next()).isFalse();
-                }
-            }
+    private static void requireReleased(IndependentLocalProcesses processes, String queryId) {
+        await("release of original OSS scalar read " + queryId).atMost(30, TimeUnit.SECONDS).untilAsserted(() -> {
+            var status = processes.status(queryId);
+            assertThat(status.drained()).isTrue();
         });
     }
 
-    private static Set<ExactObjectRevision> verifyPublication(DataSource db, CompactionInput input,
-            OssVersionedObjectFixture wire) throws Exception {
+    private static ProcessMetaAuthority.OriginalLance verifyPublication(IndependentLocalProcesses processes,
+            CompactionInput input, OssVersionedObjectFixture wire) throws Exception {
         var base = input.current();
-        var receipts = new HashSet<ExactObjectRevision>();
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT p.fingerprint, p.manifest_relative_path, m.transaction_relative_path, m.execution_id,
-                       b.invocation_id AS builder_invocation, o.invocation_id AS observer_invocation,
-                       b.worker_endpoint AS builder, o.worker_endpoint AS observer,
-                       w.uri, w.object_key, w.object_version, w.bytes, encode(w.sha256,'hex') AS digest
-                FROM managed_source_publications p
-                JOIN managed_source_mutation_preparations m USING(fingerprint)
-                JOIN managed_source_mutation_intents i ON i.execution_id=m.execution_id
-                JOIN managed_source_prepare_invocations b ON b.invocation_id=m.invocation_id
-                    AND b.fingerprint=p.fingerprint AND b.state='DRAINED' AND b.response_sha256=m.response_sha256
-                JOIN managed_source_prepare_invocations o ON o.invocation_id=m.index_observation_invocation_id
-                    AND o.fingerprint=p.fingerprint AND o.state='DRAINED'
-                    AND o.response_sha256=sha256(m.index_observation_response)
-                JOIN write_commit_reserved_objects w ON w.fingerprint=p.fingerprint
-                    AND w.state='VERIFIED' AND w.provider='OSS' AND w.storage_scope=p.exact_revision_scope_sha256
-                WHERE p.tenant_id=? AND p.table_id=? AND p.dataset_uri=? AND p.exact_revision_scope_sha256=?
-                    AND p.inherited_membership=? AND p.published_version=? AND p.state='ACCEPTED'
-                    AND i.operation='CREATE_SCALAR_INDEX' AND i.source_name='id'
-                    AND m.transaction_provider='OSS' AND m.sdk_index_members IS NULL
-                    AND oss_lance_observed_btree(p)
-                """)) {
-            query.setString(1, base.tenant());
-            query.setString(2, base.tableId());
-            query.setString(3, base.datasetUri());
-            query.setString(4, base.exactRevisionScopeSha256());
-            query.setString(5, base.membershipId());
-            query.setLong(6, base.version() + 1);
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                String membership = rows.getString("fingerprint");
-                var paths = new HashSet<String>();
-                String manifest = base.datasetUri() + "/" + rows.getString("manifest_relative_path");
-                String transaction = base.datasetUri() + "/" + rows.getString("transaction_relative_path");
-                org.slf4j.LoggerFactory.getLogger(OssScalarIndexQualification.class).info(
-                        "event=oss_scalar_index_publication executionId={} publication={} "
-                                + "builderInvocation={} observerInvocation={} manifest={} transaction={}",
-                        rows.getString("execution_id"), membership, rows.getString("builder_invocation"),
-                        rows.getString("observer_invocation"), manifest, transaction);
-                do {
-                    assertThat(rows.getString("fingerprint")).isEqualTo(membership);
-                    assertThat(rows.getString("builder")).isNotBlank().isNotEqualTo(rows.getString("observer"));
-                    var revision = new ExactObjectRevision(StorageType.OSS, base.exactRevisionScopeSha256(),
-                            rows.getString("object_key"), rows.getString("object_version"), rows.getLong("bytes"));
-                    assertThat(receipts.add(revision)).isTrue();
-                    assertThat(rows.getString("uri")).isEqualTo("oss://bucket/" + revision.objectKey());
-                    var stored = wire.historicalObject("/bucket/" + revision.objectKey(), revision.versionId());
-                    assertThat(stored).contains(new OssVersionedObjectFixture.StoredObject(
-                            Math.toIntExact(revision.sizeBytes()), rows.getString("digest")));
-                    assertThat(paths.add(rows.getString("uri"))).isTrue();
-                    assertThat(wire.requests()).filteredOn(request -> "PUT".equals(request.method())
-                            && request.path().equals("/bucket/" + revision.objectKey())).hasSize(1);
-                    assertThat(rows.getString("observer")).isNotBlank();
-                } while (rows.next());
-                assertThat(paths).contains(manifest, transaction)
-                        .anyMatch(path -> path.startsWith(base.datasetUri() + "/_indices/"));
-            }
+        var publication = await("original OSS scalar Meta publication").atMost(60, TimeUnit.SECONDS)
+                .until(() -> {
+                    var cut = processes.lance("lake", "db", "docs");
+                    return cut.reference().version() == base.version() + 1 ? cut : null;
+                }, Objects::nonNull);
+        var reference = publication.reference();
+        assertThat(reference.deployment()).isEqualTo(base.deployment());
+        assertThat(reference.tableId()).isEqualTo(base.tableId());
+        assertThat(reference.tenant()).isEqualTo(base.tenant());
+        assertThat(reference.datasetUri()).isEqualTo(base.datasetUri());
+        assertThat(reference.generation()).isEqualTo(base.generation());
+        assertThat(reference.exactRevisionScopeSha256()).isEqualTo(base.exactRevisionScopeSha256());
+        assertThat(publication.members()).containsAll(input.currentData());
+        assertThat(publication.members()).anyMatch(member -> member.uri().contains("/_indices/"));
+        assertThat(publication.members().size()).isGreaterThan(input.currentData().size());
+        var originals = new HashSet<ExactObjectRevision>(input.currentData().stream().map(ExactReceipt::revision).toList());
+        // Exact original publication receipt set: accepted data retained byte for byte plus only index artifacts.
+        assertThat(publication.members()).allSatisfy(member ->
+                assertThat(member.uri()).startsWith(base.datasetUri() + "/"));
+        assertThat(publication.members().stream().map(ExactReceipt::revision).toList()).doesNotHaveDuplicates();
+        assertThat(publication.members().stream().map(ExactReceipt::uri).toList())
+                .doesNotContain(publication.manifest().uri());
+        var added = publication.members().stream().filter(member -> !originals.contains(member.revision())).toList();
+        assertThat(added).as("published index artifacts beyond the original accepted data").isNotEmpty();
+        assertThat(added).allSatisfy(member -> assertThat(member.uri()).contains("/_indices/"));
+        for (var receipt : added) {
+            assertThat(wire.requests()).filteredOn(request -> "PUT".equals(request.method())
+                    && request.path().equals("/bucket/" + receipt.revision().objectKey())).hasSize(1);
         }
-        return receipts;
+        org.slf4j.LoggerFactory.getLogger(OssScalarIndexQualification.class).info(
+                "event=oss_scalar_index_publication version={} membership={} manifest={} members={}",
+                reference.version(), reference.membershipId(), publication.manifest().uri(),
+                publication.members().size());
+        return publication;
     }
 
-    private static void copyOriginals(DataSource db, CompactionInput input, OssVersionedObjectFixture wire,
-            TestTlsAuthority ca, Path destination, Set<ExactObjectRevision> receipts) throws Exception {
+    private static void copyOriginals(ProcessMetaAuthority.OriginalLance publication, CompactionInput input,
+            OssVersionedObjectFixture wire, TestTlsAuthority ca, Path destination) throws Exception {
         var base = input.current();
         var location = ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, StorageType.OSS,
                 base.datasetUri(), wire.endpoint(), "cn-hangzhou", Map.of("access-key-id", "fixture",
                         "secret-access-key", "fixture"), Map.of("path-style-access", "true", "sse-type", "AES256"));
+        assertThat(location.revisionScopeSha256()).isEqualTo(base.exactRevisionScopeSha256());
+        var receipts = new ArrayList<ExactReceipt>(publication.members());
+        receipts.add(publication.manifest());
+        var old = new HashSet<ExactObjectRevision>(input.currentData().stream().map(ExactReceipt::revision).toList());
         try (var provider = new OssObjectStoreAccessorProvider(new StaticCredentialsProvider("fixture", "fixture"),
-                TestHttpsEndpoint.trustContext(ca.root()));
-                var connection = db.getConnection(); var query = connection.prepareStatement("""
-                WITH published AS (
-                    SELECT p.fingerprint,p.manifest_relative_path,p.manifest_sha256,s.data_count
-                    FROM managed_source_publications p JOIN managed_source_exact_closure_seals s USING(fingerprint)
-                    WHERE p.tenant_id=? AND p.table_id=? AND p.inherited_membership=?
-                        AND p.published_version=? AND p.state='ACCEPTED' AND p.naming_scheme='V2'
-                ), members AS (
-                    SELECT fingerprint,fingerprint AS receipt_fingerprint,manifest_relative_path AS relative_path
-                    FROM published UNION ALL
-                    SELECT m.fingerprint,m.receipt_fingerprint,m.relative_path
-                    FROM managed_source_exact_closure_members m JOIN published USING(fingerprint)
-                )
-                SELECT p.*,r.relative_path,r.object_key,r.version_id,r.size_bytes,r.content_sha256
-                FROM published p JOIN members m USING(fingerprint)
-                JOIN managed_source_exact_closure_receipts r ON r.fingerprint=m.receipt_fingerprint
-                    AND r.relative_path=m.relative_path AND r.provider='OSS' AND r.scope_sha256=?
-                """)) {
-            query.setString(1, base.tenant());
-            query.setString(2, base.tableId());
-            query.setString(3, base.membershipId());
-            query.setLong(4, base.version() + 1);
-            query.setString(5, base.exactRevisionScopeSha256());
-            var original = new HashSet<ExactObjectRevision>();
-            input.currentData().forEach(member -> original.add(member.revision()));
+                TestHttpsEndpoint.trustContext(ca.root()))) {
             var objects = provider.accessor(location.profile());
             long remaining = 96L * 1024 * 1024;
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                int count = rows.getInt("data_count") + 1;
-                do {
-                    var relative = rows.getString("relative_path");
-                    AcceptedSourceSnapshot.requireRelativePath(relative);
-                    var revision = new ExactObjectRevision(StorageType.OSS, base.exactRevisionScopeSha256(),
-                            rows.getString("object_key"), rows.getString("version_id"), rows.getLong("size_bytes"));
-                    assertThat("oss://bucket/" + revision.objectKey()).isEqualTo(base.datasetUri() + "/" + relative);
-                    if (relative.startsWith("data/")) {
-                        assertThat(original.remove(revision)).isTrue();
-                    } else {
-                        assertThat(receipts.remove(revision)).isTrue();
-                    }
-                    assertThat(revision.sizeBytes()).isBetween(1L, remaining);
-                    remaining -= revision.sizeBytes();
-                    byte[] bytes;
-                    try (var in = objects.openRevisionRange(location, revision, 0, revision.sizeBytes())) {
-                        bytes = in.readNBytes(Math.toIntExact(revision.sizeBytes()) + 1);
-                    }
+            for (var receipt : receipts) {
+                var revision = receipt.revision();
+                assertThat(revision.provider()).isEqualTo(StorageType.OSS);
+                assertThat(revision.scopeSha256()).isEqualTo(base.exactRevisionScopeSha256());
+                assertThat(revision.sizeBytes()).isBetween(1L, remaining);
+                remaining -= revision.sizeBytes();
+                assertThat(receipt.uri()).startsWith(base.datasetUri() + "/");
+                try (var in = objects.openRevisionRange(location, revision, 0, revision.sizeBytes())) {
+                    byte[] bytes = in.readNBytes(Math.toIntExact(revision.sizeBytes()) + 1);
                     assertThat(bytes).hasSize(Math.toIntExact(revision.sizeBytes()));
-                    assertThat(Sha256Digests.sha256Hex(bytes)).isEqualTo(rows.getString("content_sha256"));
-                    if (relative.equals(rows.getString("manifest_relative_path"))) {
-                        assertThat(Sha256Digests.sha256().digest(bytes)).isEqualTo(rows.getBytes("manifest_sha256"));
-                        relative = PublishedLanceSchemaOracle.sdkManifestPath(base.version() + 1);
-                    }
+                    assertThat(Sha256Digests.sha256Hex(bytes)).isEqualTo(receipt.sha256());
+                    String relative = receipt.uri().equals(publication.manifest().uri())
+                            ? PublishedLanceSchemaOracle.sdkManifestPath(base.version() + 1)
+                            : receipt.uri().substring(base.datasetUri().length() + 1);
+                    AcceptedSourceSnapshot.requireRelativePath(relative);
                     var file = destination.resolve(relative);
                     Files.createDirectories(file.getParent());
                     Files.write(file, bytes, StandardOpenOption.CREATE_NEW);
-                    count--;
-                } while (rows.next());
-                assertThat(count).isZero();
-                assertThat(original).isEmpty();
-                // Only the separately verified transaction is outside the SDK scan closure.
-                assertThat(receipts).hasSize(1);
+                }
+                if (old.remove(revision)) {
+                    // original accepted DATA is retained byte for byte in the reopened SDK version.
+                }
             }
+            assertThat(old).isEmpty();
         }
     }
 

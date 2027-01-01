@@ -212,19 +212,6 @@
             <scope>test</scope>
         </dependency>
 
-        <dependency>
-            <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-metastore-catalog-postgresql</artifactId>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
-            <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-metastore-catalog-postgresql</artifactId>
-            <version>${project.version}</version>
-            <type>test-jar</type>
-            <classifier>external-iceberg-fixture</classifier>
-            <scope>test</scope>
-        </dependency>
     </dependencies>
 
     <build>

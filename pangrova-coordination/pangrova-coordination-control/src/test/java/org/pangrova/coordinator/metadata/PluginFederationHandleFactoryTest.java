@@ -45,11 +45,11 @@ class PluginFederationHandleFactoryTest {
                 new PluginFederationHandleFactory(getClass().getClassLoader(), new SecretResolverRegistry(),
                         new org.pangrova.metadata.cache.TieredMetadataCache());
 
-        MetadataBootstrap bootstrap = MetadataBootstrap.initialize(memoryTableStores(),
-                store, new org.pangrova.coordinator.metadata.UnsupportedTableProjectionRepository(), new org.pangrova.coordinator.metadata.UnsupportedMetadataProjectionTransactions(), new org.pangrova.coordinator.metadata.UnsupportedMetadataSyncRepository(), connectorFactory, federationFactory);
+        MetadataBootstrap bootstrap = TestMetadataBootstrap.connector(memoryTableStores(),
+                store, connectorFactory, federationFactory);
 
         assertThat(bootstrap.catalogRegistry()).isNotNull();
-        assertThat(bootstrap.metadataService()).isNotNull();
+        assertThat(TestMetadataBootstrap.metadataService(bootstrap)).isNotNull();
 
         bootstrap.shutdown();
         connectorFactory.shutdown();
@@ -66,8 +66,8 @@ class PluginFederationHandleFactoryTest {
                 new PluginFederationHandleFactory(getClass().getClassLoader(), new SecretResolverRegistry(),
                         new org.pangrova.metadata.cache.TieredMetadataCache());
 
-        MetadataBootstrap bootstrap = MetadataBootstrap.initialize(memoryTableStores(),
-                store, new org.pangrova.coordinator.metadata.UnsupportedTableProjectionRepository(), new org.pangrova.coordinator.metadata.UnsupportedMetadataProjectionTransactions(), new org.pangrova.coordinator.metadata.UnsupportedMetadataSyncRepository(), connectorFactory, federationFactory);
+        MetadataBootstrap bootstrap = TestMetadataBootstrap.connector(memoryTableStores(),
+                store, connectorFactory, federationFactory);
 
         assertThat(bootstrap.catalogRegistry().listCatalogNames()).contains("test_iceberg");
 
@@ -86,7 +86,7 @@ class PluginFederationHandleFactoryTest {
 
         PluginConnectorHandleFactory connectorFactory =
                 new PluginConnectorHandleFactory(getClass().getClassLoader(), new SecretResolverRegistry(), descriptor -> java.util.Optional.empty());
-        MetadataBootstrap bootstrap = MetadataBootstrap.initialize(memoryTableStores(), store, new org.pangrova.coordinator.metadata.UnsupportedTableProjectionRepository(), new org.pangrova.coordinator.metadata.UnsupportedMetadataProjectionTransactions(), new org.pangrova.coordinator.metadata.UnsupportedMetadataSyncRepository(), connectorFactory);
+        MetadataBootstrap bootstrap = TestMetadataBootstrap.connector(memoryTableStores(), store, connectorFactory);
 
         CatalogHandle handle = bootstrap.catalogRegistry().getCatalog("ice_cat");
         assertThat(handle.checkHealth()).isNotNull();

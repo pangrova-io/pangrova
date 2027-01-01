@@ -22,6 +22,11 @@ public final class SecretTemplates {
     private SecretTemplates() {
     }
 
+    /** True only for one unresolved secret reference, with no surrounding literal or second reference. */
+    public static boolean isReference(String value) {
+        return value != null && SECRET_PATTERN.matcher(value).matches();
+    }
+
     /**
      * Expands every reference exactly once. Ordinary text and provider-returned bytes
      * (including a literal template marker in a credential) pass through unchanged.

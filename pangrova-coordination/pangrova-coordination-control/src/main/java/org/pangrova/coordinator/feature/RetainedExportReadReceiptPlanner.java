@@ -13,7 +13,10 @@ import org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPo
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation.ReadCandidate;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
-import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
+import org.pangrova.coordinator.feature.TrainingDatasetStatementService.OrdinaryExportPlanner;
+import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation;
+import org.pangrova.connector.api.enums.ConnectorFormat;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ReadPlanningLimits;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
@@ -22,13 +25,14 @@ import org.pangrova.protocol.v2.DataSplit;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Optional;
 
 /** Bounded original retained vector metadata, explicitly separate from Native task admission. */
 final class RetainedExportReadReceiptPlanner {
     private RetainedExportReadReceiptPlanner() {}
 
     private record SourceContext(ConnectorSession session, RetainedCatalogDeployment deployment,
-            ObjectLocation route, AcceptedSourceSnapshotRef publication, NativeDatasetReadReceiptPort port) {
+            ObjectLocation route, AcceptedSourceSnapshotRef publication, OrdinaryExportPlanner planner) {
         private SourceContext {
             publication = AcceptedSourceSnapshotRef.newBuilder(publication).build();
         }
@@ -38,9 +42,14 @@ final class RetainedExportReadReceiptPlanner {
     }
 
     static List<DataSplit> prepare(Version version, List<SourceHoldStatus> members, List<ReadCandidate> candidates,
-            NativeReadReceiptPorts authorities, TrainingDatasetSourceRetention retention) {
-        var holds = new HashMap<String, DatasetSourceHold>();
-        members.forEach(member -> holds.put(member.hold().source().id(), member.hold()));
+            NativeReadReceiptPorts authorities, TrainingDatasetSourceRetention retention,
+            Optional<OrdinaryExportPlanner> ordinary) {
+        var holds = new HashMap<String, SourceHoldStatus>();
+        for (var member : members) {
+            if (holds.putIfAbsent(member.hold().source().id(), member) != null) {
+                throw new IllegalStateException("Repeated retained export source");
+            }
+        }
         var contexts = new HashMap<String, SourceContext>();
         long capacity = SplitPlanningBudget.DEFAULT_MAX_ENCODED_METADATA_BYTES;
         if (candidates.size() > capacity / NativeDatasetReadPlanCodec.MAX_METADATA_BYTES) {
@@ -50,10 +59,19 @@ final class RetainedExportReadReceiptPlanner {
         // Resolve the complete retained cohort before the first receipt planning call.
         for (var candidate : candidates) {
             var split = candidate.split();
-            var hold = java.util.Objects.requireNonNull(holds.get(split.getSourceId()), "Original retained source");
+            var member = java.util.Objects.requireNonNull(holds.get(split.getSourceId()), "Original retained source");
+            var hold = member.hold();
             DatasetSelectedSourceEvidence.requireSplit(hold, split);
+            boolean lance = ConnectorFormat.LANCE.formatName().equals(hold.source().format())
+                    && hold.source().location().startsWith("s3://");
+            if (lance != DurableSourceReadPreparation.ordinaryS3Lance(split)
+                    || lance && (candidate.page().isEmpty()
+                            || version.definition().strategy() != TrainingDatasetReadStrategy.MATERIALIZED)) {
+                throw new IllegalStateException("Ordinary Lance requires its original materialized export page");
+            }
+            candidate.projection().requireSplit(split);
             var source = contexts.computeIfAbsent(split.getSourceId(), ignored ->
-                    sourceContext(version, hold, authorities, retention, candidate.deadline()));
+                    sourceContext(version, member, authorities, retention, candidate, lance, ordinary));
             requireCurrent(candidate.deadline());
             requireOriginalPartition(version, hold, split, source);
         }
@@ -68,7 +86,9 @@ final class RetainedExportReadReceiptPlanner {
                 throw new IllegalStateException("Retained export exhausted its existing window metadata budget");
             }
             var limits = new ReadPlanningLimits(candidate.deadline(), grant);
-            var actual = source.port().planReadSplit(source.session(), split, candidate.projection(), limits);
+            var descriptor = source.deployment().descriptor();
+            requireCurrent(candidate.deadline());
+            var actual = source.planner().plan(descriptor, source.session(), candidate, limits);
             requireCurrent(candidate.deadline());
             DatasetSelectedSourceEvidence.requirePartitionReceipts(actual, source.route());
             source.deployment().verifyCurrent();
@@ -77,19 +97,36 @@ final class RetainedExportReadReceiptPlanner {
         return List.copyOf(selected);
     }
 
-    private static SourceContext sourceContext(Version version, DatasetSourceHold hold,
-            NativeReadReceiptPorts authorities, TrainingDatasetSourceRetention retention, long deadline) {
+    private static SourceContext sourceContext(Version version, SourceHoldStatus member,
+            NativeReadReceiptPorts authorities, TrainingDatasetSourceRetention retention, ReadCandidate candidate,
+            boolean lance, Optional<OrdinaryExportPlanner> ordinary) {
+        long deadline = candidate.deadline();
         requireCurrent(deadline);
+        var hold = member.hold();
         var session = TrainingDatasetSourceRetention.retainedSession(version, hold.source());
         var name = TrainingDatasetSourceRetention.name(hold.source());
         var deployment = retention.deployment(name, session, hold.catalogSha256());
+        if (lance) {
+            var planner = ordinary.orElseThrow(() ->
+                    new IllegalStateException("Missing ordinary Lance job receipt authority"));
+            // A current connector head cannot stand in for this held version after a later append.
+            // The first frozen partition fixes the publication for the entire source. Each partition
+            // is checked independently against the authorized Meta hold before the first SDK call.
+            retention.validate(version, member);
+            var route = DatasetNativePartitionPlan.retainedSourceRoute(deployment.descriptor(), hold.source().location());
+            var publication = candidate.split().getFileDetail().getScanPartition().getAcceptedSnapshot();
+            deployment.verifyCurrent();
+            return new SourceContext(session, deployment, route, publication, planner);
+        }
         var metadata = deployment.serving().getMetadata(session);
         var table = metadata.getTableHandle(session, new SchemaTableName(name.schema(), name.table()));
         if (table == null) throw new IllegalStateException("Retained source table disappeared");
         var selected = metadata.bindRead(session, table.withTimeTravelSnapshot(hold.source().snapshot()));
         // Existing connector MATERIALIZATION_INPUT capability is mandatory. An ordinary
         // snapshot or private metadata candidate cannot implicitly activate it.
-        retention.requireQualifiedReadUse(version, hold, selected);
+        TrainingDatasetSourceRetention.requireRetainedSnapshotUse(
+                metadata, session, selected, version.definition().strategy());
+        deployment.verifyCurrent();
         metadata.validateReadBinding(session, selected);
         if (!hold.readIdentity().equals(selected.sourceIdentity())
                 || selected.snapshotId().isEmpty()
@@ -105,7 +142,8 @@ final class RetainedExportReadReceiptPlanner {
                 () -> new IllegalStateException("Retained export lacks its original Native receipt authority"));
         deployment.verifyCurrent();
         requireCurrent(deadline);
-        return new SourceContext(session, deployment, route, publication, port);
+        return new SourceContext(session, deployment, route, publication, (catalog, connector, read, limits) ->
+                port.planReadSplit(connector, read.split(), read.projection(), limits));
     }
 
     private static void requireOriginalPartition(Version version, DatasetSourceHold hold, DataSplit split,

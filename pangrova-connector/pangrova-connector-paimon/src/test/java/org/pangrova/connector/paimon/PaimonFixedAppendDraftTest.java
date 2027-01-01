@@ -46,6 +46,7 @@ import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Real Paimon SDK output drafting, with the original immutable bucket slots resolved before writing. */
 class PaimonFixedAppendDraftTest {
@@ -105,6 +106,17 @@ class PaimonFixedAppendDraftTest {
                             .isEqualTo(exact.sha256());
                 }
             }
+            var reader = new PaimonSharedObjectFileIOTest.Owner(StorageType.S3, provider.store);
+            PaimonAppendReadback.verify(admission.allocation(), wire, location, () -> reader, () -> {});
+            assertThat(reader.closes()).isOne();
+            var first = receipt.results().get(0).outputs().get(0).object().revision();
+            provider.store.versions.get(first.versionId())[0] ^= 1;
+            var corrupt = new PaimonSharedObjectFileIOTest.Owner(StorageType.S3, provider.store);
+            assertThatThrownBy(() -> PaimonAppendReadback.verify(admission.allocation(), wire, location,
+                    () -> corrupt, () -> {})).isInstanceOf(java.io.IOException.class)
+                    .hasMessageContaining("Reserved object bytes differ");
+            assertThat(corrupt.closes()).isOne();
+            assertThat(provider.store.reservedPuts).isEqualTo(2);
             commitFixture(declared, prepared);
         }
         try (var remaining = Files.list(temp)) {
@@ -236,7 +248,7 @@ class PaimonFixedAppendDraftTest {
     private static void requireRetainedOwner(PaimonAppendSelection selected) throws Exception {
         var declaration = new org.pangrova.connector.api.metadata.SourceCatalogDeclaration(
                 selected.root().deployment(), "paimon",
-                java.util.Map.of("warehouse", "s3://bucket/warehouse", "metastore", "pangrova",
+                java.util.Map.of("warehouse", "s3://bucket/warehouse", "type", "meta",
                         "native.storage.s3.endpoint", "https://storage.example", "native.storage.s3.region", "region",
                         "native.storage.s3.path-style-access", "false", "native.storage.s3.tls-enabled", "true",
                         "native.storage.s3.access-key", "fixture", "native.storage.s3.secret-key", "secret"),

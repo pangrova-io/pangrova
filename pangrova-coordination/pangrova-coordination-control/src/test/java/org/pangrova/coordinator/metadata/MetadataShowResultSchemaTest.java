@@ -21,6 +21,11 @@ import org.pangrova.coordinator.result.CoordinatorResultBuffer;
 import org.pangrova.coordinator.result.CoordinatorResultService;
 import org.pangrova.coordinator.result.CoordinatorResultWriter;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority;
+import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogAccess;
+import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot;
+import org.pangrova.metadata.api.catalog.CatalogRootNames;
+import org.pangrova.metadata.api.exception.CatalogBackendException;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
@@ -48,6 +53,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.pangrova.coordinator.result.CoordinatorResultTestAccess.streamedRoot;
 import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
 
@@ -94,6 +100,128 @@ class MetadataShowResultSchemaTest {
         }
     }
 
+    @Test
+    void selectedRootNamesAndSqlShareTheExactRosterAndEmptyResult() throws Exception {
+        var first = selectedCatalog("lake");
+        var second = selectedCatalog("warehouse");
+        var roster = new RootRoster(List.of(first.name(), second.name()),
+                Map.of(first.name(), first, second.name(), second));
+        List<List<CatalogSnapshot>> observed = new ArrayList<>();
+        CatalogMetadataAuthority.CatalogProjection projection = (tenant, selected) -> {
+            assertThat(tenant).isEqualTo("tenant-a");
+            observed.add(List.copyOf(selected));
+        };
+        var names = CatalogRootNames.read(roster, projection, "tenant-a");
+        assertThat(names).containsExactly(first.name(), second.name());
+        assertThatThrownBy(() -> names.add("different")).isInstanceOf(UnsupportedOperationException.class);
+        var catalogs = new ShowCatalogsTask((tenant, principal) -> roster, projection);
+        var empty = new RootRoster(List.of(), Map.of());
+        assertThat(CatalogRootNames.read(empty, projection, "tenant-a")).isEmpty();
+        var emptyCatalogs = new ShowCatalogsTask((tenant, principal) -> empty, projection);
+        try (var results = new ResultHarness()) {
+            assertThat(results.execute(new ShowCatalogsStatement(), catalogs, List.of("catalog_name")))
+                    .containsExactly(List.of(first.name()), List.of(second.name()));
+            assertThat(results.execute(new ShowCatalogsStatement(), emptyCatalogs, List.of("catalog_name"))).isEmpty();
+        }
+        assertThat(observed).containsExactly(List.of(first, second), List.of(), List.of(first, second), List.of());
+
+        List<String> order = new ArrayList<>();
+        var checked = new RootRoster(roster.names(), roster.snapshots(), () -> order.add("live"));
+        var projected = CatalogRootNames.readProjected(checked, (tenant, selected) -> order.add("selected"),
+                "tenant-a", selected -> {
+                    order.add("render");
+                    return selected.stream().map(List::of).toList();
+                });
+        assertThat(projected).containsExactly(List.of(first.name()), List.of(second.name()));
+        assertThat(order).containsExactly("selected", "render", "live");
+    }
+
+    @Test
+    void incompleteRootRosterDoesNotBecomeAnEmptyOrPartialListing() {
+        var present = selectedCatalog("lake");
+        var incomplete = new RootRoster(List.of("lake", "warehouse"), Map.of("lake", present));
+        assertThatThrownBy(() -> CatalogRootNames.read(incomplete, (tenant, snapshots) -> {
+            throw new AssertionError("Incomplete listing must not reach result projection");
+        }, "tenant-a")).isInstanceOf(CatalogBackendException.class)
+                .hasMessage("Meta catalog roster changed during metadata read: warehouse");
+    }
+
+    @Test
+    void selectedNameDataRetainsOrderSpellingAndEmptyArrowShapes() throws Exception {
+        var schemas = List.of("Sales", "a.name", "older", "zeta");
+        var tables = List.of("orders_2", "Orders", "order-items");
+        var selectedSchemas = ShowDescribeExecutor.schemaNames(schemas, name -> !name.equals("older"));
+        var selectedTables = ShowDescribeExecutor.tableNames(tables, name -> true);
+        assertThat(selectedSchemas).containsExactly("Sales", "a.name", "zeta");
+        assertThat(selectedTables).containsExactlyElementsOf(tables);
+        assertThat(ShowDescribeExecutor.schemaNames(List.of(), name -> true)).isEmpty();
+        assertThat(ShowDescribeExecutor.tableNames(List.of(), name -> true)).isEmpty();
+        try (var results = new ResultHarness()) {
+            var schemaStatement = new ShowSchemasStatement("test_cat");
+            var tableStatement = new ShowTablesStatement(List.of("test_cat", "default"));
+            var showSchemas = new ShowSchemasTask((statement, session) ->
+                    ShowDescribeExecutor.schemaRows(schemas, name -> !name.equals("older")));
+            var showTables = new ShowTablesTask((statement, session) ->
+                    ShowDescribeExecutor.tableRows(tables, name -> true));
+            assertThat(results.execute(schemaStatement, showSchemas, List.of("schema_name")))
+                    .isEqualTo(selectedSchemas.stream().map(List::of).toList());
+            assertThat(results.execute(tableStatement, showTables, List.of("table_name")))
+                    .isEqualTo(selectedTables.stream().map(List::of).toList());
+            var emptySchemas = new ShowSchemasTask((statement, session) ->
+                    ShowDescribeExecutor.schemaRows(List.of(), ignored -> true));
+            var emptyTables = new ShowTablesTask((statement, session) ->
+                    ShowDescribeExecutor.tableRows(List.of(), ignored -> true));
+            assertThat(results.execute(schemaStatement, emptySchemas, List.of("schema_name"))).isEmpty();
+            assertThat(results.execute(tableStatement, emptyTables, List.of("table_name"))).isEmpty();
+        }
+    }
+
+    @Test
+    void unavailableNamesCannotProduceAPartialOrEmptySuccessfulListing() {
+        var names = List.of("first", "second");
+        java.util.function.Predicate<String> unavailable = name -> {
+            if (name.equals("second")) {
+                throw new IllegalStateException("Listing observation unavailable");
+            }
+            return true;
+        };
+        assertThatThrownBy(() -> ShowDescribeExecutor.schemaNames(names, unavailable))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Listing observation unavailable");
+        assertThatThrownBy(() -> ShowDescribeExecutor.tableNames(names, unavailable))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Listing observation unavailable");
+        assertThatThrownBy(() -> ShowDescribeExecutor.schemaRows(names, unavailable))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Listing observation unavailable");
+        assertThatThrownBy(() -> ShowDescribeExecutor.tableRows(names, unavailable))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Listing observation unavailable");
+    }
+
+    private static CatalogSnapshot selectedCatalog(String name) {
+        return new CatalogSnapshot(name, "inc-" + name, 1, "a".repeat(64),
+                "iceberg", "CONNECTOR", "ACTIVE", "SERVING", Set.of("tenant-a"));
+    }
+
+    /** Fixture of ordinary data already selected by a catalog observer, not a production authority. */
+    private record RootRoster(List<String> names, Map<String, CatalogSnapshot> snapshots, Runnable finish)
+            implements CatalogAccess {
+        private RootRoster(List<String> names, Map<String, CatalogSnapshot> snapshots) {
+            this(names, snapshots, () -> {});
+        }
+        @Override public List<String> visibleCatalogNames() { return names; }
+        @Override public Optional<CatalogSnapshot> catalog(String name) {
+            return Optional.ofNullable(snapshots.get(name));
+        }
+        @Override public void requireLive() { finish.run(); }
+        @Override public boolean canAccessCatalog(String catalog) { throw unused(); }
+        @Override public boolean canAccessSchema(String catalog, String schema) { throw unused(); }
+        @Override public boolean canShowSchemas(String catalog) { throw unused(); }
+        @Override public boolean canShowTables(String catalog, String schema) { throw unused(); }
+        @Override public boolean canShowColumns(String catalog, String schema, String table) { throw unused(); }
+        @Override public boolean canSelectTable(String catalog, String schema, String table) { throw unused(); }
+        private static UnsupportedOperationException unused() {
+            return new UnsupportedOperationException("Not a root catalog data operation");
+        }
+    }
+
     static QuerySession session(String id) {
         return new QuerySession(id, Map.of("catalog", "test_cat", "schema", "default"),
                 new UserIdentity("metadata-reader", Set.of(), Map.of(), Instant.EPOCH), "tenant-a",
@@ -121,7 +249,7 @@ class MetadataShowResultSchemaTest {
             var state = new QueryStateMachine();
             var factory = new MetadataExecutionFactory(Map.of(statement.getClass(), task));
             var dispatcher = new StatementDispatcher(new StatementDispatcherContext(service, List.of(factory), List.of(), null));
-            var result = dispatcher.executeDirect(statement, state, id, session(id));
+            var result = dispatcher.tryDispatch(state, statement, id, session(id)).toCompletableFuture().join();
             assertThat(result).isNotNull();
             assertThat(state.status().state()).isEqualTo(QueryState.FINISHED);
             assertThat(state.status().disposition()).isEqualTo(ResultDisposition.STREAM);

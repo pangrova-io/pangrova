@@ -15,6 +15,7 @@ package org.pangrova.coordinator.query.execution.dispatch.task;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
@@ -25,6 +26,7 @@ import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.query.dispatch.StatementResult;
 import org.pangrova.parser.api.ast.statement.ShowEmbeddingModelsStatement;
 import org.pangrova.ai.api.embedding.EmbeddingModelDescriptor;
+import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.security.api.identity.UserIdentity;
 
@@ -37,6 +39,10 @@ public final class ShowEmbeddingModelsTask implements MetadataTask<ShowEmbedding
     private static final List<String> COLUMN_NAMES = List.of(
             "name", "provider", "endpoint", "dimension", "max_batch_size", "version",
             "deployment_version", "deployment_signature_sha256");
+
+    private static final Map<String, PangrovaType> COLUMN_TYPES =
+            Map.of("dimension", PangrovaType.INTEGER, "max_batch_size", PangrovaType.INTEGER,
+                    "version", PangrovaType.INTEGER);
 
     private final EmbeddingModelRegistry registry;
 
@@ -68,6 +74,6 @@ public final class ShowEmbeddingModelsTask implements MetadataTask<ShowEmbedding
                             model.deploymentSignatureSha256())
                     .build());
         }
-        return new StatementResult(rows, COLUMN_NAMES, null, StatementCategory.SHOW);
+        return new StatementResult(rows, COLUMN_NAMES, null, StatementCategory.SHOW, COLUMN_TYPES);
     }
 }

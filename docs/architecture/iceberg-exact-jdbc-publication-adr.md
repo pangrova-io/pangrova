@@ -10,6 +10,15 @@ physical SDK PUT reservation, version acknowledgement and independent content ve
 V194 retains only a normalized selection of those same immutable slot IDs and the accepted
 metadata transition. It does not create a second write journal or duplicate provider receipts.
 
+The SDK keeps the complete write plan selected for each operation.
+Reservation, start, verification and recovery must match that plan,
+including the deployment, tenant, control table ID, native UUID,
+base snapshot, journal fingerprint and storage scope. A successful PUT
+first records its exact provider version against the original slot.
+If the plan changes, subsequent verification stops. Recovery can read
+and verify the acknowledged version under the original plan without
+submitting a second PUT.
+
 ## Qualified cohort
 
 A nonempty ordinary INSERT/append on a managed Iceberg v2 Parquet table, with uncompressed

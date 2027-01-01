@@ -1,0 +1,482 @@
+{{- if not .Values.candidateOnly }}{{ fail "explicit candidateOnly=true is required; production cutover is not qualified" }}{{ end }}
+{{- if not (regexMatch "^[^[:space:]@]+@sha256:[a-f0-9]{64}$" .Values.image) }}{{ fail "exact immutable Meta image digest required" }}{{ end }}
+{{- $n := len .Values.voters }}
+{{- if not (or (eq $n 3) (eq $n 5) (and (eq $n 1) .Values.allowSingleVoter)) }}{{ fail "choose 3 or 5 voters, or explicit single-voter development" }}{{ end }}
+{{- $profile := "root" }}
+{{- if gt $n 0 }}{{ $profile = default "root" (index .Values.voters 0).profile }}{{ end }}
+{{- range $v := .Values.voters }}
+{{- if ne (default "root" $v.profile) $profile }}{{ fail "one release cannot mix root and remote-only host profiles" }}{{ end }}
+{{- end }}
+{{- if not (has $profile (list "root" "remote")) }}{{ fail "explicit supported Meta host profile is required" }}{{ end }}
+{{- if or (empty .Values.dns.namespace) (empty .Values.dns.podLabels) }}{{ fail "explicit DNS workload selector required" }}{{ end }}
+{{- if eq $profile "root" }}
+{{- if or (empty .Values.providerCallback.namespace) (empty .Values.providerCallback.podLabels) }}{{ fail "explicit provider-admin namespace and workload selector required" }}{{ end }}
+{{- if empty .Values.provider.cidrs }}{{ fail "explicit narrowly scoped provider CIDRs required" }}{{ end }}
+{{- range .Values.provider.cidrs }}
+{{- if not (regexMatch "^[0-9a-fA-F:.]+/[1-9][0-9]{0,2}$" .) }}{{ fail "unbounded or malformed provider CIDR" }}{{ end }}
+{{- $mask := int (last (splitList "/" .)) }}
+{{- if or (and (contains ":" .) (ne $mask 128)) (and (not (contains ":" .)) (ne $mask 32)) }}{{ fail "candidate provider allowlist requires explicit host /32 or /128" }}{{ end }}
+{{- end }}
+{{- if or (lt (int .Values.provider.port) 1) (gt (int .Values.provider.port) 65535) }}{{ fail "invalid provider port" }}{{ end }}
+{{- if not (empty .Values.rootPeers.cidrs) }}{{ fail "root profile cannot declare remote root peer allowlists" }}{{ end }}
+{{- else }}
+{{- if empty .Values.rootPeers.cidrs }}{{ fail "explicit root peer host CIDRs required for remote-only hosts" }}{{ end }}
+{{- range .Values.rootPeers.cidrs }}
+{{- if not (regexMatch "^[0-9a-fA-F:.]+/[1-9][0-9]{0,2}$" .) }}{{ fail "unbounded or malformed root peer CIDR" }}{{ end }}
+{{- $mask := int (last (splitList "/" .)) }}
+{{- if or (and (contains ":" .) (ne $mask 128)) (and (not (contains ":" .)) (ne $mask 32)) }}{{ fail "remote root peer allowlist requires explicit host /32 or /128" }}{{ end }}
+{{- end }}
+{{- if or (lt (int .Values.rootPeers.port) 1) (gt (int .Values.rootPeers.port) 65535) }}{{ fail "invalid root peer port" }}{{ end }}
+{{- if or (not (empty .Values.provider.cidrs)) (not (empty .Values.providerCallback.namespace)) (not (empty .Values.providerCallback.podLabels)) }}{{ fail "remote-only profile cannot declare root provider callback or destination allowlists" }}{{ end }}
+{{- end }}
+{{- if lt (int .Values.terminationGracePeriodSeconds) 60 }}{{ fail "termination grace must cover actual configured graceful shutdown" }}{{ end }}
+{{- if gt (len .Release.Name) 30 }}{{ fail "release name too long for stable voter DNS" }}{{ end }}
+{{- $probeReady := .Values.probeReady | default dict }}
+{{- if not (regexMatch "^[1-9][0-9]{0,4}$" (toString (default 0 (get $probeReady "timeoutMs")))) }}{{ fail "probeReady.timeoutMs must be 1..10000" }}{{ end }}
+{{- if gt (int (get $probeReady "timeoutMs")) 10000 }}{{ fail "probeReady.timeoutMs must be 1..10000" }}{{ end }}
+{{- $probeTimeoutSeconds := add (div (add (int (get $probeReady "timeoutMs")) 999) 1000) 1 }}
+{{- $probeRoot := dict }}
+{{- $clients := .Values.clients | default list }}
+{{- if eq $profile "root" }}
+{{- $probeRoot = get $probeReady "root" | default dict }}
+{{- if not $probeRoot }}{{ fail "explicit probeReady.root readiness inputs required for root profile" }}{{ end }}
+{{- range $key := list "clusterHex" "groupHex" "scopeIdHex" }}
+{{- $value := default "" (get $probeRoot $key) }}
+{{- if or (not (regexMatch "^([0-9a-f]{2})+$" $value)) (gt (len $value) 256) }}{{ fail (printf "probeReady.root.%s must be bounded lowercase even hex" $key) }}{{ end }}
+{{- end }}
+{{- if ne (default "" (get $probeRoot "scopeIdHex")) "73797374656d2f726f6f742d6469726563746f72792f7631" }}{{ fail "probeReady.root.scopeIdHex must be the exact root directory scope" }}{{ end }}
+{{- range $key := list "ownerEpoch" "directoryRevision" "authorityEpoch" }}
+{{- if not (gt (int (default 0 (get $probeRoot $key))) 0) }}{{ fail (printf "probeReady.root.%s must be a positive integer" $key) }}{{ end }}
+{{- end }}
+{{- $probeCa := default "" (get $probeRoot "caPem") }}
+{{- $probeCert := default "" (get $probeRoot "clientCertificatePem") }}
+{{- $probeKey := default "" (get $probeRoot "clientPrivateKeyPem") }}
+{{- if ne $probeCa "/pangrova-meta-input/user-ca.pem" }}{{ fail "probeReady.root.caPem must be /pangrova-meta-input/user-ca.pem" }}{{ end }}
+{{- if ne $probeCert "/pangrova-meta-input/probe-cert.pem" }}{{ fail "probeReady.root.clientCertificatePem must be /pangrova-meta-input/probe-cert.pem" }}{{ end }}
+{{- if ne $probeKey "/pangrova-meta-input/probe-key.pem" }}{{ fail "probeReady.root.clientPrivateKeyPem must be /pangrova-meta-input/probe-key.pem" }}{{ end }}
+{{- range $client := $clients }}
+{{- if or (empty (default "" $client.namespace)) (empty $client.podLabels) }}{{ fail "explicit client namespace and pod selector required" }}{{ end }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" (default "" $client.namespace)) }}{{ fail "invalid client namespace selector" }}{{ end }}
+{{- end }}
+{{- else }}
+{{- if hasKey $probeReady "root" }}{{ fail "remote-only profile cannot declare root readiness probe inputs" }}{{ end }}
+{{- if gt (len $clients) 0 }}{{ fail "remote-only profile cannot declare client ingress selectors" }}{{ end }}
+{{- end }}
+{{- range $legacy := list "postgres" "postgresql" "zookeeper" "zk" "etcd" "jdbc" "recoveryDaemon" "recovery_daemon" "legacyPg" }}{{ if hasKey $.Values $legacy }}{{ fail (printf "legacy PostgreSQL/ZooKeeper/recovery-daemon setting %s is forbidden in zero-PG Meta deployment" $legacy) }}{{ end }}{{ end }}
+{{- $root := . }}
+{{- $names := dict }}
+{{- $secrets := dict }}
+{{- range $v := .Values.voters }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $v.name) }}{{ fail "invalid exact voter name" }}{{ end }}
+{{- if gt (len $v.name) 12 }}{{ fail "voter name too long" }}{{ end }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $v.secretName) }}{{ fail "invalid explicitly issued voter secret reference" }}{{ end }}
+{{- if or (hasKey $names $v.name) (hasKey $secrets $v.secretName) }}{{ fail "duplicate voter or shared credential Secret" }}{{ end }}
+{{- $_ := set $names $v.name true }}
+{{- $_ := set $secrets $v.secretName true }}
+{{- if eq $profile "root" }}
+{{- if not (has $v.mode (list "serve" "fresh-root" "resume-root" "root-recover")) }}{{ fail "explicit supported root Meta runtime mode is required" }}{{ end }}
+{{- if or (eq $v.mode "fresh-root") (eq $v.mode "resume-root") }}
+{{- if not (regexMatch "^[a-f0-9]{64}$" $root.Values.operatorSignerSha256Hex) }}{{ fail "independently supplied operator signer pin required" }}{{ end }}
+{{- if or (empty $v.bootstrapManifestSecret) (empty $v.bootstrapGenesisSecret) }}{{ fail "explicit original signed manifest and genesis Secrets required for fresh/resume" }}{{ end }}
+{{- if or (eq $v.bootstrapManifestSecret $v.secretName) (eq $v.bootstrapGenesisSecret $v.secretName) (eq $v.bootstrapManifestSecret $v.bootstrapGenesisSecret) }}{{ fail "bootstrap inputs and private voter credentials require separate Secret objects" }}{{ end }}
+{{- else }}
+{{- if or $v.bootstrapManifestSecret $v.bootstrapGenesisSecret }}{{ fail "ordinary serve/recovery never mounts fresh bootstrap inputs" }}{{ end }}
+{{- end }}
+{{- if $v.bootstrapTargetSecret }}{{ fail "root profile never mounts target bootstrap inputs" }}{{ end }}
+{{- else }}
+{{- if not (has $v.mode (list "serve" "fresh-target" "resume-target")) }}{{ fail "remote-only profile supports serve, fresh-target or resume-target only" }}{{ end }}
+{{- if or $v.bootstrapManifestSecret $v.bootstrapGenesisSecret }}{{ fail "remote-only profile never mounts root bootstrap inputs" }}{{ end }}
+{{- if or (eq $v.mode "fresh-target") (eq $v.mode "resume-target") }}
+{{- if empty $v.bootstrapTargetSecret }}{{ fail "explicit original signed target bootstrap Secret required for fresh/resume target" }}{{ end }}
+{{- if eq $v.bootstrapTargetSecret $v.secretName }}{{ fail "target bootstrap inputs and private voter credentials require separate Secret objects" }}{{ end }}
+{{- else }}
+{{- if $v.bootstrapTargetSecret }}{{ fail "ordinary serve never mounts fresh target bootstrap inputs" }}{{ end }}
+{{- end }}
+{{- end }}
+{{- if eq $profile "root" }}
+{{- if not (regexMatch "^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$" (default "" $v.probeTlsServerName)) }}{{ fail "root voters require explicit probeTlsServerName for real readiness" }}{{ end }}
+{{- if not (regexMatch "^[0-9a-f]{64}$" (default "" $v.probeServerLeafSha256Hex)) }}{{ fail "root voters require exact probeServerLeafSha256Hex for real readiness" }}{{ end }}
+{{- else }}
+{{- if or $v.probeTlsServerName $v.probeServerLeafSha256Hex }}{{ fail "remote-only profile uses probe-remote-ready and does not accept root probe TLS fields" }}{{ end }}
+{{- end }}
+{{- $name := printf "%s-%s" $root.Release.Name $v.name }}
+{{- $probeScript := "" }}
+{{- if eq $profile "root" }}
+{{- $probeScript = printf "exec /usr/local/bin/meta-server probe-ready \"https://127.0.0.1:9403\" \"%s\" \"%s\" \"%s\" \"%s\" \"%s\" \"%s\" \"%s\" \"%s\" %s %s %s %s" $v.probeTlsServerName $v.probeServerLeafSha256Hex (get $probeRoot "caPem") (get $probeRoot "clientCertificatePem") (get $probeRoot "clientPrivateKeyPem") (get $probeRoot "clusterHex") (get $probeRoot "groupHex") (get $probeRoot "scopeIdHex") (toString (get $probeRoot "ownerEpoch")) (toString (get $probeRoot "directoryRevision")) (toString (get $probeRoot "authorityEpoch")) (toString $root.Values.probeReady.timeoutMs) }}
+{{- else }}
+{{- $probeScript = printf "exec /usr/local/bin/meta-server probe-remote-ready /pangrova-meta-input/config.json \"$(cat /pangrova-meta-input/group-id.hex)\" \"$(cat /pangrova-meta-input/process-incarnation.hex)\" %s" (toString $root.Values.probeReady.timeoutMs) }}
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-peer
+  labels:
+    app.kubernetes.io/name: pangrova-meta
+    app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: pangrova-meta
+    app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
+    pangrova.io/voter: {{ $v.name | quote }}
+  ports:
+    - name: peer
+      port: 9402
+      targetPort: peer
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    app.kubernetes.io/name: pangrova-meta
+    app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
+spec:
+  serviceName: {{ $name }}-peer
+  replicas: 1
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: OnDelete
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pangrova-meta
+      app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
+      pangrova.io/voter: {{ $v.name | quote }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pangrova-meta
+        app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
+        pangrova.io/voter: {{ $v.name | quote }}
+        pangrova.io/profile: {{ $profile | quote }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ $root.Values.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      {{- if gt $n 1 }}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: pangrova-meta
+                  app.kubernetes.io/instance: {{ $root.Release.Name | quote }}
+              topologyKey: kubernetes.io/hostname
+      {{- end }}
+      initContainers:
+        - name: stage-private-input
+          image: {{ $root.Values.image | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              umask 077
+              # Kubernetes projected files are symlinks: copy only the exact
+              # named per-voter inputs into an owner-only real tmpfs directory.
+              {{- if eq $profile "root" }}
+              for name in config.json root-group.hex process-incarnation.hex peer-ca.pem peer-cert.pem peer-key.pem user-ca.pem user-cert.pem user-key.pem provider-ca.pem provider-admin-cert.pem provider-admin-key.pem probe-cert.pem probe-key.pem; do
+                test -s "/input/$name"
+                test "$(wc -c < "/input/$name")" -le 1048576
+                install -m 0600 "/input/$name" "/pangrova-meta-input/$name"
+              done
+              {{- if or (eq $v.mode "fresh-root") (eq $v.mode "resume-root") }}
+              for name in signed-manifest canonical-genesis; do
+                test -s "/input/$name"
+                test "$(wc -c < "/input/$name")" -le 524288
+                install -m 0600 "/input/$name" "/pangrova-meta-input/$name"
+              done
+              test "$(wc -c < /input/raw-operator-key)" -eq 32
+              install -m 0600 /input/raw-operator-key /pangrova-meta-input/raw-operator-key
+              {{- end }}
+              {{- else }}
+              for name in config.json group-id.hex process-incarnation.hex peer-ca.pem peer-cert.pem peer-key.pem; do
+                test -s "/input/$name"
+                test "$(wc -c < "/input/$name")" -le 1048576
+                install -m 0600 "/input/$name" "/pangrova-meta-input/$name"
+              done
+              {{- if or (eq $v.mode "fresh-target") (eq $v.mode "resume-target") }}
+              for name in root-created-term root-created-node root-created-index; do
+                test -s "/input/$name"
+                test "$(wc -c < "/input/$name")" -le 64
+                install -m 0600 "/input/$name" "/pangrova-meta-input/$name"
+              done
+              test -s "/input/signed-target-bootstrap"
+              test "$(wc -c < "/input/signed-target-bootstrap")" -le 548864
+              install -m 0600 "/input/signed-target-bootstrap" "/pangrova-meta-input/signed-target-bootstrap"
+              {{- end }}
+              {{- end }}
+          volumeMounts:
+            - name: issued-input
+              mountPath: /input
+              readOnly: true
+            - name: private-input
+              mountPath: /pangrova-meta-input
+      containers:
+        - name: meta
+          image: {{ $root.Values.image | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              {{- if eq $profile "root" }}
+              root="$(cat /pangrova-meta-input/root-group.hex)"
+              process="$(cat /pangrova-meta-input/process-incarnation.hex)"
+              for value in "$root" "$process"; do
+                test "${#value}" -le 256 && test "$(( ${#value} % 2 ))" -eq 0
+                case "$value" in ''|*[!0123456789abcdef]*) exit 1;; esac
+              done
+              {{- if or (eq $v.mode "fresh-root") (eq $v.mode "resume-root") }}
+              pin={{ $root.Values.operatorSignerSha256Hex | quote }}
+              test "${#pin}" -eq 64
+              case "$pin" in *[!0123456789abcdef]*) exit 1;; esac
+              exec /usr/local/bin/meta-server {{ $v.mode }} /pangrova-meta-input/config.json "$root" "$process" /pangrova-meta-input/signed-manifest /pangrova-meta-input/canonical-genesis /pangrova-meta-input/raw-operator-key "$pin"
+              {{- else }}
+              exec /usr/local/bin/meta-server {{ $v.mode }} /pangrova-meta-input/config.json "$root" "$process"
+              {{- end }}
+              {{- else }}
+              group="$(cat /pangrova-meta-input/group-id.hex)"
+              process="$(cat /pangrova-meta-input/process-incarnation.hex)"
+              for value in "$group" "$process"; do
+                test "${#value}" -le 256 && test "$(( ${#value} % 2 ))" -eq 0
+                case "$value" in ''|*[!0123456789abcdef]*) exit 1;; esac
+              done
+              {{- if or (eq $v.mode "fresh-target") (eq $v.mode "resume-target") }}
+              term="$(cat /pangrova-meta-input/root-created-term)"
+              node="$(cat /pangrova-meta-input/root-created-node)"
+              index="$(cat /pangrova-meta-input/root-created-index)"
+              for value in "$term" "$node" "$index"; do
+                test -n "$value" && test "${#value}" -le 20
+                case "$value" in ''|*[!0-9]*) exit 1;; esac
+              done
+              case "$index" in *[1-9]*) ;; *) exit 1;; esac
+              exec /usr/local/bin/meta-server {{ $v.mode }} /pangrova-meta-input/config.json "$group" "$process" /pangrova-meta-input/signed-target-bootstrap "$term" "$node" "$index"
+              {{- else }}
+              exec /usr/local/bin/meta-server {{ $v.mode }} /pangrova-meta-input/config.json "$group" "$process"
+              {{- end }}
+              {{- end }}
+          ports:
+            - name: peer
+              containerPort: 9402
+            {{- if eq $profile "root" }}
+            - name: user
+              containerPort: 9403
+            {{- end }}
+          # Genuine authenticated application readiness; liveness/startup only
+          # check the local peer listener and never require consensus quorum.
+          startupProbe:
+            tcpSocket:
+              port: peer
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            tcpSocket:
+              port: peer
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          readinessProbe:
+            exec:
+              command: ["/bin/sh", "-ec", {{ $probeScript | quote }}]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: {{ $probeTimeoutSeconds }}
+            failureThreshold: 3
+            successThreshold: 1
+          resources:
+            {{- toYaml $root.Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: private-input
+              mountPath: /pangrova-meta-input
+              readOnly: true
+            - name: data
+              mountPath: /pangrova-meta-data
+      volumes:
+        - name: issued-input
+          projected:
+            defaultMode: 288
+            sources:
+              - secret:
+                  name: {{ $v.secretName | quote }}
+                  items:
+                    {{- if eq $profile "root" }}
+                    {{- range (list "config.json" "root-group.hex" "process-incarnation.hex" "peer-ca.pem" "peer-cert.pem" "peer-key.pem" "user-ca.pem" "user-cert.pem" "user-key.pem" "provider-ca.pem" "provider-admin-cert.pem" "provider-admin-key.pem" "probe-cert.pem" "probe-key.pem") }}
+                    - key: {{ . | quote }}
+                      path: {{ . | quote }}
+                    {{- end }}
+                    {{- else }}
+                    {{- range (list "config.json" "group-id.hex" "process-incarnation.hex" "peer-ca.pem" "peer-cert.pem" "peer-key.pem") }}
+                    - key: {{ . | quote }}
+                      path: {{ . | quote }}
+                    {{- end }}
+                    {{- end }}
+              {{- if eq $profile "root" }}
+              {{- if or (eq $v.mode "fresh-root") (eq $v.mode "resume-root") }}
+              - secret:
+                  name: {{ $v.bootstrapManifestSecret | quote }}
+                  items:
+                    - key: signed-manifest
+                      path: signed-manifest
+                    - key: raw-operator-key
+                      path: raw-operator-key
+              - secret:
+                  name: {{ $v.bootstrapGenesisSecret | quote }}
+                  items:
+                    - key: canonical-genesis
+                      path: canonical-genesis
+              {{- end }}
+              {{- else }}
+              {{- if or (eq $v.mode "fresh-target") (eq $v.mode "resume-target") }}
+              - secret:
+                  name: {{ $v.bootstrapTargetSecret | quote }}
+                  items:
+                    - key: signed-target-bootstrap
+                      path: signed-target-bootstrap
+                    - key: root-created-term
+                      path: root-created-term
+                    - key: root-created-node
+                      path: root-created-node
+                    - key: root-created-index
+                      path: root-created-index
+              {{- end }}
+              {{- end }}
+        - name: private-input
+          emptyDir:
+            medium: Memory
+            sizeLimit: 32Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if $root.Values.storage.storageClassName }}
+        storageClassName: {{ $root.Values.storage.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $root.Values.storage.size | quote }}
+{{- end }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}-meta
+spec:
+  minAvailable: {{ add (div $n 2) 1 }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pangrova-meta
+      app.kubernetes.io/instance: {{ .Release.Name | quote }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-meta
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: pangrova-meta
+      app.kubernetes.io/instance: {{ .Release.Name | quote }}
+      pangrova.io/profile: {{ $profile | quote }}
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: pangrova-meta
+              app.kubernetes.io/instance: {{ .Release.Name | quote }}
+      ports:
+        - protocol: TCP
+          port: 9402
+    {{- if eq $profile "root" }}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.providerCallback.namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .Values.providerCallback.podLabels | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 9403
+    {{- range $client := $clients }}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $client.namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $client.podLabels | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 9403
+    {{- end }}
+    {{- else }}
+    - from:
+        {{- range .Values.rootPeers.cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.rootPeers.port }}
+    {{- end }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: pangrova-meta
+              app.kubernetes.io/instance: {{ .Release.Name | quote }}
+      ports:
+        - protocol: TCP
+          port: 9402
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.dns.namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .Values.dns.podLabels | nindent 14 }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- if eq $profile "root" }}
+    - to:
+        {{- range .Values.provider.cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.provider.port }}
+    {{- else }}
+    - to:
+        {{- range .Values.rootPeers.cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.rootPeers.port }}
+    {{- end }}

@@ -4,6 +4,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.config.constants.CoordinatorOptions;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.metadata.api.enums.CatalogType;
+import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
 import java.time.Duration;
 import java.nio.file.Path;
@@ -31,12 +35,15 @@ class CoordinatorCompactionDeploymentsTest {
     }
 
     @Test
-    void packagedLanceProviderIsOptInAndRequiresAnExplicitManifest() {
+    void packagedLanceProviderIsOptInAndRequiresAnExplicitManifest(@TempDir Path directory) throws Exception {
         var configuration = PangrovaConfiguration.fromYaml(Map.of(OPTION, "lance-static"));
         assertThatThrownBy(() -> PangrovaCoordinatorMain.configuredBootstrap(configuration, CONFIG))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("requires only manifest-file");
-        assertThat(PangrovaCoordinatorMain.configuredBootstrap(
-                PangrovaConfiguration.fromYaml(Map.of()), CONFIG).isStarted()).isFalse();
+        try (var tls = new TestTlsAuthority(directory)) {
+            var meta = queryHost(tls, directory);
+            assertThat(PangrovaCoordinatorMain.configuredBootstrap(meta,
+                    PangrovaCoordinatorMain.buildBootstrapConfig(meta)).isStarted()).isFalse();
+        }
     }
 
     @Test
@@ -91,7 +98,7 @@ class CoordinatorCompactionDeploymentsTest {
     }
 
     @Test
-    void acceptsIndependentTrustedOriginalRolesOnlyOnTheExistingQueryOwner(@TempDir Path directory) {
+    void acceptsIndependentTrustedOriginalRolesOnlyOnTheExistingQueryOwner(@TempDir Path directory) throws Exception {
         var calls = new AtomicInteger();
         var paimon = new PaimonOriginalSdkWriteDeployment((binding, tenant) -> {
             calls.incrementAndGet();
@@ -100,14 +107,17 @@ class CoordinatorCompactionDeploymentsTest {
         var iceberg = new IcebergOriginalSdkWriteDeployment((binding, tenant) -> {
             calls.incrementAndGet();
             return false;
-        }, directory.resolve("iceberg"), 1024);
-        var ordinary = PangrovaConfiguration.fromYaml(Map.of());
-        assertThat(PangrovaCoordinatorMain.configuredBootstrap(ordinary, CONFIG,
-                Optional.of(paimon), Optional.of(iceberg)).isStarted()).isFalse();
-        assertThat(PangrovaCoordinatorMain.configuredBootstrap(ordinary, CONFIG,
-                Optional.empty(), Optional.of(iceberg)).isStarted()).isFalse();
-        assertThat(PangrovaCoordinatorMain.configuredBootstrap(ordinary, CONFIG).isStarted()).isFalse();
-        assertThat(calls).hasValue(0);
+        }, 1024);
+        try (var tls = new TestTlsAuthority(directory)) {
+            var ordinary = queryHost(tls, directory);
+            var query = PangrovaCoordinatorMain.buildBootstrapConfig(ordinary);
+            assertThat(PangrovaCoordinatorMain.configuredBootstrap(ordinary, query,
+                    Optional.of(paimon), Optional.of(iceberg)).isStarted()).isFalse();
+            assertThat(PangrovaCoordinatorMain.configuredBootstrap(ordinary, query,
+                    Optional.empty(), Optional.of(iceberg)).isStarted()).isFalse();
+            assertThat(PangrovaCoordinatorMain.configuredBootstrap(ordinary, query).isStarted()).isFalse();
+            assertThat(calls).hasValue(0);
+        }
         var maintenance = PangrovaConfiguration.fromYaml(Map.of(CoordinatorOptions.COORDINATOR_ROLE.key(),
                 "maintenance"));
         var config = PangrovaCoordinatorMain.buildBootstrapConfig(maintenance);
@@ -127,6 +137,46 @@ class CoordinatorCompactionDeploymentsTest {
         assertThatThrownBy(() -> CoordinatorCompactionDeployments.prepare(configured, CONFIG, List.of(
                 provider, new Provider("incompatible", 1, unused -> deployment()))))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Invalid compaction");
+    }
+
+    private static PangrovaConfiguration queryHost(TestTlsAuthority tls, Path directory) throws Exception {
+        var ready = java.nio.file.Files.createDirectory(directory.resolve("ready")).toRealPath();
+        return PangrovaConfiguration.fromYaml(PangrovaCoordinatorMainTest.catalogWriterConfig(
+                tls, tls.issue("coordinator", "localhost", false),
+                tls.issue("issuer", "localhost", false), tls.issue("journal", "localhost", false),
+                tls.issue("writer", "localhost", false), ready));
+    }
+
+    @Test
+    void privateIcebergRoleChecksTheExactCatalogTenantAndRevision() {
+        var source = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
+                Map.of("type", "meta"), "", java.util.Set.of("tenant", "other"), "inc", 3);
+        var accepted = new IcebergOriginalSdkWriteDeployment((binding, tenant) ->
+                binding.getCatalogName().equals("lake") && binding.getCatalogRevision() == 3
+                        && binding.getCatalogIncarnationId().equals("inc") && tenant.equals("tenant"), 1024);
+        accepted.requireQualified(source, "tenant");
+        assertThatThrownBy(() -> accepted.requireQualified(source, "other")).isInstanceOf(SecurityException.class);
+        var changed = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
+                source.properties(), "", source.allowedTenants(), "inc", 4);
+        assertThatThrownBy(() -> accepted.requireQualified(changed, "tenant")).isInstanceOf(SecurityException.class);
+        var wildcard = new IcebergOriginalSdkWriteDeployment((binding, tenant) -> true, 1024);
+        assertThatThrownBy(() -> wildcard.requireQualified(source, "foreign")).isInstanceOf(SecurityException.class);
+    }
+
+    @Test
+    void privatePaimonRoleChecksTheExactCatalogTenantAndRevision(@TempDir Path drafts) {
+        var source = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
+                Map.of("type", "meta"), "", java.util.Set.of("tenant", "other"), "inc", 3);
+        var accepted = new PaimonOriginalSdkWriteDeployment((binding, tenant) ->
+                binding.getCatalogName().equals("lake") && binding.getCatalogRevision() == 3
+                        && binding.getCatalogIncarnationId().equals("inc") && tenant.equals("tenant"), drafts);
+        accepted.requireQualified(source, "tenant");
+        assertThatThrownBy(() -> accepted.requireQualified(source, "other")).isInstanceOf(SecurityException.class);
+        var changed = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
+                source.properties(), "", source.allowedTenants(), "inc", 4);
+        assertThatThrownBy(() -> accepted.requireQualified(changed, "tenant")).isInstanceOf(SecurityException.class);
+        var wildcard = new PaimonOriginalSdkWriteDeployment((binding, tenant) -> true, drafts);
+        assertThatThrownBy(() -> wildcard.requireQualified(source, "foreign")).isInstanceOf(SecurityException.class);
     }
 
     private static CoordinatorCompactionDeployment deployment() {

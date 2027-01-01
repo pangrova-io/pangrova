@@ -29,8 +29,23 @@ import java.util.Map;
 final class OrdinaryFileCustodyTestTransport implements AutoCloseable {
     private final RemoteTaskStatusReporter worker;
     private final HttpsServer server;
-    private final TestTlsAuthority.Identity clientIdentity;
-    private final java.nio.file.Path trustAnchor;
+    private final java.util.Optional<FilesForPeer> processFiles;
+
+    private record FilesForPeer(TestTlsAuthority.Identity client, java.nio.file.Path ca) {}
+
+    private record Identities(javax.net.ssl.SSLContext coordinator, javax.net.ssl.SSLContext worker,
+            java.security.cert.Certificate certificate, java.util.Optional<FilesForPeer> processFiles) {
+        static Identities issue(TestTlsAuthority ca) throws Exception {
+            var coordinator = ca.issue("custody-coordinator", "localhost", false);
+            var worker = ca.issue("custody-worker", "localhost", false);
+            try (var input = Files.newInputStream(worker.certificateChain())) {
+                return new Identities(PemMutualTls.context(coordinator.certificateChain(), coordinator.privateKey(), ca.root()),
+                        PemMutualTls.context(worker.certificateChain(), worker.privateKey(), ca.root()),
+                        CertificateFactory.getInstance("X.509").generateCertificate(input),
+                        java.util.Optional.of(new FilesForPeer(worker, ca.root())));
+            }
+        }
+    }
     private final String origin;
     private final java.util.concurrent.atomic.AtomicBoolean loseReply = new java.util.concurrent.atomic.AtomicBoolean();
     private final java.util.concurrent.atomic.AtomicBoolean loseRequest = new java.util.concurrent.atomic.AtomicBoolean();
@@ -74,16 +89,29 @@ final class OrdinaryFileCustodyTestTransport implements AutoCloseable {
             java.util.Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads,
             java.util.Optional<org.pangrova.coordinator.generation.GenerationMultipartEndpoint> multipart)
             throws Exception {
-        var coordinator = ca.issue("custody-coordinator", "localhost", false);
-        var client = ca.issue("custody-worker", "localhost", false);
-        clientIdentity = client;
-        trustAnchor = ca.root();
-        var coordinatorTls = PemMutualTls.context(coordinator.certificateChain(), coordinator.privateKey(), ca.root());
-        var workerTls = PemMutualTls.context(client.certificateChain(), client.privateKey(), ca.root());
-        final java.security.cert.Certificate expected;
-        try (var input = Files.newInputStream(client.certificateChain())) {
-            expected = CertificateFactory.getInstance("X.509").generateCertificate(input);
-        }
+        this(Identities.issue(ca), registry, assignment, exchange, paimonReads, icebergReads, multipart);
+    }
+
+    OrdinaryFileCustodyTestTransport(
+            org.pangrova.server.coordinator.bootstrap.MetaDatasetExportFixture.Multipart fixture,
+            OrdinaryFileCustodyExchange exchange, org.pangrova.coordinator.generation.GenerationMultipartEndpoint multipart)
+            throws Exception {
+        this(new Identities(fixture.coordinatorTls(), fixture.workerTls(), fixture.workerCertificate(),
+                        java.util.Optional.empty()),
+                fixture.registry(), fixture.worker(), exchange, java.util.Optional.empty(), java.util.Optional.empty(),
+                java.util.Optional.of(multipart));
+    }
+
+    private OrdinaryFileCustodyTestTransport(Identities identities, WorkerRegistry registry,
+            WorkerRegistrationIdentity assignment, OrdinaryFileCustodyExchange exchange,
+            java.util.Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads,
+            java.util.Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads,
+            java.util.Optional<org.pangrova.coordinator.generation.GenerationMultipartEndpoint> multipart)
+            throws Exception {
+        processFiles = identities.processFiles();
+        var coordinatorTls = identities.coordinator();
+        var workerTls = identities.worker();
+        var expected = identities.certificate();
         var receiver = CoordinatorTaskResource.FileCustody.registered(
                 Map.of(Sha256Digests.sha256Hex(expected.getEncoded()), assignment), registry,
                 Duration.ofMinutes(5), exchange, paimonReads, icebergReads, multipart);
@@ -205,11 +233,13 @@ final class OrdinaryFileCustodyTestTransport implements AutoCloseable {
 
     /** The independent actual Worker process receives only the existing isolated fixture's enrolled TLS files. */
     void writePeerConfig(java.nio.file.Path destination) throws java.io.IOException {
+        var files = processFiles.orElseThrow(() ->
+                new IllegalStateException("In-process credentials cannot be exported"));
         var properties = new java.util.Properties();
         properties.setProperty("origin", origin);
-        properties.setProperty("certificate", clientIdentity.certificateChain().toString());
-        properties.setProperty("key", clientIdentity.privateKey().toString());
-        properties.setProperty("trust", trustAnchor.toString());
+        properties.setProperty("certificate", files.client().certificateChain().toString());
+        properties.setProperty("key", files.client().privateKey().toString());
+        properties.setProperty("trust", files.ca().toString());
         try (var out = Files.newOutputStream(destination)) {
             properties.store(out, null);
         }

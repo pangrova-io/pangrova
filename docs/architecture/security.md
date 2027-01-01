@@ -38,52 +38,35 @@ environment/file secrets and AWS KMS are separate implementation artifacts.
 OAuth2 owns its JJWT/Jackson/cache dependencies; KMS owns AWS configuration and SDK.
 `EncryptedData` and the `KeyManager` extension live in the SDK-free API.
 
-Security store ports belong to `pangrova-metastore-security-api`. Connection-bound
-current-role/grant/policy and model authority ports belong to `persistence-jdbc-api`.
-Their Connection is borrowed from the caller. `AuthorizationPublicationLock` specifies
-transaction-scoped acquisition without committing, rolling back or closing that connection.
-Core's deferred authorization and policy reader now receive their backend collaborators
-explicitly. Security Core's production dependency closure contains no persistence backend.
-Lock → current roles → grants → policy checks, and row validation before mask reads,
-remain in the original order. The Metadata adapter still selects the PostgreSQL readers;
-whole-workflow ownership and Server-only composition remain unfinished P5 work.
+Security store ports belong to `pangrova-metastore-security-api`.
+The access module evaluates deferred permissions against one borrowed
+authority view. The caller supplies the guard, role lookup, grants and
+policy observations for that view. Security checks the principal before
+acquiring the guard, resolves the current roles and grants, then validates
+row policies before reading masks. A failed observation aborts authorization.
+The access module neither opens a database connection nor owns the lifetime
+of the supplied view. Its runtime classpath does not require the internal
+JDBC API.
 
-`pangrova-metastore-security-postgresql` owns the extracted SQL readers, policy stores,
-audit writer, codecs and authorization gate. `pangrova-metastore-security-memory`
-contains the existing production Tenant implementation only. In-memory Role, static Grant
-and in-memory Mask are shared Testing Kit fixtures: they have no production startup path.
-Tenant now has one PostgreSQL implementation under `persistence.security.postgresql.tenant`.
-It stores definition, nullable quota, namespace restrictions and properties in `tenants`,
-and memberships in `tenant_user_memberships`. The former Metadata implementation and
-the unassembled normalized `tenant/tenant_quota/tenant_property/tenant_membership`
-implementation have been merged; the parallel table definitions are removed.
+When a deferred operation restores a principal without the original group
+claims, it cannot assume that a group-specific restriction is absent. Both
+raw and transformed replay fail if policy applicability is unknown. A direct
+assignment can establish applicability for transformed replay only while
+the current policy matches the recorded transformation. Revoking that
+assignment requires a new authorization decision.
 
-Tenant Store has no schema-creation method. Canonical migrations V1/V4/V103 initialize
-its tables, distinguish absent quota from explicit all-zero quota, and install authority
-mutation triggers before stores are used. Existing migration bytes remain unchanged.
-No old-table mapping, data-copy, dual-write or compatibility tool is provided.
-V104 initializes policy/audit tables and installs the authority, role-drop, storage-profile
-and file-space grant triggers. Policy stores no longer expose `initSchema`; the audit
-writer performs a read-only readiness check and fails if its schema is unavailable.
-The Coordinator applies the canonical bundle before constructing security services.
-Initialization for other domains is tracked separately; this change covers Security persistence.
-
-Both Tenant backends atomically upsert complete definitions and retain original creation
-metadata. PostgreSQL locks the authority mutation gate before its write, rolls back on
-SQL/runtime/error failures, and preserves rollback failures as suppressed exceptions.
-Membership resolution reads membership and tenant in one backend snapshot; stale removal
-for a former tenant cannot delete a reassigned membership. Memory filters ACTIVE tenants
-and uses one instance monitor, with no durability or cross-process guarantee.
-`TenantPersistenceException` belongs to the persistence contract and preserves the existing
-outward metastore error code; a commit exception does not prove rejection.
-
+MetaServer stores the authority records used by the Coordinator. A change
+to membership, roles or grants requires fresh authorization before a later
+write. A named resource can be recreated with a different identity. Consumers
+must check the original binding before applying an existing grant. If an
+authorization view is incomplete the operation fails closed.
 
 `SecurityPolicyEventPublisher` is a notification contract with no wired publisher
 implementation today. Empty row-policy and column-mask stores are test-only fixtures,
 never a production authorization fallback. The former SecurityStatementHandler/event bus
 mutation path has been removed. Production SQL privilege and tenant mutations are
-registered by `SecurityAdministrationBootstrap` and recheck current PostgreSQL authority;
-event delivery is not an alternative authorization path.
+registered by `SecurityAdministrationBootstrap` and recheck the current MetaServer authority.
+Event delivery cannot authorize access.
 
 The lightweight `pangrova-security-secrets` runtime owns template expansion and
 provider discovery for Coordinator, Worker, and AI. Its registry rejects duplicate
@@ -92,7 +75,7 @@ or blank prefixes. Prefixes are case-sensitive and installation takes effect at 
 Coordinator discovers authentication providers through `AuthenticatorFactory`, checks
 the contract version and validates the selected mechanism before the HTTP entry point
 accepts traffic. Anonymous mode is reserved for the built-in NOOP authenticator.
-Server selects the audit backend and wires PostgreSQL-backed RBAC. The AWS envelope
+Coordinator binds audit and SQL authorization to MetaServer. The AWS envelope
 encryption library records a logical format version. KMS owns physical key rotation.
 
 ## Public policy contracts
@@ -113,17 +96,14 @@ or an authorization decision. Planning and authorization remain mandatory downst
 
 ## Audit composition
 
-`org.pangrova.server.coordinator.assembly.security.audit.AuditWriterFactory` owns backend selection; audit contracts,
-Core emitters and JDBC writers do not depend on this assembly. A null/blank backend
-token defaults to LOG, while an unknown token is rejected. Explicit JDBC or COMPOSITE
-selection requires a DataSource and fails if it is absent, preserving the requested
-durability contract. Coordinator composition selects COMPOSITE when it has a metadata
-DataSource and explicitly selects LOG for an in-memory deployment. COMPOSITE writes
-to both structured logging and the JDBC audit store.
+The QUERY Coordinator requires a MetaServer audit writer. `AuditWriterFactory`
+mirrors each write to the structured `pangrova.audit` log. Only the operation
+receipt confirms persistence. An unavailable store surfaces a writer error even
+if the log line was emitted. There is no backend selector.
 
 ## 1. Security Architecture Overview
 
-![Security decision flow: request, authentication, authorization, policy evaluation, execution binding, audit, and PostgreSQL privilege administration](../../website/static/img/diagrams/security-flow.svg)
+![Security decision flow: request, authentication, authorization, policy evaluation, execution binding, audit, and privilege administration](../../website/static/img/diagrams/security-flow.svg)
 
 ---
 
@@ -600,189 +580,56 @@ Consumer contracts:
 
 ### 6.1 Audit Architecture
 
-![Audit Architecture](../../website/static/img/diagrams/generated/security-15-db00b7d998.svg)
+`AuditEventEmitter` submits events to a bounded asynchronous worker.
+The worker calls `MetaSecurityAudit` using the Coordinator's authenticated
+source route. MetaServer verifies current membership and the lease before
+applying a write and on each read page. The event store is internal to the
+deployment. It grants no SQL access or authority to query other users' history.
+
+A submission to the worker queue is not a persistence acknowledgement.
+Queue saturation can drop an event, and a failed write is reported independently
+of the original query. Operators should monitor the queue and writer errors.
 
 ### 6.2 Audit Event Model
 
-
-
-```java
-/**
- * Audit event
- */
-public class AuditEvent {
-    private final String eventId;             // UUID
-    private final AuditEventType eventType;
-    private final Instant timestamp;
-
-    // User information
-    private final String principal;
-    private final String clientIp;
-    private final String userAgent;
-
-    //
-    // Distributed tracing correlation (see observability.md §4)
-    private final String traceId;             // OpenTelemetry trace ID for cross-referencing with Jaeger
-    private final String spanId;              // OpenTelemetry span ID
-
-    // Query information
-    private final String queryId;
-    private final String sql;
-    private final String catalog;
-    private final String schema;
-
-    // Accessed objects
-    private final List<AccessedObject> accessedObjects;
-
-    // Result
-    private final boolean success;
-    private final String errorMessage;
-
-    // Resource consumption
-    private final long durationMs;
-    private final long rowsRead;
-    private final long rowsWritten;
-    private final long bytesRead;
-
-    // Extended attributes
-    private final Map<String, String> properties;
-}
-
-/**
- * Accessed object
- */
-public class AccessedObject {
-    private final ObjectType objectType;      // TABLE, VIEW, COLUMN
-    private final String catalog;
-    private final String schema;
-    private final String table;
-    private final Set<String> columns;
-    private final AccessType accessType;      // READ, WRITE, DDL
-}
-
-/**
- * Audit event types
- */
-public enum AuditEventType {
-    // Authentication
-    LOGIN_SUCCESS, LOGIN_FAILURE, LOGOUT, TOKEN_REFRESH,
-
-    // Authorization
-    ACCESS_DENIED, PRIVILEGE_CHECK,
-
-    // Query
-    QUERY_SUBMITTED, QUERY_COMPLETED, QUERY_FAILED, QUERY_CANCELLED,
-
-    // Data access
-    TABLE_READ, TABLE_WRITE, TABLE_DELETE,
-
-    // DDL
-    TABLE_CREATE, TABLE_DROP, TABLE_ALTER,
-    SCHEMA_CREATE, SCHEMA_DROP,
-    VIEW_CREATE, VIEW_DROP,
-
-    // Administration
-    USER_CREATE, USER_DROP, USER_ALTER,
-    ROLE_CREATE, ROLE_DROP, ROLE_GRANT, ROLE_REVOKE,
-    POLICY_CREATE, POLICY_DROP, POLICY_ALTER,
-    CONFIG_CHANGE
-}
-```
+`AuditEvent` records the event ID, type, timestamp, principal, client IP, trace
+and span IDs, optional query ID and SQL text, catalog, schema, accessed objects,
+success, error message, elapsed time, read counters and properties. For example,
+a table access records the table and columns under `accessedObjects`.
+A query lifecycle security event is separate from its terminal Query Journal
+record. The query ID correlates the two.
 
 ### 6.3 Audit Storage
 
+The security source scope stores each immutable event by ID with a secondary
+index ordered by descending timestamp and an ID tie-breaker. Both rows are
+committed in the same Raft operation. Repeating the same event preserves the
+original row. Reusing an ID with a different event is a conflict. A missing
+reply is resolved against the original operation. Snapshot validation checks
+both directions of the index and the common revision.
 
-
-```sql
--- Audit log table (PostgreSQL)
-CREATE TABLE audit_logs (
-    event_id VARCHAR(36) PRIMARY KEY,
-    event_type VARCHAR(50) NOT NULL,
-    event_time TIMESTAMP(6) NOT NULL,
-
-    -- User information
-    principal VARCHAR(255) NOT NULL,
-    client_ip VARCHAR(45),
-    user_agent VARCHAR(500),
-
-    --
-    -- Distributed tracing correlation
-    trace_id VARCHAR(32),                     -- OpenTelemetry trace ID (hex)
-    span_id VARCHAR(16),                      -- OpenTelemetry span ID (hex)
-
-    -- Query information
-    query_id VARCHAR(36),
-    sql_text TEXT,
-    sql_hash VARCHAR(64),                     -- SQL fingerprint
-
-    -- Accessed objects
-    catalog_name VARCHAR(255),
-    schema_name VARCHAR(255),
-    table_name VARCHAR(255),
-    accessed_columns JSON,
-
-    -- Result
-    success BOOLEAN NOT NULL,
-    error_code VARCHAR(50),
-    error_message TEXT,
-
-    -- Resource consumption
-    duration_ms BIGINT,
-    rows_read BIGINT,
-    rows_written BIGINT,
-    bytes_read BIGINT,
-
-    -- Extension
-    properties JSON,
-
-    -- Indexes
-    INDEX idx_time (event_time),
-    INDEX idx_principal (principal, event_time),
-    INDEX idx_query (query_id),
-    INDEX idx_table (catalog_name, schema_name, table_name, event_time),
-    INDEX idx_type (event_type, event_time)
-) PARTITION BY RANGE (UNIX_TIMESTAMP(event_time)) (
-    -- Partition by month, retain 12 months
-);
-
--- Audit log archival configuration
--- Hot data: PostgreSQL (30 days)
--- Warm data: Elasticsearch (90 days)
--- Cold data: HDFS/S3 (permanent)
-```
+Allow two source records per distinct event plus the normal receipt budget.
+The encoded event body is limited to 48 KiB. An oversized event fails without
+truncating the body. The structured log is a diagnostic mirror.
 
 ### 6.4 Audit Query API
 
-```sql
--- Query all operations of a given user
-SELECT * FROM audit_logs
-WHERE principal = 'alice'
-  AND event_time > NOW() - INTERVAL 7 DAY
-ORDER BY event_time DESC;
+Internal callers use `QueryableAuditEventWriter.query(AuditEventQuery)`.
+Principal and event type are exact optional filters. The time bounds are
+inclusive with nanosecond precision. Results start with the newest event.
+The default limit is 1,000 rows.
 
--- Query access records of a sensitive table
-SELECT principal, event_type, sql_text, event_time
-FROM audit_logs
-WHERE table_name = 'salaries'
-  AND event_time > NOW() - INTERVAL 30 DAY
-ORDER BY event_time DESC;
-
--- Query failed access attempts
-SELECT principal, client_ip, error_message, event_time
-FROM audit_logs
-WHERE success = FALSE
-  AND event_type = 'ACCESS_DENIED'
-  AND event_time > NOW() - INTERVAL 1 DAY;
-
--- Aggregate query volume per user
-SELECT principal, COUNT(*) as query_count,
-       SUM(rows_read) as total_rows_read
-FROM audit_logs
-WHERE event_type = 'QUERY_COMPLETED'
-  AND event_time > NOW() - INTERVAL 7 DAY
-GROUP BY principal
-ORDER BY query_count DESC;
+```java
+var query = new AuditEventQuery("alice", AuditEventType.ACCESS_DENIED,
+        startInclusive, endInclusive, 50);
+var events = writer.query(query);
 ```
+
+The `SourceAuthorityService.ReadSecurityAudit` RPC scans up to 32 index entries per page and returns up to
+eight matching events. The first page fixes an applied revision for the
+sweep. A later write with an older timestamp cannot appear in that sweep.
+Readers follow the continuation even across empty pages, and a failed page
+fails the read.
 
 ---
 
@@ -882,14 +729,6 @@ security:
   column-masking:
     enabled: true
     cache-ttl: 5m
-
-  # Audit
-  audit:
-    enabled: true
-    storage: postgresql  # postgresql, elasticsearch, kafka
-    postgresql:
-      url: jdbc:postgresql://localhost:5432/pangrova_audit
-    retention-days: 90
 
   # Encryption — proposed path: security.encryption.tls.* (see §7.2)
   #
@@ -1067,21 +906,17 @@ are not exposed by this SQL grammar. Existing roles and trusted bootstrap grants
 are provisioned through their existing administrative stores. No role name or IdP
 group name implicitly grants administrator authority.
 
-`SecurityAdministrationBootstrap` registers the SQL handlers for both supported
-and unavailable configurations, so disabled capability fails explicitly. Mutation
-is enabled only with configured authentication (OAuth2/LDAP) and PostgreSQL.
-Security-disabled and NOOP/bypass configurations cannot mutate privileges, even
-when a supplied identity happens to have a privileged role. The SQL adapter never
-constructs a Store or interprets an HTTP identity claim itself.
-
-`PrivilegeMutationRepository` owns a complete atomic operation. The PostgreSQL
-implementation takes the existing exclusive authorization transaction gate before
-reading current role membership and grants. Each requested privilege requires a
-containing OWNER or matching WITH GRANT OPTION. All recipients must be existing
-roles. The entire multi-role/multi-privilege statement, authorization revision and
-receipt/audit row commit together. Failures roll back the whole statement; there
-is no memory fallback. Namespace policy grants may precede discovery of external
-tables. Storage profile read grants retain the existing database existence guard.
+`SecurityAdministrationBootstrap` exposes privilege SQL on authenticated
+Coordinators with an active Meta authority. Security-disabled and bypass
+configurations cannot mutate privileges. A submitted GRANT or REVOKE binds
+the authenticated principal and tenant to the accepted query ID, statement
+digest, execution owner and expected authorization revision. The state
+machine checks current membership and scope before publishing any grants.
+Each requested privilege needs a covering OWNER or a grant with the grant
+option. All recipient roles must exist. One atomic write records the role
+changes, supporting grant relationships, authorization revision and
+principal's receipt. A conflict leaves the whole statement unapplied.
+A successful no-op records a receipt without advancing the revision.
 
 Each SQL-issued grant records a specific supporting grant. Independent grantors
 retain independent rows. RESTRICT (the default) rejects unresolved descendants;
@@ -1094,18 +929,14 @@ all table/column grants. Role membership is checked when issuing a grant; changi
 the issuing user's membership does not itself revoke grants already issued as
 that role. Dropping the role or its supporting grant removes their dependent grants.
 
-Initialization lives only in V105 of `pangrova-metastore-migrations`. The parent
-foreign key and mutation guard also prevent trusted low-level Store mutations
-from leaving orphan delegated privileges. Existing migrations are unchanged;
-there is no historical data migration, dual write or compatibility layer.
+Initial grants come from the signed deployment. MetaServer applies
+subsequent grants and revocations to those records in the tenant's scope.
+Other tenants do not acquire the changes through shared role names.
 
 The query UUID is the mutation request ID. A successful SQL result contains
 `request_id`, `authorization_revision`, `changed_grants`, and `recorded_at`.
-The repository returns the same durable outcome for same-ID, same-principal,
-same-payload replay; different content or principal is rejected. Commit
-acknowledgement loss raises `PrivilegeMutationOutcomeUnknownException`, retaining
-the request ID. Callers of the repository confirm by replaying that exact request,
-not by assigning a new ID. End users confirm with
+If the reply is lost, the client checks the original operation within its
+deadline. An unresolved outcome retains the request ID. Use
 `SHOW PRIVILEGE MUTATION '<request UUID>'`. Only the original authenticated
 principal can see the receipt, even after its delegation authority has been
 revoked. `CONFIRMED` carries the committed revision, count and timestamp.
@@ -1114,25 +945,13 @@ another principal); it is not proof of rollback. Storage read failures propagate
 rather than being reported as unconfirmed. A query failure alone is not proof
 that no privilege change committed.
 
-The built-in RBAC provider resolves the authenticated subject's effective roles
-and grants once during each protected plan authorization pass. The internal
-`ReadAuthorizationSubjectSource` contract connects that read to the Coordinator's
-PostgreSQL role store. The SELECT check, row filters and column masks use those
-same roles. The PostgreSQL read authority reads the current table identities,
-governance bindings, enabled row policies and column masks for the distinct
-authorized tables in one statement snapshot. The statement associates policy rows
-with the exact requested table, including when the query references it under
-multiple aliases. Governance tags apply to the stable table identity and the local
-catalog deployment is checked before applying the policies. A query without
-governed table reads skips role resolution.
-New compilations resolve current membership, grants and policies. The Coordinator
-requires the same authorization provider for admission and both policy
-transformations.
-
-Authorization readers use current database grants rather than process-local
-cached allow decisions. Subsequent checks on another coordinator observe the
-committed revoke. Compilation applies current policy before optimization; the
-legacy coordinator result-cache facade does not serve cached result bytes.
+For managed table reads the Coordinator binds each metadata target to the
+current catalog deployment, stable table UUID, location and schema fingerprint.
+It checks the tenant and authorization revision before using the selected
+row policies, column masks and visible columns. Missing identity or a changed
+binding stops the read. Reusing a name cannot transfer an earlier table's
+policy to a different UUID. New compilations resolve the current grants and
+policies, so a second Coordinator observes a committed revoke.
 This does not promise cancellation of queries already admitted before revocation.
 
 ### Governed AI model authority
@@ -1164,10 +983,9 @@ Worker callback is therefore the same privilege the Coordinator checked at place
 and that field can no longer be decorative. Worker-side egress governance —
 `AI_MEDIA_EGRESS`, budgets, concurrency, secret resolution — is unchanged.
 
-Tests: `PrivilegeDdlParserTest`, `JdbcPrivilegeMutationRepositoryTest`, and
-`PrivilegeSqlExecutionTest` cover grammar/printing, real PostgreSQL transactions,
-current-role races, lost commit acknowledgement, audit rollback, dependency
-cleanup, production registration/dispatch, and cross-instance authority reads.
+Tests: `PrivilegeDdlParserTest`, `PrivilegeSqlExecutionTest`, and `SecurityBootstrapGrantsTest`
+cover grammar/printing, signed authority mutations, current-role races, dependency cleanup,
+production registration/dispatch, and cross-instance authority reads.
 `SqlPrivilegeAuthorityE2ETest` additionally submits GRANT/REVOKE/receipt SQL through
 HTTP, removes broad fixture authority before executing an actual Native query,
 proves the SQL-issued grant enables reads and a subsequent SQL revoke denies the

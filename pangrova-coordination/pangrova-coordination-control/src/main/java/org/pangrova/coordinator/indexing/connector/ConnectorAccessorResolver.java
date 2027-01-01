@@ -38,6 +38,7 @@ import java.util.Optional;
  */
 public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
 
+    private final org.pangrova.metadata.api.catalog.CatalogDescriptor selectedDeployment;
     private final CatalogRegistry catalogRegistry;
     private final ConnectorSession session;
     private final Optional<ScalarObjectStorage> objects;
@@ -47,11 +48,12 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
     }
 
     public ConnectorAccessorResolver(CatalogRegistry catalogRegistry, Optional<ScalarObjectStorage> objects) {
-        this(catalogRegistry, objects, null);
+        this(catalogRegistry, objects, null, null);
     }
 
     private ConnectorAccessorResolver(CatalogRegistry catalogRegistry, Optional<ScalarObjectStorage> objects,
-            ConnectorSession session) {
+            ConnectorSession session, org.pangrova.metadata.api.catalog.CatalogDescriptor selectedDeployment) {
+        this.selectedDeployment = selectedDeployment;
         this.objects = java.util.Objects.requireNonNull(objects);
         this.catalogRegistry = catalogRegistry;
         this.session = session;
@@ -74,7 +76,16 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
         }
         return new ConnectorAccessorResolver(catalogRegistry, objects, new ScopedSession(
                 authenticatedSession.getUser(), authenticatedSession.getCatalog(), authenticatedSession.getSchema(),
-                Map.copyOf(authenticatedSession.getProperties()), authenticatedSession.getQueryAuthority()));
+                Map.copyOf(authenticatedSession.getProperties()), authenticatedSession.getQueryAuthority()), selectedDeployment);
+    }
+
+    /** Require the original tenant-visible catalog deployment before using any connector capability. */
+    public ConnectorAccessorResolver forDeployment(org.pangrova.metadata.api.catalog.CatalogDescriptor expected) {
+        requireScope();
+        if (selectedDeployment != null || !session.getCatalog().orElseThrow().equals(expected.name())) {
+            throw new IllegalArgumentException("Unexpected scalar deployment");
+        }
+        return new ConnectorAccessorResolver(catalogRegistry, objects, session, expected);
     }
 
     /**
@@ -368,6 +379,11 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
         if (handle == null) {
             throw new IllegalArgumentException(
                     "Catalog '" + catalogName + "' is not registered");
+        }
+        if (selectedDeployment != null && (!selectedDeployment.equals(handle.getDescriptor())
+                || !selectedDeployment.equals(catalogRegistry.requireVisibleDescriptor(catalogName,
+                        session.getProperties().get("tenant_id"))))) {
+            throw new IllegalStateException("Original scalar catalog deployment changed");
         }
         return handle.getMetadata(session);
     }

@@ -3,6 +3,7 @@ package org.pangrova.worker.bootstrap;
 import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
 
 import org.pangrova.protocol.stage.ExactStagePreparationQualification;
+import org.pangrova.protocol.task.admission.GeneratedInputWitnessReadRole;
 import org.pangrova.worker.catalog.WorkerCatalogRuntime;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 import org.pangrova.worker.bootstrap.ownership.WorkerComponentRefs;
@@ -44,6 +45,8 @@ public final class WorkerBootstrap {
     private final CountDownLatch shutdownCompleted = new CountDownLatch(1);
     private final WorkerTelemetryInitializer observability = new WorkerTelemetryInitializer();
     private final WorkerComponentRefs refs = new WorkerComponentRefs();
+    private java.util.function.Function<org.pangrova.common.lifecycle.ProcessIncarnationStore,
+            org.pangrova.worker.bootstrap.membership.WorkerMembership> metaMembershipFactory;
 
     public WorkerBootstrap(WorkerBootstrapConfig config, AuditEventWriter fileAudit) {
         this.fileAudit = checkNotNull(fileAudit, "fileAudit");
@@ -53,6 +56,22 @@ public final class WorkerBootstrap {
     /** Installs the production Worker-local connector plugin runtime. */
     public void installProductionCatalogRuntime() {
         installProductionCatalogRuntime(java.util.Optional.empty(), java.util.Optional.empty());
+    }
+
+    /** Hard Meta membership installed after the real local process identity exists. */
+    @org.pangrova.common.api.annotation.Internal
+    public void configureMetaMembership(
+            java.util.function.Function<org.pangrova.common.lifecycle.ProcessIncarnationStore,
+                    org.pangrova.worker.bootstrap.membership.WorkerMembership> factory) {
+        lifecycle.beginConfiguration();
+        try {
+            if (metaMembershipFactory != null || refs.metaMembership() != null) {
+                throw new IllegalStateException("Worker Meta membership already configured");
+            }
+            metaMembershipFactory = checkNotNull(factory, "meta membership factory");
+        } finally {
+            lifecycle.configured();
+        }
     }
 
     /** Explicit independent Paimon role for the same registered private task channel. */
@@ -370,7 +389,7 @@ public final class WorkerBootstrap {
     /** Install only the independent signed local generated read role and the registered mTLS transport. */
     @org.pangrova.common.api.annotation.Internal
     public void installQualifiedGeneratedInputWitness(
-            org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole role) {
+            GeneratedInputWitnessReadRole role) {
         lifecycle.beginConfiguration();
         try {
             if (config.coordinatorUrl() == null || config.coordinatorUrl().isBlank()
@@ -582,7 +601,11 @@ public final class WorkerBootstrap {
     }
 
     private void startPhases() {
-        ensureAdmissionIncarnation();
+        if (metaMembershipFactory == null) {
+            throw new IllegalStateException("Worker startup requires MetaServer membership");
+        }
+        var membership = metaMembershipFactory.apply(ensureAdmissionIncarnation());
+        refs.setMetaMembership(checkNotNull(membership, "MetaServer membership"));
         observability.initialize(config);
         NativeCacheConfig nativeCacheConfig = buildNativeCacheConfig(config.cacheConfig());
         // Create the node pool before installing the Native callback, so every
@@ -603,6 +626,10 @@ public final class WorkerBootstrap {
                 role.requireInventory(config.workerId(), refs.nativeCapabilityInventory()));
         refs.retainedBlobExtentEnrollment().ifPresent(role -> role.requireInventory(refs.nativeCapabilityInventory()));
         if (refs.catalogResourceResolver() instanceof WorkerCatalogRuntime catalogs) {
+            var spool = config.resourceConfig().spillDirectory();
+            if (spool != null && !spool.isBlank()) {
+                catalogs.installManagedInsertSpool(java.nio.file.Path.of(spool.trim()).toAbsolutePath());
+            }
             catalogs.requireSdkWriteInventory(refs.nativeCapabilityInventory());
             catalogs.requireTypedOssTargetInventory(config.workerId(), refs.nativeCapabilityInventory());
             catalogs.requireIcebergOssGeneratedSourceInventory(config.workerId(), refs.nativeCapabilityInventory());
@@ -633,13 +660,26 @@ public final class WorkerBootstrap {
 
     /** Executes the ordered shutdown sequence (reverse of startup). */
     public void shutdown() {
+        shutdown(false);
+    }
+
+    private void shutdown(boolean processExit) {
         if (!lifecycle.beginShutdown(refs)) {
+            // Startup rollback may already have drained the runtime before the process hook runs.
+            if (processExit && refs.nativeAllocationListener() != null) {
+                NativeRuntime.finalizeNativeProcess();
+            }
             return;
         }
         boolean success = false;
         try {
             LOG.info("event=worker_shutdown_start workerId={}", config.workerId());
-            new WorkerBootstrapCleanup(refs).close(config, observability);
+            var cleanup = new WorkerBootstrapCleanup(refs);
+            if (processExit) {
+                cleanup.closeForProcessExit(config, observability);
+            } else {
+                cleanup.close(config, observability);
+            }
             success = true;
             LOG.info("event=worker_shutdown_completed workerId={}", config.workerId());
         } finally {
@@ -649,8 +689,7 @@ public final class WorkerBootstrap {
 
     /** Drains this Worker and finalizes Native resources at process exit. */
     public void shutdownForProcessExit() {
-        shutdown();
-        NativeRuntime.finalizeNativeProcess();
+        shutdown(true);
     }
 
     private void completeCleanup(boolean success) {
@@ -721,6 +760,23 @@ public final class WorkerBootstrap {
 
     public int getTransportPort() {
         return refs.resultServerPort();
+    }
+
+    /** The server-side authenticated exact SDK verifier is injected before task startup. */
+    public void installMaterializationEmptyVerifier(org.pangrova.worker.task.admission.MaterializationEmptyVerifier verifier){
+        if(started.get()||refs.taskManager()!=null||!(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime))
+            throw new IllegalStateException("Original empty materialization verifier must precede Worker startup");
+        refs.installMaterializationEmptyVerifier(verifier);
+    }
+
+    /** Install the separate original proof provider before Worker readiness and Native task creation. */
+    public void installMaterializationReadRole(
+            org.pangrova.worker.task.admission.MaterializationReadVerifier verifier, AutoCloseable provider) {
+        if (started.get() || refs.taskManager() != null
+                || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime)) {
+            throw new IllegalStateException("Original materialization read role must precede Worker startup");
+        }
+        refs.installMaterializationReadRole(new WorkerComponentRefs.MaterializationReadRole(verifier, provider));
     }
 
     /** Worker-local catalog resolver installed before task startup. */

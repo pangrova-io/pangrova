@@ -134,7 +134,9 @@ version or attempts historical access. A failed cross-window read leaves its
 cursor unchanged; discard an output buffer from a failed readinto. A read
 that could return more than the configured per-call bound (8 MiB default),
 including unbounded read/readall of a large remainder, is rejected before
-allocation or network access. readinto returns at most that bound, and
+allocation or network access. As with Python binary streams, `read(None)` and
+`readline(None)` behave like `read()` and `readline()` under the same byte bounds.
+readinto returns at most that bound, and
 collecting all lines is unsupported. Consumers must also bound their own
 decoded-media buffers; the adapter cannot limit allocations made by other
 libraries or unbounded wrappers.
@@ -1516,25 +1518,60 @@ Use a privately prepared JSON list of approved intervals. Each item contains
 `id`, `file` (a saved SDK `FileVersion.to_dict()`), `start`, `stop` and
 `sha256` (computed independently from the original exact slice). The runner
 maintains bounded checkpoint windows and does not count failed digests or
-changed-version reads as useful data.
+changed-version reads as useful data. A versioned envelope
+(`contract: verified-file-benchmark-manifest-v1`) may wrap `requests` with an
+optional `source_unchanged_sha256` declaration (the canonical digest of the
+exact source-version roster) and explicit `cache_identity` context for the
+local verified cache provider; plain interval lists remain accepted.
 
 ```bash
 python pangrova-client/pangrova-client-python/acceptance/multimodal_file_read_benchmark.py \
   --manifest approved-ranges.json --worker-origin "$WORKER" --build-reference "$BUILD_SHA" \
-  --parallelism 8 --window-bytes 67108864 --cache-observation initial \
-  --report private-initial.json
+  --provider NONE --placement worker-direct --parallelism 8 --window-bytes 67108864 \
+  --cache-observation initial --report private-initial.json
 ```
 
 Repeat with the same approved intervals, topology and build reference and
 `--cache-observation repeated`. These labels record what you did; they do not
 force the cluster into a cold or warm state. Match the request-set digest,
 client platform, concurrency and window size before comparing valid samples/s,
-MiB/s, first-byte and completion percentiles. The benchmark reports logical
-Worker window requests, not backend provider I/O or server cache activity.
-A deployment qualification must measure those independently, along with bounded
-memory, restart, revocation and production-scale storage behavior. The local
-TLS fixture verifies an actual range crossing 4 GiB and rejects bad integrity;
-it is not a 100 GiB transfer or a production performance report.
+MiB/s, first-byte and completion percentiles. Each receipt also records the
+observed provider/placement labels, a source-version digest re-observed through
+fresh authorized HEAD observations before and after the run, and per-sample
+plus total cold-fill timing. The digest covers source version identity, not a
+whole-object re-read; exact slice digests verify delivered bytes.
+
+`--provider LOCAL --cache-root /private/cache` activates the SDK's local
+verified media cache on exact authorized ranges. Cold misses report the fill
+time including authorization, verified reads and publication; repeated hits
+still reauthorize source identity but perform no Worker object GET. This is the
+local reference provider only: `JUICEFS` and `ALLUXIO` labels fail closed in
+this harness until a qualified backend adapter exists, and are not evidence of
+real JuiceFS or Alluxio behavior. The benchmark reports logical Worker window
+requests, not backend provider I/O or server cache activity. A deployment
+qualification must measure those independently, along with bounded memory,
+restart, revocation and production-scale storage behavior. The local TLS
+fixture verifies an actual range crossing 4 GiB, rejects bad integrity and
+exercises the local verified cache; it is not a 100 GiB transfer or a
+production performance report.
+
+Compare a matched unaccelerated baseline against one configured provider, and
+reject provider/placement/source/roster/fill mismatches without writing a
+report:
+
+```bash
+python3 pangrova-client/pangrova-client-python/acceptance/compare_multimodal_file_benchmarks.py \
+  --manifest approved-ranges.json --baseline private-initial.json \
+  --provider private-local-initial.json --baseline-p99-ns 1000000000 \
+  --provider-p99-ns 500000000 --report private/new-baseline-provider.json
+```
+
+The baseline receipt must report provider `NONE`, the provider receipt must
+report one configured non-baseline label, and both must share the exact
+request set, placement, build, platform, window/parallelism, cache observation
+and source-unchanged digest. The existing `--initial`/`--repeated` matched
+cold/warm comparator remains available and now also requires matching provider,
+placement and source-unchanged digests.
 
 ### Observe a multi-shard FILE campaign
 

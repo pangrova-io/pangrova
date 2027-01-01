@@ -53,6 +53,12 @@ class TrustedOfficialIndexWorkerReleaseTest {
         var retirement = signed(root, TrustedReleaseRole.NATIVE_INDEX_EXACT_RETIREMENT,
                 Set.of("NATIVE_INDEX:EXACT_RETIREMENT_V1:" + digest));
         retirement.requireNativeIndexRetirement(digest);
+        assertThat(retirement.nativeIndexRetirementPayload(digest)).isEqualTo(retirement.acceptance().canonicalPayload());
+        assertThat(retirement.nativeIndexRetirementSignature(digest)).hasSize(64);
+        assertThat(retirement.nativeIndexRetirementSigner(digest)).hasSize(32);
+        assertThatThrownBy(retirement::sourceRoleCanonicalPayload).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> retirement.nativeIndexRetirementPayload("b".repeat(64)))
+                .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> retirement.requireNativeIndexRetirement("b".repeat(64)))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> retirement.requireNativeIndexRead(digest))

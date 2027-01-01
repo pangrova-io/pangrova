@@ -37,6 +37,24 @@ public final class PaimonOssLogicalReadContract {
     /** One original logical read covers one retained root and every exact member within the already granted budget. */
     public static PaimonOssLogicalReadSource requireTask(TaskRequest task) {
         requireRead(task);
+        return exactInputs(task);
+    }
+
+    /** Structural input validation, not a Worker or SDK permission. Never admits a generic WRITE. */
+    public static PaimonOssLogicalReadSource fixedMutationInputs(TaskRequest task) {
+        if (!PaimonMutationTaskContract.candidate(task) || task.getSplitsCount()==0
+                || task.hasWorkerLocalCopyInput() || task.hasCdcIngest() || task.hasCompactionStage()
+                || task.getOperatorBindingsCount()!=0 || task.getResourceGrant().getNativeMemoryBytes()<=0
+                || task.getResourceGrant().getObjectStoreReadBytes()<=0 || task.getResourceGrant().getObjectStoreWriteBytes()<=0
+                || task.getResourceGrant().getSpillBytes()<=0 || !task.getExecutionOptions().getWrite().getOutputBinding().hasConnector()) throw unsupported();
+        var write=task.getExecutionOptions().getWrite();
+        if (!write.getOutputBinding().getConnector().getCatalog().equals(task.getSplits(0).getCatalog())
+                || !write.getTargetTable().equals(task.getSplits(0).getSourceId())
+                || PaimonLogicalReadTaskContract.checkNativeBuckets(task,task.getSplitsList())!=StorageType.OSS) throw unsupported();
+        return exactInputs(task);
+    }
+
+    private static PaimonOssLogicalReadSource exactInputs(TaskRequest task) {
         var tenant = task.getSecurity().getTenantId();
         var origin = source(task.getSplits(0), tenant);
         long maximum = task.getResourceGrant().getObjectStoreReadBytes();

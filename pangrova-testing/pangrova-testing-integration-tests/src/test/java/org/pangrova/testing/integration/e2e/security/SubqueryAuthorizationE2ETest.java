@@ -17,15 +17,12 @@ import org.pangrova.security.api.policy.Role;
 import org.pangrova.security.api.policy.UserRoleAssignment;
 import org.pangrova.security.api.mask.ColumnMask;
 import org.pangrova.security.api.rowfilter.RowPolicy;
-import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
-import org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore;
-import org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore;
+import org.pangrova.testing.testkit.security.policy.MutableGrantStore;
+import org.pangrova.testing.testkit.security.policy.InMemoryRoleStore;
+import org.pangrova.metadata.testinfra.CatalogPolicyRecords;
+import org.pangrova.persistence.table.memory.control.InMemoryTableControlStore;
 import org.pangrova.table.ownership.TableControlService;
 import org.pangrova.table.config.TableControlSettings;
-import org.pangrova.metadata.security.MetadataTableControlPolicyProjections;
-import org.pangrova.persistence.workflow.postgresql.security.PostgresTableReadPolicyAuthority;
 import org.pangrova.metadata.security.TableControlColumnMaskStore;
 import org.pangrova.metadata.security.TableControlRowPolicyStore;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
@@ -41,8 +38,8 @@ class SubqueryAuthorizationE2ETest extends SqlE2ETestBase {
     private String visible;
     private String hidden;
     private String role;
-    private JdbcRoleStore roles;
-    private JdbcGrantStore grants;
+    private InMemoryRoleStore roles;
+    private MutableGrantStore grants;
     private TableControlRowPolicyStore policies;
     private TableControlColumnMaskStore masks;
     private TableControlService previousControl;
@@ -57,7 +54,7 @@ class SubqueryAuthorizationE2ETest extends SqlE2ETestBase {
     void createSourcesAndScopedReader() {
         var registry = testCatalogRegistry();
         previousControl = registry.tableControl();
-        registry.setTableControlService(new TableControlService(new JdbcTableControlStore(stateStoreDataSource()),
+        registry.setTableControlService(new TableControlService(new InMemoryTableControlStore(),
                 registry::requireCurrentCatalogIdentity, new TableControlSettings(true, true, java.util.Set.of())));
         String unique = UUID.randomUUID().toString().replace("-", "");
         visible = "visible_" + unique;
@@ -66,15 +63,15 @@ class SubqueryAuthorizationE2ETest extends SqlE2ETestBase {
             sqlRunner.executeDdl("CREATE TABLE " + qualified(table) + " (id BIGINT, amount BIGINT)");
             sqlRunner.execute("INSERT INTO " + qualified(table) + " VALUES (1, 10), (2, 20)");
         }
-        roles = new JdbcRoleStore(stateStoreDataSource());
+        roles = new InMemoryRoleStore();
         role = "subquery_reader_" + unique;
         roles.createRole(Role.of(role));
         roles.grantRoleToUser(UserRoleAssignment.of(authenticatedCatalogSession(CATALOG).getUser(), role));
-        grants = new JdbcGrantStore(stateStoreDataSource());
+        grants = new MutableGrantStore();
         policies = new TableControlRowPolicyStore(registry.tableGovernance(),
-                new JdbcRowPolicyStore(stateStoreDataSource()));
+                new CatalogPolicyRecords());
         masks = new TableControlColumnMaskStore(registry.tableGovernance(),
-                new JdbcColumnMaskStore(stateStoreDataSource()));
+                new CatalogPolicyRecords());
         grant(visible);
     }
 
@@ -225,11 +222,8 @@ class SubqueryAuthorizationE2ETest extends SqlE2ETestBase {
     private void bindAuthority() {
         rewired = true;
         configureFeatureSecurity(new DynamicRbacAccessControl(grants, roles,
-                new PostgresTableReadPolicyAuthority(stateStoreDataSource(),
-                        testCatalogRegistry()::requireLocalDeployment,
-                        new MetadataTableControlPolicyProjections(),
-                        org.pangrova.security.rowfilter.RowLevelSecurityFilter::renderPolicies,
-                        org.pangrova.security.mask.ColumnMaskingProcessor::renderMasks)));
+                new org.pangrova.security.rowfilter.RowLevelSecurityFilter(policies),
+                new org.pangrova.security.mask.ColumnMaskingProcessor(masks)));
     }
 
     private void clearPolicies() {

@@ -5,8 +5,8 @@ import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
-import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
-import org.pangrova.persistence.streaming.postgresql.JdbcStreamOffsetStore;
+import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
+import org.pangrova.streaming.api.checkpoint.StreamOffsetStore;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 
@@ -42,7 +42,7 @@ final class PaimonCdcSerializerFixture {
         return List.of(prior);
     }
 
-    static void assertHeld(JdbcWriteCommitJournal journal, JdbcStreamOffsetStore offsets, StreamState stream,
+    static void assertHeld(WriteCommitJournal journal, StreamOffsetStore offsets, StreamState stream,
             WriteCommitEntry intent, ConnectorSession session, ConnectorOutputTableHandle output,
             List<ConnectorMetadata> connectors, LongSupplier snapshot, int unsupportedVersion) {
         assertThat(intent.cdcSource().ranges()).hasSize(1);

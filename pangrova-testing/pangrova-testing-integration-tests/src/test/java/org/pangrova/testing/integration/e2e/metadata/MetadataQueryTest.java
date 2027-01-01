@@ -208,7 +208,7 @@ class MetadataQueryTest extends SqlE2ETestBase {
         void newCatalogVisibleInShowCatalogs() {
             String newCatalog = "cat_new_" + System.nanoTime();
             CatalogDdlGrantFixture.withCatalogLifecycleGrants(
-                    stateStoreDataSource(), authenticatedCatalogSession(CATALOG).getUser(),
+                    authenticatedCatalogSession(CATALOG).getUser(),
                     newCatalog, () -> {
                         sqlRunner.executeDdl("CREATE CATALOG " + newCatalog
                                 + " USING iceberg"

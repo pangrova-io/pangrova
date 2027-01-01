@@ -8,22 +8,17 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordination.api.membership.WorkerRegistrationIdentity;
 import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
-import org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.v2.TaskRequest;
-import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
-import javax.sql.DataSource;
 import org.pangrova.worker.jni.enums.OrdinaryFileReceiptPhase;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HexFormat;
-import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -36,12 +31,13 @@ public class LanceOrdinaryLateAcknowledgementIntegrationTest {
 
     @Test
     void alreadyStartedProviderResponseSurvivesOriginalDeadline() throws Exception {
-        exercise(MigratedPostgres.create(), directory);
+        try (var authority = IndexQualificationAuthority.open(directory)) {
+            exercise(authority, directory);
+        }
     }
 
     /** The local protocol fixture delays only the genuine version response, not a manufactured receipt. */
-    public static void exercise(DataSource db, Path directory) throws Exception {
-        PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
+    public static void exercise(IndexQualificationAuthority authority, Path directory) throws Exception {
         Path sdkFile = LanceOrdinaryFileOwnerIntegrationTest.localSdkFile(directory);
         var replyAfter = new AtomicLong();
         try (var ca = new TestTlsAuthority(directory);
@@ -52,12 +48,11 @@ public class LanceOrdinaryLateAcknowledgementIntegrationTest {
                     crc.update(bytes, 0, bytes.length);
                     return crc.getValue();
                 })) {
-            var workerIdentity = WorkerExecutionIdentity.newBuilder().setAdmissionDomainId(UUID.randomUUID().toString())
-                    .setIncarnationId(UUID.randomUUID().toString()).build();
-            var worker = new LanceOrdinaryFileOwnerIntegrationTest.Worker(UUID.randomUUID().toString(), workerIdentity);
+            var worker = LanceOrdinaryFileOwnerIntegrationTest.liveWorker(authority);
+            var workerIdentity = worker.identity();
             var plan = io.substrait.proto.Plan.newBuilder().setVersion(io.substrait.proto.Version.newBuilder()
                     .setMajorNumber(1)).build();
-            var original = LanceOrdinaryFileOwnerIntegrationTest.original(db, wire.endpoint(), worker,
+            var original = LanceOrdinaryFileOwnerIntegrationTest.original(authority, wire.endpoint(), worker,
                     ignored -> Sha256Digests.sha256().digest(new byte[] {1}), plan, 4 * MIB, null,
                     Duration.ofSeconds(20));
             var task = TaskRequest.parseFrom(original.task().task());
@@ -67,7 +62,7 @@ public class LanceOrdinaryLateAcknowledgementIntegrationTest {
             var trust = TestHttpsEndpoint.trustContext(ca.root());
             var body = Files.readAllBytes(sdkFile);
             var sha = Sha256Digests.sha256().digest(body);
-            try (var transport = new OrdinaryFileCustodyTestTransport(ca, new JdbcWorkerRegistry(db),
+            try (var transport = new OrdinaryFileCustodyTestTransport(ca, authority.registry(),
                     registration, original.exchange());
                     var provider = new OssObjectStoreAccessorProvider(
                             new StaticCredentialsProvider("fixture", "fixture"), trust)) {
@@ -75,6 +70,11 @@ public class LanceOrdinaryLateAcknowledgementIntegrationTest {
                         HexFormat.of().parseHex(scope.revisionScopeSha256())));
                 assertThat(callback.start(body.length, sha).phase())
                         .isEqualTo(OrdinaryFileReceiptPhase.PUT_ONCE);
+                var output = new org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Output(
+                        org.pangrova.protocol.catalog.enums.LanceOrdinaryFileRole.DATA,
+                        0, body.length, HexFormat.of().formatHex(sha));
+                var stage = original.files().openOrdinaryFile(original.task());
+                var slot = stage.retained(output).slot();
                 var allocation = task.getExecutionOptions().getWrite().getOutputBinding().getLance().getOrdinaryFile();
                 var path = allocation.getDataUri().substring(task.getExecutionOptions().getWrite().getOutputBinding()
                         .getLance().getDatasetUri().length() + 1);
@@ -97,21 +97,14 @@ public class LanceOrdinaryLateAcknowledgementIntegrationTest {
                 assertThat(wire.requests()).noneMatch(request -> request.path().equals(
                         "/bucket/" + originalVersion.objectKey())
                         && (request.method().equals("GET") || request.method().equals("HEAD")));
-                try (var c = db.getConnection(); var read = c.prepareStatement("""
-                        SELECT s.state,s.object_version,s.bytes,a.expires_at<clock_timestamp() AS expired
-                        FROM write_commit_reserved_objects s JOIN execution_anchor a ON a.execution_id=s.execution_id
-                        WHERE s.ordinary_slot_role='DATA' AND s.execution_id=?
-                        """)) {
-                    read.setString(1, task.getAttempt().getQueryOrJobId());
-                    try (var row = read.executeQuery()) {
-                        assertThat(row.next()).isTrue();
-                        assertThat(row.getBoolean("expired")).isTrue();
-                        assertThat(row.getString("state")).isEqualTo("ACKNOWLEDGED");
-                        assertThat(row.getString("object_version")).isEqualTo(originalVersion.versionId());
-                        assertThat(row.getLong("bytes")).isEqualTo(body.length);
-                        assertThat(row.next()).isFalse();
-                    }
-                }
+                assertThat(authority.anchors().current(task.getAttempt().getQueryOrJobId())
+                        .filter(anchor -> anchor.expiresAt().isAfter(java.time.Instant.now()))).isEmpty();
+                var retained = stage.retained(output);
+                assertThat(retained.slot()).isEqualTo(slot);
+                assertThat(retained.state())
+                        .isEqualTo(org.pangrova.protocol.catalog.enums.CatalogWriteObjectState.ACKNOWLEDGED);
+                assertThat(retained.revision()).contains(originalVersion);
+                assertThat(retained.slot().output().bytes()).isEqualTo(body.length);
                 assertThat(wire.historicalObject("/bucket/" + originalVersion.objectKey(),
                         originalVersion.versionId())).isPresent();
             }

@@ -35,7 +35,14 @@ NATIVE_LOADER = "org.pangrova.worker.jni.NativeLibraryLoader"
 PROBE = '''import java.lang.reflect.Modifier;
 public class ReleaseProbe {
     public static void main(String[] args) throws Exception {
-        Class<?> main = Class.forName(args[0], false, Thread.currentThread().getContextClassLoader());
+        var loader = Thread.currentThread().getContextClassLoader();
+        Class<?> main = Class.forName(args[0], false, loader);
+        for (String entry : new String[] { "org/postgresql/Driver.class", "org/flywaydb/core/Flyway.class",
+                "com/zaxxer/hikari/HikariDataSource.class", "META-INF/pangrova/schema-migrations.tsv" }) {
+            if (loader.getResource(entry) != null) {
+                throw new IllegalStateException("Retired internal storage in " + args[0] + ": " + entry);
+            }
+        }
         if (!Modifier.isStatic(main.getMethod("main", String[].class).getModifiers())) {
             throw new IllegalStateException("Missing static main for " + args[0]);
         }
@@ -264,8 +271,6 @@ def verify_isolated_role_configuration(distribution, connectors, java, work, env
     role_env = {**env, "PANGROVA_HOME": str(distribution),
                 "PANGROVA_CONF_DIR": str(distribution / "etc"),
                 "PANGROVA_INTERNAL_AUTH_SECRET": "release-role-config-fixture-only",
-                "PANGROVA_DB_HOST": "localhost", "PANGROVA_DB_USERNAME": "release_fixture",
-                "PANGROVA_DB_PASSWORD": "release_fixture",
                 "PANGROVA_ADVERTISED_HOST": "localhost", "PANGROVA_COORDINATOR_URL": "http://localhost:8080"}
     probe = Path(work) / "ReleaseRoleConfigurationProbe.java"
     probe.write_text(ROLE_CONFIGURATION_PROBE)

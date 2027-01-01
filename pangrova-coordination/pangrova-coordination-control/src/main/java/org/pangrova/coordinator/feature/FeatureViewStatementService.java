@@ -40,6 +40,7 @@ import org.pangrova.security.api.identity.UserIdentity;
 
 import java.time.Clock;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /** Governed Feature View catalog and durable export operations. */
@@ -87,10 +88,14 @@ public final class FeatureViewStatementService {
         accessControl.checkCanCreateTable(
                 actor.user(), id.catalogName(), id.schemaName(), id.viewName());
         var definition = validator.validate(statement.definitionJson());
-        authorizeSource(actor.user(), definition.sourceTable());
-        var compiled = sourceCompiler.compile(definition.sourceQuery(),
-                sourceSession(session, definition.sourceTable()));
-        validator.validateCompiledSource(definition, compiled, exportService.generatedExportsConfigured());
+        authorizeSource(actor, definition.sourceTable());
+        var compiledSource = sourceCompiler.compileForExport(definition.sourceQuery(),
+                sourceSession(session, definition.sourceTable()), Map.of(), Map.of());
+        var compiled = compiledSource.relation();
+        var bindings = exportService.admission(
+                        DurableFeatureExportService.stagePrefix(id, statement.version()), session)
+                .resolve(compiled, compiledSource.frozenRetrievals());
+        validator.validateCompiledSource(definition, compiled, exportService.generatedExportsConfigured(), bindings);
         FeatureViewVersion candidate = new FeatureViewVersion(
                 id, statement.version(), actor.user().principal(),
                 definition.entityKeys(), definition.eventTimeColumn(),
@@ -125,7 +130,7 @@ public final class FeatureViewStatementService {
         accessControl.checkCanAlterTable(
                 actor.user(), id.catalogName(), id.schemaName(), id.viewName());
         FeatureViewVersion version = requireVersion(id, statement.version());
-        authorizeSource(actor.user(), source(version));
+        authorizeSource(actor, source(version));
         requirePersistedDefinition(validator.validate(version.definitionJson()), version);
         return store.publishFeatureView(
                 id, statement.version(), statement.expectedPublicationEpoch(),
@@ -144,7 +149,7 @@ public final class FeatureViewStatementService {
         accessControl.checkCanAlterTable(
                 actor.user(), id.catalogName(), id.schemaName(), id.viewName());
         FeatureViewVersion version = requireVersion(id, statement.version());
-        authorizeSource(actor.user(), source(version));
+        authorizeSource(actor, source(version));
         var definition = validator.validate(version.definitionJson());
         requirePersistedDefinition(definition, version);
         var source = definition.sourceTable();
@@ -152,14 +157,17 @@ public final class FeatureViewStatementService {
                 source.catalog(), source.schema(), source.table());
         var selected = sourceSession(session, source).withSourceSnapshots(
                 java.util.Map.of(key, snapshotId(statement.sourceSnapshot())));
-        return exportService.submit(version, statement.sourceSnapshot(),
+        return exportService.submitCompiled(version, statement.sourceSnapshot(),
                 SessionContextConverter.toConnectorSession(selected, source.catalog(), source.schema()),
                 actor.user().principal(), read -> {
-                    var compiled = sourceCompiler.compile(definition.sourceQuery(), selected,
-                            java.util.Map.of(source, read), java.util.Map.of());
-                    validator.validateCompiledSource(definition, compiled, exportService.generatedExportsConfigured());
+                    var compiled = sourceCompiler.compileForExport(definition.sourceQuery(), selected,
+                            Map.of(source, read), Map.of());
+                    validator.validateCompiledSource(definition, compiled.relation(),
+                            exportService.generatedExportsConfigured(), exportService.admission(
+                                            DurableFeatureExportService.stagePrefix(id, statement.version()), session)
+                                    .resolve(compiled.relation(), compiled.frozenRetrievals()));
                     return compiled;
-                });
+                }, session);
     }
 
     private static long snapshotId(String token) {
@@ -218,10 +226,10 @@ public final class FeatureViewStatementService {
     }
 
     private void authorizeSource(
-            UserIdentity user,
+            Actor actor,
             org.pangrova.connector.api.metadata.table.QualifiedTableName source) {
-        accessControl.checkCanSelectFromTable(
-                user, source.catalog(), source.schema(), source.table());
+        accessControl.checkCanReferenceSource(
+                actor.user(), actor.tenantId(), source.catalog(), source.schema(), source.table());
     }
 
     private static org.pangrova.connector.api.metadata.table.QualifiedTableName source(

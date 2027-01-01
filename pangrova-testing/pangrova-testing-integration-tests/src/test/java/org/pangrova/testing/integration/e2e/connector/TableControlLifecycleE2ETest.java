@@ -18,7 +18,10 @@ import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore;
+import org.pangrova.governance.api.quality.DataQualityRule;
+import org.pangrova.governance.api.quality.QualityCheckResult;
+import org.pangrova.governance.api.quality.QualityRuleStore;
+import org.pangrova.persistence.table.memory.control.InMemoryTableControlStore;
 import org.pangrova.table.api.enums.OwnershipMode;
 import org.pangrova.table.ownership.TableControlService;
 import org.pangrova.table.config.TableControlSettings;
@@ -40,7 +43,7 @@ class TableControlLifecycleE2ETest extends SqlE2ETestBase {
             Types.NestedField.optional(1, "id", Types.LongType.get()));
 
     private TableControlService previousControl;
-    private JdbcTableControlStore store;
+    private InMemoryTableControlStore store;
     private HadoopCatalog externalCatalog;
 
     @Override
@@ -54,7 +57,7 @@ class TableControlLifecycleE2ETest extends SqlE2ETestBase {
     void enableDurableEnforcement() {
         var registry = testCatalogRegistry();
         previousControl = registry.tableControl();
-        store = new JdbcTableControlStore(stateStoreDataSource());
+        store = new InMemoryTableControlStore();
         registry.setTableControlService(new TableControlService(store, registry::requireCurrentCatalogIdentity,
                 new TableControlSettings(true, true, Set.of())));
         externalCatalog = new HadoopCatalog(new Configuration(), icebergWarehouse().toString());
@@ -70,7 +73,7 @@ class TableControlLifecycleE2ETest extends SqlE2ETestBase {
     void metadataApiCreationPreservesScalarParametersForActualNativeSql() {
         String table = "controlled_metadata_created";
         String source = PAIMON + "." + SCHEMA + "." + table;
-        var service = metadataBootstrap.metadataService();
+        var service = metadataBootstrap.catalogMetadata();
         // The trusted engine API receives the configured test actor's metadata-only context.
         // Writes and result reads below traverse authenticated HTTP SQL and actual Native execution.
         var actor = new org.pangrova.metadata.api.session.MetadataSessionContext("e2e-user", PAIMON, SCHEMA,
@@ -150,7 +153,7 @@ class TableControlLifecycleE2ETest extends SqlE2ETestBase {
         sqlRunner.execute("INSERT INTO " + source + " VALUES (1),(2)");
         var policies = new org.pangrova.metadata.security.TableControlRowPolicyStore(
                 metadataBootstrap.catalogRegistry().tableGovernance(),
-                new org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore(stateStoreDataSource()));
+                connectorPolicies());
         policies.savePolicy(new org.pangrova.security.api.rowfilter.RowPolicy(0, "private_rows", PAIMON,
                 SCHEMA, table, "id > 1", List.of(), true, 1, null));
         var original = policies.getPolicies(PAIMON, SCHEMA, table).get(0);
@@ -279,7 +282,7 @@ class TableControlLifecycleE2ETest extends SqlE2ETestBase {
         sqlRunner.executeDdl("ALTER TABLE " + fqn(table) + " ADOPT");
         var linked = store.find(CATALOG, SCHEMA, table).orElseThrow();
         assertThat(linked.ownershipMode()).isEqualTo(OwnershipMode.LINKED);
-        assertThat(new JdbcTableControlStore(stateStoreDataSource()).findById(linked.tableId()))
+        assertThat(store.findById(linked.tableId()))
                 .contains(linked);
         assertThat(sqlRunner.executeExpectingError("INSERT INTO " + fqn(table) + " VALUES (42)").message())
                 .contains("LINKED");
@@ -326,15 +329,15 @@ class TableControlLifecycleE2ETest extends SqlE2ETestBase {
         sqlRunner.executeDdl("CREATE TABLE " + source + " (id BIGINT)");
         sqlRunner.execute("INSERT INTO " + source + " VALUES (1)");
         var owner = store.find(PAIMON, SCHEMA, table).orElseThrow();
-        var persisted = new org.pangrova.persistence.governance.postgresql.JdbcQualityRuleStore(stateStoreDataSource());
-        var rules = new org.pangrova.metadata.governance.TableControlQualityRuleStore(
-                metadataBootstrap.catalogRegistry().tableGovernance(), persisted);
-        long ruleId = java.util.UUID.randomUUID().getLeastSignificantBits() & Long.MAX_VALUE;
+        long ruleId = java.util.concurrent.ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE);
         var now = java.time.Instant.now();
-        rules.saveRule(new org.pangrova.governance.api.quality.DataQualityRule(ruleId,
+        var rule = new DataQualityRule(ruleId,
                 "required_positive", PAIMON, SCHEMA, table, "id > 0",
                 org.pangrova.governance.api.enums.Severity.ERROR, "msg", true, null, now, now,
-                new org.pangrova.governance.api.quality.QualityExecutionIdentity("e2e-user", "e2e-tenant"), null));
+                new org.pangrova.governance.api.quality.QualityExecutionIdentity("e2e-user", "e2e-tenant"),
+                owner.tableId());
+        var measured = new java.util.concurrent.ConcurrentLinkedQueue<QualityCheckResult>();
+        var rules = new PinnedWriteRule(store, rule, measured);
         configureWriteQualityGate(new org.pangrova.governance.runtime.quality.RuleBasedWriteQualityGate(
                 rules, new org.pangrova.governance.runtime.quality.UnconfiguredQualityRuleExecutor()));
         try {
@@ -342,19 +345,53 @@ class TableControlLifecycleE2ETest extends SqlE2ETestBase {
                     .contains("was not evaluated", "no authorized data-plane");
             assertThat(sqlRunner.execute("SELECT id FROM " + source))
                     .singleElement().satisfies(row -> assertThat(row.getLong("id")).isEqualTo(1L));
-            assertThat(persisted.getRule(ruleId)).hasValueSatisfying(rule ->
-                    assertThat(rule.tableId()).isEqualTo(owner.tableId()));
-            try (var connection = stateStoreDataSource().getConnection();
-                    var query = connection.prepareStatement("SELECT 1 FROM quality_check_results WHERE rule_id=?")) {
-                query.setLong(1, ruleId);
-                try (var audit = query.executeQuery()) {
-                    assertThat(audit.next()).as("An unavailable runner cannot report measured rows").isFalse();
-                }
-            }
+            assertThat(store.find(PAIMON, SCHEMA, table).orElseThrow().tableId()).isEqualTo(rule.tableId());
+            assertThat(measured).as("An unavailable runner cannot report measured rows").isEmpty();
         } finally {
             configureWriteQualityGate(null);
-            assertThat(rules.deleteRule(rules.getRule(ruleId).orElseThrow())).isTrue();
             sqlRunner.executeDdl("DROP TABLE " + source);
+        }
+    }
+
+    /** Pin the actual table and capture every measurement the gate attempts to publish. */
+    private record PinnedWriteRule(InMemoryTableControlStore control, DataQualityRule rule,
+            java.util.Queue<QualityCheckResult> measured) implements QualityRuleStore {
+        @Override
+        public List<DataQualityRule> getRulesForTable(String catalog, String schema, String table) {
+            assertThat(List.of(catalog, schema, table))
+                    .containsExactly(rule.catalogName(), rule.schemaName(), rule.tableName());
+            assertThat(control.find(catalog, schema, table).orElseThrow().tableId()).isEqualTo(rule.tableId());
+            return List.of(rule);
+        }
+
+        @Override
+        public void saveResult(QualityCheckResult result) {
+            measured.add(result);
+        }
+
+        @Override
+        public void saveRule(DataQualityRule value) {
+            throw new AssertionError("Write evaluation cannot modify a rule");
+        }
+
+        @Override
+        public void createRule(DataQualityRule value) {
+            throw new AssertionError("Write evaluation cannot create a rule");
+        }
+
+        @Override
+        public boolean deleteRule(DataQualityRule selected) {
+            throw new AssertionError("Write evaluation cannot remove a rule");
+        }
+
+        @Override
+        public java.util.Optional<DataQualityRule> getRule(long id) {
+            return java.util.Optional.of(rule).filter(value -> value.ruleId() == id);
+        }
+
+        @Override
+        public List<DataQualityRule> getAllEnabledRules() {
+            throw new AssertionError("Write evaluation requires an exact target");
         }
     }
 

@@ -1,10 +1,12 @@
 package org.pangrova.connector.iceberg;
 
 import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
+import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.PartitionSpecParser;
 import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
@@ -132,9 +134,48 @@ final class IcebergReadBinder {
         return "iceberg-external-v161:" + registration + ":" + physicalIdentity;
     }
 
+    /**
+     * A first append must not turn the original empty selection into a current read.
+     * Only open a predecessor named by the authenticated live head. Never follow a
+     * location supplied solely by the handle, or rebind it to a recreated table.
+     */
+    static Table retainedEmpty(Table table, IcebergTableHandle handle) {
+        if (!(table instanceof HasTableOperations sdk)
+                || !(sdk.operations() instanceof MetaIcebergTableOperations)
+                || handle.snapshotId().isPresent() || !IcebergTableHandle.READ_MODE_FULL.equals(handle.readMode())) {
+            return table;
+        }
+        var head = sdk.operations().current();
+        if (head.metadataFileLocation().equals(handle.metadataFileLocation())) return table;
+        var captured = TableMetadataParser.fromJson(handle.formatMetadataJson());
+        if (!head.uuid().equals(captured.uuid()) || !head.location().equals(captured.location())
+                || !head.location().equals(handle.tableLocation())) {
+            throw new IllegalStateException("Managed Iceberg table identity changed");
+        }
+        if (captured.currentSnapshot() != null) return table;
+        var path = head.previousFiles().stream().map(TableMetadata.MetadataLogEntry::file)
+                .filter(handle.metadataFileLocation()::equals).findFirst()
+                .orElseThrow(() -> new IllegalStateException("Original empty Iceberg metadata is no longer retained"));
+        var directory = java.net.URI.create(head.location() + "/metadata/");
+        var file = java.net.URI.create(path);
+        if (!directory.equals(file.resolve(".")) || !file.equals(file.normalize()) || file.getQuery() != null
+                || file.getFragment() != null) {
+            throw new IllegalStateException("Retained Iceberg metadata is outside the table");
+        }
+        var selected = TableMetadataParser.read(table.io(), path);
+        if (!head.uuid().equals(selected.uuid()) || !head.location().equals(selected.location())
+                || selected.currentSnapshot() != null || !TableMetadataParser.toJson(selected)
+                        .equals(handle.formatMetadataJson())) {
+            throw new IllegalStateException("Original empty Iceberg metadata changed");
+        }
+        return new BaseTable(new StaticTableOperations(selected, table.io()), table.name());
+    }
+
     private static ConnectorReadSelection bindData(Table table, IcebergTableHandle handle,
             Consumer<Optional<TableIdentity>> beforeSnapshotBinding, IcebergTableHandle discovered,
             String membership, boolean externalReadOnly) {
+        var liveTable = table;
+        table = retainedEmpty(table, handle);
         var capturedMetadata = metadata(table);
         String currentSchemaJson = discovered == null ? null : discovered.schemaJson();
         if (beforeSnapshotBinding != null) {
@@ -183,7 +224,8 @@ final class IcebergReadBinder {
                 snapshot == null ? ReadSnapshotState.EMPTY
                         : ReadSnapshotState.SNAPSHOT,
                 snapshot == null ? OptionalLong.empty() : OptionalLong.of(snapshot.snapshotId()), identity,
-                schemaIdentity, !externalReadOnly && IcebergTableHandle.READ_MODE_FULL.equals(handle.readMode())
+                schemaIdentity, table == liveTable && !externalReadOnly
+                        && IcebergTableHandle.READ_MODE_FULL.equals(handle.readMode())
                         && (handle.snapshotId().isEmpty() || membership != null
                                 && capturedMetadata.metadataFileLocation().equals(handle.metadataFileLocation()))
                         && capturedMetadata.currentSnapshot() == snapshot

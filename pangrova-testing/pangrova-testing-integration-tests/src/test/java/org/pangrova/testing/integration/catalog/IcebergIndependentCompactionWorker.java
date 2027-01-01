@@ -248,7 +248,7 @@ final class IcebergIndependentCompactionWorker implements AutoCloseable {
             @Override public String getUser() { return "alice"; }
             @Override public Optional<String> getCatalog() { return Optional.of("iceberg_local"); }
             @Override public Optional<String> getSchema() { return Optional.of(schema); }
-            @Override public Map<String, String> getProperties() { return Map.of("tenant_id", "tenant"); }
+            @Override public Map<String, String> getProperties() { return Map.of("tenant_id", "tenant-a"); }
             @Override
             public Optional<org.pangrova.connector.api.query.ConnectorQueryAuthority> getQueryAuthority() {
                 return Optional.empty();
@@ -294,7 +294,7 @@ final class IcebergIndependentCompactionWorker implements AutoCloseable {
             return work.catalog().equals(catalog) && work.schemaName().equals("compact_db")
                     && work.tableName().equals("independent_items")
                     && work.attempt().plan().table().location().equals(location)
-                    && request.getSecurity().getTenantId().equals("tenant");
+                    && request.getSecurity().getTenantId().equals("tenant-a");
         }
 
         @Override
@@ -392,7 +392,7 @@ final class IcebergIndependentCompactionWorker implements AutoCloseable {
                 incarnation.closeAfterDrain(manager::close);
                 assertThat(node.getUsedBytes()).isZero();
                 assertThat(arbitrator.getUsedMemory()).isZero();
-                assertThat(tenants.getMemoryUsage("tenant")).isZero();
+                assertThat(tenants.getMemoryUsage("tenant-a")).isZero();
                 reporter.close();
             }
         }

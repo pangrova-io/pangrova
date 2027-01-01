@@ -4,6 +4,9 @@ import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.query.api.session.SqlSessionAdmission;
+import org.pangrova.query.api.session.StatementAuthorityBinding;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
@@ -48,20 +51,87 @@ public class NativeWriteCommitTracker {
     private final ConcurrentHashMap<String, ReservationEntry> reservations =
             new ConcurrentHashMap<>();
     private final long staleTimeoutMs;
+    private final Optional<ManagedInsertAuthority> inserts;
+
+    /** Dedicated SQL hosts receive no catalog-registry write authority. */
+    public NativeWriteCommitTracker(ManagedInsertAuthority inserts) {
+        staleTimeoutMs = DEFAULT_STALE_TIMEOUT_MS;
+        this.inserts = Optional.of(inserts);
+    }
+
+    public Optional<ManagedInsertAuthority> managedInserts() { return inserts; }
+
+    /** Return only the authority which allocated this particular elected output. */
+    public ManagedInsertAuthority.Approval managedApproval(String queryId, WriteCommitState state) {
+        var entry = reservations.get(queryId);
+        if (state == null || entry == null || entry.cancelled || completedState(entry) != state
+                || entry.approval == null) {
+            throw new SecurityException("Missing or replaced managed INSERT approval");
+        }
+        var current = entry.approval.requireCurrent();
+        if (entry.cancelled || reservations.get(queryId) != entry) {
+            throw new SecurityException("Managed INSERT approval expired during verification");
+        }
+        return current;
+    }
 
     public NativeWriteCommitTracker() {
         this(DEFAULT_STALE_TIMEOUT_MS);
     }
 
     public NativeWriteCommitTracker(long staleTimeoutMs) {
+        this.inserts = Optional.empty();
         this.staleTimeoutMs = staleTimeoutMs > 0 ? staleTimeoutMs : DEFAULT_STALE_TIMEOUT_MS;
     }
 
     /** Elects one allocator without performing SDK I/O under a map or monitor lock. */
-    public WriteReservation reserveWriteContext(String queryId) {
+    public WriteReservation reserveWriteContext(String queryId, Optional<SqlSessionAdmission> session,
+            ManagedInsertAuthority.Approval approval) {
+        return reserveWriteContext(queryId, session, Optional.empty(), approval);
+    }
+
+    public WriteReservation reserveWriteContext(String queryId, Optional<SqlSessionAdmission> session,
+            Optional<StatementAuthorityBinding> maintenance, ManagedInsertAuthority.Approval approval) {
+        return reserveWriteContext(queryId, session, maintenance, Optional.empty(), approval);
+    }
+
+    public WriteReservation reserveWriteContext(String queryId, Optional<SqlSessionAdmission> session,
+            Optional<StatementAuthorityBinding> maintenance, Optional<QuerySession.RetainedFileAuthority> file,
+            ManagedInsertAuthority.Approval approval) {
         checkNotNull(queryId, "queryId must not be null");
         var candidate = new ReservationEntry();
+        if (session.isPresent() && !queryId.equals(session.orElseThrow().queryId())) {
+            throw new SecurityException("Write reservation belongs to another SQL session");
+        }
+        if (maintenance.isPresent() && (session.isPresent()
+                || !queryId.equals(maintenance.orElseThrow().queryId())
+                || approval == null || approval.maintenanceStatementAuthority().orElse(null) != maintenance.orElseThrow())
+                || maintenance.isEmpty() && approval != null && approval.maintenanceStatementAuthority().isPresent()) {
+            throw new SecurityException("Write reservation lost its original scheduled materialization");
+        }
+        if (file.isPresent() && (session.isPresent() || maintenance.isPresent()
+                || !queryId.equals(file.orElseThrow().queryId())
+                || !(approval instanceof ManagedInsertAuthority.BlobExtentApproval))
+                || approval != null && approval.retainedFileAuthority().orElse(null) != file.orElse(null)) {
+            throw new SecurityException("Write reservation lost its original FILE input");
+        }
+        if (inserts.isPresent() != (approval != null)
+                || approval != null && (session.isEmpty() && maintenance.isEmpty() && file.isEmpty()) != (approval instanceof ManagedInsertAuthority.StageApproval)
+                || approval instanceof ManagedInsertAuthority.StageApproval stage
+                        && !queryId.equals(stage.permit().childExecutionId())) {
+            throw new SecurityException("Write reservation does not match its original authority");
+        }
+        candidate.approval = approval;
+        candidate.admission = session;
+        candidate.maintenance = maintenance;
+        candidate.file = file;
         var existing = reservations.putIfAbsent(queryId, candidate);
+        if (existing != null && (existing.admission.orElse(null) != session.orElse(null)
+                || existing.maintenance.orElse(null) != maintenance.orElse(null)
+                || existing.file.orElse(null) != file.orElse(null)
+                || !java.util.Objects.equals(existing.approval, approval))) {
+            throw new SecurityException("Write allocation has a different original admission");
+        }
         return new WriteReservation(queryId, existing == null ? candidate : existing, existing == null);
     }
 
@@ -241,7 +311,30 @@ public class NativeWriteCommitTracker {
                 ? null : entry.result.join();
     }
 
+    /** Only the selected allocation can borrow its original admission. Never expose it to the connector. */
+    public SqlSessionAdmission requireAdmission(String queryId, WriteCommitState state) {
+        var entry = reservations.get(queryId);
+        if (entry == null || entry.cancelled || completedState(entry) != state) {
+            throw new SecurityException("Write reservation changed before quality evaluation");
+        }
+        return entry.admission.orElseThrow(() -> new SecurityException("Missing SQL admission for managed write"));
+    }
+
+    public StatementAuthorityBinding requireStatementAuthority(String queryId, WriteCommitState state) {
+        var entry = reservations.get(queryId);
+        if (entry == null || entry.cancelled || completedState(entry) != state) {
+            throw new SecurityException("Write reservation changed before original statement selection");
+        }
+        return entry.admission.<StatementAuthorityBinding>map(value -> value).or(() -> entry.maintenance)
+                .or(() -> entry.file)
+                .orElseThrow(() -> new SecurityException("Managed write has no original statement authority"));
+    }
+
     private static final class ReservationEntry {
+        ManagedInsertAuthority.Approval approval;
+        Optional<SqlSessionAdmission> admission = Optional.empty();
+        Optional<StatementAuthorityBinding> maintenance = Optional.empty();
+        Optional<QuerySession.RetainedFileAuthority> file = Optional.empty();
         final CompletableFuture<WriteCommitState> result = new CompletableFuture<>();
         final long createdAtMs = System.currentTimeMillis();
         volatile boolean allocationStarted;

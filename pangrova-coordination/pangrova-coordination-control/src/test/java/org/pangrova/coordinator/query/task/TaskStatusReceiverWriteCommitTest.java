@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.task;
 
+import org.pangrova.coordinator.testinfra.TestCatalogDeployments;
+
 
 import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
 
@@ -116,6 +118,24 @@ class TaskStatusReceiverWriteCommitTest {
                 catalogRegistry, writeCommitTracker, null, null, writeCommitJournal,
                 GenerationWorkReportSink.rejecting());
         receiver = new TaskStatusReceiver(deps);
+    }
+
+    @Test
+    void missingCatalogCannotTurnAnAllocatedWriteIntoASuccessfulRead() {
+        var completion = new NativeTaskWriteCompletion(new TaskStatusReceiverContext(
+                queryManager, tracker, workerManager, null, null, null, null,
+                null, writeCommitTracker, null, null, writeCommitJournal, GenerationWorkReportSink.rejecting()));
+        assertThat(completion.commitDistributedWriteIfNeeded(QUERY_ID, true).mayFinalize()).isTrue();
+        writeCommitTracker.registerWriteContext(
+                QUERY_ID, CATALOG_NAME, new TestOutputTableHandle(), new TestConnectorSession(),
+                binding(), org.pangrova.coordinator.testinfra.CoordinatorWriteReceiptFixtures.receipt(),
+                new org.pangrova.coordinator.query.task.write.WriteAllocationIntent("INSERT", Map.of()), null, null);
+        for (boolean readOnly : List.of(true, false)) {
+            assertThatThrownBy(() -> completion.commitDistributedWriteIfNeeded(QUERY_ID, readOnly))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("original write");
+        }
+        assertThat(writeCommitTracker.hasWriteContext(QUERY_ID)).isTrue();
+        assertThat(writeCommitJournal.getReceipt(QUERY_ID)).isEmpty();
     }
 
     @Test
@@ -840,7 +860,7 @@ class TaskStatusReceiverWriteCommitTest {
         ConnectorHandleFactory factory = desc -> new ConnectorCatalogHandle(
                 desc, new TestConnector(metadata));
         return new CatalogRegistry(memoryTableStores(),
-                new TaskWriteCatalogDeployments(List.of(descriptor)), factory, null, null);
+                new TestCatalogDeployments(List.of(descriptor)), factory, null, null);
     }
 
     private static WorkerInfo workerInfo(String workerId) {

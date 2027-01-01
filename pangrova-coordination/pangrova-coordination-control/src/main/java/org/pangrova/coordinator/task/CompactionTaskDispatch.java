@@ -17,4 +17,14 @@ public interface CompactionTaskDispatch {
     boolean beginOriginalDispatch(SubmitTaskRequest request, WorkerInfo worker);
 
     void finishOriginalDispatch(SubmitTaskRequest request, boolean acknowledged);
+
+    /**
+     * Resolves a dispatch this process did not acknowledge from the installed
+     * durable owner. Empty means no durable original dispatch exists.
+     */
+    java.util.Optional<Boolean> resolveOriginalDispatch(SubmitTaskRequest request);
+
+    /** Installs the sole durable original-dispatch resolver; replacement is rejected. */
+    void installOriginalDispatchResolver(
+            java.util.function.Function<SubmitTaskRequest, java.util.Optional<Boolean>> resolver);
 }

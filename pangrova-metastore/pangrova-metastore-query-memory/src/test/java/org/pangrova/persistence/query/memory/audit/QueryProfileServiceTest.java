@@ -6,6 +6,7 @@ import org.pangrova.query.api.audit.QueryAuditRecord;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.audit.QueryAuditService;
 import org.pangrova.query.lifecycle.QueryStateMachine;
+import org.pangrova.query.lifecycle.TenantAdmissionPort.QueryAccess;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
@@ -31,17 +32,45 @@ class QueryProfileServiceTest {
         assertThat(owner.tryTransition(QueryState.CANCELLED)).isTrue();
         var record = owner.freezeTerminalAudit("q");
         assertThat(owner.freezeTerminalAudit("q")).isSameAs(record);
-        var profile = service.getVisibleProfile("q", "alice", owner, false).orElseThrow();
+        var profile = service.getVisibleProfile("q", QueryAccess.byPrincipal("alice"), owner, false).orElseThrow();
         assertThat(profile.sql()).isEqualTo("SELECT 1");
         assertThat(profile.success()).isFalse();
         assertThat(profile.totals().wallTimeMs()).isEqualTo(record.wallTimeMs());
-        assertThat(service.getVisibleProfile("q", "bob", owner, false)).isEmpty();
-        assertThat(service.getVisibleProfile("q", "alice", owner, true)).isEmpty();
+        assertThat(service.getVisibleProfile("q", QueryAccess.byPrincipal("bob"), owner, false)).isEmpty();
+        assertThat(service.getVisibleProfile("q", QueryAccess.byPrincipal("alice"), owner, true)).isEmpty();
 
         audit.persist(record);
-        assertThat(service.getVisibleProfile("q", "alice", null, false)).isEmpty();
-        assertThat(service.getVisibleProfile("q", "alice", null, true)).contains(profile);
-        assertThat(service.getVisibleProfile("q", "bob", null, true)).isEmpty();
+        assertThat(service.getVisibleProfile("q", QueryAccess.byPrincipal("alice"), null, false)).isEmpty();
+        assertThat(service.getVisibleProfile("q", QueryAccess.byPrincipal("alice"), null, true)).contains(profile);
+        assertThat(service.getVisibleProfile("q", QueryAccess.byPrincipal("bob"), null, true)).isEmpty();
+    }
+
+    @Test
+    void historyAndTelemetryRequireTheOriginalTenantAndCurrentObservation() {
+        var audit = new QueryAuditService(new InMemoryQueryAuditStore());
+        var owner = new QueryStateMachine(false, "alice");
+        owner.setTenantId("tenant-a");
+        owner.bindSql("SHOW CATALOGS");
+        assertThat(owner.tryTransition(QueryState.CANCELLED)).isTrue();
+        audit.persist(owner.freezeTerminalAudit("q"));
+        var current = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var reads = new java.util.concurrent.atomic.AtomicInteger();
+        var service = new QueryProfileService(audit, id -> {
+            reads.incrementAndGet();
+            current.set(false);
+            return List.of();
+        });
+        var access = QueryAccess.scoped("alice", "tenant-a", () -> {
+            if (!current.get()) throw new IllegalStateException("expired membership");
+        });
+        var moved = QueryAccess.scoped("alice", "tenant-b", access::requireCurrent);
+        assertThat(service.getVisibleProfile("q", moved, owner, false)).isEmpty();
+        assertThat(service.getVisibleProfile("q", moved, null, true)).isEmpty();
+        assertThat(service.getVisibleProfile("other", access, owner, false)).isEmpty();
+        assertThat(reads).hasValue(0);
+        assertThatThrownBy(() -> service.getVisibleProfile("q", access, null, true))
+                .hasMessageContaining("expired membership");
+        assertThat(reads).hasValue(1);
     }
 
     @Test

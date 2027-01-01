@@ -9,13 +9,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
-import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
 import org.pangrova.protocol.v2.DatasetSchemaFingerprintRequest;
 import org.pangrova.protocol.v2.LogicalType;
 import org.pangrova.protocol.v2.RuntimeCommand;
 import org.pangrova.protocol.v2.RuntimeCommandType;
-import org.pangrova.security.api.tenant.Tenant;
-import org.pangrova.security.api.enums.TenantStatus;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
 
 import java.time.Instant;
@@ -42,13 +39,13 @@ abstract class DatasetControlTestBase extends NativeWriteLifecycleTestBase {
 
     @BeforeEach
     void persistRestrictedDeployment() {
-        String tenant = "dataset-control-allowed-" + UUID.randomUUID();
-        var security = authenticatedRequest().getSecurity();
-        var tenants = new JdbcTenantStore(stateStoreDataSource());
-        tenants.createTenant(new Tenant(tenant,
-                "Restricted dataset owner", TenantStatus.ACTIVE, null, List.of(), List.of(),
-                "e2e", Map.of(), Instant.now(), security.getPrincipal()));
-        assertThat(tenants.getTenant(tenant)).isPresent();
+        var actor = new org.pangrova.security.api.identity.UserIdentity("quota-limited-user", Set.of(),
+                Map.of("tenant_id", "quota-limited"), Instant.now());
+        var selected = fileAuthorityFixture().tenantAdmission().resolveTenant(actor,
+                ignored -> new org.pangrova.query.lifecycle.TenantAdmissionPort.LocalUsage(0, 0));
+        selected.requireQuota();
+        String tenant = selected.tenantId();
+        assertThat(tenant).isNotEqualTo(authenticatedRequest().getSecurity().getTenantId());
         var descriptor = metadataBootstrap.catalogRegistry().getCatalog(DATASET).getDescriptor();
         restrictedCatalog = "dataset_restricted_" + UUID.randomUUID().toString().replace("-", "");
         metadataBootstrap.catalogRegistry().register(new CatalogDescriptor(restrictedCatalog, descriptor.type(),

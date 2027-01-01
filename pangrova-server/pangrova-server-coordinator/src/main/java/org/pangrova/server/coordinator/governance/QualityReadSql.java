@@ -42,10 +42,20 @@ final class QualityReadSql {
     /** Parses a single expression; statement escapes and unbound parameters cannot escape the read shape. */
     static String render(QualityReadRequest request) {
         Objects.requireNonNull(request, "request");
+        return render(request.catalog(), request.schema(), request.table(), request.expression(), request.type());
+    }
+
+    /** CREATE validates SQL before the authority allocates a rule ID. */
+    static void validateDefinition(String catalog, String schema, String table, String expression) {
+        render(catalog, schema, table, expression, QualityQueryType.COUNTS);
+    }
+
+    private static String render(String catalog, String schema, String table, String expression,
+            QualityQueryType type) {
         try {
-            SqlNode predicate = parsePredicate(request.expression());
+            SqlNode predicate = parsePredicate(expression);
             predicate.accept(new ScalarPredicate());
-            String template = request.type() == QualityQueryType.COUNTS
+            String template = type == QualityQueryType.COUNTS
                     ? "SELECT COUNT(*) AS total_rows, COUNT(CASE WHEN (__pg_quality_predicate__) IS NOT TRUE "
                         + "THEN 1 END) AS failed_rows FROM __pg_quality_source__"
                     : "SELECT * FROM __pg_quality_source__ WHERE (__pg_quality_predicate__) IS NOT TRUE LIMIT "
@@ -55,7 +65,7 @@ final class QualityReadSql {
                 public SqlNode visit(SqlIdentifier identifier) {
                     if (identifier.isSimple() && identifier.getSimple().equals(PREDICATE)) return predicate;
                     if (identifier.isSimple() && identifier.getSimple().equals(SOURCE)) {
-                        return new SqlIdentifier(List.of(request.catalog(), request.schema(), request.table()),
+                        return new SqlIdentifier(List.of(catalog, schema, table),
                                 SqlParserPos.ZERO);
                     }
                     return super.visit(identifier);
@@ -63,7 +73,7 @@ final class QualityReadSql {
             });
             return query.toSqlString(DIALECT).getSql();
         } catch (SqlParseException | org.pangrova.parser.api.exception.ParseException failure) {
-            throw new GovernanceQueryException(request.expression(),
+            throw new GovernanceQueryException(expression,
                     "Quality rule requires one SQL expression", failure);
         }
     }

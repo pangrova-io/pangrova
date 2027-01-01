@@ -1,6 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.lifecycle.ResourceCloser;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 
 import org.pangrova.server.coordinator.lifecycle.PangrovaCoordinator;
 import org.pangrova.server.coordinator.bootstrap.lifecycle.CoordinatorLifecycleAdmission;
@@ -24,8 +25,6 @@ import static org.pangrova.common.lifecycle.ResourceCloser.present;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
-import org.pangrova.persistence.jdbc.datasource.PooledDataSourceFactory;
-import javax.sql.DataSource;
 
 /**
  * Encapsulates the Coordinator shutdown sequence and dead-worker handling.
@@ -37,15 +36,16 @@ final class CoordinatorShutdownSequence {
     record ShutdownOwners(QueryBootstrap query, HighAvailabilityBootstrap ha,
             MaintenanceLeadershipBootstrap maintenanceLeadership,
             org.pangrova.coordinator.ai.branch.BranchTtlCleanupTask branchTtlCleanupTask,
-            JournaledCdcRuntime cdcRuntime,
             HttpBootstrap http, ModuleIntegrationBootstrap moduleBootstrap,
             NativeDatasetControlBootstrap nativeDatasetControl, MetadataBootstrap metadataBootstrap,
             org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease<
                     org.pangrova.protocol.catalog.PaimonCatalogFormat> paimonFormatLease,
             PluginConnectorHandleFactory connectorHandleFactory,
             org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority executionAuthority,
-            DataSource metadataDataSource, SecurityBootstrap security, ObservabilityBootstrap observability,
-            org.pangrova.persistence.coordination.api.provider.CoordinationProvider coordinationProvider) {}
+            SecurityBootstrap security, ObservabilityBootstrap observability,
+            CoordinatorMetaRuntime metaRuntime, ObjectStoreAccessorProvider catalogConfig,
+            ObjectStoreAccessorProvider sourceFrames, ObjectStoreAccessorProvider queryJournal,
+            ObjectStoreAccessorProvider nativeProofReader) {}
 
     static void closeOwnedResources(CoordinatorLifecycleAdmission lifecycle,
             ShutdownOwners owners) {
@@ -66,18 +66,29 @@ final class CoordinatorShutdownSequence {
             CoordinatorLifecycleAdmission lifecycle, ShutdownOwners owners) {
         if (owners.query() != null) owners.query().sealAdmission();
         if (owners.ha() != null) owners.ha().stopQueryScheduling();
+        lifecycle.step("meta-quality-schedules",
+                present(owners.moduleBootstrap(), ModuleIntegrationBootstrap::stopMetaQualitySchedules));
+        // Both independent leadership terms require the current Ready process fence.
+        // Stop the elected work and settle its lease before publishing Draining.
         ResourceCloser.closeAll(null,
                 () -> lifecycle.step("maintenance",
                         present(owners.maintenanceLeadership(), MaintenanceLeadershipBootstrap::close)),
                 () -> lifecycle.step("table-maintenance-drain",
-                        present(owners.moduleBootstrap(), ModuleIntegrationBootstrap::drainTableMaintenance)));
+                        present(owners.moduleBootstrap(), ModuleIntegrationBootstrap::drainTableMaintenance)),
+                () -> lifecycle.step("control-term", present(owners.ha(), HighAvailabilityBootstrap::stopControl)));
+        if (owners.metaRuntime() != null) {
+            try {
+                owners.metaRuntime().beginDrain();
+            } catch (RuntimeException failure) {
+                // Final retirement retries and reports a still-failing membership; shutdown must still drain locally.
+                LOG.error("event=meta_membership_early_drain_failed error={}", failure.getMessage(), failure);
+            }
+        }
         // The table visitor can still own a Worker compaction run, connector or HA grant.
         // Its unconfirmed local exit blocks draining those shared owners.
         ResourceCloser.closeAll(null,
                 () -> lifecycle.step("branch",
                         present(owners.branchTtlCleanupTask(), CoordinatorShutdownSequence::closeBranchCleanup)),
-                () -> lifecycle.step("cdc-runtime",
-                        present(owners.cdcRuntime(), JournaledCdcRuntime::close)),
                 () -> lifecycle.step("query-drain", present(owners.query(), QueryBootstrap::drainQueries)));
         if (owners.query() != null) owners.query().joinSchedulingOwners();
     }
@@ -98,7 +109,9 @@ final class CoordinatorShutdownSequence {
         // All query writers/readers and HTTP entries have actually exited before any shared backend retires.
         lifecycle.step("ha", present(owners.ha(), HighAvailabilityBootstrap::shutdown));
         lifecycle.step("modules", present(owners.moduleBootstrap(), CoordinatorShutdownSequence::closeModules));
-        lifecycle.step("dataset-control", present(owners.nativeDatasetControl(), NativeDatasetControlBootstrap::close));
+        lifecycle.step("dataset-control", () -> {
+            if (owners.nativeDatasetControl() != null) owners.nativeDatasetControl().close();
+        });
         lifecycle.step("metadata", present(owners.metadataBootstrap(), MetadataBootstrap::shutdown));
         lifecycle.step("paimon-format", present(owners.paimonFormatLease(),
                 org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease::close));
@@ -106,13 +119,37 @@ final class CoordinatorShutdownSequence {
         lifecycle.step("execution-authority", present(owners.executionAuthority(),
                 org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority::close));
         ResourceCloser.closeAll(primary,
-                () -> lifecycle.step("coordinationProvider", present(owners.coordinationProvider(),
-                        org.pangrova.persistence.coordination.api.provider.CoordinationProvider::close)),
-                () -> lifecycle.step("datasource",
-                        present(owners.metadataDataSource(), CoordinatorShutdownSequence::closeDataSource)),
+                () -> closeMetaOwners(lifecycle, owners),
                 () -> lifecycle.step("security", present(owners.security(), SecurityBootstrap::shutdown)),
                 () -> lifecycle.step("observability",
                         present(owners.observability(), ObservabilityBootstrap::shutdown)));
+    }
+
+    private static void closeMetaOwners(CoordinatorLifecycleAdmission lifecycle, ShutdownOwners owners) {
+        // Catalog installation can still borrow its provider until the final membership refresh joins.
+        lifecycle.step("meta-membership", present(owners.metaRuntime(), CoordinatorMetaRuntime::shutdown));
+        var catalog = owners.catalogConfig();
+        var frames = owners.sourceFrames();
+        var journal = owners.queryJournal();
+        var nativeProof = owners.nativeProofReader();
+        // The same provider may serve several routes. A failed owner must be checked again on shutdown.
+        ResourceCloser.closeAll(null,
+                () -> lifecycle.step("meta-catalog-config", present(catalog, ObjectStoreAccessorProvider::close)),
+                () -> {
+                    if (frames != catalog) {
+                        lifecycle.step("meta-source-frames", present(frames, ObjectStoreAccessorProvider::close));
+                    }
+                },
+                () -> {
+                    if (journal != catalog && journal != frames) {
+                        lifecycle.step("meta-query-journal", present(journal, ObjectStoreAccessorProvider::close));
+                    }
+                },
+                () -> {
+                    if (nativeProof != catalog && nativeProof != frames && nativeProof != journal) {
+                        lifecycle.step("meta-native-proof-reader", present(nativeProof, ObjectStoreAccessorProvider::close));
+                    }
+                });
     }
 
     private static final Logger LOG = LoggerFactory.getLogger(CoordinatorShutdownSequence.class);
@@ -197,25 +234,6 @@ final class CoordinatorShutdownSequence {
         if (cleanup == null) return;
         cleanup.close();
         LOG.info("event=phase_closed phase=branch_ttl_cleanup");
-    }
-
-    static void closeMetadata(MetadataBootstrap bootstrap,
-                               PluginConnectorHandleFactory factory,
-                               DataSource dataSource) {
-        if (bootstrap != null) {
-            bootstrap.shutdown();
-        }
-        if (factory != null) {
-            factory.shutdown();
-        }
-        closeDataSource(dataSource);
-        LOG.info("Phase: metadata — closed");
-    }
-
-    static void closeDataSource(DataSource dataSource) {
-        if (dataSource != null) {
-            PooledDataSourceFactory.close(dataSource);
-        }
     }
 
     static void closeObservability(TelemetryInitializer initializer) {

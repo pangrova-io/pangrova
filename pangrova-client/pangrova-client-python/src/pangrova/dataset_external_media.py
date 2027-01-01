@@ -250,17 +250,22 @@ def iter_external_media_selections(
         yield ExternalMediaPageSelection(dataset, root, members, proof_format, member_count)
 
 
-def read_external_media_window(
-    client: Client, manifest: ExternalMediaManifest, member_id: str, *,
-    offset: int, length: int, timeout: float | None = None,
-) -> bytes:
-    """Read one original protected interval; no fallback or retry may substitute a different object."""
+def _validate_external_media_window(
+    manifest: ExternalMediaManifest, member_id: str, offset: int, length: int,
+) -> tuple[ExternalMediaManifest, ExternalMediaMember]:
     if not isinstance(manifest, ExternalMediaManifest):
         raise ValueError("An authorized retained Dataset media manifest is required")
     member = next((item for item in manifest.members if item.member_id == member_id), None)
     if (member is None or type(offset) is not int or type(length) is not int or not 1 <= length <= _MAX_BYTES
             or not member.offset <= offset <= member.offset + member.length - length):
         raise ValueError("External media window exceeds its original member interval")
+    return manifest, member
+
+
+def _load_external_media_window(
+    client: Client, manifest: ExternalMediaManifest, member_id: str,
+    *, offset: int, length: int, timeout: float | None = None,
+) -> bytes:
     dataset = manifest.dataset
     deadline = _dataset_deadline(timeout)
     _check_expiry(dataset.retention_until)
@@ -285,6 +290,46 @@ def read_external_media_window(
         return data
     except (Base64Error, ValueError, TypeError) as exc:
         raise ProtocolError("Worker media response differs from the authorized immutable window") from exc
+
+
+def read_external_media_window(
+    client: Client, manifest: ExternalMediaManifest, member_id: str, *,
+    offset: int, length: int, timeout: float | None = None,
+    media_cache=None, expectation=None,
+) -> bytes:
+    """Read one original protected interval; no fallback or retry may substitute a different object.
+
+    The optional explicit ``VerifiedMediaRead`` hook opts into the verified
+    media cache for this exact member window. ``expectation`` must carry the
+    independent expected window SHA-256. Misses and cached handle reads recheck
+    authorization; mismatch falls back only to this original authorized route.
+    The default ``None`` keeps the original path unchanged.
+    """
+    if media_cache is None:
+        if expectation is not None:
+            raise ValueError("An external media cache expectation requires an explicit VerifiedMediaRead")
+        _validate_external_media_window(manifest, member_id, offset, length)
+        return _load_external_media_window(client, manifest, member_id, offset=offset, length=length,
+                                           timeout=timeout)
+    from .integrations.cache import (ExternalMediaWindowExpectation, VerifiedMediaRead,
+                                     external_media_identity, read_verified_media)
+    if not isinstance(media_cache, VerifiedMediaRead):
+        raise TypeError("External media cache hook must be one explicit VerifiedMediaRead")
+    if not isinstance(expectation, ExternalMediaWindowExpectation):
+        raise ValueError("Verified external media cache read requires an exact window expectation")
+    _, member = _validate_external_media_window(manifest, member_id, offset, length)
+    identity = external_media_identity(media_cache.binding, manifest, member, expectation,
+                                       offset=offset, length=length)
+
+    def loader(_):
+        data = _load_external_media_window(client, manifest, member_id, offset=offset, length=length,
+                                           timeout=timeout)
+        if len(data) != length or sha256(data).hexdigest() != expectation.sha256:
+            raise ProtocolError("External media window differs from its exact cache expectation")
+        return data
+
+    return read_verified_media(identity, loader=loader, authorize=media_cache.authorize,
+                               cache=media_cache.cache)
 
 
 @dataclass(frozen=True, slots=True)

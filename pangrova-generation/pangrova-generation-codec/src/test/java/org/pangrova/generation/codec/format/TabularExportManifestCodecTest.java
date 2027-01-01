@@ -172,6 +172,34 @@ class TabularExportManifestCodecTest {
     }
 
     @Test
+    void oneVerifiedLayoutProducesTheOriginalRangesAndChargesAcrossEveryPageBoundary() {
+        var second = new GenerationOutput("object-a2", "s3://fixture/a2", "TABULAR_DATA", A.sourceObjectId(),
+                1, GenerationOutputScope.WORK_UNIT, 17, 5, "d".repeat(64), "");
+        var drafts = new java.util.ArrayList<>(List.of(B, second, A, ZERO));
+        var manifest = manifest(TabularExportManifestCodec.summarize(IDENTITY, drafts));
+        var originals = List.copyOf(drafts);
+        var layout = TabularExportManifestCodec.verifyLayout(manifest, drafts);
+        drafts.clear();
+        for (long start = 0; start < manifest.rowCount(); start++) {
+            for (long stop = start + 1; stop <= manifest.rowCount(); stop++) {
+                for (int count : List.of(1, 2, 8)) {
+                    for (long bytes : List.of(17L, 30L, 100L)) {
+                        var expected = TabularExportManifestCodec.planPage(manifest, originals, start, stop, bytes, count);
+                        var actual = layout.nonemptyRanges(start, stop, bytes, count);
+                        assertThat(actual.page()).isEqualTo(expected);
+                        assertThat(actual.ranges()).isEqualTo(TabularExportManifestCodec.planRange(
+                                manifest, originals, start, expected.stop()));
+                    }
+                }
+            }
+        }
+        assertThatThrownBy(() -> layout.nonemptyRanges(2, 12, 10, 4))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> layout.nonemptyRanges(0, 0, 100, 2))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void chunkRowsSumAcrossOneWorkUnitAndNextPageChargesWholeObjects() {
         var secondChunk = new GenerationOutput("object-a2", "s3://fixture/a2", "TABULAR_DATA",
                 A.sourceObjectId(), 1, GenerationOutputScope.WORK_UNIT, 17, 5, "d".repeat(64), "");

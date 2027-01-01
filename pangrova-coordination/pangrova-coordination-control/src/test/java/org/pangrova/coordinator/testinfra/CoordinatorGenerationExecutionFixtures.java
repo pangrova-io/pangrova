@@ -5,29 +5,26 @@ import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService
 import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
 import org.pangrova.generation.api.identity.GenerationJobKey;
 import org.pangrova.generation.api.execution.GenerationExecutionOwner;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
+import org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 
-import javax.sql.DataSource;
 import java.util.HashMap;
 import java.util.Map;
 
-/** Real HA processes sharing PostgreSQL execution ownership for artifact tests. */
+/** Real HA processes sharing execution ownership for artifact tests. */
 public final class CoordinatorGenerationExecutionFixtures implements AutoCloseable {
-    private final DataSource dataSource;
-    private final JdbcExecutionAnchorStore anchors;
+    private final ExecutionAnchorStore anchors;
     private final Map<String, HighAvailabilityCoordinationService> processes = new HashMap<>();
     private final Map<String, GenerationExecutionOwner> reportedOwners = new HashMap<>();
 
-    public CoordinatorGenerationExecutionFixtures(DataSource dataSource) {
-        this.dataSource = dataSource;
-        anchors = new JdbcExecutionAnchorStore(dataSource);
+    public CoordinatorGenerationExecutionFixtures(ExecutionAnchorStore anchors) {
+        this.anchors = java.util.Objects.requireNonNull(anchors);
     }
 
     public synchronized GenerationExecutionOwnership ownership(String owner) {
         var service = processes.computeIfAbsent(owner, id -> {
             var started = new HighAvailabilityCoordinationService(new InMemoryDistributedLease(),
-                    HighAvailabilityCoordinationService.CoordinationConfig.defaults(), new JdbcExecutionAnchorStore(dataSource));
+                    HighAvailabilityCoordinationService.CoordinationConfig.defaults(), anchors);
 
             started.start(id);
             return started;

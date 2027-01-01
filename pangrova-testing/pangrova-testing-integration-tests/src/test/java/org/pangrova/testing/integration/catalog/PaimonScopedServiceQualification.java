@@ -1,6 +1,6 @@
 package org.pangrova.testing.integration.catalog;
 
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+import org.pangrova.testing.integration.e2e.speculation.IndependentManagedPaimonOssE2ETest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -19,17 +19,9 @@ public final class PaimonScopedServiceQualification {
         }
         Path plugins = Path.of(args[0]).toRealPath();
         Path scratch = Files.createDirectory(Path.of(args[1]));
-        String url = System.getenv("PANGROVA_TEST_PG_URL");
-        var db = url == null ? MigratedPostgres.create() : MigratedPostgres.create(url,
-                System.getenv("PANGROVA_TEST_PG_USER"), System.getenv("PANGROVA_TEST_PG_PASSWORD"));
-        if (args.length == 2) {
-            PaimonAuthoritativeCatalogFactoryIntegrationTest.exerciseScopedPositive(db, scratch, plugins);
-            LOG.info("event=isolated_paimon_authority_qualified appends=2 historical_reopen=true sdk=2.1.1");
-        } else {
-            PaimonAuthoritativeCatalogFactoryIntegrationTest.exerciseScopedIssuedPositive(db, scratch,
-                    plugins, Path.of(args[2]).toRealPath());
-            LOG.info("event=isolated_paimon_issued_worker_qualified appends=2 historical_reopen=true sdk=2.1.1");
-        }
+        var worker = args.length == 3 ? java.util.Optional.of(Path.of(args[2]).toRealPath())
+                : java.util.Optional.<Path>empty();
+        IndependentManagedPaimonOssE2ETest.qualifyScoped(plugins, worker, scratch);
+        LOG.info("event=isolated_paimon_meta_sql_qualified appends=2 historical_reopen=true sdk=2.1.1");
     }
-
 }

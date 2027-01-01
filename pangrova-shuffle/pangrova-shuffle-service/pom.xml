@@ -12,19 +12,13 @@
 
     <artifactId>pangrova-shuffle-service</artifactId>
     <name>Pangrova Shuffle Service</name>
-    <description>Deployable canonical v2 remote shuffle service backed by PostgreSQL and S3</description>
+    <description>Deployable canonical v2 remote shuffle service backed by MetaServer and object storage</description>
 
     <properties>
         <module.name>org.pangrova.shuffle.service</module.name>
     </properties>
 
     <dependencies>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-jdbc-support</artifactId></dependency>
-        <dependency>
-            <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-metastore-migrations</artifactId>
-            <scope>runtime</scope>
-        </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-common</artifactId>
@@ -48,19 +42,6 @@
         <dependency>
             <groupId>io.grpc</groupId>
             <artifactId>grpc-stub</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>com.zaxxer</groupId>
-            <artifactId>HikariCP</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>org.flywaydb</groupId>
-            <artifactId>flyway-core</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>org.postgresql</groupId>
-            <artifactId>postgresql</artifactId>
-            <scope>runtime</scope>
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
@@ -103,11 +84,6 @@
         <dependency>
             <groupId>org.testcontainers</groupId>
             <artifactId>testcontainers</artifactId>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
-            <groupId>org.testcontainers</groupId>
-            <artifactId>testcontainers-postgresql</artifactId>
             <scope>test</scope>
         </dependency>
     </dependencies>

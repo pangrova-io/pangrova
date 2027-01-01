@@ -17,10 +17,9 @@ import org.pangrova.security.api.mask.ColumnMask;
 import org.pangrova.security.mask.ColumnMaskingProcessor;
 import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
 import org.pangrova.security.api.rowfilter.RowPolicy;
-import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
-import org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore;
+import org.pangrova.testing.testkit.security.policy.MutableGrantStore;
+import org.pangrova.testing.testkit.security.policy.InMemoryRoleStore;
+import org.pangrova.metadata.testinfra.CatalogPolicyRecords;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
 
@@ -36,14 +35,13 @@ class MetadataTableAuthorizationE2ETest extends SqlE2ETestBase {
     private List<String> suffixes;
     private final java.util.Map<String, Long> metadataCounts = new java.util.LinkedHashMap<>();
     private final java.util.Map<String, Integer> showCounts = new java.util.LinkedHashMap<>();
-    private JdbcRoleStore roles;
-    private JdbcGrantStore grants;
-    private JdbcRowPolicyStore policies;
-    private JdbcColumnMaskStore masks;
+    private InMemoryRoleStore roles;
+    private MutableGrantStore grants;
+    private CatalogPolicyRecords policies;
+    private CatalogPolicyRecords masks;
     private String role;
     private String table;
     private String qualified;
-    private boolean restricted;
     private boolean rewired;
 
     @Override
@@ -56,7 +54,6 @@ class MetadataTableAuthorizationE2ETest extends SqlE2ETestBase {
         catalog = selectedCatalog;
         suffixes = catalog.equals(ICEBERG) ? List.of("snapshots", "history", "refs", "files", "manifests", "entries", "partitions")
                 : List.of("snapshots", "tags", "options", "schemas", "branches", "files");
-        restricted = false;
         rewired = false;
         roles = null;
         grants = null;
@@ -78,13 +75,13 @@ class MetadataTableAuthorizationE2ETest extends SqlE2ETestBase {
         for (String kind : showKinds()) {
             showCounts.put(kind, sqlRunner.execute("SHOW " + kind + " FROM " + qualified).size());
         }
-        roles = new JdbcRoleStore(stateStoreDataSource());
+        roles = new InMemoryRoleStore();
         role = "metadata_reader_" + UUID.randomUUID();
         roles.createRole(Role.of(role));
         roles.grantRoleToUser(UserRoleAssignment.of(authenticatedCatalogSession(catalog).getUser(), role));
-        grants = new JdbcGrantStore(stateStoreDataSource());
-        policies = new JdbcRowPolicyStore(stateStoreDataSource());
-        masks = new JdbcColumnMaskStore(stateStoreDataSource());
+        grants = new MutableGrantStore();
+        policies = new CatalogPolicyRecords();
+        masks = new CatalogPolicyRecords();
     }
 
     @AfterEach
@@ -97,7 +94,6 @@ class MetadataTableAuthorizationE2ETest extends SqlE2ETestBase {
         } finally {
             removePolicies();
             if (rewired) clearFeatureSecurity();
-            else if (restricted) restoreDefaultSqlAuthority();
             if (roles != null) {
                 if (grants != null) {
                     grants.listGrantsForRoles(Set.of(role)).forEach(grant -> grants.revokeGrant(grant.id()));
@@ -115,8 +111,9 @@ class MetadataTableAuthorizationE2ETest extends SqlE2ETestBase {
             grants.addGrant(PrivilegeGrant.of(role, Privilege.SELECT, "TABLE",
                     catalog, SCHEMA, table + "$" + suffix, null));
         }
-        restrictDefaultSqlAuthority();
-        restricted = true;
+        rewired = true;
+        configureFeatureSecurity(new DynamicRbacAccessControl(grants, roles,
+                new RowLevelSecurityFilter(policies), new ColumnMaskingProcessor(masks)));
         assertMetadataDenied(qualified);
 
         grants.addGrant(PrivilegeGrant.of(role, Privilege.SELECT, "TABLE", catalog, SCHEMA, table, null));

@@ -1,178 +1,209 @@
 package org.pangrova.coordinator.query;
 
-import java.sql.Connection;
-import java.sql.SQLException;
+import org.pangrova.common.json.CanonicalJsonMapper;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.query.api.enums.JournalAdmissionOutcome;
+import org.pangrova.persistence.query.api.exception.JournalWriteException;
+import org.pangrova.persistence.query.api.state.QueryStateJournal;
+import org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore;
+import org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal;
+import org.pangrova.query.api.journal.QueryAcceptance;
+import org.pangrova.query.api.journal.QueryAcceptanceAdmission;
+import org.pangrova.query.api.journal.QueryStateEvent;
+import org.pangrova.query.api.journal.TaskStateEvent;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.channels.NonWritableChannelException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
-import javax.sql.DataSource;
-import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
-import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
-import org.pangrova.persistence.query.api.state.StateJournalConfig;
-import org.postgresql.ds.PGSimpleDataSource;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 
-/** Real migrated PostgreSQL journal, permission faults and committed-write observations. */
+/** Exercises the query journal SPI under blocked commits and failures of actual file writes. */
 final class QueryTerminalJournalFixture implements AutoCloseable {
-    private final PGSimpleDataSource administrator;
-    private final String schema;
-    private final String role = "journal_owner_" + UUID.randomUUID().toString().replace("-", "");
-    private final JdbcQueryStateJournal journal;
+    private final Path directory;
+    private final InMemoryExecutionAnchorStore anchors = new InMemoryExecutionAnchorStore();
+    private final InMemoryQueryStateJournal journal = new InMemoryQueryStateJournal(50_000);
+    private final Journal owner = new Journal();
+    private final Map<UUID, QueryStateEvent> commits = new LinkedHashMap<>();
+    private final ReentrantLock append = new ReentrantLock();
+    private final Map<String, ReentrantLock> purges = new ConcurrentHashMap<>();
+    private volatile boolean writable = true;
+    private volatile boolean finishWritable = true;
 
-    QueryTerminalJournalFixture() throws SQLException {
-        administrator = (PGSimpleDataSource) SharedPostgresContainer.migratedDataSource("terminal_owner");
-        try (var connection = administrator.getConnection()) { schema = connection.getSchema(); }
-        String password = UUID.randomUUID().toString();
-        execute("CREATE ROLE " + role + " LOGIN PASSWORD '" + password + "'");
-        try {
-            installCommittedWriteObserver();
-            execute("GRANT USAGE ON SCHEMA " + schema + " TO " + role);
-            execute("GRANT SELECT, INSERT, DELETE ON ALL TABLES IN SCHEMA " + schema + " TO " + role);
-            // PostgreSQL row locking requires UPDATE privilege on at least one column.
-            execute("GRANT UPDATE (expires_at) ON execution_anchor TO " + role);
-            execute("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA " + schema + " TO " + role);
-            // The journal spans the retained-execution owners that live in the materialization schema.
-            execute("GRANT USAGE ON SCHEMA materialization TO " + role);
-            execute("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA materialization TO " + role);
-            execute("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA materialization TO " + role);
-            execute("GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA materialization TO " + role);
-            var source = new PGSimpleDataSource();
-            source.setURL(administrator.getURL());
-            source.setCurrentSchema(schema);
-            source.setUser(role);
-            source.setPassword(password);
-            source.setApplicationName(role);
-            journal = new JdbcQueryStateJournal(source,
-                    new StateJournalConfig("JDBC", source.getURL(), 20, 20, 24, 50_000));
-        } catch (SQLException | RuntimeException | Error failure) {
-            try { removeRole(); } catch (SQLException cleanup) { failure.addSuppressed(cleanup); }
-            throw failure;
+    QueryTerminalJournalFixture() throws IOException {
+        directory = Files.createTempDirectory("journal-owner-");
+    }
+
+    QueryStateJournal journal() { return owner; }
+    InMemoryExecutionAnchorStore anchors() { return anchors; }
+
+    static final class Blocker implements AutoCloseable {
+        private final ReentrantLock lock;
+
+        Blocker(ReentrantLock lock) {
+            this.lock = lock;
+            lock.lock();
+        }
+
+        @Override public void close() {
+            if (lock.isHeldByCurrentThread()) lock.unlock();
         }
     }
 
-    private void installCommittedWriteObserver() throws SQLException {
-        execute("CREATE TABLE terminal_writes (LIKE query_state_journal)");
-        execute("CREATE FUNCTION record_terminal_write() RETURNS trigger LANGUAGE plpgsql AS $$"
-                + "BEGIN INSERT INTO " + schema + ".terminal_writes SELECT NEW.*; RETURN NEW; END $$");
-        execute("CREATE TRIGGER terminal_write_observation AFTER INSERT ON query_state_journal "
-                + "FOR EACH ROW EXECUTE FUNCTION record_terminal_write()");
+    Blocker lockQueryInsert() { return new Blocker(append); }
+    Blocker lockQueryRows(String queryId) { return new Blocker(purgeLock(queryId)); }
+    boolean insertWaitingOnActualLock() { return append.hasQueuedThreads(); }
+    boolean purgeWaitingOnActualLock() { return purges.values().stream().anyMatch(ReentrantLock::hasQueuedThreads); }
+
+    private ReentrantLock purgeLock(String queryId) {
+        return purges.computeIfAbsent(queryId, ignored -> new ReentrantLock());
     }
 
-    JdbcQueryStateJournal journal() { return journal; }
-    DataSource administrator() { return administrator; }
+    void denyQueryInsert() { writable = false; }
+    void allowQueryInsert() { writable = true; }
+    void denyFinishedQueryInsert() { finishWritable = false; }
+    void allowFinishedQueryInsert() { finishWritable = true; }
 
-    java.util.List<org.pangrova.query.api.journal.QueryStateEvent> committedEvents(String queryId) throws SQLException {
-        try (var connection = administrator.getConnection(); var statement = connection.prepareStatement(
-                "SELECT event_id, timestamp_ms, coordinator_id, query_id, sql_text, session_json, state "
-                        + "FROM terminal_writes WHERE query_id = ? ORDER BY id ASC")) {
-            statement.setString(1, queryId);
-            try (var rows = statement.executeQuery()) {
-                var result = new java.util.ArrayList<org.pangrova.query.api.journal.QueryStateEvent>();
-                while (rows.next()) result.add(new org.pangrova.query.api.journal.QueryStateEvent(
-                        new org.pangrova.query.api.journal.JournalEventContext(rows.getObject(1, UUID.class),
-                                rows.getLong(2), rows.getString(3)), rows.getString(4), rows.getString(5),
-                        rows.getString(6), rows.getString(7)));
-                return java.util.List.copyOf(result);
+    private Path record(UUID id) { return directory.resolve(id.toString()); }
+
+    List<QueryStateEvent> committedEvents(String queryId) {
+        synchronized (anchors) {
+            return commits.entrySet().stream().filter(entry -> queryId.equals(entry.getValue().queryId()))
+                    .map(entry -> {
+                        try {
+                            return CanonicalJsonMapper.readValue(Files.readAllBytes(record(entry.getKey())),
+                                    QueryStateEvent.class);
+                        } catch (IOException failure) {
+                            throw new UncheckedIOException(failure);
+                        }
+                    }).toList();
+        }
+    }
+
+    long terminalWrites(String queryId, String state) {
+        return committedEvents(queryId).stream().filter(event -> event.state().equals(state)).count();
+    }
+
+    long queryRows(String queryId) {
+        synchronized (anchors) {
+            return journal.latestQueryEvent(queryId).isEmpty() ? 0 : committedEvents(queryId).size();
+        }
+    }
+
+    private void checkOwner(QueryStateEvent event, ExecutionAnchor grant) {
+        if (grant == null) return;
+        if (!grant.executionId().equals(event.queryId()) || !grant.ownerId().equals(event.context().coordinatorId())
+                || anchors.current(event.queryId()).filter(current -> current.ownerId().equals(grant.ownerId())
+                && current.ownerIncarnation().equals(grant.ownerIncarnation())
+                && current.fencingToken() == grant.fencingToken()).isEmpty()) {
+            throw new JournalWriteException("Journal ownership changed", null,
+                    JournalAdmissionOutcome.REJECTED_BEFORE_TRANSFER);
+        }
+    }
+
+    private void stage(QueryStateEvent event, Path staging) throws IOException {
+        var bytes = ByteBuffer.wrap(CanonicalJsonMapper.writeValueAsBytes(event));
+        boolean allowed = writable && (finishWritable || !"FINISHED".equals(event.state()));
+        try (var channel = FileChannel.open(staging, allowed ? StandardOpenOption.WRITE : StandardOpenOption.READ)) {
+            while (bytes.hasRemaining()) channel.write(bytes);
+            channel.force(true);
+        }
+    }
+
+    private QueryAcceptanceAdmission commit(QueryStateEvent event, ExecutionAnchor grant, boolean acceptance) {
+        append.lock();
+        try {
+            synchronized (anchors) {
+                var id = event.context().eventId();
+                Path staging = Files.createTempFile(directory, "staging-", ".tmp");
+                try {
+                    stage(event, staging);
+                    checkOwner(event, grant);
+                    QueryAcceptanceAdmission result = null;
+                    if (acceptance) {
+                        result = journal.acceptQuerySync(event);
+                        if (!result.newExecution()) return result;
+                    } else {
+                        journal.appendQueryEventSync(event);
+                    }
+                    if (!commits.containsKey(id)) {
+                        Files.move(staging, record(id), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                        commits.put(id, event);
+                    }
+                    return result;
+                } finally {
+                    Files.deleteIfExists(staging);
+                }
+            }
+        } catch (IOException | NonWritableChannelException failure) {
+            throw new JournalWriteException("Journal commit failed for " + event.state(), failure,
+                    JournalAdmissionOutcome.ACCEPTED_UNESTABLISHED);
+        } finally {
+            append.unlock();
+        }
+    }
+
+    private final class Journal implements QueryStateJournal {
+        @Override public void appendQueryEvent(QueryStateEvent event) { appendQueryEventSync(event); }
+        @Override public void appendQueryEventSync(QueryStateEvent event) { commit(event, null, false); }
+        @Override public void appendOwnedTerminalSync(QueryStateEvent event, ExecutionAnchor owner) {
+            QueryStateJournal.requireOwnedTerminal(event, owner);
+            commit(event, owner, false);
+        }
+        @Override public QueryAcceptanceAdmission acceptQuerySync(QueryStateEvent event) {
+            return commit(event, null, true);
+        }
+        @Override public void appendFencedAdmissionSync(QueryStateEvent event, ExecutionAnchor owner) {
+            commit(event, owner, false);
+        }
+        @Override public QueryAcceptanceAdmission acceptFencedQuerySync(QueryStateEvent event, ExecutionAnchor owner) {
+            return commit(event, owner, true);
+        }
+        @Override public Optional<QueryAcceptance> findAcceptance(String principal, String digest) {
+            return journal.findAcceptance(principal, digest);
+        }
+        @Override public void appendTaskEvent(TaskStateEvent event) { journal.appendTaskEvent(event); }
+        @Override public void appendTaskEventSync(TaskStateEvent event) { journal.appendTaskEventSync(event); }
+        @Override public void appendTaskIssuancesSync(List<TaskStateEvent> events) {
+            journal.appendTaskIssuancesSync(events);
+        }
+        @Override public Optional<QueryStateEvent> latestQueryEvent(String queryId) {
+            return journal.latestQueryEvent(queryId);
+        }
+        @Override public Optional<String> latestQueryStateForPrincipal(String queryId, String principal) {
+            return journal.latestQueryStateForPrincipal(queryId, principal);
+        }
+        @Override public void purgeExpiredAcceptances() { journal.purgeExpiredAcceptances(); }
+        @Override public void purgeQuery(String queryId) {
+            var lock = purgeLock(queryId);
+            lock.lock();
+            try {
+                synchronized (anchors) {
+                    journal.purgeQuery(queryId);
+                }
+            } finally {
+                lock.unlock();
             }
         }
+        @Override public boolean isDrained() { return journal.isDrained(); }
+        @Override public void close() { journal.close(); }
     }
 
-    Connection lockQueryInsert() throws SQLException {
-        var connection = administrator.getConnection();
-        try {
-            connection.setAutoCommit(false);
-            try (var statement = connection.createStatement()) {
-                statement.execute("LOCK TABLE query_state_journal IN ACCESS EXCLUSIVE MODE");
-            }
-            return connection;
-        } catch (SQLException | RuntimeException | Error failure) {
-            try { connection.close(); } catch (SQLException cleanup) { failure.addSuppressed(cleanup); }
-            throw failure;
+    @Override public void close() throws IOException {
+        owner.close();
+        try (var files = Files.list(directory)) {
+            for (Path file : files.toList()) Files.delete(file);
         }
-    }
-
-    boolean insertWaitingOnActualLock() throws SQLException {
-        try (var connection = administrator.getConnection(); var statement = connection.prepareStatement(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = ? "
-                        + "AND wait_event_type = 'Lock' AND query LIKE 'INSERT INTO query_state_journal%')")) {
-            statement.setString(1, role);
-            try (var rows = statement.executeQuery()) { rows.next(); return rows.getBoolean(1); }
-        }
-    }
-    void denyQueryInsert() throws SQLException { execute("REVOKE INSERT ON query_state_journal FROM " + role); }
-    void allowQueryInsert() throws SQLException { execute("GRANT INSERT ON query_state_journal TO " + role); }
-    void denyFinishedQueryInsert() throws SQLException {
-        execute("CREATE OR REPLACE FUNCTION reject_finished_query_insert() RETURNS trigger LANGUAGE plpgsql AS $$"
-                + "BEGIN IF NEW.state = 'FINISHED' THEN RAISE EXCEPTION 'Actual FINISHED journal insert denied' "
-                + "USING ERRCODE = '42501'; END IF; RETURN NEW; END $$");
-        execute("CREATE TRIGGER reject_finished_query_insert BEFORE INSERT ON query_state_journal "
-                + "FOR EACH ROW EXECUTE FUNCTION reject_finished_query_insert()");
-    }
-    void allowFinishedQueryInsert() throws SQLException {
-        execute("DROP TRIGGER IF EXISTS reject_finished_query_insert ON query_state_journal");
-        execute("DROP FUNCTION IF EXISTS reject_finished_query_insert()");
-    }
-    void denyQueryDelete() throws SQLException { execute("REVOKE DELETE ON query_state_journal FROM " + role); }
-    void allowQueryDelete() throws SQLException { execute("GRANT DELETE ON query_state_journal TO " + role); }
-
-    int terminalWrites(String queryId, String state) throws SQLException {
-        try (var connection = administrator.getConnection();
-                var statement = connection.prepareStatement(
-                        "SELECT count(*) FROM terminal_writes WHERE query_id = ? AND state = ?")) {
-            statement.setString(1, queryId);
-            statement.setString(2, state);
-            try (var rows = statement.executeQuery()) { rows.next(); return rows.getInt(1); }
-        }
-    }
-
-    int queryRows(String queryId) throws SQLException {
-        try (var connection = administrator.getConnection();
-                var statement = connection.prepareStatement(
-                        "SELECT count(*) FROM query_state_journal WHERE query_id = ?")) {
-            statement.setString(1, queryId);
-            try (var rows = statement.executeQuery()) { rows.next(); return rows.getInt(1); }
-        }
-    }
-
-    Connection lockQueryRows(String queryId) throws SQLException {
-        var connection = administrator.getConnection();
-        try {
-            connection.setAutoCommit(false);
-            try (var statement = connection.prepareStatement(
-                    "SELECT id FROM query_state_journal WHERE query_id = ? FOR UPDATE")) {
-                statement.setString(1, queryId);
-                try (var rows = statement.executeQuery()) { while (rows.next()) rows.getLong(1); }
-            }
-            return connection;
-        } catch (SQLException | RuntimeException | Error failure) {
-            try { connection.close(); } catch (SQLException cleanup) { failure.addSuppressed(cleanup); }
-            throw failure;
-        }
-    }
-
-    boolean purgeWaitingOnActualLock() throws SQLException {
-        try (var connection = administrator.getConnection();
-                var statement = connection.prepareStatement("SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
-                        + "WHERE application_name = ? AND wait_event_type = 'Lock' "
-                        + "AND query LIKE 'WITH target(query_id)%DELETE FROM query_state_journal q "
-                        + "USING target target_query%')")) {
-            statement.setString(1, role);
-            try (var rows = statement.executeQuery()) { rows.next(); return rows.getBoolean(1); }
-        }
-    }
-
-    private void execute(String sql) throws SQLException {
-        try (var connection = administrator.getConnection(); var statement = connection.createStatement()) {
-            statement.execute(sql);
-        }
-    }
-
-    @Override
-    public void close() throws SQLException {
-        allowFinishedQueryInsert();
-        journal.close();
-        removeRole();
-    }
-
-    private void removeRole() throws SQLException {
-        execute("DROP OWNED BY " + role);
-        execute("DROP ROLE " + role);
+        Files.delete(directory);
     }
 }

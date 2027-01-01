@@ -20,7 +20,7 @@ import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Real DELETE/MERGE SQL receives the current PostgreSQL row policies before execution. */
+/** Real DELETE/MERGE SQL receives the current role-based row policies before execution. */
 class DmlRlsPolicyInjectionTest extends ContainerTestBase {
     @TempDir Path warehouse;
     private SecuritySqlFixture fixture;

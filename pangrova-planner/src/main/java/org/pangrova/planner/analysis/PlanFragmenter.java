@@ -228,14 +228,17 @@ final class PlanFragmenter {
             }
             liveRead = !correlatedExecution && !(root instanceof TableModify) && !needsRetrievalReducer
                     && terminalPurpose == StageTerminalPurpose.QUERY_RESULT;
-            if (!correlatedExecution) {
+            // A selected COUNT or quality read owns one complete scan. Split preparation proves
+            // the exact whole object before this sole output can be dispatched.
+            boolean selectedReadOutput = liveRead && selectedOriginalOutput(root);
+            if (!correlatedExecution && !selectedReadOutput) {
                 root = isolateMutationReads(enforceGlobalOperators(root, true));
             }
             // A TableModify emits rows for one fenced WRITE task, even though
             // Calcite describes its logical result as a single row count. An
             // exchange above it would carry the wrong schema and create an
             // additional writer for the same commit binding.
-            int parallelism = correlatedExecution || root instanceof TableModify
+            int parallelism = correlatedExecution || selectedReadOutput || root instanceof TableModify
                     ? SINGLE_PARALLELISM : resolveStageParallelism(root);
             int computeStageId = createStage(root, parallelism, "COMPUTE");
             setPlan(computeStageId, rewrite(root, computeStageId, parallelism));
@@ -246,6 +249,55 @@ final class PlanFragmenter {
                 addOutputStage(computeStageId);
             }
             return build();
+        }
+
+        private static boolean selectedOriginalOutput(RelNode root) {
+            TableScan scan;
+            if (root instanceof LogicalAggregate aggregate && aggregate.getGroupSet().isEmpty()
+                    && aggregate.getGroupSets().size() == 1 && !aggregate.getAggCallList().isEmpty()) {
+                var calls = aggregate.getAggCallList();
+                if (calls.stream().anyMatch(call -> call.getAggregation().getKind() != SqlKind.COUNT
+                        || call.isDistinct() || call.isApproximate() || call.hasFilter()
+                        || !call.getCollation().getFieldCollations().isEmpty())
+                        || !calls.get(0).getArgList().isEmpty()) {
+                    return false;
+                }
+                if (calls.size() == 1 && aggregate.getInput() instanceof TableScan table) {
+                    scan = table;
+                } else if (calls.size() == 2 && calls.get(1).getArgList().equals(List.of(0))
+                        && aggregate.getRowType().getFieldNames().equals(List.of("total_rows", "failed_rows"))
+                        && aggregate.getInput() instanceof LogicalProject project && project.getProjects().size() == 1
+                        && project.getProjects().get(0) instanceof RexCall value && value.getKind() == SqlKind.CASE
+                        && value.getOperands().size() == 3 && qualityCondition(value.getOperands().get(0))
+                        && value.getOperands().get(1) instanceof RexLiteral one
+                        && one.getType().getSqlTypeName() == SqlTypeName.INTEGER && RexLiteral.intValue(one) == 1
+                        && RexLiteral.isNullLiteral(value.getOperands().get(2))
+                        && project.getInput() instanceof TableScan table) {
+                    scan = table;
+                } else return false;
+            } else if (root instanceof Sort sort && sort.getCollation().getFieldCollations().isEmpty()
+                    && sort.offset == null && sort.fetch instanceof RexLiteral fetch && RexLiteral.intValue(fetch) == 10
+                    && sort.getInput() instanceof LogicalFilter filter && qualityCondition(filter.getCondition())
+                    && filter.getInput() instanceof TableScan table) {
+                scan = table;
+            } else return false;
+            var table = PlanTable.require(scan).unwrap(MetadataResolvedTable.class);
+            return table != null && table.relationAuthority().flatMap(a -> a.selected())
+                    .filter(read -> ConnectorFormat.ICEBERG.formatName().equals(read.identity().format())
+                            || (ConnectorFormat.PAIMON.formatName().equals(read.identity().format())
+                                    || ConnectorFormat.LANCE.formatName().equals(read.identity().format()))
+                                    && read.queryPin().orElse(null) instanceof org.pangrova.connector.api.metadata.SelectedTableRead.QualityQueryPin)
+                    .isPresent();
+        }
+
+        private static boolean qualityCondition(org.apache.calcite.rex.RexNode predicate) {
+            return predicate instanceof RexCall check && check.getKind() == SqlKind.IS_NOT_TRUE
+                    && check.getOperands().get(0) instanceof RexCall comparison
+                    && comparison.getKind() == SqlKind.GREATER_THAN
+                    && comparison.getOperands().get(0) instanceof RexInputRef field && field.getIndex() == 0
+                    && field.getType().getSqlTypeName() == SqlTypeName.BIGINT
+                    && comparison.getOperands().get(1) instanceof RexLiteral bound
+                    && SqlTypeName.INT_TYPES.contains(bound.getType().getSqlTypeName()) && !bound.isNull();
         }
 
         // Published source revisions need a READ task with its own provider lease.

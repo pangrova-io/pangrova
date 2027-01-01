@@ -46,9 +46,8 @@ import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.security.api.exception.AuthenticationRequiredException;
-import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
-import org.pangrova.security.tenant.TenantResolver;
+import org.pangrova.security.api.tenant.ActiveTenantResolver;
 
 import java.time.Clock;
 import java.util.List;
@@ -67,7 +66,7 @@ public final class TrainingDatasetsResource {
     private static final String RANGE_NOT_READABLE = "Training Dataset version is not readable";
     private static final String SNAPSHOT_NOT_READABLE = "Dataset snapshot version is not readable";
     private final TrainingDatasetReadService reads;
-    private final TenantResolver tenants;
+    private final ActiveTenantResolver tenants;
     private final ExecutionTraceContextFactory traces;
     private final Clock clock;
     private final boolean physicalQualificationEnabled;
@@ -78,7 +77,7 @@ public final class TrainingDatasetsResource {
     private final java.util.function.BiFunction<QuerySession, String, Optional<HistoryProgress>> historyProgress;
 
     /** Binds authenticated Dataset reads, optional qualification and the original stream journal lookup. */
-    public TrainingDatasetsResource(TrainingDatasetReadService reads, TenantResolver tenants,
+    public TrainingDatasetsResource(TrainingDatasetReadService reads, ActiveTenantResolver tenants,
             ExecutionTraceContextFactory traces, Clock clock, boolean physicalQualificationEnabled,
             HistoryDirectory historySources,
             java.util.function.BiFunction<QuerySession, String, Optional<HistoryProgress>> historyProgress) {
@@ -93,7 +92,7 @@ public final class TrainingDatasetsResource {
                 historySources, historyProgress, Optional.of(new MergeReceipts(owner, peers)), mediaResponses);
     }
 
-    private TrainingDatasetsResource(TrainingDatasetReadService reads, TenantResolver tenants,
+    private TrainingDatasetsResource(TrainingDatasetReadService reads, ActiveTenantResolver tenants,
             ExecutionTraceContextFactory traces, Clock clock, boolean physicalQualificationEnabled,
             HistoryDirectory historySources,
             java.util.function.BiFunction<QuerySession, String, Optional<HistoryProgress>> historyProgress,
@@ -219,7 +218,21 @@ public final class TrainingDatasetsResource {
                 || !selected.readManifestSha256().filter(manifestSha::equals).isPresent()) {
             throw new WebApplicationException(SNAPSHOT_NOT_READABLE, Response.Status.CONFLICT);
         }
-        reads.openSnapshot(key, manifestSha, session).whenComplete((result, failure) -> {
+        var route = mergeReceipts.orElseThrow(() -> new IllegalStateException("No Dataset snapshot owner route"));
+        Object issued = context.getProperty(AuthenticationFilter.FOREGROUND_PROOF_PROPERTY);
+        if (!(issued instanceof org.pangrova.security.api.authentication.ForegroundAuthenticationProof proof)) {
+            throw new jakarta.ws.rs.ForbiddenException("Dataset snapshot requires its authenticated request");
+        }
+        String fingerprint = TrainingDatasetReadService.snapshotRequestFingerprint(key, manifestSha);
+        String principal = session.userIdentity().principal();
+        reads.openSnapshot(key, manifestSha, session, id -> {
+            var receipt = new QueryAcceptanceRequest(principal,
+                    MergeReceipts.digest(List.of("dataset-snapshot-execution-v1", id)), fingerprint,
+                    route.peers().issue(route.owner().get(), id, principal), false);
+            proof.bindRequest(new org.pangrova.security.api.authentication.ForegroundAuthenticationProof.ForegroundQueryRequest(
+                    id, principal, Optional.empty(), fingerprint));
+            return new TrainingDatasetReadService.FlightAcceptance(receipt, proof);
+        }).whenComplete((result, failure) -> {
             if (failure == null) {
                 resumeSnapshot(response, result, clock,
                         () -> reads.close(session.tenantId(), result.readId(), session.userIdentity().principal()));
@@ -399,7 +412,8 @@ public final class TrainingDatasetsResource {
             @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
         var session = session(context);
         var access = history();
-        publishHistory(catalog, schema, name, version, session, access, parseHistoryEnrollment(request))
+        publishHistory(catalog, schema, name, version, session, access, parseHistoryEnrollment(request),
+                historyRequest(context, session))
                 .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
     }
 
@@ -412,7 +426,8 @@ public final class TrainingDatasetsResource {
         var session = session(context);
         var access = history();
         var source = committedSource(session, stream);
-        publishHistory(catalog, schema, name, version, session, access, headEnrollment(request, source))
+        publishHistory(catalog, schema, name, version, session, access, headEnrollment(request, source),
+                historyRequest(context, session))
                 .thenApply(published -> Map.of("source", source, "history", published))
                 .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
     }
@@ -431,10 +446,11 @@ public final class TrainingDatasetsResource {
 
     private static java.util.concurrent.CompletionStage<HistoryPublication> publishHistory(
             String catalog, String schema, String name, long version, QuerySession session,
-            TrainingDatasetReadService.RetainedHistoryAccess access, HistoryEnrollment enrollment) {
+            TrainingDatasetReadService.RetainedHistoryAccess access, HistoryEnrollment enrollment,
+            TrainingDatasetReadService.HistoryRequest request) {
         var statement = new CreateTrainingDatasetStatement(Identifier.of(catalog, schema, name), version,
                 true, enrollment.definition());
-        return access.enroll(statement, session, enrollment.executionId()).thenApply(published -> {
+        return access.enroll(statement, session, enrollment.executionId(), request).thenApply(published -> {
             var definition = published.definition();
             return new HistoryPublication(catalog, schema, name, version, published.readManifestSha256().orElseThrow(),
                     definition.columns(), definition.outputSchemaSha256(), definition.retentionUntil().toEpochMilli());
@@ -468,11 +484,9 @@ public final class TrainingDatasetsResource {
         private static final byte MERGE_KEY_PREFIX = (byte) 0xfe;
 
         QueryAcceptanceRequest issue(String principal, String queryId, Key dataset, String manifest, String key) {
-            var id = dataset.id();
             var ticket = peers.issue(owner.get(), queryId, principal);
             String keyDigest = digest(List.of("retained-merge-key-v1", key));
-            String request = digest(List.of("retained-merge-v1", id.tenantId(), id.catalogName(), id.schemaName(),
-                    id.datasetName(), Long.toString(dataset.version()), manifest));
+            String request = TrainingDatasetReadService.mergeRequestFingerprint(dataset, manifest);
             return new QueryAcceptanceRequest(principal, keyDigest, request, ticket);
         }
 
@@ -483,6 +497,27 @@ public final class TrainingDatasetsResource {
             for (String field : fields) Sha256Digests.updateUtf8Frame(digest, field);
             return java.util.HexFormat.of().formatHex(digest.digest());
         }
+    }
+
+    private static org.pangrova.security.api.authentication.ForegroundAuthenticationProof historyProof(
+            ContainerRequestContext context, QuerySession session) {
+        if (!(context.getProperty(AuthenticationFilter.FOREGROUND_PROOF_PROPERTY)
+                instanceof org.pangrova.security.api.authentication.ForegroundAuthenticationProof proof)
+                || !session.userIdentity().equals(proof.identity())) {
+            throw new jakarta.ws.rs.ForbiddenException("History requires the original authenticated actor");
+        }
+        return proof;
+    }
+
+    private TrainingDatasetReadService.HistoryRequest historyRequest(ContainerRequestContext context,
+            QuerySession session) {
+        var proof = historyProof(context, session);
+        var route = mergeReceipts.orElseThrow(
+                () -> new jakarta.ws.rs.ServiceUnavailableException("Signed query receipts are unavailable"));
+        String principal = session.userIdentity().principal();
+        return new TrainingDatasetReadService.HistoryRequest(proof, (id, fingerprint) ->
+                new QueryAcceptanceRequest(principal, MergeReceipts.digest(List.of("retained-history-execution-v1", id)),
+                        fingerprint, route.peers().issue(route.owner().get(), id, principal), false));
     }
 
     /** Explicit private maintenance of the source already bound to the retained dataset. */
@@ -497,14 +532,14 @@ public final class TrainingDatasetsResource {
         var manifest = requestManifest(request);
         String idempotency = context.getHeaderString("Idempotency-Key");
         if (!asynchronousMerge(context.getHeaderString("Prefer"), idempotency)) {
-            history.mergeBase(dataset, manifest, session)
+            history.mergeBase(dataset, manifest, session, historyRequest(context, session))
                     .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
             return;
         }
         var receipts = mergeReceipts.orElseThrow(
                 () -> new jakarta.ws.rs.ServiceUnavailableException("Signed query receipts are unavailable"));
-        var acceptance = receipts.issue(session.userIdentity().principal(), session.queryId(), dataset,
-                manifest, idempotency);
+        var acceptance = new TrainingDatasetReadService.HistoryRequest(historyProof(context, session),
+                (id, fingerprint) -> receipts.issue(session.userIdentity().principal(), id, dataset, manifest, idempotency));
         history.submitMergeBase(dataset, manifest, session, acceptance).thenApply(QueryResponseMapper::submission)
                 .whenComplete((receipt, failure) -> {
                     if (failure == null) {
@@ -536,7 +571,7 @@ public final class TrainingDatasetsResource {
         var access = history();
         var scope = parseHistoryStage(request, false);
         access.openStage(key(session, catalog, schema, name, version), scope.manifestSha256(), scope.checkpoint(),
-                session).whenComplete((result, failure) -> {
+                session, historyRequest(context, session)).whenComplete((result, failure) -> {
                     if (failure != null) {
                         resumeFailure(response, failure);
                         return;
@@ -561,7 +596,7 @@ public final class TrainingDatasetsResource {
         var access = history();
         var scope = parseHistoryStage(request, true);
         access.nextStage(key(session, catalog, schema, name, version), scope.manifestSha256(),
-                scope.checkpoint().orElseThrow(), session)
+                scope.checkpoint().orElseThrow(), session, historyRequest(context, session))
                 .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
     }
 
@@ -633,8 +668,25 @@ public final class TrainingDatasetsResource {
         }
         var scope = parseBlobWindow(request);
         var caller = session(context);
-        reads.openPublicBlobFlight(key(caller, catalog, schema, name, version), scope.manifestSha256(),
-                scope.window(), caller).whenComplete((result, failure) -> {
+        var selected=key(caller,catalog,schema,name,version);var window=scope.window();
+        java.util.function.Function<String,TrainingDatasetReadService.FlightAcceptance> endpoint=null;
+        if(reads.requiresOriginalFlightAcceptance()){
+            var routing=mergeReceipts.orElseThrow(()->new IllegalStateException("No original Dataset Flight owner route"));
+            var raw=org.pangrova.protocol.catalog.DatasetBlobFlightTask.request(caller.tenantId(),catalog,schema,name,version,
+                    com.google.protobuf.ByteString.fromHex(scope.manifestSha256()),window.column(),window.rowId(),window.offset(),window.length());
+            Object issued=context.getProperty(AuthenticationFilter.FOREGROUND_PROOF_PROPERTY);
+            if(!(issued instanceof org.pangrova.security.api.authentication.ForegroundAuthenticationProof proof))
+                throw new jakarta.ws.rs.ForbiddenException("No original authenticated Dataset Flight request");
+            endpoint=id->{
+                String principal=caller.userIdentity().principal();String fingerprint=java.util.HexFormat.of().formatHex(raw.toByteArray());
+                var receipt=new QueryAcceptanceRequest(principal,MergeReceipts.digest(List.of("dataset-blob-flight-execution-v1",id)),fingerprint,
+                        routing.peers().issue(routing.owner().get(),id,principal),false);
+                proof.bindRequest(new org.pangrova.security.api.authentication.ForegroundAuthenticationProof.ForegroundQueryRequest(id,principal,Optional.empty(),fingerprint));
+                return new TrainingDatasetReadService.FlightAcceptance(receipt,proof);
+            };
+        }
+        reads.openPublicBlobFlight(selected, scope.manifestSha256(),
+                window, caller,endpoint).whenComplete((result, failure) -> {
                     if (failure != null) {
                         resumeFailure(response, failure);
                     } else {
@@ -1166,9 +1218,8 @@ public final class TrainingDatasetsResource {
         if (!(property instanceof UserIdentity user) || user.principal() == null || user.principal().isBlank()) {
             throw new AuthenticationRequiredException("Training Dataset requires an authenticated principal");
         }
-        var tenant = tenants.resolve(user).filter(org.pangrova.security.api.tenant.ResolvedTenantContext::isActive)
-                .orElseThrow(() -> new AuthorizationDeniedException("Active tenant membership is required"));
-        return new QuerySession(UUID.randomUUID().toString(), Map.of(), user, tenant.tenantId(),
+        String tenant = tenants.requireActiveTenant(user);
+        return new QuerySession(UUID.randomUUID().toString(), Map.of(), user, tenant,
                 Optional.empty(), traces.capture(),
                 new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
                 java.util.Map.of(), false, java.util.OptionalLong.empty(),

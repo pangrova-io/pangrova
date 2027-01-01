@@ -3,12 +3,6 @@ package org.pangrova.coordinator.ai.embedding;
 import org.pangrova.coordinator.generation.source.GeneratedValueSourceEvidence;
 import org.pangrova.coordinator.generation.port.GeneratedValueOperations;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
-import org.pangrova.persistence.workflow.api.security.TableControlWriteAuthority;
-
-import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
-import org.pangrova.persistence.jdbc.api.security.policy.AuthorizationPublicationLock;
-import org.pangrova.persistence.security.api.tenant.DeferredTenantAuthority;
-
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
@@ -30,7 +24,6 @@ import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
-import javax.sql.DataSource;
 
 import java.time.Instant;
 import java.util.List;
@@ -57,23 +50,11 @@ public final class GeneratedValueMaterializationCoordinator implements CommitLis
     private final SynchronousGeneratedWritePolicy synchronousPolicy;
     private volatile Predicate<String> registeredCatalogs = ignored -> false;
 
-    /** Binds the original journal, catalog and model authority database to generated maintenance. */
-    public GeneratedValueMaterializationCoordinator(
-            CatalogRegistry catalogRegistry,
-            DurableGeneratedValueBuildService buildService,
-            DataSource dataSource, WriteCommitJournal writeJournal, CurrentModelAuthority modelAuthority,
-            DeferredTenantAuthority tenantAuthority, AuthorizationPublicationLock publicationLock,
-                    TableControlWriteAuthority tableAuthority) {
-        this(catalogRegistry, buildService, dataSource, writeJournal, modelAuthority, tenantAuthority,
-                publicationLock, tableAuthority, SynchronousGeneratedWritePolicy.unavailable());
-    }
-
-    /** An explicitly qualified release may supply its independent same-version evidence. */
+    /** The generated owner and the SQL dispatcher use the same current-write authority. */
     public GeneratedValueMaterializationCoordinator(
             CatalogRegistry catalogRegistry, DurableGeneratedValueBuildService buildService,
-            DataSource dataSource, WriteCommitJournal writeJournal, CurrentModelAuthority modelAuthority,
-            DeferredTenantAuthority tenantAuthority, AuthorizationPublicationLock publicationLock,
-            TableControlWriteAuthority tableAuthority, SynchronousGeneratedWritePolicy synchronousPolicy) {
+            WriteCommitJournal writeJournal, GeneratedWriteAuthorization authorization,
+            SynchronousGeneratedWritePolicy synchronousPolicy) {
         this.synchronousPolicy = Objects.requireNonNull(synchronousPolicy, "synchronousPolicy");
         this.catalogRegistry = Objects.requireNonNull(
                 catalogRegistry, "catalogRegistry must not be null");
@@ -81,7 +62,7 @@ public final class GeneratedValueMaterializationCoordinator implements CommitLis
                 buildService, "buildService must not be null");
         this.writeJournal = Objects.requireNonNull(writeJournal, "writeJournal");
         this.writeAuthorityResolver = new GeneratedWriteAuthorityResolver(
-                catalogRegistry, dataSource, this, modelAuthority, tenantAuthority, publicationLock, tableAuthority);
+                catalogRegistry, this, authorization);
     }
 
     /** Captures current INVOKER permissions and the exact connector declaration before allocation. */
@@ -90,13 +71,10 @@ public final class GeneratedValueMaterializationCoordinator implements CommitLis
         return writeAuthorityResolver.resolve(request);
     }
 
-    /** Keeps plain-table write authority active on query-only coordinators. */
+    /** Plain writes have no active owner for generated definitions. */
     public static org.pangrova.query.api.write.WriteAuthorityResolver writeAuthoritySupplier(
-            CatalogRegistry catalogs, DataSource dataSource, GeneratedValueMaterializationCoordinator owner,
-            CurrentModelAuthority modelAuthority, DeferredTenantAuthority tenantAuthority,
-            AuthorizationPublicationLock publicationLock, TableControlWriteAuthority tableAuthority) {
-        return new GeneratedWriteAuthorityResolver(catalogs, dataSource, owner, modelAuthority,
-                tenantAuthority, publicationLock, tableAuthority)::resolve;
+            CatalogRegistry catalogs, GeneratedWriteAuthorization authorization) {
+        return new GeneratedWriteAuthorityResolver(catalogs, null, authorization)::resolve;
     }
 
     public void bindSourceCompiler(GeneratedSourceCompiler compiler) {

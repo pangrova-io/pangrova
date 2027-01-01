@@ -18,7 +18,6 @@ import org.junit.jupiter.api.parallel.Isolated;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.iceberg.IcebergConnectorFactory;
 import org.pangrova.connector.iceberg.IcebergMetadata;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.postgresql.ds.PGSimpleDataSource;
 
 import javax.sql.DataSource;
@@ -59,13 +58,13 @@ class IcebergOrdinarySdkCompactionWireTest {
     @Test
     @Timeout(180)
     void ordinaryS3CompactionPreservesHistoricalRowsAcrossIndependentCatalogReopen() throws Exception {
-        exerciseS3(MigratedPostgres.create(), directory);
+        exerciseS3(ExternalIcebergCatalog.open(), directory);
     }
 
     @Test
     @Timeout(180)
     void ordinaryOssV1CompactionPreservesHistoricalRowsAcrossIndependentCatalogReopen() throws Exception {
-        exerciseOss(MigratedPostgres.create(), directory);
+        exerciseOss(ExternalIcebergCatalog.open(), directory);
     }
 
     static void exerciseS3(DataSource db, Path directory) throws Exception {

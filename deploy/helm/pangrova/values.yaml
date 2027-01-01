@@ -1,66 +1,34 @@
-# ============================================================
-# Pangrova Helm Chart — Default Values
-# Override these values via --set, --values, or a custom values file.
-#
-# Usage:
-#   helm install pangrova deploy/helm/pangrova -n pangrova --create-namespace
-#   helm install pangrova deploy/helm/pangrova -n pangrova -f my-values.yaml
-#   helm install pangrova deploy/helm/pangrova -n pangrova --set worker.replicas=5
-# ============================================================
-
-# ---- Global ----
-namespace: pangrova
-# Helm --create-namespace or an operator owns the release namespace. Enable
-# this only when the release should own and delete that Namespace itself.
+# Pangrova distribution over the single Rust MetaServer deployment path.
+# The release namespace and issued inputs are owned by the operator.
 manageNamespace: false
-# Fail closed: the embedded NOOP authenticator is usable only when an operator
-# explicitly opts into the development profile. Production values must supply
-# config.coordinator with OAUTH2 or LDAP authentication.
-developmentMode: false
 
-# ---- Image ----
+# Exact verified Java/Native distribution image from the same source as Meta.
 image:
-  repository: pangrova/pangrova
-  tag: latest
+  repository: ""
+  digest: ""
   pullPolicy: IfNotPresent
-  # pullSecrets:
-  #   - name: my-registry-secret
 
-# Create this Secret in the release namespace (and each tenant namespace).
-# The key must be internal-auth-secret; never put the value in chart values.
-internalAuth:
-  existingSecret: pangrova-internal-auth
+# Reuse the original independent MetaServer chart. Its explicit operator inputs
+# are required, including image digest, root voters, provider and readiness.
+# `helm dependency build deploy/helm/pangrova` resolves the local chart dependency.
+meta:
+  candidateOnly: false
+  voters: []
+  clients: []
 
-# External PostgreSQL is required. The service must resolve in the release
-# namespace and the existing Secret must contain username and password keys.
-# Create the database before installing the chart; the Coordinator migrates its
-# own schema at startup. Override these values for your PostgreSQL endpoint.
-metadata:
-  host: pangrova-postgresql
-  port: 5432
-  database: pangrova_meta
-  existingSecret: pangrova-metadata-catalog
-
-# ---- Service Account ----
-serviceAccount:
-  create: true
-  name: ""
-  annotations: {}
-
-# ---- Coordinator ----
+# One independently provisioned claim and runtime Secret per role instance.
+# The claim must already contain the full role YAML, input/, enrollment/,
+# data/ and logs/. Add a new issued instance instead of cloning one identity.
+# Example row shape only (not an issued identity):
+#   - name: first
+#     claimName: externally-provisioned-claim
+#     runtimeSecret: externally-provisioned-runtime-settings
 coordinator:
-  # A single Coordinator is the only supported default. Multiple replicas
-  # require a separately configured and verified HA topology.
-  replicas: 1
-  # configured preserves the single-replica YAML ID. To migrate to multiple
-  # replicas, supply config.coordinator without any coordinator.id key (even the
-  # embedded default), set coordinator.ha.enabled=true in that YAML, and choose
-  # podUid below. Each Pod uses its own Kubernetes UID: a container restart
-  # preserves it; a replacement Pod gets a new identity. Keep podUid when
-  # scaling down if you want that same identity policy. This prevents duplicate
-  # IDs; shared PostgreSQL, routing, and failover still need separate validation.
-  identityMode: configured
-
+  instances: []
+  service:
+    type: ClusterIP
+    port: 8080
+  javaOpts: "-Xms1g -Xmx4g"
   resources:
     requests:
       cpu: "2"
@@ -69,41 +37,13 @@ coordinator:
       cpu: "4"
       memory: "8Gi"
 
+worker:
+  instances: []
   service:
     type: ClusterIP
-    port: 8080
-    # annotations: {}
-
-  # Leave container memory for HTTP, Flight, JNI and other native allocations.
-  javaOpts: "-Xms1g -Xmx4g"
-
-  # Pod-level settings
-  nodeSelector: {}
-  tolerations: []
-  affinity: {}
-  podAnnotations: {}
-  podLabels: {}
-  # The image runs as uid/gid 999; mounted data and log volumes need write access.
-  fsGroup: 999
-
-  # Readiness/liveness probe tuning
-  readinessProbe:
-    initialDelaySeconds: 10
-    periodSeconds: 5
-    failureThreshold: 3
-  livenessProbe:
-    initialDelaySeconds: 30
-    periodSeconds: 10
-    failureThreshold: 5
-
-# ---- Worker ----
-worker:
-  replicas: 3
-
-  # Worker drains in-flight tasks for up to 30s on SIGTERM, then deregisters and
-  # releases resources. The K8s default of 30s left no room for that tail.
-  terminationGracePeriodSeconds: 120
-
+    port: 8081
+  javaOpts: "-Xms2g -Xmx16g -XX:MaxDirectMemorySize=4g"
+  terminationGracePeriodSeconds: 180
   resources:
     requests:
       cpu: "4"
@@ -112,296 +52,16 @@ worker:
       cpu: "8"
       memory: "32Gi"
 
-  service:
-    type: ClusterIP
-    port: 8081
-    # annotations: {}
-
-  javaOpts: "-Xms2g -Xmx16g -XX:MaxDirectMemorySize=4g"
-
-  # Pod-level settings
-  nodeSelector: {}
-  tolerations: []
-  affinity: {}
-  podAnnotations: {}
-  podLabels: {}
-  fsGroup: 999
-
-  # Readiness/liveness probe tuning
-  readinessProbe:
-    initialDelaySeconds: 10
-    periodSeconds: 5
-    failureThreshold: 3
-  livenessProbe:
-    initialDelaySeconds: 30
-    periodSeconds: 10
-    failureThreshold: 5
-
-# ---- Configuration (embedded YAML content) ----
-# These are mounted as ConfigMap and injected into containers.
-# Override with --set-file or in a custom values file.
-indexing:
-  # A ReadWriteMany PVC shared at the same path by every Coordinator and Worker.
-  # Object-store deployments can set indexing.persistence.enabled=false and use
-  # a shared indexing.base-path URI instead.
-  persistence:
-    enabled: false
-    existingClaim: ""
-    size: 100Gi
-    storageClass: ""
-config:
-  coordinator: |
-    connector:
-      plugin-directory: /opt/pangrova/lib/coordinator/plugins
-    coordinator:
-      id: "coordinator-1"
-      host: "0.0.0.0"
-      port: 8080
-      internal-auth-secret: "${PANGROVA_INTERNAL_AUTH_SECRET}"
-      ha:
-        enabled: false
-      query:
-        timeout: "5m"
-        max-concurrent: 100
-      worker:
-        heartbeat-timeout: "30s"
-        max-retry: 3
-    metadata:
-      enabled: true
-      jdbc-url: "jdbc:postgresql://${PANGROVA_DB_HOST}:${PANGROVA_DB_PORT}/${PANGROVA_DB_NAME}"
-      jdbc-username: "${PANGROVA_DB_USERNAME}"
-      jdbc-password: "${PANGROVA_DB_PASSWORD}"
-    observability:
-      enabled: true
-    security:
-      # This embedded development profile requires developmentMode=true at Helm
-      # render time. The Worker-control auth filter still gets instantiated.
-      enabled: true
-      auth:
-        type: NOOP
-    indexing:
-      # Automatic maintenance stays off until the lifecycle gates pass. Set a
-      # shared durable root before enabling; PostgreSQL stores metadata only.
-      enabled: false
-      base-path: "/opt/pangrova/indexes"
-  worker: |
-    connector:
-      plugin-directory: /opt/pangrova/lib/worker/plugins
-    worker:
-      host: "0.0.0.0"
-      port: 8081
-      advertised-host: "${PANGROVA_ADVERTISED_HOST}"
-      coordinator-url: "${PANGROVA_COORDINATOR_URL}"
-      internal-auth-secret: "${PANGROVA_INTERNAL_AUTH_SECRET}"
-      heartbeat-interval: "10s"
-      shuffle:
-        service:
-          spill-directory: /opt/pangrova/data
-      memory:
-        # Matches etc/worker.yml. A 512MB override here silently defeated the
-        # 16GB shipped default for every Helm deployment.
-        budget-bytes: 17179869184
-        system-reserved-bytes: 67108864
-        node-bytes: 1073741824
-      threads:
-        query: 4
-        io: 2
-        scheduler: 1
-      registration:
-        max-attempts: 5
-        initial-backoff: "1s"
-        max-backoff: "30s"
-      native:
-        cache:
-          enabled: true
-          memory-bytes: 8589934592
-          ssd-path: /opt/pangrova/data/velox-cache
-          ssd-bytes: 107374182400
-          ssd-shards: 8
-          checkpoint-interval-bytes: 1073741824
-          # Each StatefulSet Pod owns this directory on its own data volume.
-          artifact-path: /opt/pangrova/data/pangrova-artifacts
-          artifact-bytes: 107374182400
-          artifact-index-memory-bytes: 2147483648
-    observability:
-      enabled: true
-    security:
-      enabled: false
-
-# ---- External durable shuffle service ----
-# The canonical v2 shuffle server persists batches in PostgreSQL and immutable
-# objects in S3-compatible storage. Enable it, pre-create the four referenced
-# Secrets, then set the Coordinator and Worker shuffle mode to REMOTE with the
-# advertised endpoints (coordinator.shuffle.mode / coordinator.shuffle.endpoints
-# and worker.shuffle.mode in config.coordinator / config.worker).
-shuffle:
-  enabled: false
-  image:
-    repository: pangrova/pangrova
-    tag: latest
-    pullPolicy: IfNotPresent
-  replicas: 2
-  # Partition ranges are split evenly across replicas; last replica absorbs the
-  # remainder. Must be >= replicas.
-  partitions: 16
-  port: 9090
-  fsGroup: 999
-  service:
-    type: ClusterIP
-  resources:
-    requests:
-      cpu: "1"
-      memory: "2Gi"
-    limits:
-      cpu: "2"
-      memory: "4Gi"
-  persistence:
-    enabled: true
-    size: 50Gi
-    storageClass: ""
-  database:
-    jdbcUrl: "jdbc:postgresql://pangrova-postgresql:5432/pangrova_meta"
-    username: pangrova
-    maximumPoolSize: 16
-    # Must contain keys: username, password
-    existingSecret: pangrova-shuffle-db
-    # Development only; never set these in production values.
-    password: ""
-  objectStorage:
-    bucket: pangrova-shuffle
-    prefix: shuffle
-    region: us-east-1
-    endpoint: ""
-    pathStyleAccess: false
-    replicationEnabled: false
-    # Optional keys: access-key, secret-key. Omit to use IRSA/instance roles.
-    existingSecret: pangrova-shuffle-object-storage
-    accessKey: ""
-    secretKey: ""
-  security:
-    # Must contain keys: tls.crt, tls.key, ca.crt
-    existingSecret: pangrova-shuffle-tls
-    # Must contain key: capability-secret
-    capabilityExistingSecret: pangrova-shuffle-capability
-    capabilityTtlSeconds: 3600
-    coordinatorTlsIdentities:
-      - "pangrova-coordinator.pangrova.svc"
-    certificateChainPem: ""
-    privateKeyPem: ""
-    rootCaPem: ""
-    capabilitySecret: ""
-  limits:
-    maxChunkBytes: 1048576
-    maxBatchBytes: 268435456
-    maxInflightBytes: 805306368
-    maxWriteStreams: 64
-    ioThreads: 32
-    maxQueuedOperations: 1024
-  secrets:
-    # Never enable in production.
-    create: false
-  nodeSelector: {}
-  tolerations: []
-  affinity: {}
-  podAnnotations: {}
-  podLabels: {}
-
-# ---- Persistence (Worker data volumes) ----
-persistence:
-  enabled: false
-  size: 100Gi
-  storageClass: ""
-  # accessModes:
-  #   - ReadWriteOnce
-
-# ---- Voluntary disruption (node drains, cluster upgrades) ----
 disruptionBudget:
   enabled: true
   maxUnavailable: 1
 
-# ---- Autoscaling (Worker HPA) ----
+# These previous deployment modes need independent supported MetaServer product
+# wiring and qualification before they may be used. Never deploy their legacy
+# registry/storage configurations as a fallback when Meta is unavailable.
 autoscaling:
-  enabled: true
-  minReplicas: 3
-  maxReplicas: 10
-  targetCPUUtilizationPercentage: 70
-  # targetMemoryUtilizationPercentage: 80
-
-# ---- Multi-Tenancy (per-tenant namespace isolation) ----
+  enabled: false
 multiTenancy:
   enabled: false
-  # List of tenants. Each tenant gets its own namespace, resource quota,
-  # network policy, and isolated worker pool.
-  tenants: []
-    # - name: tenant-alpha
-    #   namespace: pangrova-tenant-alpha
-    #   resourceQuota:
-    #     cpu: "16"
-    #     memory: "64Gi"
-    #     pods: "20"
-    #     persistentVolumeClaims: "10"
-    #     requestsStorage: "500Gi"
-    #   workerReplicas: 3
-    #   workerResources:
-    #     requests:
-    #       cpu: "4"
-    #       memory: "16Gi"
-    #     limits:
-    #       cpu: "8"
-    #       memory: "32Gi"
-    #   autoscaling:
-    #     enabled: true
-    #     minReplicas: 2
-    #     maxReplicas: 10
-    #     targetCPUUtilizationPercentage: 70
-    #     targetMemoryUtilizationPercentage: 80
-
-  # Default resource quota applied to tenants without explicit quota
-  defaultResourceQuota:
-    cpu: "8"
-    memory: "32Gi"
-    pods: "10"
-    persistentVolumeClaims: "5"
-    requestsStorage: "200Gi"
-
-  # Default worker settings for tenants without explicit worker config
-  defaultWorkerReplicas: 2
-  defaultWorkerResources:
-    requests:
-      cpu: "4"
-      memory: "16Gi"
-    limits:
-      cpu: "8"
-      memory: "32Gi"
-
-  # Default autoscaling for tenant worker pools
-  defaultAutoscaling:
-    enabled: true
-    minReplicas: 2
-    maxReplicas: 8
-    targetCPUUtilizationPercentage: 70
-    targetMemoryUtilizationPercentage: 80
-
-  # Network policy settings
-  networkPolicy:
-    # Allow traffic from the control-plane namespace (coordinator)
-    allowFromControlPlane: true
-    # Additional namespaces allowed to communicate with tenant namespaces
-    additionalAllowedNamespaces: []
-
-# ---- Ingress ----
-ingress:
+shuffle:
   enabled: false
-  className: ""
-  annotations: {}
-    # kubernetes.io/ingress.class: nginx
-    # cert-manager.io/cluster-issuer: letsencrypt-prod
-  hosts:
-    - host: pangrova.example.com
-      paths:
-        - path: /
-          pathType: Prefix
-  tls: []
-    # - secretName: pangrova-tls
-    #   hosts:
-    #     - pangrova.example.com

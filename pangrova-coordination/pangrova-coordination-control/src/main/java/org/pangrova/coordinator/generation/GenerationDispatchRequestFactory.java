@@ -6,7 +6,7 @@ import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurablePart
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation;
 import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore.PreparedPartition;
 import org.pangrova.generation.api.page.GenerationLease;
-import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore;
+import org.pangrova.persistence.generation.api.execution.GenerationPartitionPreparation;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.v2.OperatorBinding;
 
@@ -17,10 +17,10 @@ import java.util.Objects;
 /** Binds an issued page through current-authority preparation and the ordinary leaf request path. */
 final class GenerationDispatchRequestFactory {
     private final ExecutionTraceContextFactory traceContexts;
-    private final GenerationStageExecutionStore stages;
+    private final GenerationPartitionPreparation stages;
     private final DurableSourceReadPreparation sourceReads;
 
-    GenerationDispatchRequestFactory(GenerationStageExecutionStore stages, ExecutionTraceContextFactory traceContexts,
+    GenerationDispatchRequestFactory(GenerationPartitionPreparation stages, ExecutionTraceContextFactory traceContexts,
             DurableSourceReadPreparation sourceReads) {
         this.traceContexts = java.util.Objects.requireNonNull(traceContexts, "traceContexts");
         this.stages = Objects.requireNonNull(stages, "stages");

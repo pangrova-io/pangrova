@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "engine/observability/PangrovaLog.h"
+#include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/FileContentIdentity.h"
 #include "engine/resource/OriginalOwnedStageSlot.h"
 #include "engine/resource/RetainedPoolBuffer.h"
@@ -16,7 +17,7 @@
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
 #include "lance/LanceStorageContext.h"
 #include "lance/LanceOriginalReadOwners.h"
-#include "engine/resource/StorageReadLease.h"
+#include "engine/resource/storage/lease/StorageReadLease.h"
 #include "lance/LanceRetainedS3Reader.h"
 #include "lance_c_ffi.h"
 #include "pangrova/protocol/v2/lance_official_index.pb.h"

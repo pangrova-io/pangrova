@@ -29,6 +29,30 @@ class PermissionCheckerAuthorizationTest {
     private static final QuerySession SESSION = session("secured", "source_schema");
 
     @Test
+    void qualityDefinitionChecksStillRequireSelectAndAlterForMutations() {
+        var read = grant(Privilege.SELECT, "secured", "source_schema", "docs");
+        var alter = grant(Privilege.ALTER, "secured", "source_schema", "docs");
+        var parser = new AntlrSqlParser();
+        for (String sql : new String[]{"SHOW DATA QUALITY RULES ON docs", "RUN DATA QUALITY CHECK ON docs"}) {
+            var statement = parser.parse(sql);
+            assertThatCode(() -> PermissionChecker.check(statement, SESSION, accessControl(read)))
+                    .doesNotThrowAnyException();
+            assertThatThrownBy(() -> PermissionChecker.check(statement, SESSION, accessControl(alter)))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+        }
+        for (String sql : new String[]{"CREATE DATA QUALITY RULE positive ON docs CHECK (id > 0) SEVERITY ERROR",
+                "DROP DATA QUALITY RULE positive ON docs"}) {
+            var statement = parser.parse(sql);
+            assertThatThrownBy(() -> PermissionChecker.check(statement, SESSION, accessControl(read)))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            assertThatThrownBy(() -> PermissionChecker.check(statement, SESSION, accessControl(alter)))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            assertThatCode(() -> PermissionChecker.check(statement, SESSION, accessControl(read, alter)))
+                    .doesNotThrowAnyException();
+        }
+    }
+
+    @Test
     void viewsRequireExactCreateReplaceAndDropAuthority() {
         var parser = new AntlrSqlParser();
         var create = parser.parse("CREATE VIEW docs AS SELECT 1 AS id");
@@ -263,6 +287,22 @@ class PermissionCheckerAuthorizationTest {
         assertThatThrownBy(() -> PermissionChecker.check(drop, SESSION, wrongStage))
                 .isInstanceOf(AuthorizationDeniedException.class)
                 .hasMessageContaining("media.raw.stage_landing");
+    }
+
+    @Test
+    void registrationAndRemovalRequireDistinctPrivileges() {
+        var parser = new AntlrSqlParser();
+        var register = parser.parse("REGISTER TABLE secured.source_schema.docs "
+                + "LOCATION 'oss://bucket/events.lance' VERSION 1");
+        var remove = parser.parse("UNREGISTER TABLE secured.source_schema.docs");
+        var create = accessControl(grant(Privilege.CREATE_TABLE, "secured", "source_schema", "docs"));
+        var alter = accessControl(grant(Privilege.ALTER, "secured", "source_schema", "docs"));
+        assertThatCode(() -> PermissionChecker.check(register, SESSION, create)).doesNotThrowAnyException();
+        assertThatThrownBy(() -> PermissionChecker.check(register, SESSION, alter))
+                .isInstanceOf(AuthorizationDeniedException.class).hasMessageContaining("CREATE_TABLE");
+        assertThatCode(() -> PermissionChecker.check(remove, SESSION, alter)).doesNotThrowAnyException();
+        assertThatThrownBy(() -> PermissionChecker.check(remove, SESSION, create))
+                .isInstanceOf(AuthorizationDeniedException.class).hasMessageContaining("ALTER");
     }
 
     @Test

@@ -3,6 +3,7 @@ package org.pangrova.coordinator.generation;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.persistence.generation.api.job.GenerationJobStore;
+import org.pangrova.persistence.generation.api.job.GenerationScheduling;
 import org.pangrova.generation.api.publication.GenerationManifest;
 import org.pangrova.persistence.generation.api.publication.GenerationPublicationStore;
 import org.slf4j.Logger;
@@ -36,6 +37,7 @@ public final class DurableGenerationPublisher implements AutoCloseable {
     private static final int DEFAULT_BATCH_SIZE = 64;
 
     private final GenerationJobStore buildStore;
+    private final GenerationScheduling scheduling;
     private final GenerationPublicationStore publicationStore;
     private final String owner;
     private final GenerationExecutionOwnership executionOwnership;
@@ -76,6 +78,20 @@ public final class DurableGenerationPublisher implements AutoCloseable {
             Consumer<GenerationJob> snapshotValidator,
             PollSettings settings,
             ScheduledExecutorService scheduler) {
+        this(buildStore, publicationStore, executionOwnership, snapshotValidator, settings, scheduler, buildStore);
+    }
+
+    public DurableGenerationPublisher(GenerationScheduling scheduling, GenerationJobStore buildStore,
+            GenerationPublicationStore publicationStore, GenerationExecutionOwnership executionOwnership,
+            Consumer<GenerationJob> snapshotValidator, PollSettings settings) {
+        this(buildStore, publicationStore, executionOwnership, snapshotValidator, settings,
+                ManagedExecutorFactory.newSingleThreadScheduledExecutor("artifact-publication"), scheduling);
+    }
+
+    private DurableGenerationPublisher(GenerationJobStore buildStore, GenerationPublicationStore publicationStore,
+            GenerationExecutionOwnership executionOwnership, Consumer<GenerationJob> snapshotValidator,
+            PollSettings settings, ScheduledExecutorService scheduler, GenerationScheduling scheduling) {
+        this.scheduling = Objects.requireNonNull(scheduling, "scheduling");
         this.buildStore = Objects.requireNonNull(buildStore, "buildStore must not be null");
         this.publicationStore = Objects.requireNonNull(publicationStore, "publicationStore");
         this.executionOwnership = Objects.requireNonNull(executionOwnership, "executionOwnership");
@@ -116,7 +132,7 @@ public final class DurableGenerationPublisher implements AutoCloseable {
 
     void publishAvailable() {
         Instant now = clock.instant();
-        for (var jobKey : buildStore.listReadyForPublication(batchSize, now)) {
+        for (var jobKey : scheduling.listReadyForPublication(batchSize, now)) {
             publishOne(jobKey.tenantId(), jobKey.jobId(), now);
         }
     }
@@ -141,18 +157,18 @@ public final class DurableGenerationPublisher implements AutoCloseable {
                     manifest.jobId(), manifest.artifactId(), manifest.generation(),
                     manifest.manifestSha256(), manifest.objectCount(), manifest.rowCount(),
                     manifest.totalBytes());
-            executionOwnership.release(key);
+            executionOwnership.release(anchor.orElseThrow());
         } catch (org.pangrova.connector.api.exception.SnapshotExpiredException expired) {
             boolean cancelled = claim != null && buildStore.cancelPublicationClaim(
                     claim, owner, ownerEpoch, expired.getMessage(), clock.instant());
-            executionOwnership.release(key);
+            executionOwnership.release(anchor.orElseThrow());
             LOG.warn("event=artifact_publication_snapshot_expired jobId={} tenantId={} cancelled={} reason={}",
                     jobId, tenantId, cancelled, expired.getMessage());
         } catch (org.pangrova.security.api.exception.AuthorizationDeniedException revoked) {
             boolean cancelled = claim != null
                     ? buildStore.cancelPublicationClaim(claim, owner, ownerEpoch, revoked.getMessage(), clock.instant())
                     : buildStore.cancelJob(tenantId, jobId, revoked.getMessage(), clock.instant());
-            executionOwnership.release(key);
+            executionOwnership.release(anchor.orElseThrow());
             LOG.warn("event=artifact_publication_revoked jobId={} tenantId={} cancelled={} reason={}",
                     jobId, tenantId, cancelled, revoked.getMessage());
         } catch (org.pangrova.generation.api.exception.GenerationExecutionOwnerLostException staleOwner) {
@@ -160,7 +176,7 @@ public final class DurableGenerationPublisher implements AutoCloseable {
         } catch (org.pangrova.generation.api.exception.GenerationPublicationFenceException fenced) {
             boolean cancelled = claim != null && buildStore.cancelPublicationClaim(
                     claim, owner, ownerEpoch, fenced.getMessage(), clock.instant());
-            executionOwnership.release(key);
+            executionOwnership.release(anchor.orElseThrow());
             LOG.warn("event=artifact_publication_fenced jobId={} tenantId={} cancelled={} reason={}",
                     jobId, tenantId, cancelled, fenced.getMessage());
         } catch (RuntimeException failure) {

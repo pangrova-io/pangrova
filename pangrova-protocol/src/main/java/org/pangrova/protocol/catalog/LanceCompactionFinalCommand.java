@@ -71,6 +71,18 @@ public record LanceCompactionFinalCommand(int version, LanceFinalizationRole rol
         return "lance-finalization-" + run + "-" + pageIndex(role) + "-" + invocationId;
     }
 
+    /** Derive the one admitted seal before the original assignment is recorded. */
+    public TaskAdmissionSealRequest seal(LanceCompactionFinalWorkerLease assignment) {
+        var owner = assignment.owner();
+        var attempt = TaskAttemptId.newBuilder().setQueryOrJobId(owner.executionId()).setTaskId(taskId())
+                .setPlanEpoch(1).setFencingToken(1).setControlEpoch(assignment.controlEpoch())
+                .setExecutionOwner(org.pangrova.protocol.v2.ExecutionOwnerIdentity.newBuilder()
+                        .setOwnerId(owner.ownerId()).setOwnerIncarnation(owner.ownerIncarnation())
+                        .setFencingToken(owner.fencingToken()))
+                .setWorkerExecutionIdentity(assignment.target().identity().toProto()).build();
+        return seal(attempt, assignment);
+    }
+
     /** Confirms a seal belongs to this durable invocation and exact current assignment. */
     public TaskAdmissionSealRequest seal(TaskAttemptId attempt, LanceCompactionFinalWorkerLease assignment) {
         var owner = assignment.owner();

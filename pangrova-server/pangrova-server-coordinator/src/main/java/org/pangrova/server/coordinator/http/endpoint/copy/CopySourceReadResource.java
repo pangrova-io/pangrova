@@ -12,6 +12,9 @@ import org.pangrova.server.coordinator.http.endpoint.AuthenticationFilter;
 import org.pangrova.persistence.file.api.copy.CopySourceReadAdmissions;
 import org.pangrova.protocol.rest.copy.CopySourceReadHttp;
 
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+
+import java.util.function.Function;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.Objects;
@@ -22,13 +25,17 @@ import java.util.Objects;
 @Produces(MediaType.APPLICATION_JSON)
 public final class CopySourceReadResource {
     private final CopySourceReadAdmissions admissions;
-    private final HighAvailabilityCoordinationService coordination;
+    private final Function<String, ExecutionAnchor> owners;
 
     public CopySourceReadResource(CopySourceReadAdmissions admissions,
                                   HighAvailabilityCoordinationService coordination) {
+        this(admissions, coordination::requireExecutionAnchor);
+    }
+
+    public CopySourceReadResource(CopySourceReadAdmissions admissions, Function<String, ExecutionAnchor> owners) {
         CopySourceWireLoggingPolicy.requireSafeJettyLogging();
         this.admissions = Objects.requireNonNull(admissions, "admissions");
-        this.coordination = Objects.requireNonNull(coordination, "coordination");
+        this.owners = Objects.requireNonNull(owners, "owners");
     }
 
     /** Resolves only the exact current profile admitted for this private task. */
@@ -39,7 +46,7 @@ public final class CopySourceReadResource {
         AuthenticationFilter.requireInternalServiceIdentity(context);
         Objects.requireNonNull(request, "request");
         var scope = scope(request.scope());
-        var anchor = coordination.requireExecutionAnchor(scope.executionId());
+        var anchor = owners.apply(scope.executionId());
         var result = admissions.redeem(new CopySourceReadAdmissions.Ticket(request.nonce()),
                 scope, anchor);
         var revision = result.profile();
@@ -63,7 +70,7 @@ public final class CopySourceReadResource {
         AuthenticationFilter.requireInternalServiceIdentity(context);
         Objects.requireNonNull(request, "request");
         var scope = scope(request.scope());
-        var anchor = coordination.requireExecutionAnchor(scope.executionId());
+        var anchor = owners.apply(scope.executionId());
         return proof(admissions.recordStagedSource(
                 new CopySourceReadAdmissions.Ticket(request.nonce()), scope,
                 staged(request.stagedSource()), anchor));

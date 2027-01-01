@@ -3,7 +3,6 @@ package org.pangrova.coordinator.feature;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.persistence.query.api.commit.CdcWriteCheckpoint;
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
-import org.pangrova.persistence.query.api.commit.WriteCommitReceipt;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.query.api.session.QuerySession;
 
@@ -12,7 +11,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
-import java.util.function.Function;
 
 /** Check a single ordered receipt interval before disclosing any member of it. */
 final class CommittedEventHistory {
@@ -30,7 +28,7 @@ final class CommittedEventHistory {
 
     static Optional<TrainingDatasetReadService.CommittedProgress> progress(QuerySession caller,
             QualifiedTableName table, String stream, String epoch, WriteCommitJournal.CdcEventProgress progress,
-            Function<String, Optional<WriteCommitReceipt>> lookup) {
+            TrainingDatasetReadService.HistoryReceipts lookup) {
         var batches = verify(caller, table, stream, epoch, progress.checkpoints(), lookup);
         if (batches.size() != 1 || batches.get(0).baseSnapshotId() != progress.sourceVersion()
                 || !batches.get(0).executionId().equals(progress.checkpoints().get(0).queryId())) {
@@ -43,7 +41,7 @@ final class CommittedEventHistory {
 
     static List<TrainingDatasetReadService.CommittedBatch> verify(QuerySession caller, QualifiedTableName table,
             String stream, String epoch, List<CdcWriteCheckpoint> checkpoints,
-            Function<String, Optional<WriteCommitReceipt>> lookup) {
+            TrainingDatasetReadService.HistoryReceipts lookup) {
         if (checkpoints.isEmpty()) return List.of();
         if (checkpoints.size() > WriteCommitJournal.MAX_CDC_HISTORY_BATCHES) {
             throw new IllegalArgumentException("CDC history range exceeds its batch bound");
@@ -61,10 +59,8 @@ final class CommittedEventHistory {
                     || !ids.add(checkpoint.queryId()) || !fingerprints.add(checkpoint.commitFingerprint())) {
                 return List.of();
             }
-            var found = lookup.apply(checkpoint.queryId())
-                    .filter(receipt -> receipt.queryId().equals(checkpoint.queryId())
-                            && receipt.commitFingerprint().equals(checkpoint.commitFingerprint())
-                            && source.equals(receipt.cdcSource())
+            var found = lookup.original(caller, table, checkpoint.queryId())
+                    .filter(receipt -> receipt.checkpoint().equals(checkpoint)
                             && TrainingDatasetStatementService.matchesHistorySource(caller, table, receipt));
             if (found.isEmpty()) return List.of();
             // Partitions can alternate. Compare with the previous occurrence of this exact partition.

@@ -5,6 +5,7 @@ from base64 import b64decode, b64encode
 from binascii import Error as Base64Error
 from collections.abc import Iterator
 from dataclasses import dataclass
+from hashlib import sha256
 from re import fullmatch
 from typing import TYPE_CHECKING
 
@@ -34,8 +35,49 @@ class DatasetBlobCell:
 def read_dataset_blob_window(
     client: Client, manifest: SnapshotDatasetManifest, column: str, row_id: int, *,
     offset: int, length: int, timeout: float | None = None,
+    media_cache=None, expectation=None,
 ) -> DatasetBlobCell:
-    """Read bytes from a single retained source by a stable row ID, never a storage URI."""
+    """Read bytes from a single retained source by a stable row ID, never a storage URI.
+
+    The optional explicit ``VerifiedMediaRead`` hook opts into the verified
+    media cache for this exact nonempty window. ``expectation`` must carry the
+    independent trusted source manifest, complete object size and range
+    SHA-256. Misses and cached handle reads recheck the hook's authorization;
+    any mismatch is refused. The default ``None`` keeps the original read path
+    unchanged.
+    """
+    if media_cache is None:
+        if expectation is not None:
+            raise ValueError("A Blob window cache expectation requires an explicit VerifiedMediaRead")
+        return _read_dataset_blob_window(client, manifest, column, row_id, offset=offset, length=length,
+                                         timeout=timeout)
+    from .integrations.cache import (BlobWindowExpectation, VerifiedMediaRead,
+                                     blob_window_identity, read_verified_media)
+    if not isinstance(media_cache, VerifiedMediaRead):
+        raise TypeError("Blob media cache hook must be one explicit VerifiedMediaRead")
+    if not isinstance(expectation, BlobWindowExpectation):
+        raise ValueError("Verified Blob cache read requires one exact BlobWindowExpectation")
+    _window_request(manifest, column, row_id, offset, length)
+    if length <= 0:
+        raise ValueError("Verified Blob cache read requires a nonempty exact window")
+    identity = blob_window_identity(media_cache.binding, manifest, column, row_id, expectation,
+                                    offset=offset, length=length)
+
+    def loader(_):
+        return _verified_blob_cell(
+            _read_dataset_blob_window(client, manifest, column, row_id, offset=offset, length=length,
+                                      timeout=timeout),
+            expectation, offset, length)
+
+    data = read_verified_media(identity, loader=loader, authorize=media_cache.authorize,
+                               cache=media_cache.cache)
+    return DatasetBlobCell(expectation.source_manifest_sha256, expectation.size_bytes, data)
+
+
+def _read_dataset_blob_window(
+    client: Client, manifest: SnapshotDatasetManifest, column: str, row_id: int, *,
+    offset: int, length: int, timeout: float | None = None,
+) -> DatasetBlobCell:
     path, body = _window_request(manifest, column, row_id, offset, length)
     deadline = _dataset_deadline(timeout)
     _check_expiry(manifest.retention_until)
@@ -50,11 +92,56 @@ def read_dataset_blob_window(
 def read_dataset_blob_window_flight(
     client: Client, manifest: SnapshotDatasetManifest, column: str, row_id: int, *,
     offset: int, length: int, timeout: float | None = None,
+    media_cache=None, expectation=None,
 ) -> DatasetBlobCell:
     """Return one detached binary window only after Flight completion, read close and physical drain.
 
     Requires the Arrow extra and a separately qualified Blob Flight Worker. No REST fallback or retry is used.
+    The optional explicit ``VerifiedMediaRead`` hook has the same exact-window
+    cache semantics as :func:`read_dataset_blob_window`; the default is unchanged.
     """
+    if media_cache is None:
+        if expectation is not None:
+            raise ValueError("A Blob window cache expectation requires an explicit VerifiedMediaRead")
+        return _read_dataset_blob_window_flight(client, manifest, column, row_id, offset=offset, length=length,
+                                                timeout=timeout)
+    from .integrations.cache import (BlobWindowExpectation, VerifiedMediaRead,
+                                     blob_window_identity, read_verified_media)
+    if not isinstance(media_cache, VerifiedMediaRead):
+        raise TypeError("Blob media cache hook must be one explicit VerifiedMediaRead")
+    if not isinstance(expectation, BlobWindowExpectation):
+        raise ValueError("Verified Blob cache read requires one exact BlobWindowExpectation")
+    _window_request(manifest, column, row_id, offset, length)
+    if length <= 0:
+        raise ValueError("Verified Blob cache read requires a nonempty exact window")
+    identity = blob_window_identity(media_cache.binding, manifest, column, row_id, expectation,
+                                    offset=offset, length=length)
+
+    def loader(_):
+        return _verified_blob_cell(
+            _read_dataset_blob_window_flight(client, manifest, column, row_id, offset=offset, length=length,
+                                             timeout=timeout),
+            expectation, offset, length)
+
+    data = read_verified_media(identity, loader=loader, authorize=media_cache.authorize,
+                               cache=media_cache.cache)
+    return DatasetBlobCell(expectation.source_manifest_sha256, expectation.size_bytes, data)
+
+
+def _verified_blob_cell(cell: DatasetBlobCell, expectation, offset: int, length: int) -> bytes:
+    if (not isinstance(cell, DatasetBlobCell) or cell.data is None
+            or cell.size_bytes != expectation.size_bytes
+            or cell.source_manifest_sha256 != expectation.source_manifest_sha256
+            or len(cell.data) != length
+            or sha256(cell.data).hexdigest() != expectation.sha256):
+        raise ProtocolError("Retained Dataset Blob window differs from its exact cache expectation")
+    return cell.data
+
+
+def _read_dataset_blob_window_flight(
+    client: Client, manifest: SnapshotDatasetManifest, column: str, row_id: int, *,
+    offset: int, length: int, timeout: float | None = None,
+) -> DatasetBlobCell:
     path, body = _window_request(manifest, column, row_id, offset, length)
     deadline = _dataset_deadline(timeout)
     _check_expiry(manifest.retention_until)

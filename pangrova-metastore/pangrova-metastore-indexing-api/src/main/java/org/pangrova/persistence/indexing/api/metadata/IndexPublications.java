@@ -4,25 +4,10 @@ import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 
 import java.time.Instant;
-import java.util.List;
-import java.util.Map;
-import java.util.Optional;
 
 /** Atomic activation and lookup of immutable published generations. */
 @Experimental
 public interface IndexPublications {
-    /**
-     * Reads mappings and their ACTIVE manifests from one consistent database snapshot.
-     * A selection matches its exact generation, selected source identity, opaque snapshot,
-     * scalar index type and the complete current scalar format. An immutable artifact may have been reused from an
-     * earlier generation under the publication's proven value contract.
-     * Missing or superseded selections return no mappings. This read grants no retention lease.
-     */
-    default Map<String, Map<String, IndexFileMapping>> batchGetIndexArtifacts(
-            Map<String, IndexFileSelection> selections, List<String> dataFilePaths) {
-        throw new UnsupportedOperationException("Consistent published artifact selection is required");
-    }
-
     /** Atomically validates and activates one complete immutable generation. */
     IndexGenerationManifest publishIndexGeneration(IndexPublicationRequest request);
 
@@ -36,9 +21,6 @@ public interface IndexPublications {
             String currentSnapshot, Instant timestamp) {
         throw new UnsupportedOperationException("Native generation retirement is required");
     }
-
-    /** Finds the active immutable generation manifest for an index. */
-    Optional<IndexGenerationManifest> findActiveIndexGeneration(String indexId);
 
     /**
      * Observes complete scalar mapping metadata and the exact expected ACTIVE manifest

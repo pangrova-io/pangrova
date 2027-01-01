@@ -97,6 +97,16 @@ class SharedPackagePolicyTest {
     }
 
     @Test
+    void sharesOnlyTheNewTypedFactorySignatureAndNestedValues() {
+        assertThat(SharedPackagePolicy.isExplicitSpiType(
+                "org.pangrova.common.client.query.PublicQuerySettingSchema$CatalogResourceBounds")).isTrue();
+        assertThat(SharedPackagePolicy.isExplicitSpiType(
+                "org.pangrova.common.client.query.PublicQuerySettingSchema$IntegerRule")).isTrue();
+        assertThat(SharedPackagePolicy.isExplicitSpiType(
+                "org.pangrova.common.client.query.PublicQuerySettingKey")).isFalse();
+    }
+
+    @Test
     void baselineSharedPackagesContainsArrowSubstraitSlf4j() {
         assertThat(SharedPackagePolicy.BASELINE_SHARED_PACKAGES).containsExactlyInAnyOrder(
                 "org.apache.arrow", "io.substrait", "org.slf4j");

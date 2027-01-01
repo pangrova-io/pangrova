@@ -44,6 +44,7 @@ profile; they do not prescribe a production transport.
 | `GET` | `/v1/query-status/{queryId}` | Detailed status for your local query |
 | `GET` | `/v1/query-status/{queryId}/stages` | Stage breakdown for your local query |
 | `GET` | `/v1/query/{queryId}/receipt-recovery` | Recover the terminal outcome for a signed, keyed receipt |
+| `GET` | `/v1/query/{execution}/quality/{rule}` | Read a committed write measurement for a rule you own |
 | `POST` | `/v1/query/{queryId}/cancel` | Cancel a running query |
 | `GET` | `/v1/query/profile/{queryId}` | Get query flame graph (SVG) |
 | `GET` | `/v1/query/profile/{queryId}/json` | Get audit totals and retained Native task-attempt counters |
@@ -60,17 +61,32 @@ matches from other users of the same dataset.
 
 #### Internal control-plane endpoints
 
-Worker and CDC registrations and heartbeats belong to cluster components, not
-applications. See the [distributed architecture](../../architecture/distributed.md)
-for component ownership.
+Worker membership is managed over authenticated MetaServer RPCs.
+The [distributed architecture](../../architecture/distributed.md) describes
+registration and renewal. The following HTTP routes belong to CDC consumers.
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| `POST` | `/v1/workers/register` | Worker registration |
-| `POST` | `/v1/worker/heartbeat` | Worker heartbeat |
 | `POST` | `/v1/streaming/cdc/register` | CDC consumer registration |
 | `POST` | `/v1/streaming/cdc/heartbeat` | CDC consumer heartbeat |
 
+Use an authenticated QUERY endpoint with streaming enabled. Each operation
+requires JSON and a fresh `Idempotency-Key`. Both the key and the stream ID
+must be nonzero UUIDs in lowercase, hyphenated form. An optional `tenant_id`
+must match the authenticated principal's active tenant.
+
+Register with `{"consumer_id":"live-feed"}`. Positive integer options
+`max_concurrent_writes` and `max_pending_bytes` default to 4 and 67108864.
+HTTP 200 returns `streamId`, `maxConcurrentWrites`, `maxPendingBytes`,
+`heartbeatIntervalMs` and `leaseTtlMs`. Send the returned ID in
+`{"stream_id":"<streamId>"}` every 30 seconds. A heartbeat returns HTTP 204.
+After the 90-second lease expires, register a new stream with a new key.
+If the HTTP response is lost, reuse the original key and unchanged body
+under the same tenant and principal. The Coordinator first checks the
+original MetaServer receipt. A match returns the original result without
+extending the lease. Reusing a key with different parameters conflicts
+with the original operation. An unavailable receipt leaves the outcome
+unresolved. Do not issue a replacement registration to infer its outcome.
 
 ### Query Profile
 
@@ -79,7 +95,13 @@ that principal’s active queries. An available SVG profile requires a live loca
 The JSON profile uses the owning Coordinator's retained terminal audit record.
 It returns HTTP 404 until that record is available or after it leaves local retention.
 Use `?history=true` on either JSON profile endpoint to read durable audit history.
-The history lookup still requires the submitting principal.
+The history lookup requires the submitting principal. In a Meta deployment
+without a metadata database, it also requires current membership in the same
+tenant and a retained terminal receipt. The default window is ten minutes
+after completion. A missing or expired record returns HTTP 404. If the complete
+audit evidence exceeded the terminal object's size limit or cannot be verified,
+the lookup fails. A different Coordinator can return retained totals while
+the attempt list and execution graph remain local to the original Coordinator.
 
 The Java SDK exposes the existing JSON profile through an explicitly selected
 diagnostic source:
@@ -311,14 +333,28 @@ The protocol is canonical and must be
 `grpc` or `grpc+tls`. Consume a readable `RUNNING`
 or `FINISHING` stream before waiting for `FINISHED`; bounded output can require an
 active reader to finish. The `session_properties` field is optional and defaults
-to an empty map. For each authenticated submission, the
-Coordinator atomically records the principal, journal key digest, canonical request
-fingerprint, lineage, and a deterministic `QUEUED`/`PENDING` acceptance receipt in
-the initial journal row. A normal new acceptance performs one journal INSERT and no
-readback. A request without `Idempotency-Key` creates a fresh query identity.
-During the acceptance window, a matching retry with an explicit key returns the same query ID
-and acceptance receipt without executing the SQL again; changing SQL or session
-properties returns HTTP 409. Each principal has an independent key space.
+to an empty map.
+
+Ordinary and session submissions use a tenant-scoped
+request fingerprint. An ordinary submission requires authentication by
+the configured issuer. The Coordinator commits the initial event to
+MetaServer after verifying its immutable object version. It publishes a
+distinct terminal event under the same execution grant. Selecting a
+session or changing its revision changes the request identity. An
+ordinary request cannot issue a session assignment.
+
+If MetaServer cannot confirm an ordinary query's journal reservation, or
+the original reservation is still pending when you resubmit the same
+request, the Coordinator returns HTTP 503 with `COORDINATOR-0002`. The
+reservation may already exist. Keep the original `Idempotency-Key` and
+request unchanged. Using a different key could start another execution.
+
+MetaServer binds the authenticated principal, the key digest and the
+canonical request fingerprint to the initial query receipt. A stateless
+request without `Idempotency-Key` creates a fresh query identity. A matching
+retry with an explicit key can return the original query ID
+and acceptance receipt without executing the SQL again. Changing SQL or
+session properties returns HTTP 409. Each principal has an independent key space.
 When tenant capacity is full, an explicit key can still retrieve a matching
 retained acceptance. The Coordinator looks up that receipt without reserving
 another execution slot.
@@ -336,26 +372,37 @@ recovery. Use its table and branch to set the corresponding
 `branch.routing.<catalog>.<schema>.<table>` session property on later requests.
 A null branch clears the property.
 
-Acceptance facts remain until ten minutes after the later of acceptance or terminal
-completion. Once that window elapses, a new candidate may reuse the key with either
-an identical or a different request, even before the periodic sweep removes its old
-terminal acceptance. Active queries never expire. Conflict and uncertain-commit paths read the authoritative row and
-compare its fingerprint; restart and failover do not discard idempotency state.
-Poll the state endpoint for later transitions. A rejection before durable acceptance
-releases the key, while a failure after acceptance remains attached to the accepted
-query ID.
+The default query submission replay window ends ten minutes after the
+terminal event. Before a terminal event exists this timer has not started.
+An expired receipt does not free its key for another execution. Keep the
+original signed receipt for recovery. Replaying a submission requires the
+original Coordinator to be Ready. If it has exited, use the receipt recovery
+endpoint to check the drained terminal outcome. Recovery does not restore
+the result stream.
 
 ### Durable SQL sessions
 
-On a query-serving Coordinator using PostgreSQL metadata, authenticated
-tenancy, signed query peers and persistent admission ownership:
+The lifecycle endpoints use MetaServer for session state and assignment
+receipts. Query-serving Coordinators require authenticated tenancy, signed
+query peers, persistent admission ownership and a dedicated issuer.
 
 | Method and path | Receipt |
 |---|---|
 | `POST /v1/sql-sessions` | Open with an explicit `Idempotency-Key`, `properties` string map and integer `lifetime_ms` from 1,000 through 86,400,000. Returns the original revision-zero receipt, also on matching retries within the replay contract. |
 | `GET /v1/sql-sessions/{sessionId}` | Observe the active head. |
 | `GET /v1/sql-sessions/{sessionId}/receipts/{queryId}` | Retrieve an accepted SET assignment receipt by query UUID, including after active closure. |
-| `DELETE /v1/sql-sessions/{sessionId}` | Close the active head (204); already admitted queries retain their frozen defaults. |
+| `DELETE /v1/sql-sessions/{sessionId}` | Close the active head (204). Already admitted queries retain their frozen defaults. A repeated Meta close requires confirmation of the same owner’s closed session within its receipt window. |
+
+Each operation requires active tenant membership. A missing or inactive
+membership returns HTTP 403. If the authenticator supplies a `tenant_id`
+identity attribute, a mismatch also returns HTTP 403.
+
+The Coordinator resolves the authenticated principal against
+the current signed tenant roster on each operation. If the Coordinator
+cannot establish a single current membership or loses its Ready lease,
+the request fails with HTTP 503. If the response is lost after dispatch,
+keep the original open key or session ID for recovery. A failed response
+alone does not establish whether a mutation committed.
 
 Each revision receipt contains `session_id`, `revision`, `properties` and
 `expires_at`. Only `catalog`, `schema`, `timezone` and `locale` can be stored
@@ -379,9 +426,16 @@ After accepting SET, consume the normal Arrow Flight result containing
 `session_id` and `revision`; recover the immutable assignment receipt by its
 accepted query ID if necessary. Subsequent submissions explicitly select
 the new revision. An expired original open replay horizon returns HTTP 410,
-and exceeding eight active sessions per principal or 128 per tenant returns
-HTTP 429. Closing releases active capacity. These are logical retention and
-quota rules, not physical receipt garbage collection.
+and a new open above eight active sessions per principal or 128 per tenant
+returns HTTP 429 (`SESSION_ACTIVE_QUOTA`). Closing releases an active slot.
+Replaying the same OPEN after closure returns revision zero and its original
+expiry within the receipt window. The active head
+remains unavailable (HTTP 404). Changing the defaults or lifetime under a
+retained OPEN key returns HTTP 409 (`SESSION_OPEN_CONFLICT`).
+When Meta runs out of storage, receipt capacity or concurrent RPC slots,
+the Coordinator returns HTTP 503 (`COORDINATOR-0002`). Keep the original key
+and payload for receipt recovery. Closing a session does not reclaim its
+retained receipts.
 
 Without durable Session prerequisites, the lifecycle route is absent and
 ordinary stateless requests remain unchanged. See [SQL Session](../../sql-reference/session.md)
@@ -519,14 +573,35 @@ other Coordinator route (`REST_BAD_REQUEST`, `REST_SERVICE_UNAVAILABLE`,
 retains only `pageToken + pageSize` candidates while projecting a page, so a listing
 request never materializes the whole registry.
 
+### Write quality measurements
+
+To inspect one committed measurement, pass `catalog`, `schema`, `table` and
+the canonical table UUID as `table_id` to `GET /v1/query/{execution}/quality/{rule}`.
+The authenticated writer must own the rule and retain access to that table.
+The response contains `rule_id`, `committed_revision`, `total_rows`, `failed_rows`
+and `passed`. Missing and hidden measurements both return `404`. Loss of tenant
+membership returns `403`. A pending measurement returns `503`.
+
 ### Query lineage
 
+On a dedicated Meta query host, use `GET /v1/lineage/query?query_id=...`
+for an exact terminal lookup. The host reads the verified journal object
+under the submitting principal and current tenant. It checks the stored
+namespace and returns the original dataset roles without the private SQL
+text. A query without a recorded terminal lineage fact returns `404`.
+Dataset lookups traverse the caller's terminal audit records under a fixed
+revision and recheck membership before returning the page. All three routes
+set `Cache-Control: private, no-store`.
+
 `GET /v1/lineage/query?query_id=...`, `/source?dataset=...`, and `/target?dataset=...`
-return facts from the durable lineage outbox only for queries submitted by the
+return facts only for queries submitted by the
 authenticated principal in its active tenant. Ownership comes from the durable query
-audit record, so the rule still applies after the live query is evicted: another
-principal or tenant receives `404` for a query lookup and an empty result list for a
-dataset search. A deployment without tenant resolution denies lineage reads. Omitting
+audit record even after the live query is evicted. Another principal or tenant
+receives `404` for a query lookup and cannot see that query in a dataset search.
+The service selects only your terminal facts before applying the dataset limit
+(default 20, range 1–100). It checks active tenant membership again before returning
+the response. A revoked or changed membership returns `403`. A deployment without
+tenant resolution denies lineage reads. Omitting
 `query_id` or `dataset` is rejected with HTTP 400, and every rejection uses the same flat
 `error_code`/`message` body as the other Coordinator routes.
 
@@ -542,9 +617,15 @@ URI and version with different manifest or schema digests returns `409` and leav
 stored registration unchanged. A missing `dataset` parameter or an invalid declaration returns
 `400`. Both rejections use the flat `error_code`/`error_type`/`message` body described above
 (`REST_BAD_REQUEST`, `REST_CONFLICT`), so a client classifies them like any other route.
-Registration is a deployment-scoped producer operation:
-it requires a trusted authenticated producer and is not yet bound to a governed table
-identity or tenant allowlist, so do not expose it to untrusted tenants.
+Both endpoints require an authenticated producer with the `OWNER` or `ADMIN`
+role in the active tenant. A catalog or table grant alone is insufficient.
+MetaServer checks membership at the time of each operation. The dataset URI
+and positive version identify one immutable declaration within that tenant.
+Changing the manifest path also returns `409`. The registration timestamp
+comes from MetaServer and is unchanged on replay. The list operation returns
+complete results in ascending version order, with limits of 512 declarations
+and a 4 MiB read budget. Requests that exceed these limits fail without
+returning a partial history.
 
 ### Cancel a Query
 
@@ -676,7 +757,16 @@ For queries returning large result sets, the REST API returns a `result_endpoint
 The Java SDK uses `beginQuery(sql, sessionProperties)` for a query execution
 handle. The submit receipt contains `owner_endpoint` with `coordinator_id`,
 `incarnation`, `host`, and the bound HTTP `port`. An idempotent replay returns
-the original receipt and owner. The SDK sends status and cancellation to that
+the original receipt and owner. For a Meta foreground query, the
+Coordinator can return an owner address only while the original process
+can prove its current registration. If a matching ordinary submission
+without a SQL session reaches a different process, the Coordinator returns
+HTTP 503 with `COORDINATOR-0002`. It does not start another execution or
+issue a replacement owner address. Keep the original key and query ID.
+If you saved the signed route ticket, use it for receipt recovery. A new
+key would request a different execution.
+
+The SDK sends status and cancellation to that
 origin when it matches an endpoint configured for the client. It uses the
 configured HTTP scheme for the match. When the Coordinator cluster enables
 query peer routing, the receipt also contains `owner_endpoint.route_ticket`.
@@ -714,6 +804,25 @@ cancellation requests are scoped to the submitting principal.
 `GET /v1/query/{queryId}/state?history=true` reads diagnostic history and returns
 only `query_id` and the recorded `state`.
 
+In Meta mode, live query status, cancellation, query lists, the web UI and
+resident profiles require the submitting principal and the original tenant.
+A supplied `tenant_id` must match active membership. The owner checks this
+scope on forwarded requests and again before returning a suspended status
+response. A tenant change can therefore hide an earlier query from the same
+principal. An unavailable membership authority returns HTTP 503. These reads
+do not acquire a query slot.
+
+For Meta diagnostic history, use the submitting principal with active membership in
+the original tenant. The serving Coordinator reads the retained journal
+by query ID, including when the original Coordinator is offline. An
+accepted query without a committed terminal event reports `QUEUED`.
+A terminal event reports `FINISHED`, `FAILED` or `CANCELLED`. A missing
+or expired record, or a record owned by a different subject, returns
+HTTP 404 to an authorized caller. A pending reservation or unavailable
+authority cannot establish the state. The request fails without consulting
+a local or PostgreSQL journal. Diagnostic history does not establish
+physical retirement or recover the result stream.
+
 The Java SDK exposes this exact diagnostic observation separately from the live
 query handle:
 
@@ -746,6 +855,18 @@ handle. An unavailable stream has no Flight ticket to open or resume.
 If a cancellation response cannot be established with the original owner, the
 SDK can check for physical retirement with a read. It does not replay the
 cancellation request.
+
+In Meta mode, recovery requires current membership in the original tenant
+and the original signed route ticket. A new ticket for the same query and
+principal on a different endpoint cannot recover the receipt. The serving
+Coordinator verifies the retained event versions even when the issuing
+Coordinator is offline. Lease expiry or transfer of ownership alone cannot
+establish physical release. If the authority or the referenced objects are
+unavailable, recovery fails with HTTP 503. Keep the original ticket private. A missing execution proof or
+a change to the journal during verification can also return HTTP 503.
+Only `QUERY_RECOVERY_PENDING` confirms a known receipt awaiting retirement.
+A failed query can report `[diagnostic omitted]` when its diagnostic text
+cannot be encoded within the accepted event size limit.
 
 Java SDK applications use `client.openResult(endpoint, deadlineEpochMs)` in
 try-with-resources. Read the schema with `columns()`, advance with `next()`,
@@ -783,6 +904,25 @@ malformed or conflicting replies. Logical outcomes require the exact requested
 `query_id`, boolean `cancelled` and outcome to match the service's 200/202/404
 contract. `CANCEL_ACCEPTED`, `ALREADY_TERMINAL` and `NOT_FOUND` are not physical
 execution or network-drain evidence; even a 404 from an unrelated proxy is rejected.
+
+## Java SDK materialization metadata
+
+Use `client.catalogMetadata().listMaterializations(timeout)` to stream the
+existing [`SHOW MATERIALIZATIONS` SQL result](../../architecture/query-optimization.md).
+Its 33 named columns include publication, refresh-attempt, and schedule metadata
+for visible materializations, including unpublished objects. The SDK validates the
+declared SQL types and preserves nulls; listing does not request a refresh or
+observe source freshness.
+
+```java
+try (var rows = client.catalogMetadata().listMaterializations(java.time.Duration.ofSeconds(30))) {
+    while (rows.next()) {
+        var status = rows.row();
+        System.out.println(status.value("name") + ": " + status.value("published_readable"));
+    }
+    rows.awaitDrained();
+}
+```
 
 ## Java SDK Stage import lifecycle
 
@@ -1541,7 +1681,13 @@ the [description row](../../sql-reference/streaming.md#describe-stream).
 Worker capacity is sampled for the requesting tenant. Provider configuration
 and private runtime diagnostics stay on the Coordinator. `listIndexes`
 returns actual native index descriptors, including the 32-bit generation
-field. `listBranches` and `listTags` retain their connector-defined native
+field. `listSemanticViews` submits `SHOW SEMANTIC VIEWS` using the session
+namespace or a supplied schema or catalog/schema sequence. Its ten columns
+retain 64-bit versions and publication epochs, boolean activity and SQL null
+for an unpublished active version. `listEmbeddingModels` submits the existing
+`SHOW EMBEDDING MODELS` and validates its eight public columns, including
+32-bit dimension, batch size and version. Both validate the exact schema even
+when no rows are visible. `listBranches` and `listTags` retain their connector-defined native
 schemas. Unavailable relations are reported by the actual query; the client
 does not emulate them.
 

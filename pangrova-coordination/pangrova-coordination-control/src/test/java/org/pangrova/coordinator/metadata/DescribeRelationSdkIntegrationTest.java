@@ -166,7 +166,8 @@ class DescribeRelationSdkIntegrationTest {
         var dispatch = new StatementDispatcher(new StatementDispatcherContext(null,
                 List.of(new MetadataExecutionFactory(tasks)), List.of(event -> captured.set(event.result())), access));
         var session = query();
-        dispatch.executeDirect(new AntlrSqlParser().parse(sql), null, session.queryId(), session);
+        dispatch.tryDispatch(null, new AntlrSqlParser().parse(sql), session.queryId(), session)
+                .toCompletableFuture().join();
         return captured.get().rows().stream().map(row -> row.getString("column_name")).toList();
     }
 

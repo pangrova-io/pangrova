@@ -25,7 +25,7 @@ import java.util.function.Function;
 
 /** Durable stage operations guarded by current authority and the exact backend-issued execution owner. */
 @Internal
-public interface GenerationStageExecutionStore {
+public interface GenerationStageExecutionStore extends GenerationPartitionPreparation {
     int PARTITION_WINDOW = 8;
 
     /** Resolves the current job and immutable exchange evidence under the same authority boundary. */
@@ -100,12 +100,6 @@ public interface GenerationStageExecutionStore {
             }
         }
     }
-
-    /**
-     * Revalidates an issued lease and prepares local metadata inside the same current-authority transaction.
-     * Input evidence must use that transaction; the callback must not perform network I/O.
-     */
-    <T> T prepareLeasedPartition(GenerationLease lease, Instant now, Function<PreparedPartition, T> prepare);
 
     /** Current-authority graph view for the shared DAG runtime; no stored principal becomes a live session. */
     record PreparedExecution(CurrentGenerationAuthority authority, GenerationJob job,

@@ -147,6 +147,13 @@ class NativeDatasetMutationCodecTest {
         assertThatThrownBy(() -> NativeRetainedManifestScan.requireResult(
                 request.toBuilder().clearDeleteSelection().build(), response))
                 .isInstanceOf(IllegalArgumentException.class);
+        var foreign = result.clone().addPartitions(org.pangrova.protocol.v2.ScanPartitionDetail.newBuilder()
+                .setProtectedLanceSqlPin(com.google.protobuf.ByteString.copyFromUtf8("not a retained read"))).build();
+        assertThatThrownBy(() -> NativeRetainedManifestScan.observation(request, response.toBuilder()
+                .setPayload(com.google.protobuf.Any.pack(foreign)).build())).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> NativeRetainedManifestScan.observation(request.toBuilder().setProtectedManifestInput(
+                org.pangrova.protocol.v2.LanceProtectedManifestInput.getDefaultInstance()).build(), response))
+                .isInstanceOf(IllegalArgumentException.class);
         var duplicate = response.toBuilder().setPayload(com.google.protobuf.Any.pack(
                 result.setSelectedRows(ids.setStableRowIds(1, 42)).build())).build();
         assertThatThrownBy(() -> NativeRetainedManifestScan.requireResult(request, duplicate))

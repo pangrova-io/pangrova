@@ -12,16 +12,16 @@ import java.util.regex.Pattern;
  */
 public final class InternalNamespace {
 
-    /** Internal PostgreSQL schema holding physical generations. */
+    /** Private logical schema holding immutable materialization generations. */
     public static final String SCHEMA_NAME = "__pangrova_materializations";
 
     /** Prefix of every physical candidate table. */
-    public static final String CANDIDATE_PREFIX = "__pg_mat_";
+    public static final String CANDIDATE_PREFIX = "__pangrova_mat_";
 
     /** Legacy Dynamic Table prefix, reserved forever to prevent alias re-use. */
     public static final String LEGACY_CANDIDATE_PREFIX = "__pg_dt_";
 
-    private static final Pattern CANDIDATE_TABLE = Pattern.compile("^__pg_mat_[0-9a-f]{32}$");
+    private static final Pattern CANDIDATE_TABLE = Pattern.compile("^__pangrova_mat_[0-9a-f]{32}$");
 
     private InternalNamespace() {
     }
@@ -54,7 +54,7 @@ public final class InternalNamespace {
      * Returns whether a table name is a well-formed physical candidate name.
      *
      * @param table table name
-     * @return true for {@code __pg_mat_<32 lowercase hex>}
+     * @return true for {@code __pangrova_mat_<32 lowercase hex>}
      */
     public static boolean isCandidateTable(String table) {
         return table != null && CANDIDATE_TABLE.matcher(table).matches();

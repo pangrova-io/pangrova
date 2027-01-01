@@ -17,6 +17,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Receipt;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
 import org.pangrova.protocol.v2.CapabilityInventory;
@@ -28,6 +29,7 @@ import org.pangrova.protocol.v2.FileSplitDetail;
 import org.pangrova.protocol.v2.LanceExternalManifestObservationResult;
 import org.pangrova.protocol.v2.LancePartitionReadReceipts;
 import org.pangrova.protocol.v2.ScanPartitionDetail;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
 
@@ -50,6 +52,9 @@ public record ExternalLanceReadQualification(Inventory inventory, WorkerExecutio
     private static final long EXCLUSIVE_PARTITION_LIMIT = 0xffff_ffffL;
     private static final int MAX_COLUMNS = 256;
     private static final int MAX_MEMBERS = 3;
+    private static final int SHA256_BYTES = 32;
+    private static final int PREFIX_BYTES = 2 * SHA256_BYTES + 2 * Long.BYTES;
+    private static final int SELECTION_BYTES = Long.BYTES + SHA256_BYTES;
     private static final int MAX_REPORT_BYTES = 1024 * 1024;
 
     /** The registration, immutable evidence and original SDK metadata are independently verified on both roles. */
@@ -226,6 +231,29 @@ public record ExternalLanceReadQualification(Inventory inventory, WorkerExecutio
                 .setSplitId(DataSplitProtoCodec.stableSplitId("lance", name, version, id, root, 0, 0))
                 .setFileDetail(FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_LANCE)
                         .setScanPartition(partition)).build();
+    }
+
+    /** Both original endpoints compute this prefix before the signed selection is sent to Meta. */
+    public static ByteString approvalPrefix(TaskRequest task) {
+        var split = requireShape(task);
+        var id = split.getFileDetail().getScanPartition().getExternalLance().getRegistrationId();
+        var uuid = java.util.UUID.fromString(id);
+        if (!uuid.toString().equals(id) || uuid.equals(new java.util.UUID(0, 0))) throw invalid();
+        var frame = java.nio.ByteBuffer.allocate(PREFIX_BYTES);
+        frame.put(Sha256Digests.sha256().digest(task.getSubstraitPlan().toByteArray()));
+        frame.put(Sha256Digests.sha256().digest(split.toByteArray()));
+        frame.putLong(uuid.getMostSignificantBits()).putLong(uuid.getLeastSignificantBits());
+        return SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX.concat(ByteString.copyFrom(frame.array()));
+    }
+
+    /** Require the detached role and original request before consulting Worker execution authority. */
+    public static TaskAdmissionSealRequest requireApproval(TaskRequest task, ByteString approval) {
+        var prefix = approvalPrefix(task);
+        if (!approval.startsWith(prefix) || approval.size() <= prefix.size() + SELECTION_BYTES
+                || approval.size() > SubmitTaskRequest.MAX_READ_APPROVAL_BYTES) throw invalid();
+        var seal = CanonicalTaskAdmissionSeals.create(task);
+        CanonicalTaskAdmissionSeals.validate(seal, seal.getAttempt().getTaskId());
+        return seal;
     }
 
     public static boolean isCandidate(DataSplit split) {

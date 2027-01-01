@@ -1,8 +1,8 @@
 # Baseline ownership
 
-PR CI measures JMH for both the exact base and candidate commits on the same
-runner with the same JDK and harness arguments. Both result sets and their
-revisions are retained as workflow artifacts.
+JMH is a manual experiment. Measure the exact base and candidate on the same
+host with the same JDK and harness arguments. Keep both result sets and
+revisions with the experiment.
 
 The historical SF10 summaries and zero-valued SF100 file remain unchanged as
 historical evidence. They do not satisfy current calibration contracts.

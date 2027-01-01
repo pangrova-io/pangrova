@@ -117,12 +117,10 @@ public record TrustedExternalLanceRegistration(Optional<TrustedReleaseEvidence.V
             }
         }
 
-        void install(NativeDatasetControlBootstrap controls, Duration queryTimeout,
+        ExternalLanceReleaseAuthority authority(Duration queryTimeout,
                 ExternalLanceReleaseAuthority.Dependencies dependencies, Clock clock) {
-            controls.installExternalRegistration(qualification.storage(),
-                    new ExternalLanceReleaseAuthority(observedCoordinatorSha256,
-                            qualification, new ExternalLanceReleaseAuthority.Limits(totalObservationBytes,
-                                    queryTimeout), dependencies, clock));
+            return new ExternalLanceReleaseAuthority(observedCoordinatorSha256, qualification,
+                    new ExternalLanceReleaseAuthority.Limits(totalObservationBytes, queryTimeout), dependencies, clock);
         }
     }
 }

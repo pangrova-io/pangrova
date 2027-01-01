@@ -26,7 +26,8 @@ public abstract class VectorIndexE2ETestBase extends NativeIndexE2ETestBase {
     private static VectorIndexChecks checks(String fqn) {
         String catalog = fqn.split("\\.")[0];
         String tenant = authenticatedCatalogSession(catalog).getProperties().get("tenant_id");
-        return new VectorIndexChecks(stateStoreDataSource(), tenant, nativeArtifactCacheDirectory(), false);
+        return new VectorIndexChecks((source,name)->org.pangrova.server.coordinator.bootstrap.MetaNativeIndexFixture.local(fileAuthorityFixture(),
+                authenticatedCatalogSession(source.split("\\.")[0]),source,name), tenant, nativeArtifactCacheDirectory(), false);
     }
 
     protected static IndexDescriptor findIndex(String indexName, String fqn) {
@@ -64,7 +65,8 @@ public abstract class VectorIndexE2ETestBase extends NativeIndexE2ETestBase {
     }
 
     protected static Path cachedObject(GenerationOutput object) {
-        return new VectorIndexChecks(stateStoreDataSource(), e2eTenantId(), nativeArtifactCacheDirectory(), false)
+        return new VectorIndexChecks((source,name)->org.pangrova.server.coordinator.bootstrap.MetaNativeIndexFixture.local(fileAuthorityFixture(),
+                authenticatedCatalogSession(source.split("\\.")[0]),source,name), e2eTenantId(), nativeArtifactCacheDirectory(), false)
                 .cachedObject(object);
     }
 }

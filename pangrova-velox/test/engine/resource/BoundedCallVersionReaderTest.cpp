@@ -1,5 +1,6 @@
+#include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/BoundedCallVersionReader.h"
-#include "engine/resource/StorageReadLease.h"
+#include "engine/resource/storage/lease/StorageReadLease.h"
 
 #include <gtest/gtest.h>
 

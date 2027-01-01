@@ -23,7 +23,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Authorization, row filters and masks share the real catalog and PostgreSQL policy authority. */
+/** Authorization, row filters and masks share the real catalog and mutable policy authority. */
 class ExplainVsDmlSecurityEnforcementTest extends ContainerTestBase {
     @TempDir Path warehouse;
     private SecuritySqlFixture fixture;

@@ -169,6 +169,8 @@ final class MetadataResultSets {
         for (ColumnDescriptor column : CanonicalTypeDeclarations.published()) {
             rows.add(typeInfoRow(column));
         }
+        // JDBC orders type information by DATA_TYPE; retain existing relative order within each code.
+        rows.sort(Comparator.comparingInt(row -> (Integer) row[1]));
         return new StaticResultSet(TYPE_INFO_NAMES, TYPE_INFO_TYPES, rows);
     }
 

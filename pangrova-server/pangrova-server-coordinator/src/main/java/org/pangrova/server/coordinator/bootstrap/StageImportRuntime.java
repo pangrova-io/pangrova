@@ -2,8 +2,6 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.coordinator.file.importing.enums.StageImportChildObservation;
 import org.pangrova.protocol.stage.ExactStagePreparationQualification;
-import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportBaseReader;
-import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportAuthority;
 import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.common.file.ExactObjectReclaimEvidence;
 import org.pangrova.common.client.stage.StageImportRequest;
@@ -38,35 +36,29 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.access.FileGrantAudit;
 import org.pangrova.file.access.FileSpaceAccessService;
 import org.pangrova.file.worker.WorkerFileClient;
-import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
-import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportJobStore;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
-import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportStore;
-import org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry;
-import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceAuthority;
-import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry;
-import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
-import org.pangrova.persistence.query.api.state.QueryStateJournal;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
-import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
+import org.pangrova.persistence.file.api.importing.StageImportPublication;
+
 import org.pangrova.query.api.session.StageImportWritePermit;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.audit.AuditEventEmitter;
-import org.pangrova.security.tenant.TenantResolver;
 import org.pangrova.coordinator.file.importing.StageImportCurrentAuthority;
+import org.pangrova.coordinator.file.importing.enums.StageSubjectGuard;
 import org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource;
 import org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource;
 
-import javax.sql.DataSource;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+
+import static org.pangrova.persistence.file.api.importing.StageFrozenNativeOutputs.nativeOutputs;
+import static org.pangrova.persistence.file.api.importing.StageFrozenNativeInputs.nativeInputs;
+import static org.pangrova.persistence.file.api.importing.ExactStagePreparation.preparationOwner;
 
 /** Optional first-cohort Stage composition; only explicit trusted backend identity enables the surface. */
 final class StageImportRuntime implements AutoCloseable {
@@ -77,8 +69,9 @@ final class StageImportRuntime implements AutoCloseable {
     private static final Duration DISPLACED_RETIREMENT_LEASE = Duration.ofSeconds(30);
     private final boolean exactClientEnabled;
     private final Dependencies deps;
-    private final JdbcStageImportJobStore jobs;
-    private final JdbcStageImportStore imports;
+    private final StageImportJobStore jobs;
+    private final StageImportPublication imports;
+    private final MetaStagePreparations tickets;
     private final StageImportCurrentAuthority authority;
     private final FileSpaceAccessService fileAccess;
     private final WorkerFileClient fileClient;
@@ -94,36 +87,39 @@ final class StageImportRuntime implements AutoCloseable {
 
     private record FrozenReadHost(TrustedExactStageRelease.FrozenRead deployment, FrozenStageReadRuns runs) {}
 
-    record Dependencies(DataSource source, CatalogRegistry catalogs, AccessControl accessControl,
+    record Dependencies(AccessControl accessControl,
                         CoordinatorBootstrapConfig config, WorkerManager workers, AuditEventEmitter audit,
-                        TenantResolver tenants, HighAvailabilityCoordinationService coordination) {}
-
-    /** Only an independently verified deployment can replace governed preparation with an exact-only host. */
-    static StageImportRuntime create(Dependencies deps, Optional<TrustedExactStageRelease> release,
-            SecretResolver secrets) {
-        if (Boolean.getBoolean(EXACT_CLIENT_PROPERTY)
-                && release.flatMap(TrustedExactStageRelease::frozenNativeChild).isEmpty()) {
-            throw new IllegalStateException("Exact Stage clients require an independently qualified Native writer");
+                        HighAvailabilityCoordinationService coordination,
+                        QueryFileServices files) {
+        /** Only an independently verified deployment can replace governed preparation with an exact-only host. */
+        StageImportRuntime open(Optional<TrustedExactStageRelease> release,
+                SecretResolver secrets) {
+            if (Boolean.getBoolean(EXACT_CLIENT_PROPERTY)
+                    && release.flatMap(TrustedExactStageRelease::frozenNativeChild).isEmpty()) {
+                throw new IllegalStateException("Exact Stage clients require an independently qualified Native writer");
+            }
+            if (release.isEmpty()) return governed();
+            if (!System.getProperty(BACKEND_PROPERTY, "").isBlank()) {
+                throw new IllegalStateException("A Stage host must have one publication mode");
+            }
+            var exact = release.orElseThrow();
+            exact.requireDeployment(config);
+            var child = exact.frozenNativeChild()
+                    .map(installed -> new TrustedFrozenStageNativeChildRelease(exact));
+            return createPrivateExact(this, exact.file(), exact.keys(), secrets, Optional.of(exact.qualification()),
+                    exact.frozenRead(), child);
         }
-        if (release.isEmpty()) return create(deps);
-        if (!System.getProperty(BACKEND_PROPERTY, "").isBlank()) {
-            throw new IllegalStateException("A Stage host must have one publication mode");
-        }
-        var exact = release.orElseThrow();
-        exact.requireDeployment(deps.config());
-        var child = exact.frozenNativeChild()
-                .map(installed -> new TrustedFrozenStageNativeChildRelease(exact));
-        return createPrivateExact(deps, exact.file(), exact.keys(), secrets, Optional.of(exact.qualification()),
-                exact.frozenRead(), child);
-    }
 
-    /** Requires explicit operator-selected physical managed backend; absent configuration advertises nothing. */
-    static StageImportRuntime create(Dependencies deps) {
-        String backend = System.getProperty(BACKEND_PROPERTY, "");
-        if (backend.isBlank()) return null;
-        if (!Sha256Digests.isSha256Hex(backend)) throw new IllegalArgumentException("Invalid managed Stage backend");
-        return new StageImportRuntime(deps, backend, StagePublicationMode.GOVERNED_CONTENT, null, null,
-                Optional.empty(), Optional.empty(), Optional.empty());
+        /** Requires explicit operator-selected physical managed backend; absent configuration advertises nothing. */
+        private StageImportRuntime governed() {
+            String backend = System.getProperty(BACKEND_PROPERTY, "");
+            if (backend.isBlank()) return null;
+            if (!Sha256Digests.isSha256Hex(backend)) {
+                throw new IllegalArgumentException("Invalid managed Stage backend");
+            }
+            return new StageImportRuntime(this, backend, StagePublicationMode.GOVERNED_CONTENT, null, null,
+                    Optional.empty(), Optional.empty(), Optional.empty());
+        }
     }
 
     /** Explicit private host assembly; never selected by public deployment configuration or automatic startup. */
@@ -176,35 +172,39 @@ final class StageImportRuntime implements AutoCloseable {
                 : exactDestination == null || exactKeys == null) {
             throw new IllegalArgumentException("Storage host does not match its installed Stage publication mode");
         }
-        var source = Objects.requireNonNull(deps.source(), "Stage import requires PostgreSQL authority");
         var access = Objects.requireNonNull(deps.accessControl(), "Stage import requires authorization");
-        var catalogs = Objects.requireNonNull(deps.catalogs(), "Stage import requires a catalog registry");
-        Objects.requireNonNull(deps.tenants(), "Stage import requires active tenant resolution");
+        var files = Objects.requireNonNull(deps.files(), "Stage import requires FILE services");
         Objects.requireNonNull(deps.coordination(), "Stage import requires durable execution ownership");
         String secret = deps.config().internalAuthSecret();
         if (secret == null || secret.isBlank()) throw new IllegalArgumentException("Stage import requires file grants");
-        var spaces = new JdbcFileSpaceRegistry(source);
-        var profiles = new JdbcStorageProfileRegistry(source);
-        var subjects = new JdbcFileSpaceAuthority(source, new JdbcTenantStore(source));
-        var tables = catalogs.tableControl();
         var current = new StageImportCurrentAuthority.Dependencies(
-                spaces, profiles, subjects, access, access, tables::findById, access);
-        var bases = new JdbcStageImportBaseReader(source);
+                files.spaces(), files.profiles(), files.subjects(), access, access,
+                        files.stageAuthority()::stageTable, access,
+                StageSubjectGuard.FILE_AUTHORITY);
+        StageImportCurrentAuthority.Declaration declaration = (table, actor) ->
+                files.stageAuthority().stageDeclaration(table, actor, deps.config().core().pluginDirectory());
         authority = exactDestination == null
-                ? new StageImportCurrentAuthority(current, bases, catalogs, backend, publicationMode)
-                : StageImportCurrentAuthority.privateExact(current, bases, catalogs, exactDestination, exactKeys);
-        var evidence = exactDestination == null ? new JdbcStageImportAuthority(authority)
-                : JdbcStageImportAuthority.privateExact(authority, exactKeys);
-        var fence = new JdbcExecutionTransactionFence();
-        jobs = new JdbcStageImportJobStore(source, fence);
-        imports = exactDestination == null ? new JdbcStageImportStore(source, fence, evidence)
-                : new JdbcStageImportStore(source, fence, evidence, exactDestination);
+                ? StageImportCurrentAuthority.governed(current, files.stageBases(), declaration,
+                        backend)
+                : StageImportCurrentAuthority.exact(current, files.stageBases(), declaration,
+                        exactDestination, exactKeys);
+        // A qualified reader and writer must continue the very same frozen Stage job.
+        if (authority.publicationMode() != publicationMode) {
+            throw new IllegalStateException("Stage authority differs from installed publication mode");
+        }
+        MetaStageImportJobs.Delivery publication = switch (publicationMode) {
+            case GOVERNED_CONTENT -> new MetaStagePublication(files.stageImports());
+            case EXACT_VERSIONED -> new MetaExactStagePreparation(files.stageImports(), exactDestination, exactKeys);
+        };
+        imports = publication;
+        tickets = new MetaStagePreparations(files.stageImports(), imports);
+        jobs = new MetaStageImportJobs(files.stageImports(), publication);
         var context = FileSpaceAccessService.FileSpaceAccessContext.of(
                 System.getProperty("pangrova.files.managed-storage-profile", ""),
                 () -> deps.workers().getActiveWorkers().stream()
                         .map(worker -> "http://" + worker.host() + ":" + worker.httpPort()).toList(),
-                new FileGrantAudit(Objects.requireNonNull(deps.audit())::emit), secret, subjects);
-        fileAccess = new FileSpaceAccessService(spaces, profiles, access, context);
+                new FileGrantAudit(Objects.requireNonNull(deps.audit())::emit), secret, files.subjects());
+        fileAccess = new FileSpaceAccessService(files.spaces(), files.profiles(), access, context);
         fileClient = WorkerFileClient.create(secret);
     }
 
@@ -228,16 +228,16 @@ final class StageImportRuntime implements AutoCloseable {
             throw new IllegalStateException("Displaced FILE retirement requires the original terminal Stage job");
         }
         var manifest = job.manifest().orElseThrow();
-        var anchors = new JdbcExecutionAnchorStore(deps.source());
-        // A fresh durable lease only: do not borrow a cached live or recovery owner from another execution path.
-        var owner = anchors.tryAcquire(manifest.executionId(), deps.config().coordinatorId(),
-                deps.coordination().getLocalIncarnation(), DISPLACED_RETIREMENT_LEASE)
+        // Only a fresh grant from the same selected process authority: never adopt any cached/live owner.
+        var lease = deps.coordination().acquireFreshExecution(manifest.executionId(), deps.config().coordinatorId(),
+                DISPLACED_RETIREMENT_LEASE)
                 .orElseThrow(() -> new IllegalStateException("Original Stage job already has a live owner"));
         try {
+            var owner = lease.anchor();
             UUID candidate = selection.apply(manifest, owner);
             return reclaimDisplaced(role, manifest, candidate, actor, owner);
         } finally {
-            anchors.release(owner);
+            lease.yieldStageParent(importId);
         }
     }
 
@@ -256,7 +256,7 @@ final class StageImportRuntime implements AutoCloseable {
                 if (!Sha256Digests.equalSha256(manifestSha256, manifest.sha256())) {
                     throw new AuthorizationDeniedException("Stage retirement manifest changed");
                 }
-                return imports.requireDisplacedCandidate(manifest, sourceSha256, actor, owner);
+                return preparationOwner(imports).requireDisplacedCandidate(manifest, sourceSha256, actor, owner);
             }).orElseThrow(() -> new AuthorizationDeniedException("No eligible displaced FILE"));
             observation = receipt.observation();
             return new StageImportRetirement(importId, manifestSha256, sourceSha256, observation);
@@ -280,7 +280,7 @@ final class StageImportRuntime implements AutoCloseable {
         var destination = exactRetirementDestination
                 .orElseThrow(() -> new IllegalStateException("No private exact Stage storage installed"));
         long started = System.nanoTime();
-        var current = new StageDisplacedObjectRetirement(imports, route -> {
+        var current = new StageDisplacedObjectRetirement(preparationOwner(imports), route -> {
             if (System.nanoTime() - started >= DISPLACED_RETIREMENT_LEASE.toNanos()) {
                 throw new IllegalStateException("Stage retirement deadline elapsed");
             }
@@ -309,16 +309,25 @@ final class StageImportRuntime implements AutoCloseable {
                         input -> qualifyNativeWriter(qualification, input))))).orElse(null);
     }
 
-    synchronized void start(QueryManager queries, QueryStateJournal journal, WriteCommitJournal writes,
-               RemoteTaskDispatcher dispatcher) {
+    synchronized void start(QueryManager queries, java.util.function.Supplier<StageImportChildWriter.ChildHistory> history,
+            RemoteTaskDispatcher dispatcher) {
         if (closed || service != null) throw new IllegalStateException("Stage runtime already started or closed");
         var prep = new org.pangrova.coordinator.file.importing.StageImportPreparationDispatcher(
-                imports, journal, deps.source(), deps.workers(), dispatcher, deps.coordination()::getCurrentEpoch,
-                exactQualification);
-        var child = publicationMode == StagePublicationMode.GOVERNED_CONTENT
-                ? new StageImportChildWriter(queries, journal, writes, new OtelExecutionTraceContextFactory()) : null;
-        if (frozenNativeChild.isPresent()) {
-            frozenWriter = new StageImportChildWriter(queries, journal, writes, new OtelExecutionTraceContextFactory());
+                imports, deps.workers(), dispatcher, deps.files()::executionAuthorityEpoch,
+                exactQualification, tickets);
+        StageImportChildWriter child = null;
+        if (publicationMode == StagePublicationMode.GOVERNED_CONTENT || frozenNativeChild.isPresent()) {
+            var traces = new OtelExecutionTraceContextFactory();
+            var stageHistory = new MetaStageChildCommits(deps.files().stageImports(),
+                    deps.coordination()::requireExecutionAnchor);
+            var writer = new StageImportChildWriter(queries, history.get(), stageHistory, traces);
+            if (publicationMode == StagePublicationMode.GOVERNED_CONTENT) {
+                child = writer;
+            } else {
+                // The original query/Stage journal can resolve existing/pending/aborted. It cannot
+                // publish an exact output, which also requires its independently inspected FILE rows.
+                frozenWriter = writer;
+            }
         }
         service = new StageImportJobService(new StageImportJobService.Dependencies(jobs, imports,
                 StageImportJobService.ownership(deps.coordination(), deps.config().coordinatorId()),
@@ -343,7 +352,7 @@ final class StageImportRuntime implements AutoCloseable {
                             UserIdentity identity, ExecutionAnchor parent) {
                         var terminal = settleFrozenWrite(manifest, identity, parent, false);
                         if (terminal.isPresent()) return terminal;
-                        handoffFrozenNativeWrite(dispatcher, journal, identity, manifest, parent);
+                        handoffFrozenNativeWrite(dispatcher, identity, manifest, parent);
                         return settleFrozenWrite(manifest, identity, parent, false);
                     }
 
@@ -359,7 +368,7 @@ final class StageImportRuntime implements AutoCloseable {
     Optional<FrozenStageReadRuns> frozenReadRuns() { return frozenRead.map(FrozenReadHost::runs); }
 
     StageImportStore.FrozenReadObservation.Joined readFrozen(
-            TrustedExactStageRelease preparation, RemoteTaskDispatcher dispatcher, QueryStateJournal journal,
+            TrustedExactStageRelease preparation, RemoteTaskDispatcher dispatcher,
             UserIdentity actor, org.pangrova.file.api.importing.StageImportManifest manifest,
             org.pangrova.execution.api.ownership.ExecutionAnchor anchor) {
         if (publicationMode != StagePublicationMode.EXACT_VERSIONED
@@ -374,7 +383,8 @@ final class StageImportRuntime implements AutoCloseable {
         String backend = preparation.requireSameFrozenRead(role);
         var accepted = new org.pangrova.protocol.stage.FrozenStageReadQualification(backend,
                 role.acceptance().acceptanceSha256(), role.observedArtifacts().inventorySha256());
-        var existing = imports.observeFrozenRead(manifest.importId(), manifest.sha256(), actor, anchor);
+        var reads = org.pangrova.persistence.file.api.importing.StageFrozenReads.reader(imports);
+        var existing = reads.observeFrozenRead(manifest.importId(), manifest.sha256(), actor, anchor);
         if (existing instanceof StageImportStore.FrozenReadObservation.Joined joined) return joined;
         if (existing instanceof StageImportStore.FrozenReadObservation.StoppedBeforeStorage
                 || existing instanceof StageImportStore.FrozenReadObservation.StoppedAfterStorageJoined) {
@@ -384,14 +394,13 @@ final class StageImportRuntime implements AutoCloseable {
             throw new IllegalStateException("Original frozen FILE read remains pending; it cannot be reissued");
         }
         var issuer = new org.pangrova.coordinator.file.importing.FrozenStageReadIssuer(
-                imports, event -> journal.appendTaskIssuancesSync(java.util.List.of(event)),
-                java.time.Clock.systemUTC());
+                reads, java.time.Clock.systemUTC());
         var issued = issuer.issue(manifest, actor, anchor, accepted, deployment.worker(),
-                deps.workers().getActiveWorkers(), deps.coordination().getCurrentEpoch(), deployment.maxReadBytes());
-        var reader = new org.pangrova.coordinator.file.importing.FrozenStageReadCoordinator(imports,
-                (event, read) -> runs.dispatch(imports, event, read, actor, dispatcher::readFrozenStage));
+                deps.workers().getActiveWorkers(), deps.files().executionAuthorityEpoch(), deployment.maxReadBytes());
+        var reader = new org.pangrova.coordinator.file.importing.FrozenStageReadCoordinator(reads,
+                (event, read) -> runs.dispatch(reads, event, read, actor, dispatcher::readFrozenStage));
         var observed = reader.executeRecorded(issued.event(), issued.assignment(), actor);
-        var terminal = imports.observeFrozenRead(manifest.importId(), manifest.sha256(), actor, anchor);
+        var terminal = reads.observeFrozenRead(manifest.importId(), manifest.sha256(), actor, anchor);
         if (!(terminal instanceof StageImportStore.FrozenReadObservation.Joined joined)
                 || !joined.issued().equals(observed.issuanceEventId()) || joined.bytes() != observed.verifiedBytes()) {
             throw new IllegalStateException("Original frozen FILE receipt is not durable");
@@ -400,11 +409,11 @@ final class StageImportRuntime implements AutoCloseable {
     }
 
     FrozenStageNativeInput.Prepared prepareFrozenNativeInput(TrustedExactStageRelease preparation,
-            RemoteTaskDispatcher dispatcher, QueryStateJournal journal, UserIdentity actor,
+            RemoteTaskDispatcher dispatcher, UserIdentity actor,
             org.pangrova.file.api.importing.StageImportManifest manifest,
             org.pangrova.execution.api.ownership.ExecutionAnchor anchor) {
-        var receipt = readFrozen(preparation, dispatcher, journal, actor, manifest, anchor);
-        var input = FrozenStageNativeInput.prepare(imports, manifest, actor, anchor, exactKeys);
+        var receipt = readFrozen(preparation, dispatcher, actor, manifest, anchor);
+        var input = FrozenStageNativeInput.prepare(nativeInputs(imports), manifest, actor, anchor, exactKeys);
         if (!receipt.equals(input.read())) {
             throw new IllegalStateException("Native Stage input requires the same original frozen FILE receipt");
         }
@@ -415,15 +424,16 @@ final class StageImportRuntime implements AutoCloseable {
                                       StageImportWritePermit permit) {}
 
     QualifiedFrozenNativeInput qualifyFrozenNativeInput(RemoteTaskDispatcher dispatcher,
-            QueryStateJournal journal, UserIdentity actor,
+            UserIdentity actor,
             org.pangrova.file.api.importing.StageImportManifest manifest,
             org.pangrova.execution.api.ownership.ExecutionAnchor anchor) {
         var qualification = frozenNativeChild.orElseThrow(
                 () -> new IllegalStateException("Frozen FILE write has no independently installed role"));
-        var prior = imports.requireCurrentFrozenWrite(manifest.importId(), manifest.sha256(), actor, anchor);
+        var prior = nativeInputs(imports).requireCurrentFrozenWrite(manifest.importId(), manifest.sha256(),
+                actor, anchor);
         var worker = qualification.requireWorker(deps.workers().getActiveWorkers());
         qualification.requireTarget(manifest.backendSha256(), prior.write(), worker.capabilityInventory());
-        var input = prepareFrozenNativeInput(qualification.preparation(), dispatcher, journal, actor, manifest, anchor);
+        var input = prepareFrozenNativeInput(qualification.preparation(), dispatcher, actor, manifest, anchor);
         // Preparation can outlive a Worker process. Revalidate its exact registration before handing off.
         var claim = qualifyNativeWriter(qualification, input);
         return new QualifiedFrozenNativeInput(input, claim, input.nativePermit(claim));
@@ -446,26 +456,31 @@ final class StageImportRuntime implements AutoCloseable {
 
     /** Completes the internal exact handoff only after the current authenticated owner confirms the original claim. */
     StageImportChildObservation handoffFrozenNativeWrite(RemoteTaskDispatcher dispatcher,
-            QueryStateJournal journal, UserIdentity actor, org.pangrova.file.api.importing.StageImportManifest manifest,
+            UserIdentity actor, org.pangrova.file.api.importing.StageImportManifest manifest,
             ExecutionAnchor anchor) {
         var writer = requireFrozenWriter();
-        var existing = imports.observeFrozenNativeClaim(manifest.importId(), manifest.sha256(), actor, anchor);
+        var existing = nativeInputs(imports).observeFrozenNativeClaim(manifest.importId(), manifest.sha256(),
+                actor, anchor);
         if (existing.isEmpty()) {
-            var qualified = qualifyFrozenNativeInput(dispatcher, journal, actor, manifest, anchor);
-            var claim = imports.claimFrozenNativeWrite(manifest.importId(), manifest.sha256(), qualified.claim(),
+            var qualified = qualifyFrozenNativeInput(dispatcher, actor, manifest, anchor);
+            var claim = nativeInputs(imports).claimFrozenNativeWrite(manifest.importId(), manifest.sha256(),
+                    qualified.claim(),
                     actor, anchor);
-            return writer.startFrozen(imports, manifest, qualified.input(), claim, actor, qualified.permit(), true);
+            return writer.startFrozen(nativeInputs(imports), manifest, qualified.input(), claim, actor,
+                    qualified.permit(), true);
         }
-        if (imports.observeCommittedFrozenWrite(manifest.importId(), manifest.sha256(), actor, anchor).isPresent()) {
+        if (nativeOutputs(imports).observeCommittedFrozenWrite(manifest.importId(), manifest.sha256(), actor,
+                anchor).isPresent()) {
             return StageImportChildObservation.ACCEPTED;
         }
-        var prepared = FrozenStageNativeInput.requireStarted(imports, manifest, actor, anchor, exactKeys);
+        var prepared = FrozenStageNativeInput.requireStarted(nativeInputs(imports), manifest, actor, anchor, exactKeys);
         var restored = qualifyNativeWriter(frozenNativeChild.orElseThrow(), prepared);
         var claim = existing.orElseThrow();
         if (!claim.equals(restored)) throw new IllegalStateException("Original frozen FILE Native writer changed");
-        // After a crash between claim and submission, only the same query ID, SQL and durable
-        // idempotency key may be submitted. Original journal or live evidence still prevents a second start.
-        return writer.startFrozen(imports, manifest, prepared, claim, actor, prepared.nativePermit(claim), true);
+        // A retained placement may submit only if the single-use dispatch transition was never taken.
+        // After an uncertain dispatch, inspect the original child without resending it.
+        return writer.startFrozen(nativeInputs(imports), manifest, prepared, claim, actor,
+                prepared.nativePermit(claim), true);
     }
 
     private Optional<StageImportTerminal> settleFrozenWrite(
@@ -473,24 +488,24 @@ final class StageImportRuntime implements AutoCloseable {
             ExecutionAnchor parent, boolean cancel) {
         var id = manifest.importId();
         var sha = manifest.sha256();
-        var accepted = imports.observeCommittedFrozenWrite(id, sha, actor, parent);
+        var accepted = nativeOutputs(imports).observeCommittedFrozenWrite(id, sha, actor, parent);
         if (accepted.isPresent()) {
             var publication = accepted.orElseThrow();
-            if (imports.publishFrozenWrite(id, sha, publication, actor, parent).published()
+            if (nativeOutputs(imports).publishFrozenWrite(id, sha, publication, actor, parent).published()
                     .filter(publication::equals).isEmpty()) {
                 throw new IllegalStateException("Original frozen Stage publication was not adopted");
             }
             return Optional.of(StageImportTerminal.PUBLISHED);
         }
-        var claim = imports.observeFrozenNativeClaim(id, sha, actor, parent);
-        if (claim.isEmpty() && (!cancel || !imports.frozenReadMayRelease(id, sha, actor, parent))) {
+        var claim = nativeInputs(imports).observeFrozenNativeClaim(id, sha, actor, parent);
+        if (claim.isEmpty() && (!cancel || !nativeInputs(imports).frozenReadMayRelease(id, sha, actor, parent))) {
             // A cancelled parent without a writer is still waiting for the original FILE reader.
             // Reconcile its exit as pending; abort independently rechecks the durable evidence.
             return Optional.empty();
         }
-        var binding = imports.requireFrozenExactIntent(id, sha, actor, parent).write();
+        var binding = nativeInputs(imports).requireFrozenExactIntent(id, sha, actor, parent).write();
         var writer = requireFrozenWriter();
-        if (claim.isEmpty() || writer.terminalFailure(binding)) {
+        if (claim.isEmpty() || writer.terminalFailure(manifest, binding)) {
             // The Stage store, not the in-memory observation, proves all receipts and retirement.
             if (!imports.abort(id, sha, actor, parent).aborted()) {
                 throw new IllegalStateException("Original frozen Stage abort was not recorded");
@@ -516,14 +531,15 @@ final class StageImportRuntime implements AutoCloseable {
 
     synchronized StageImportsResource publicResource() {
         if (publicationMode == StagePublicationMode.EXACT_VERSIONED && !exactClientEnabled) return null;
-        if (exactClientEnabled && frozenNativeChild.orElseThrow().preparation().displacedRetirement().isPresent()) {
-            return new StageImportsResource(requireLiveService(), deps.tenants(), this::retireClientSource);
-        }
-        return new StageImportsResource(requireLiveService(), deps.tenants());
+        Optional<StageImportsResource.Retirement> retirement = exactClientEnabled
+                && frozenNativeChild.orElseThrow().preparation().displacedRetirement().isPresent()
+                ? Optional.of(this::retireClientSource) : Optional.empty();
+        var files = deps.files();
+        return new StageImportsResource(requireLiveService(), files::activeTenant, files.subjects(), retirement);
     }
 
     StageImportSourceResource privateResource() {
-        return new StageImportSourceResource(imports, authority, deps.coordination());
+        return new StageImportSourceResource(imports, authority, deps.coordination()::requireExecutionAnchor, tickets);
     }
 
     StageExactPublicationResource privateExactResource() {

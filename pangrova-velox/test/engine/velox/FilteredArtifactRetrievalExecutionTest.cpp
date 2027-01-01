@@ -16,12 +16,12 @@
 #include <unordered_map>
 
 #include "TestMemoryHelper.h"
-#include "engine/resource/ImmutableArtifactCache.h"
+#include "engine/resource/artifact/cache/ImmutableArtifactCache.h"
 #include "capabilities/artifact/RowLocatorSidecar.h"
 #include "jni/RuntimeInitializer.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "vector/diskann/DiskAnnBuilder.h"
-#include "engine/resource/ParsedArtifactCache.h"
+#include "engine/resource/artifact/cache/ParsedArtifactCache.h"
 #include "engine/velox/connector/PangrovaVeloxConnector.h"
 #include "engine/velox/plan/FilteredArtifactRetrievalOperator.h"
 #include "velox/core/PlanFragment.h"

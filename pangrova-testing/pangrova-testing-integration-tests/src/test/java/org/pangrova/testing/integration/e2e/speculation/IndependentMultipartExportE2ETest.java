@@ -15,17 +15,12 @@ import org.pangrova.common.enums.DatasetVersionState;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.filesystem.api.profile.StorageProfile;
-import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry;
-import org.pangrova.testing.integration.catalog.IcebergJdbcPublicationIntegrationTest;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.worker.function.NativeFunctionConfig;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
-import java.net.URI;
 import java.nio.channels.Channels;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -53,7 +48,7 @@ class IndependentMultipartExportE2ETest extends ContainerTestBase {
                 processes.configureMultipartExport(storage);
                 processes.startCoordinatorAndFirstWorker();
                 processes.createSourceCatalog();
-                long snapshot = source(processes, storage, spool);
+                long snapshot = source(processes, storage);
                 processes.enrollSingletonExportProbe(snapshot);
                 var definition = JsonMapperFactory.shared().writeValueAsString(Map.of(
                         "source_snapshots", Map.of(SOURCE, Long.toString(snapshot)),
@@ -83,42 +78,41 @@ class IndependentMultipartExportE2ETest extends ContainerTestBase {
         }
     }
 
-    private static long source(IndependentLocalProcesses processes, IndependentStageStorage storage,
-            Path spool) throws Exception {
-        var db = processes.metadataDataSource();
-        var registry = new JdbcStorageProfileRegistry(db);
+    private static long source(IndependentLocalProcesses processes, IndependentStageStorage storage)
+            throws Exception {
         var endpoint = storage.sourceProfile().endpoint();
         var profile = new StorageProfile("dataset_export", StorageType.S3, storage.sourceBucket(), "warehouse",
                 endpoint, "us-east-1", Map.of(), Map.of("path-style-access", "true",
                         StorageProfile.ARTIFACT_WRITE_MODE, StorageProfile.VERIFIED_MULTIPART,
                         StorageProfile.SSE_TYPE, "AES256", StorageProfile.EXPECTED_BUCKET_OWNER, "123456789012"));
-        assertThat(registry.createIfAbsent(profile)).isTrue();
-        var revision = registry.getCurrentRevision(profile.name()).orElseThrow();
+        var revision = processes.stageAuthority().profile(profile, "spec_process_operator");
         var keys = storage.credentials().resolveCredentials();
-        try (var connection = db.getConnection()) {
-            String database = connection.getMetaData().getURL().split("\\?", 2)[0];
-            processes.command("CREATE CATALOG lake WITH ('connector'='iceberg','type'='jdbc',"
-                    + "'uri'='" + database.replace("'", "''") + "','jdbc.user'='pangrova',"
-                    + "'jdbc.password'='pangrova_test','jdbc.schema-version'='V1',"
-                    + "'jdbc.currentSchema'='" + connection.getSchema() + "','warehouse'='s3://"
-                    + storage.sourceBucket() + "/warehouse','native.storage.s3.endpoint'='" + endpoint + "',"
-                    + "'native.storage.s3.region'='us-east-1','native.storage.s3.path-style-access'='true',"
-                    + "'native.storage.s3.tls-enabled'='true','native.storage.s3.access-key'='" + keys.accessKeyId()
-                    + "','native.storage.s3.secret-key'='" + keys.secretAccessKey() + "',"
-                    + "'pangrova.artifact.storage-profile.name'='" + profile.name() + "',"
-                    + "'pangrova.artifact.storage-profile.incarnation-id'='" + revision.incarnationId() + "',"
-                    + "'pangrova.artifact.storage-profile.revision'='" + revision.revision() + "')", FLIGHT);
+        processes.command("CREATE CATALOG lake WITH ('connector'='iceberg','type'='meta','warehouse'='s3://"
+                + storage.sourceBucket() + "/warehouse','native.storage.s3.endpoint'='" + endpoint + "',"
+                + "'native.storage.s3.region'='us-east-1','native.storage.s3.path-style-access'='true',"
+                + "'native.storage.s3.tls-enabled'='true','native.storage.s3.access-key'='" + keys.accessKeyId()
+                + "','native.storage.s3.secret-key'='" + keys.secretAccessKey() + "',"
+                + "'pangrova.artifact.storage-profile.name'='" + profile.name() + "',"
+                + "'pangrova.artifact.storage-profile.incarnation-id'='" + revision.incarnationId() + "',"
+                + "'pangrova.artifact.storage-profile.revision'='" + revision.revision() + "')", FLIGHT);
+        return IndependentPhysicalDatasetE2ETest.publishSequenceForSql(processes, storage.objects(), ROWS);
+    }
+
+    private record Version(String key, String id, long size) {}
+
+    private static List<Version> exports(IndependentStageStorage storage) {
+        var versions = new java.util.ArrayList<Version>();
+        for (var page : storage.objects().listObjectVersionsPaginator(r -> r.bucket(storage.sourceBucket()))) {
+            for (var item : page.versions()) {
+                if (item.size() > (8L << 20)) versions.add(new Version(item.key(), item.versionId(), item.size()));
+            }
         }
-        var catalog = new PostgresCatalogDeploymentRepository(db).getCatalogDescriptor("lake").orElseThrow();
-        try (var trust = storage.trustSdkInIsolatedJvm()) {
-            return IcebergJdbcPublicationIntegrationTest.publishSequenceForSql(db, catalog.sourceDeclaration(),
-                    ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER,
-                    () -> new S3ObjectStoreAccessorProvider(storage.credentials()), spool, ROWS);
-        }
+        return versions;
     }
 
     private static Map<String, Object> publish(IndependentLocalProcesses processes,
             IndependentStageStorage storage, String definition, String name) throws Exception {
+        var before = exports(storage);
         String dataset = "spec_catalog.default." + name;
         processes.query("CREATE TRAINING DATASET " + dataset + " VERSION 1 AS '"
                 + definition.replace("'", "''") + "'", FLIGHT);
@@ -136,34 +130,31 @@ class IndependentMultipartExportE2ETest extends ContainerTestBase {
                     });
             var version = datasets.versionStatus(id);
             assertThat(version.rowCount()).isEqualTo((long) ROWS);
-            try (var connection = processes.metadataDataSource().getConnection();
-                    var statement = connection.prepareStatement("""
-                            SELECT target_uri,version_id,size_bytes,content_sha256,readback_sha256,acknowledged_parts,
-                                   phase, readback_provider FROM artifact_multipart_transfers
-                            WHERE tenant_id=? AND job_id=?
-                            """)) {
-                statement.setString(1, ProcessSecurityAuthority.TENANT);
-                statement.setString(2, version.jobId());
-                try (var row = statement.executeQuery()) {
-                    assertThat(row.next()).isTrue();
-                    assertThat(row.getString("phase")).isEqualTo("COMPLETED");
-                    assertThat(row.getString("readback_provider")).isEqualTo("S3");
-                    assertThat(row.getInt("acknowledged_parts")).isEqualTo(2);
-                    var target = URI.create(row.getString("target_uri"));
-                    assertThat(target.getHost()).isEqualTo(storage.sourceBucket());
-                    var original = row.getString("version_id");
-                    retainedVersion = original;
-                    var object = storage.objects().getObjectAsBytes(request -> request.bucket(target.getHost())
-                            .key(target.getRawPath().substring(1)).versionId(original));
-                    assertThat(object.response().versionId()).isEqualTo(original);
-                    var bytes = object.asByteArray();
-                    assertThat((long) bytes.length).isEqualTo(row.getLong("size_bytes")).isGreaterThan(8L << 20);
-                    digest = Sha256Digests.sha256Hex(bytes);
-                    assertThat(digest).isEqualTo(row.getString("content_sha256"))
-                            .isEqualTo(row.getString("readback_sha256"));
-                    assertThat(row.next()).isFalse();
-                }
+            var candidates = exports(storage);
+            candidates.removeAll(before);
+            assertThat(candidates).hasSize(1);
+            var target = candidates.get(0);
+            retainedVersion = target.id();
+            assertThat(retainedVersion).isNotBlank().isNotEqualTo("null");
+            var head = storage.objects().headObject(r -> r.bucket(storage.sourceBucket())
+                    .key(target.key()).versionId(target.id()).partNumber(1));
+            assertThat(head.partsCount()).isEqualTo(2);
+            assertThat(head.versionId()).isEqualTo(target.id());
+            var object = storage.objects().getObjectAsBytes(r -> r.bucket(storage.sourceBucket())
+                    .key(target.key()).versionId(target.id()));
+            assertThat(object.response().versionId()).isEqualTo(target.id());
+            var bytes = object.asByteArray();
+            assertThat((long) bytes.length).isEqualTo(target.size()).isGreaterThan(8L << 20);
+            digest = Sha256Digests.sha256Hex(bytes);
+            var parts = new ByteArrayOutputStream(bytes.length);
+            for (int number : List.of(1, 2)) {
+                var part = storage.objects().getObjectAsBytes(r -> r.bucket(storage.sourceBucket())
+                        .key(target.key()).versionId(target.id()).partNumber(number));
+                assertThat(part.response().versionId()).isEqualTo(target.id());
+                assertThat(part.response().partsCount()).isEqualTo(2);
+                parts.writeBytes(part.asByteArray());
             }
+            assertThat(Sha256Digests.sha256Hex(parts.toByteArray())).isEqualTo(digest);
             var result = new ByteArrayOutputStream();
             var range = new DatasetRangeRequest(version, ROWS - 10, ROWS, List.of("id"));
             assertThat(datasets.exportLogicalRangeArrowIpc(range, Channels.newChannel(result),

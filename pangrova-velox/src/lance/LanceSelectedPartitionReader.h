@@ -1,4 +1,5 @@
 #pragma once
+#include "lance/LanceSqlReadPurpose.h"
 
 #include <cstdint>
 #include <memory>
@@ -106,8 +107,9 @@ class LanceSelectedPartitionReader final {
         reinterpret_cast<const uint8_t*>(canonical.data()), canonical.size(), slots.data(), slots.size()));
     if (!handle_) throw LanceSelectedReadTask::failure("Cannot open original selected Lance partition");
     task_->requireActive();
-    projection_.assign(partition.exact_read_receipts().physical_projection().begin(),
-        partition.exact_read_receipts().physical_projection().end());
+    const auto& columns = hasSqlRead(partition)
+        ? visitSqlRead(partition,[](const auto& proof)->const auto& {return proof.physical_projection();}) : partition.exact_read_receipts().physical_projection();
+    projection_.assign(columns.begin(), columns.end());
   }
 
   // Official scalar selection is a distinct typed whole-snapshot cursor,

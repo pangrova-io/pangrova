@@ -288,7 +288,7 @@ class PaimonDynamicBucketNativeShapeSdkTest {
         var scope = new CatalogObjectMembership.Scope(location.revisionScopeSha256(), uri);
         var catalog = new SourceCatalogDeployment("lake", "dynamic-reads", 1);
         var declaration = new SourceCatalogDeclaration(catalog, "paimon",
-                Map.of("metastore", "pangrova", "warehouse", warehouse), Set.of("tenant"));
+                Map.of("type", "meta", "warehouse", warehouse), Set.of("tenant"));
         String fingerprint = PaimonTableIdentity.schemaFingerprint(table.schema());
         var root = new PaimonRetainedPublication.Root(
                 catalog, "tenant", UUID.randomUUID(), "main", "db", "events", scope, snapshot.schemaId(),
@@ -348,7 +348,7 @@ class PaimonDynamicBucketNativeShapeSdkTest {
             PaimonSnapshotCommitPolicy.VerifiedDynamicHash verified, PaimonCatalogProposal proposal) throws Exception {
         var publication = verified.publication();
         var root = publication.root();
-        var declaration = new SourceCatalogDeclaration(root.deployment(), "paimon", Map.of("metastore", "pangrova"),
+        var declaration = new SourceCatalogDeclaration(root.deployment(), "paimon", Map.of("type", "meta"),
                 Set.of(root.tenant()));
         String schemaJson = org.apache.paimon.utils.JsonSerdeUtil.toJson(table.schema());
         var seed = new PaimonInitialSchema(root.schemaFingerprint(), root.scope().tableRoot() + "/schema/schema-0",

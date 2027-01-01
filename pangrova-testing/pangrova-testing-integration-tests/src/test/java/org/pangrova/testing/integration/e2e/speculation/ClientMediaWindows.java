@@ -2,7 +2,6 @@ package org.pangrova.testing.integration.e2e.speculation;
 
 import org.pangrova.common.crypto.Sha256Digests;
 
-import javax.sql.DataSource;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -18,10 +17,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 final class ClientMediaWindows {
     private ClientMediaWindows() {}
 
-    static void verify(IndependentLocalProcesses processes, DataSource db, String catalog, Path directory,
+    static void verify(IndependentLocalProcesses processes, String catalog, Path directory,
             byte[] original, String jdbcManifest) throws Exception {
         var expected = Arrays.copyOfRange(original, 17, original.length - 12);
-        String manifest = acceptedManifest(db, catalog);
+        var authority = processes.stageAuthority();
+        String manifest = authority.meta().retainedBlob(authority.coordinator(), catalog, "default", "records", 5)
+                .acceptance().manifest().sha256();
         assertThat(jdbcManifest).isEqualTo(manifest);
         try (var client = processes.coordinatorClientBuilder().build()) {
             var timeout = Duration.ofSeconds(45);
@@ -68,19 +69,4 @@ final class ClientMediaWindows {
         assertThat(Files.readAllBytes(path)).containsExactly(expected);
     }
 
-    private static String acceptedManifest(DataSource db, String catalog) throws Exception {
-        try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
-                SELECT encode(manifest_sha256, 'hex') FROM managed_source_publications
-                WHERE catalog_name=? AND schema_name='default' AND table_name='records'
-                  AND published_version=5 AND state='ACCEPTED'
-                """)) {
-            statement.setString(1, catalog);
-            try (var row = statement.executeQuery()) {
-                assertThat(row.next()).isTrue();
-                String manifest = row.getString(1);
-                assertThat(row.next()).isFalse();
-                return manifest;
-            }
-        }
-    }
 }

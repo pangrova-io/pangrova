@@ -27,7 +27,8 @@ import org.pangrova.server.coordinator.http.endpoint.StreamingResource;
 import org.pangrova.server.coordinator.http.endpoint.TracingFilter;
 import org.pangrova.server.coordinator.http.endpoint.WebUiResource;
 import org.pangrova.server.coordinator.http.endpoint.WebUiStaticResource;
-import org.pangrova.server.coordinator.http.endpoint.WorkerResource;
+import org.pangrova.server.coordinator.http.endpoint.WorkerTelemetryResource;
+import org.pangrova.protocol.rest.task.WorkerTelemetryWire;
 import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogDeploymentResource;
 import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestOperations;
 import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResource;
@@ -107,6 +108,11 @@ public final class CoordinatorHttpServer {
         ResourceConfig config = buildResourceConfig(deps, statusWaits,
                 () -> getQueryOwnerEndpoint(ownerEndpointFactory), queryPeers, fileControl.map(FileControl::custody));
         fileControl.flatMap(FileControl::externalProofResource).ifPresent(config::register);
+        fileControl.flatMap(c->c.nativeSlotObserver().map(v->new org.pangrova.server.coordinator.http.endpoint.ManagedNativeSlotResource(c.port(),v))).ifPresent(config::register);
+        fileControl.flatMap(c -> c.indexReferenceObserver().map(v -> new org.pangrova.server.coordinator.http.endpoint.IndexSnapshotReferenceResource(c.port(),v)))
+                .ifPresent(config::register);
+        fileControl.flatMap(control -> control.telemetry().map(receiver ->
+                new WorkerTelemetryResource(control.port(), receiver))).ifPresent(config::register);
         handler.addServlet(new ServletHolder(new ServletContainer(config)), "/*");
     }
 
@@ -169,10 +175,32 @@ public final class CoordinatorHttpServer {
 
     /** Uses the existing server, resource, token check and PKI. The public connector keeps its prior behavior. */
     public record FileControl(int port, javax.net.ssl.SSLContext tls, CoordinatorTaskResource.FileCustody custody,
-            java.util.Optional<ExternalIcebergIssuedReadProofResource.OriginalRead> externalIcebergProof) {
+            java.util.Optional<ExternalIcebergIssuedReadProofResource.OriginalRead> externalIcebergProof,
+            java.util.Optional<WorkerTelemetryResource.Receiver> telemetry,
+            java.util.Optional<org.pangrova.server.coordinator.http.endpoint.IndexSnapshotReferenceResource.Original> indexReferenceObserver,
+            java.util.Optional<org.pangrova.server.coordinator.http.endpoint.ManagedNativeSlotResource.Verify> nativeSlotObserver) {
+        public FileControl(int port,javax.net.ssl.SSLContext tls,CoordinatorTaskResource.FileCustody custody,
+                java.util.Optional<ExternalIcebergIssuedReadProofResource.OriginalRead> externalIcebergProof,
+                java.util.Optional<WorkerTelemetryResource.Receiver> telemetry,
+                java.util.Optional<org.pangrova.server.coordinator.http.endpoint.IndexSnapshotReferenceResource.Original> indexReferenceObserver){
+            this(port,tls,custody,externalIcebergProof,telemetry,indexReferenceObserver,java.util.Optional.empty());
+        }
+        public FileControl withManagedNativeObserver(org.pangrova.server.coordinator.http.endpoint.ManagedNativeSlotResource.Verify v){
+            if(nativeSlotObserver.isPresent())throw new IllegalStateException("Native observer already installed");
+            return new FileControl(port,tls,custody,externalIcebergProof,telemetry,indexReferenceObserver,java.util.Optional.of(v));
+        }
+        public FileControl(int port,javax.net.ssl.SSLContext tls,CoordinatorTaskResource.FileCustody custody,
+                java.util.Optional<ExternalIcebergIssuedReadProofResource.OriginalRead> externalIcebergProof,
+                java.util.Optional<WorkerTelemetryResource.Receiver> telemetry) {
+            this(port,tls,custody,externalIcebergProof,telemetry,java.util.Optional.empty());
+        }
+        public FileControl withIndexReferenceObserver(org.pangrova.server.coordinator.http.endpoint.IndexSnapshotReferenceResource.Original observer) {
+            if(indexReferenceObserver.isPresent())throw new IllegalStateException("Index observer already installed");
+            return new FileControl(port,tls,custody,externalIcebergProof,telemetry,java.util.Optional.of(observer),nativeSlotObserver);
+        }
         /** Existing production callers leave the optional private proof absent. */
         public FileControl(int port, javax.net.ssl.SSLContext tls, CoordinatorTaskResource.FileCustody custody) {
-            this(port, tls, custody, java.util.Optional.empty());
+            this(port, tls, custody, java.util.Optional.empty(), java.util.Optional.empty());
         }
 
         public FileControl {
@@ -180,6 +208,8 @@ public final class CoordinatorHttpServer {
             java.util.Objects.requireNonNull(tls);
             java.util.Objects.requireNonNull(custody);
             java.util.Objects.requireNonNull(externalIcebergProof);
+            java.util.Objects.requireNonNull(telemetry);
+            java.util.Objects.requireNonNull(indexReferenceObserver);java.util.Objects.requireNonNull(nativeSlotObserver);
         }
 
         private java.util.Optional<ExternalIcebergIssuedReadProofResource> externalProofResource() {
@@ -210,8 +240,12 @@ public final class CoordinatorHttpServer {
                             || "/v1/task/scalar-index/proof".equals(http.getRequestURI())
                             || "/v1/task/official-index/proof".equals(http.getRequestURI())
                             || "/v1/task/realtime-event/proof".equals(http.getRequestURI())
+                            || "/v1/task/realtime-history/proof".equals(http.getRequestURI())
                             || "/v1/task/paimon-original-read".equals(http.getRequestURI())
                             || "/v1/task/iceberg-original-read".equals(http.getRequestURI())
+                            || (nativeSlotObserver.isPresent() && org.pangrova.metastore.client.ManagedNativeSlotLocator.PATH.equals(http.getRequestURI()))
+                            || (indexReferenceObserver.isPresent() && org.pangrova.server.coordinator.http.endpoint.IndexSnapshotReferenceExchange.PATH.equals(http.getRequestURI()))
+                            || (telemetry.isPresent() && WorkerTelemetryWire.PATH.equals(http.getRequestURI()))
                             || (externalIcebergProof.isPresent()
                                     && ExternalIcebergIssuedReadProofResource.PATH.equals(http.getRequestURI()))
                             || org.pangrova.protocol.rest.task.GenerationMultipartWire.PATH
@@ -248,10 +282,7 @@ public final class CoordinatorHttpServer {
                 CoordinatorHttpServer.class.getPackage().getImplementationVersion()));
         config.register(new CoordinatorTaskResource(deps.receiver(), custody));
         registerIfPresent(config, deps.healthCheckEndpoint(), CoordinatorHealthResource::new);
-        registerIfPresent(config, deps.workerManager(),
-                manager -> new WorkerResource(manager, deps.coordinatorEpochSupplier()));
         registerIfPresent(config, deps.cdcHandler(), StreamingResource::new);
-        registerCatalogRestResources(config, deps);
         if (deps.copySourceReadResource() != null) {
             if (deps.authenticationManager() == null || deps.internalAuthSecret() == null
                     || deps.internalAuthSecret().isBlank()) {
@@ -275,9 +306,13 @@ public final class CoordinatorHttpServer {
         }
         registerStageResources(config, deps);
         registerSqlSessionResource(config, deps, queryPeers);
-        registerIfPresent(config, deps.lineageResource(), resource -> resource);
+        if (deps.governance() != null) {
+            registerIfPresent(config, deps.governance().lineage(), resource -> resource);
+            registerIfPresent(config, deps.governance().measurements(), resource -> resource);
+        }
         registerIfPresent(config, deps.lanceSnapshotResource(), resource -> resource);
-        registerQueryResources(config, deps, statusWaits, ownerEndpoint, queryPeers);
+        var queries = registerQueryResources(config, deps, statusWaits, ownerEndpoint, queryPeers);
+        registerCatalogRestResources(config, deps, queries);
     }
 
     private static void registerStageResources(ResourceConfig config, CoordinatorHttpServerContext deps) {
@@ -305,7 +340,7 @@ public final class CoordinatorHttpServer {
         config.register(deps.sqlSessionResource());
     }
 
-    private static void registerQueryResources(ResourceConfig config, CoordinatorHttpServerContext deps,
+    private static QueryResource registerQueryResources(ResourceConfig config, CoordinatorHttpServerContext deps,
             QueryStatusWaits statusWaits, Supplier<QueryOwnerEndpoint> ownerEndpoint, QueryPeerRouting queryPeers) {
         if (deps.queryManager() != null) {
             var queries = new QueryResource(deps.queryManager(), deps.profilerEndpoint(), deps.queryProfileService(),
@@ -325,24 +360,27 @@ public final class CoordinatorHttpServer {
                     }
                 }, jakarta.ws.rs.container.DynamicFeature.class);
             }
+            return queries;
         }
+        return null;
     }
 
-    private static void registerCatalogRestResources(ResourceConfig config, CoordinatorHttpServerContext deps) {
+    private static void registerCatalogRestResources(ResourceConfig config, CoordinatorHttpServerContext deps,
+            QueryResource queries) {
         config.register(new OAuth2TokenResource());
-        if (deps.metadataService() != null) {
-            // The catalog endpoints act on the caller's identity and tenant, so they are only exposed
-            // when authentication, tenant resolution and authorization are all wired. Without them the
-            // endpoints are absent rather than anonymous, and the rest of the coordinator still starts.
-            if (deps.authenticationManager() != null && deps.tenantResolver() != null
-                    && deps.accessControl() != null) {
-                CatalogRestOperations operations =
-                        new CatalogRestOperations(deps.metadataService(), deps.accessControl());
-                config.register(new CatalogRestResource(operations, deps.tenantResolver()));
-            }
-            if (deps.internalAuthSecret() != null && !deps.internalAuthSecret().isBlank()) {
-                config.register(new CatalogDeploymentResource(deps.metadataService()));
-            }
+        var catalogs = deps.catalogs();
+        if (catalogs == null || deps.authenticationManager() == null) return;
+        if (catalogs.rest() != null && deps.tenantResolver() != null && deps.accessControl() != null) {
+            var operations = new CatalogRestOperations(catalogs.rest(), deps.accessControl());
+            config.register(new CatalogRestResource(operations, deps.tenantResolver(), (context, tenant, ddl) -> {
+                if (queries == null || deps.sqlSessionResource() == null) {
+                    throw new IllegalStateException("Catalog DDL requires foreground SQL session admission");
+                }
+                queries.submitCatalogDdl(context, deps.sqlSessionResource(), tenant, ddl);
+            }));
+        }
+        if (catalogs.workers() != null && deps.internalAuthSecret() != null && !deps.internalAuthSecret().isBlank()) {
+            config.register(new CatalogDeploymentResource(catalogs.workers()));
         }
     }
 

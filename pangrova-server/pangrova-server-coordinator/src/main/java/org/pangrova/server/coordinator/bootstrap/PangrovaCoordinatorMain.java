@@ -9,10 +9,13 @@ import java.util.Locale;
 
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.config.MetaDeploymentSettings;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.config.ConfigValidator;
 import org.pangrova.config.constants.CoordinatorOptions;
 import org.pangrova.scheduler.api.resource.SpillBudget;
+import org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings;
+import org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.Purpose;
 import org.pangrova.server.bootstrap.ServerConfigurationLoader;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.VerifiedRealtimeDeployment;
@@ -64,8 +67,25 @@ public final class PangrovaCoordinatorMain {
                 TrustedExternalTableMetadataRelease.load(args, coordinator), exactStage);
     }
 
+    static java.util.Optional<IcebergOriginalSdkWriteDeployment> readIcebergWriter(String[] args, Path coordinatorArtifact)
+            throws java.io.IOException, java.security.GeneralSecurityException {
+        return VerifiedSdkWriteDeployment.coordinator(OriginalSdkWriter.ICEBERG_112, args, coordinatorArtifact)
+                .map(role -> new IcebergOriginalSdkWriteDeployment(role.qualification()::supports,
+                        1024L * 1024 * 1024, role.drafts()));
+    }
+
     /** Starts the coordinator from its command-line configuration. */
     public static void main(String[] args) {
+        launch(args, started -> { });
+    }
+
+    static void launch(String[] args, java.util.function.Consumer<CoordinatorBootstrap> started) {
+        launch(args, started, bootstrap -> { });
+    }
+
+    /** Isolated process seam: a launcher may qualify the host before it starts and observes afterwards. */
+    static void launch(String[] args, java.util.function.Consumer<CoordinatorBootstrap> started,
+            java.util.function.Consumer<CoordinatorBootstrap> qualified) {
         try {
             PangrovaConfiguration pangrovaConfig = ServerConfigurationLoader.load(args, CLASSPATH_DEFAULT);
             coordinatorValidator().validate(pangrovaConfig);
@@ -77,10 +97,7 @@ public final class PangrovaCoordinatorMain {
             var paimon = VerifiedSdkWriteDeployment.coordinator(
                     OriginalSdkWriter.PAIMON_211, args, coordinatorArtifact)
                     .map(role -> new PaimonOriginalSdkWriteDeployment(role.qualification()::supports, role.drafts()));
-            var iceberg = VerifiedSdkWriteDeployment.coordinator(
-                    OriginalSdkWriter.ICEBERG_112, args, coordinatorArtifact)
-                    .map(role -> new IcebergOriginalSdkWriteDeployment(role.qualification()::supports,
-                            role.drafts(), 1024L * 1024 * 1024));
+            var iceberg = readIcebergWriter(args, coordinatorArtifact);
             CoordinatorBootstrap bootstrap = configuredBootstrap(pangrovaConfig, config, paimon, iceberg, release);
             var localWitness = CoordinatorGeneratedInputWitnessDeployment.load(args, coordinatorArtifact);
             var versionedWitness = CoordinatorGeneratedInputWitnessVersionedDeployment.load(args, coordinatorArtifact);
@@ -122,7 +139,9 @@ public final class PangrovaCoordinatorMain {
                     VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class))
                     .ifPresent(bootstrap::configureNativeIndexRetirement);
             Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdown, "coordinator-shutdown"));
+            qualified.accept(bootstrap);
             bootstrap.start();
+            started.accept(bootstrap);
             LOG.info("event=coordinator_process_started coordinatorId={}", config.coordinatorId());
             try {
                 bootstrap.awaitShutdown();
@@ -291,7 +310,55 @@ public final class PangrovaCoordinatorMain {
         datasets.icebergMixedPolicy(java.util.stream.Stream.concat(
                 originalProofs.stream(), release.exactStage().stream().map(TrustedExactStageRelease::verified)))
                 .ifPresent(bootstrap::configureIcebergMixedRead);
+        configureMetaDeployment(configuration, bootstrap);
         return bootstrap;
+    }
+
+    /** Every server process must use an explicit MetaServer identity. */
+    static void configureMetaDeployment(PangrovaConfiguration configuration, CoordinatorBootstrap bootstrap) {
+        var selected = MetaDeploymentSettings.selectCoordinator(configuration).orElseThrow(
+                () -> new IllegalArgumentException("Coordinator requires meta.client.host"));
+        if (selected.qualityResultProvider().isPresent()
+                && !configuration.toMap().containsKey(CoordinatorOptions.COORDINATOR_ROLE.key())) {
+            throw new IllegalArgumentException("QualityResultProvider requires an explicit coordinator.role");
+        }
+        bootstrap.configureMetaDeployment(selected);
+        org.pangrova.config.MetaDeploymentSettings.selectTaskWindow(configuration).orElseThrow(
+                () -> new IllegalArgumentException(
+                        "Coordinator Meta mode requires explicit meta.client.task-window.* credentials"));
+        bootstrap.configureMetaSqlSession(org.pangrova.config.MetaSqlSessionSettings.from(configuration));
+        var keys = configuration.toMap().keySet();
+        MetaNativeSlotDeployment.Settings.from(configuration).ifPresent(bootstrap::configureNativeSlots);
+        boolean catalogConfigRoute = keys.stream()
+                .anyMatch(key -> key.startsWith("meta.catalog-config-provider.storage."));
+        if (selected.catalogConfigProvider().isPresent() && !catalogConfigRoute) {
+            throw new IllegalArgumentException(
+                    "CatalogConfigProvider requires the explicit meta.catalog-config-provider.storage.* route");
+        }
+        boolean sourceFrameRoute = keys.stream()
+                .anyMatch(key -> key.startsWith("meta.source-frame-provider.storage."));
+        if (selected.semanticDefinitionProvider().isPresent() && !sourceFrameRoute) {
+            throw new IllegalArgumentException(
+                    "SemanticDefinitionProvider requires the explicit meta.source-frame-provider.storage.* route");
+        }
+        if (selected.qualityResultProvider().isPresent() && !sourceFrameRoute) {
+            throw new IllegalArgumentException(
+                    "QualityResultProvider requires the explicit meta.source-frame-provider.storage.* route");
+        }
+        bootstrap.configureMetaObjectLocations(
+                MetaPrivateObjectRouteSettings.read(configuration, Purpose.QUERY_JOURNAL_PROVIDER),
+                catalogConfigRoute ? java.util.Optional.of(
+                        MetaPrivateObjectRouteSettings.read(configuration, Purpose.CATALOG_CONFIG_PROVIDER))
+                        : java.util.Optional.empty(),
+                sourceFrameRoute ? java.util.Optional.of(
+                        MetaPrivateObjectRouteSettings.read(configuration, Purpose.SOURCE_FRAME_PROVIDER))
+                        : java.util.Optional.empty());
+        if (keys.stream().anyMatch(key -> key.startsWith("meta.native-proof-reader.storage."))) {
+            bootstrap.configureNativeProofReader(
+                    MetaPrivateObjectRouteSettings.read(configuration, Purpose.NATIVE_PROOF_READER));
+        }
+        LOG.info("event=coordinator_membership_selected type=MetaServer catalogConfigRoute={} sourceFrameRoute={}",
+                catalogConfigRoute, sourceFrameRoute);
     }
 
     static CoordinatorQueryReleasePolicies.GeneratedSourceRole generatedSourcePolicy(
@@ -397,9 +464,11 @@ public final class PangrovaCoordinatorMain {
     public static CoordinatorBootstrap qualifiedBootstrap(PangrovaConfiguration configuration,
             CoordinatorBootstrapConfig config, CoordinatorCompactionDeployment deployment) {
         CoordinatorCompactionDeployments.requireUnconfigured(configuration);
-        return new CoordinatorBootstrap(config,
+        var bootstrap = new CoordinatorBootstrap(config,
                 Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)),
                 java.util.Objects.requireNonNull(deployment, "qualified compaction deployment"));
+        configureMetaDeployment(configuration, bootstrap);
+        return bootstrap;
     }
 
     /** Trusted packaged embedding: compose Lance with the same owner before recovery and public admission. */
@@ -408,11 +477,13 @@ public final class PangrovaCoordinatorMain {
             CoordinatorBootstrapConfig config, CoordinatorCompactionDeployment base,
             LanceRecordedCompactionDeployment.Startup lance) {
         CoordinatorCompactionDeployments.requireUnconfigured(configuration);
-        return new CoordinatorBootstrap(config,
+        var bootstrap = new CoordinatorBootstrap(config,
                 Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)),
                 java.util.Objects.requireNonNull(base, "qualified compaction deployment"), null, null,
                 new CoordinatorQueryReleasePolicies(java.util.Optional.empty(), java.util.Optional.empty()),
                 java.util.Objects.requireNonNull(lance, "verified Lance startup"));
+        configureMetaDeployment(configuration, bootstrap);
+        return bootstrap;
     }
 
     static void validateProductionInternalAuth(CoordinatorBootstrapConfig config) {
@@ -445,6 +516,10 @@ public final class PangrovaCoordinatorMain {
      * record hierarchy, bridging the new typed config system with the current bootstrap flow.
      */
     public static CoordinatorBootstrapConfig buildBootstrapConfig(PangrovaConfiguration config) {
+        if (config.toMap().keySet().stream().anyMatch(key ->
+                key.startsWith("metadata.jdbc-") || key.equals("metadata.enabled"))) {
+            throw new IllegalArgumentException("Remove retired metadata backend settings. Configure MetaServer instead");
+        }
         String coordinatorId = config.getString(CoordinatorOptions.COORDINATOR_ID);
         int httpPort = config.getInt(CoordinatorOptions.COORDINATOR_PORT);
         CoordinatorDeploymentRole role = parseRole(
@@ -453,7 +528,8 @@ public final class PangrovaCoordinatorMain {
                 coordinatorId, httpPort,
                 CoordinatorBootstrapConfig.CoreConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS,
                 role, config.getString(CoordinatorOptions.COORDINATOR_HOST),
-                org.pangrova.config.constants.ConnectorOptions.pluginDirectory(config));
+                org.pangrova.config.constants.ConnectorOptions.pluginDirectory(config),
+                MetadataCacheDeployment.from(config));
         var queryConfig = new CoordinatorBootstrapConfig.QueryConfig(
                 config.getDuration(CoordinatorOptions.QUERY_TIMEOUT).toSeconds(),
                 CoordinatorBootstrapConfig.QueryConfig.DEFAULT_TIMEOUT_CHECK_INTERVAL_SECONDS,
@@ -465,10 +541,6 @@ public final class PangrovaCoordinatorMain {
                 config.getInt(CoordinatorOptions.WORKER_MAX_RETRY),
                 config.getString(CoordinatorOptions.PLACEMENT_PROVIDER),
                 config.getBoolean(CoordinatorOptions.QUERY_ADAPTIVE_ENABLED));
-        if (config.getBoolean(CoordinatorOptions.EMBEDDING_ENABLED)
-                && !config.getBoolean(CoordinatorOptions.METADATA_ENABLED)) {
-            throw new IllegalArgumentException("embedding.enabled requires metadata.enabled");
-        }
         boolean indexingEnabled = config.getBoolean(CoordinatorOptions.INDEXING_ENABLED);
         String indexBasePath = config.getString(CoordinatorOptions.INDEX_BASE_PATH);
         if (indexBasePath == null || indexBasePath.isBlank()) {
@@ -477,8 +549,7 @@ public final class PangrovaCoordinatorMain {
         var bootstrap = new CoordinatorBootstrapConfig(
                 core, buildFeatureFlags(config), queryConfig,
                 loadTransportConfig(config),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                loadMetadataJdbcConfig(config), SecurityConfigurationLoader.load(config),
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), SecurityConfigurationLoader.load(config),
                 ObservabilityConfig.fromDeployment(config).orElse(null),
                 indexBasePath,
                 indexingEnabled ? CoordinatorIndexingConfiguration.from(config, indexBasePath) : null,
@@ -574,7 +645,6 @@ public final class PangrovaCoordinatorMain {
         return new CoordinatorBootstrapConfig.FeatureFlags(
                 config.getBoolean(CoordinatorOptions.OBSERVABILITY_ENABLED),
                 config.getBoolean(CoordinatorOptions.SECURITY_ENABLED),
-                config.getBoolean(CoordinatorOptions.METADATA_ENABLED),
                 config.getBoolean(CoordinatorOptions.STREAMING_ENABLED),
                 config.getBoolean(CoordinatorOptions.GOVERNANCE_ENABLED),
                 config.getBoolean(CoordinatorOptions.RESILIENCE_ENABLED),
@@ -582,7 +652,8 @@ public final class PangrovaCoordinatorMain {
                 config.getBoolean(CoordinatorOptions.OPERATIONS_ENABLED),
                 config.getBoolean(CoordinatorOptions.SPECULATION_ENABLED),
                 false, config.getBoolean(CoordinatorOptions.INDEXING_ENABLED),
-                config.getBoolean(CoordinatorOptions.EMBEDDING_ENABLED), false,
+                config.getBoolean(CoordinatorOptions.EMBEDDING_ENABLED),
+                config.getBoolean(CoordinatorOptions.DDL_LEADER_ROUTING_ENABLED),
                 shuffleMode, shuffleEndpoints, provider, settings);
     }
 
@@ -594,23 +665,6 @@ public final class PangrovaCoordinatorMain {
                 .map(String::trim)
                 .filter(entry -> !entry.isEmpty())
                 .toList();
-    }
-
-    private static CoordinatorBootstrapConfig.MetadataJdbcConfig loadMetadataJdbcConfig(
-            PangrovaConfiguration config) {
-        String jdbcUrl = config.getString(CoordinatorOptions.METADATA_JDBC_URL);
-        String directory = config.getString(CoordinatorOptions.METADATA_CATALOG_SEED_DIRECTORY);
-        if (directory != null && (directory.isBlank() || !config.getBoolean(CoordinatorOptions.METADATA_ENABLED)
-                || jdbcUrl == null || jdbcUrl.isBlank())) {
-            throw new IllegalArgumentException("Catalog seeds require a directory and enabled JDBC metadata");
-        }
-        if (jdbcUrl == null || jdbcUrl.isBlank()) {
-            return null;
-        }
-        return new CoordinatorBootstrapConfig.MetadataJdbcConfig(jdbcUrl,
-                config.getString(CoordinatorOptions.METADATA_JDBC_USERNAME),
-                config.getString(CoordinatorOptions.METADATA_JDBC_PASSWORD), MetadataCacheDeployment.from(config),
-                java.util.Optional.ofNullable(directory).map(java.nio.file.Path::of));
     }
 
     /**

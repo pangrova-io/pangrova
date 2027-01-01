@@ -8,17 +8,15 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import javax.sql.DataSource;
 import java.io.ByteArrayInputStream;
 import java.nio.file.Path;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Actual OSS V2 SDK and official Paimon SDK, joined to the existing PG authority on loopback. */
+/** Actual OSS V2 SDK and official Paimon SDK, with exact object versions on loopback. */
 class PaimonOssSdkWireTest {
     private static final String REGION = "cn-hangzhou";
     private static final Logger LOG = LoggerFactory.getLogger(PaimonOssSdkWireTest.class);
@@ -28,15 +26,14 @@ class PaimonOssSdkWireTest {
     @Test
     @Timeout(180)
     void officialOssReceiptsDriveThreeHistoricalPaimonGenerations() throws Exception {
-        exercise(MigratedPostgres.create(), directory);
+        exercise(directory);
     }
 
-    static void exercise(DataSource db, Path scratch) throws Exception {
-        PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
+    static void exercise(Path scratch) throws Exception {
         OssSdkWireFixture.exercise(scratch, "paimon-wire", fixture -> {
             var wire = fixture.wire();
             var storage = new OfficialOss(fixture);
-            PaimonSdkSessionTests.exerciseOfficialProvider(db, scratch, storage, wire.endpoint(), REGION);
+            var originals = PaimonSdkSessionTests.exerciseOfficialProvider(scratch, storage, wire.endpoint(), REGION);
 
             // Actual provider requests, including deliberately written later same-key versions.
             // No logical delete, latest lookup or provider listing is part of the original receipt route.
@@ -54,30 +51,25 @@ class PaimonOssSdkWireTest {
             });
             assertThat(storage.puts()).isGreaterThan(12);
             assertThat(storage.ranges()).isPositive();
-            verifyDurableOriginalVersions(db, wire);
+            verifyDurableOriginalVersions(originals, wire);
         });
     }
 
-    private static void verifyDurableOriginalVersions(DataSource db, OssVersionedObjectFixture wire) throws Exception {
+    private static void verifyDurableOriginalVersions(java.util.List<PaimonSdkSessionTests.PublishedObject> originals,
+            OssVersionedObjectFixture wire) throws Exception {
         var current = wire.currentObjects().stream().collect(java.util.stream.Collectors.toMap(
                 OssVersionedObjectFixture.CurrentObject::path, java.util.function.Function.identity()));
-        int verified = 0;
-        try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
-                SELECT provider,object_key,object_version,bytes,sha256,state
-                FROM paimon_reserved_append_objects
-                """); var rows = statement.executeQuery()) {
-            while (rows.next()) {
-                assertThat(rows.getString("provider")).isEqualTo("OSS");
-                assertThat(rows.getString("state")).isEqualTo("VERIFIED");
-                String path = "/session-test/" + rows.getString("object_key");
-                String version = rows.getString("object_version");
-                var stored = wire.historicalObject(path, version).orElseThrow();
-                assertThat((long) stored.bytes()).isEqualTo(rows.getLong("bytes"));
-                assertThat(stored.sha256()).isEqualTo(java.util.HexFormat.of().formatHex(rows.getBytes("sha256")));
-                assertThat(current.get(path).version()).isNotEqualTo(version);
-                verified++;
-            }
+        assertThat(originals).extracting(original -> original.revision().objectKey()).doesNotHaveDuplicates();
+        for (var original : originals) {
+            var revision = original.revision();
+            assertThat(revision.provider()).isEqualTo(StorageType.OSS);
+            String path = "/session-test/" + revision.objectKey();
+            var stored = wire.historicalObject(path, revision.versionId()).orElseThrow();
+            assertThat((long) stored.bytes()).isEqualTo(revision.sizeBytes());
+            assertThat(stored.sha256()).isEqualTo(original.sha256());
+            assertThat(current.get(path).version()).isNotEqualTo(revision.versionId());
         }
+        int verified = originals.size();
         assertThat(verified).isPositive().isEqualTo(current.size());
         LOG.info("event=paimon_oss_wire_qualified verified_versions={} observed_requests={}",
                 verified, wire.requests().size());

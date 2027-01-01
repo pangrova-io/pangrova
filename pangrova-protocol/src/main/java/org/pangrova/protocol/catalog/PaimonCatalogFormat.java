@@ -2,6 +2,7 @@ package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
@@ -26,7 +27,13 @@ import java.util.function.Consumer;
 
 /** Internal bundled format SPI. The host owns journals/authorization; the implementation alone knows the SDK. */
 @Internal
-public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompactionAuthority.WorkerAccess> {
+public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompactionAuthority.WorkerAccess>,
+        RecordedCompactionPlanningFactory<PaimonCompactionAuthority.Provider> {
+    /** Recover only the originally issued plan and its exact settled pages. */
+    CompactionMaintenance.Publication recoverCompaction(CompactionPlanningRequest request,
+            PaimonCompactionAuthority.Provider provider, Map<String, String> resolved, CompactionPlan plan,
+            CompactionMaintenance.SettlementSource settlements, Runnable checkpoint);
+
     @Override default boolean supportsWorkerCompaction(SourceCatalogDeclaration declaration,
             TaskRequest request, CompactionStageCodec.Work work,
             long spoolLimit) {
@@ -65,6 +72,9 @@ public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompa
     }
 
     PaimonInitialSchema initialSchema(ConnectorTableMetadata definition, String tableRoot);
+
+    /** Decode only the exact retained declaration. No table opening, data access or snapshot selection. */
+    ConnectorTableMetadata describeUnpublished(PaimonRetainedPublication.Root root, PaimonInitialSchema seed);
 
     /** Generate a successor for an unpublished ordinary fixed primary-key declaration only. */
     PaimonInitialSchema addUnpublishedBigint(PaimonRetainedPublication.Root root, PaimonInitialSchema current,
@@ -161,6 +171,16 @@ public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompa
             PaimonAppendAuthority authority, Map<String, String> resolvedCatalog, Path drafts, Publisher publisher)
             throws Exception;
 
+    /** Verify the elected SDK messages and read back exact acknowledged versions without staging new objects. */
+    void verifyIssuedAppend(OriginalSdkWriteIssuance winner, byte[] receipt, Map<String, String> resolvedCatalog,
+            Runnable checkpoint) throws java.io.IOException;
+
+    /** Reclaim only the exact independently elected rejected INSERT object versions after original owner drain. */
+    default void reclaimRejectedIssuedAppend(OriginalSdkWriteIssuance winner, byte[] receipt,
+            Map<String,String> resolvedCatalog, Runnable checkpoint) throws java.io.IOException {
+        throw new UnsupportedOperationException("Original rejected Paimon object retirement is not installed");
+    }
+
     void appendIssued(PaimonStagedObject.Plan plan, PaimonInitialSchema seed, PaimonAppendAuthority authority,
             Map<String, String> resolvedCatalog, Path drafts, Publisher publisher) throws Exception;
 
@@ -170,6 +190,15 @@ public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompa
 
     /** Pure selected declaration from already-authorized accepted metadata, with unknown physical work statistics. */
     ConnectorReadSelection metadataSelection(PaimonRetainedPublication publication, PaimonInitialSchema seed);
+
+    /** Current, held fixed-PK native declaration for planning an existing mutation; grants no writer or storage access. */
+    default ConnectorReadSelection mutationMetadata(PaimonRetainedPublication publication, PaimonInitialSchema seed) {
+        throw new UnsupportedOperationException("Current fixed-PK mutation planning is not supported");
+    }
+
+    /** Exact native schema plus zero rows at an authorized original observation, never a data-file selection. */
+    ConnectorReadSelection emptySelection(PaimonServingCatalog.Initial initial);
+
 
     /**
      * Exact retained schema and already admitted physical file candidates, not an ordinary task or row read.
@@ -192,6 +221,17 @@ public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompa
             Map<String, String> resolvedCatalog, SourceCatalogDeclaration declaration,
             Consumer<PaimonRetainedPublication> requireOwner, Runnable checkpoint,
             Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws Exception;
+
+    /** Foreground fixed-PK uses the SDK's complete logical bucket; protected physical inspection stays separate. */
+    default ConnectorReadSelection inspectForeground(PaimonAcceptedRequest accepted,
+            Iterator<CatalogObjectMembership.Receipt> members,
+            java.util.function.Function<String, Optional<CatalogObjectMembership.Receipt>> member,
+            Map<String,String> properties, SourceCatalogDeclaration declaration, PaimonInitialSchema seed,
+            java.util.function.Predicate<PaimonOssLogicalReadSource> qualifiedOss,
+            Consumer<PaimonRetainedPublication> owner, Runnable checkpoint,
+            Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws Exception {
+        return inspectPaged(accepted,members,member,properties,declaration,owner,checkpoint,visitor);
+    }
 
     /** Complete immutable file scan; the caller's retained owner is checked by the actual SDK session. */
     void read(PaimonAcceptedRequest accepted, Iterator<CatalogObjectMembership.Receipt> members,

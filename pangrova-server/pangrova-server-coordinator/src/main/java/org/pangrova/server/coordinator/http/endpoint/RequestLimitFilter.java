@@ -13,7 +13,6 @@ import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.ext.Provider;
 import org.pangrova.server.coordinator.http.request.RequestLimitConfig;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
-import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
 import org.pangrova.transport.http.SizeLimitedInputStream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -45,8 +44,6 @@ public final class RequestLimitFilter implements ContainerRequestFilter {
     private static final Logger LOG = LoggerFactory.getLogger(RequestLimitFilter.class);
 
     private static final String HEALTH_PATH = "v1/health";
-    private static final String REGISTRATION_PATH = "v1/workers/register";
-    private static final String REGISTRATION_REFRESH_PATH = "v1/workers/refresh";
     private static final String STATUS_REPORT_PATH = "v1/task/status-report";
     private static final int HTTP_STATUS_PAYLOAD_TOO_LARGE = 413;
     private static final int HTTP_STATUS_TOO_MANY_REQUESTS = 429;
@@ -100,12 +97,6 @@ public final class RequestLimitFilter implements ContainerRequestFilter {
 
     private int bodyLimit(ContainerRequestContext requestContext) {
         String path = requestContext.getUriInfo().getPath();
-        if (AuthenticationFilter.hasInternalServiceIdentity(requestContext)
-                && "POST".equals(requestContext.getMethod())
-                && (REGISTRATION_PATH.equals(path) || ("/" + REGISTRATION_PATH).equals(path)
-                    || REGISTRATION_REFRESH_PATH.equals(path) || ("/" + REGISTRATION_REFRESH_PATH).equals(path))) {
-            return WorkerRegistrationRequest.MAX_REGISTRATION_BODY_BYTES;
-        }
         if (AuthenticationFilter.hasInternalServiceIdentity(requestContext)
                 && "POST".equals(requestContext.getMethod())
                 && (STATUS_REPORT_PATH.equals(path) || ("/" + STATUS_REPORT_PATH).equals(path))) {

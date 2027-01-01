@@ -14,7 +14,10 @@
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-common</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-transport-http</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-testing-kit</artifactId><scope>test</scope></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-security-access</artifactId></dependency>
+        <dependency>
+            <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-security-access</artifactId>
+        </dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-security-secret-env</artifactId><scope>runtime</scope></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-filesystem-local</artifactId><scope>runtime</scope></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-filesystem-s3</artifactId><scope>runtime</scope></dependency>
@@ -70,11 +73,7 @@
                         <phase>test-compile</phase>
                         <goals><goal>test-jar</goal></goals>
                         <configuration>
-                            <classifier>process-fixtures</classifier>
-                            <includes>
-                                <include>org/pangrova/server/worker/bootstrap/OssMaterializedQualificationWorkerMain*.class</include>
-                                <include>org/pangrova/server/worker/bootstrap/OssRetainedMediaQualificationWorkerMain.class</include>
-                            </includes>
+                            <classifier>tests</classifier>
                             <archive>
                                 <manifestEntries>
                                     <Automatic-Module-Name>org.pangrova.testing.workerprocess</Automatic-Module-Name>

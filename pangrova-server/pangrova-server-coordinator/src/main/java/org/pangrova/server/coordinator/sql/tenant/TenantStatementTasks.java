@@ -12,7 +12,6 @@ import org.pangrova.query.dispatch.StatementResult;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.statement.tenant.GrantTenantStatement;
 import org.pangrova.parser.api.ast.statement.tenant.RevokeTenantStatement;
-import org.pangrova.persistence.security.api.tenant.TenantStore;
 import org.pangrova.query.api.enums.StatementCategory;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.tenant.TenantMembershipMutation;
@@ -20,10 +19,15 @@ import org.pangrova.types.value.TypedRow;
 
 /** SQL adapter only; current membership authorization and mutation belong to the atomic store operation. */
 public final class TenantStatementTasks {
-    private final Optional<TenantStore> store;
+    @FunctionalInterface
+    public interface Authority {
+        boolean mutate(StatementExecutionContext context, TenantMembershipMutation change);
+    }
 
-    public TenantStatementTasks(Optional<TenantStore> store) {
-        this.store = java.util.Objects.requireNonNull(store, "store");
+    private final Optional<Authority> authority;
+
+    public TenantStatementTasks(Optional<Authority> authority) {
+        this.authority = java.util.Objects.requireNonNull(authority, "authority");
     }
 
     /** Registers tenant membership statement handlers. */
@@ -42,9 +46,9 @@ public final class TenantStatementTasks {
             throw new IllegalArgumentException("Tenant ID and principal must each be a single identifier");
         }
         var mutation = new TenantMembershipMutation(tenant.parts().get(0), principal.parts().get(0), operation);
-        var authority = store.orElseThrow(() -> new AccessDeniedException(
-                "Tenant membership administration requires authentication and configured persistence"));
-        boolean changed = authority.mutateMembership(actor, mutation);
+        var selected = authority.orElseThrow(() -> new AccessDeniedException(
+                "Tenant membership administration requires authenticated Meta authority"));
+        boolean changed = selected.mutate(context, mutation);
         return new StatementResult(List.of(TypedRow.builder().putString("tenant_id", mutation.tenantId())
                 .putString("principal", mutation.principal()).putRaw("changed", changed).build()),
                 List.of("tenant_id", "principal", "changed"), null, StatementCategory.TENANT);

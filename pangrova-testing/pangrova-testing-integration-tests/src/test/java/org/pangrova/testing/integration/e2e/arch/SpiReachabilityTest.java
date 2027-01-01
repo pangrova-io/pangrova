@@ -18,14 +18,12 @@ import java.util.Map;
 import java.util.UUID;
 import org.pangrova.batch.api.block.Block;
 import org.pangrova.governance.runtime.lineage.LineageQueryEventListener;
-import org.pangrova.persistence.query.postgresql.event.JdbcQueryEventListener;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.event.QueryCompletedEvent;
 import org.pangrova.query.api.event.QueryCreatedEvent;
 import org.pangrova.query.api.event.QueryStatistics;
 import org.pangrova.query.event.QueryEventDispatcher;
 import java.util.concurrent.CopyOnWriteArrayList;
-import javax.sql.DataSource;
 import org.pangrova.governance.api.enums.LineageEventType;
 import org.pangrova.governance.api.lineage.LineageBackend;
 import org.pangrova.governance.api.lineage.LineageEvent;
@@ -33,20 +31,13 @@ import org.pangrova.governance.runtime.lineage.LineageEventEmitter;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.persistence.catalog.postgresql.projection.PostgresSchemaProjectionRepository;
 import org.pangrova.persistence.streaming.memory.InMemoryWatermarkStore;
-import org.pangrova.persistence.streaming.postgresql.JdbcCdcCommitStateStore;
-import org.pangrova.persistence.streaming.postgresql.JdbcWatermarkPositionStore;
-import org.pangrova.persistence.workflow.api.projection.MetadataProjectionMutation;
-import org.pangrova.persistence.workflow.postgresql.projection.PostgresMetadataProjectionTransactions;
+import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.commit.CdcBatchCheckpoint;
 import org.pangrova.streaming.api.commit.OffsetRange;
 import org.pangrova.streaming.api.commit.PrepareToken;
 import org.pangrova.streaming.api.commit.SourceId;
-import org.pangrova.streaming.api.enums.CdcCommitState;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.TestProjectPaths;
 import org.pangrova.common.annotation.DeadCode;
 
@@ -72,6 +63,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Verifies that all SPI implementation classes are reachable from public entry
@@ -96,9 +88,7 @@ class SpiReachabilityTest {
             "org.pangrova.query.runtime.QueryManager";
     private static final String ENTRY_POINT_WORKER_BOOTSTRAP =
             "org.pangrova.worker.bootstrap.WorkerBootstrap";
-    // Production coordinator process entry. Wires HA coordination (e.g.
-    // ZooKeeperLeaseProvider → ZooKeeperCoordinatorRegistry/DistributedLease)
-    // that QueryManager never references directly.
+    // Production coordinator entry owns HA membership and the authenticated MetaServer clients.
     private static final String ENTRY_POINT_COORDINATOR_BOOTSTRAP =
             "org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrap";
 
@@ -210,10 +200,9 @@ class SpiReachabilityTest {
         assertThat(implementsSpiInterface(new ClassFileImporter().importClasses(ExternalBlock.class)
                 .get(ExternalBlock.class))).isTrue();
         assertThat(independentLibraryImplementations).containsExactlyInAnyOrder(
-                JdbcQueryEventListener.class.getName(), LineageQueryEventListener.class.getName(),
-                "org.pangrova.persistence.catalog.postgresql.projection.PostgresSchemaProjectionRepository",
-                InMemoryWatermarkStore.class.getName(), JdbcWatermarkPositionStore.class.getName(),
-                JdbcCdcCommitStateStore.class.getName());
+                LineageQueryEventListener.class.getName(),
+                MetaCatalogDeploymentProjection.class.getName(),
+                InMemoryWatermarkStore.class.getName());
         assertThat(independentLibraryImplementations).allSatisfy(name -> {
             assertThat(importedClasses.contain(name)).isTrue();
             assertThat(implementsSpiInterface(importedClasses.get(name))).isTrue();
@@ -232,76 +221,63 @@ class SpiReachabilityTest {
                 "org.pangrova.ai.worker.context.WorkerAiCallbackScope",
                 "org.pangrova.ai.worker.function.AiFunctionFailureProjector",
                 "org.pangrova.ai.worker.invocation.WorkerAiTaskLifecycle",
-                "org.pangrova.streaming.source.kafka.KafkaCdcSourceFactory");
+                "org.pangrova.streaming.source.kafka.KafkaCdcSourceFactory",
+                MetaCatalogDeploymentProjection.class.getName(),
+                "org.pangrova.server.coordinator.bootstrap.MetaStreamDefinitions",
+                "org.pangrova.server.coordinator.bootstrap.MetaStreamCheckpoints");
     }
 
     @Test
-    void explicitCatalogLibrariesWorkWithoutStartingAServer() throws java.sql.SQLException {
-        var source = MigratedPostgres.create();
-        observeExternalSchema(source);
-        var schemas = new PostgresSchemaProjectionRepository(source);
-        assertThat(schemas.loadSchemas("catalog")).containsExactly("observed");
+    void explicitCatalogLibrariesWorkWithoutStartingAServer() {
+        var projection = new MetaCatalogDeploymentProjection();
+        var descriptor = new CatalogDescriptor("catalog", CatalogType.FEDERATION, "inventory", CatalogState.ACTIVE,
+                Map.of(), "", Set.of("tenant"));
+        assertThatThrownBy(() -> projection.requireCurrent("tenant", List.of()))
+                .hasMessageContaining("baseline is not installed");
+        assertThatThrownBy(() -> projection.saveCatalogDescriptor(descriptor))
+                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("read-only");
+        assertThatThrownBy(() -> projection.deleteCatalogDescriptor(descriptor.identity()))
+                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("read-only");
+        assertThat(projection.getCatalogDescriptor(descriptor.name())).isEmpty();
+        assertThat(projection.listAllCatalogDescriptors()).isEmpty();
     }
 
     private abstract static class ExternalBlock implements Block {}
 
     @Test
-    void explicitQueryObserversConsumePublishedEvents() throws java.sql.SQLException {
-        var source = MigratedPostgres.create();
+    void explicitQueryObserversConsumePublishedEvents() {
         var events = new CopyOnWriteArrayList<LineageEvent>();
         var id = UUID.randomUUID().toString();
         var terminal = new QueryCompletedEvent(id, "SELECT 1", "alice", QueryState.FINISHED,
                 10, 15, new QueryStatistics(5L, 3L, 1L, 8L), java.util.Optional.empty());
-        try (var audit = new JdbcQueryEventListener(source);
-             var emitter = new LineageEventEmitter(new LineageBackend() {
+        try (var emitter = new LineageEventEmitter(new LineageBackend() {
                  public void send(LineageEvent event) { events.add(event); }
                  public void close() {}
              })) {
-            var observers = QueryEventDispatcher.of(audit, new LineageQueryEventListener(emitter));
+            var observers = QueryEventDispatcher.of(new LineageQueryEventListener(emitter));
             observers.fireQueryCreated(new QueryCreatedEvent(id, "SELECT 1", "alice", 10));
             observers.fireQueryCompleted(terminal);
-        }
-        try (var reopened = new JdbcQueryEventListener(source)) {
-            assertThat(reopened.findByQueryId(id)).contains(terminal);
         }
         assertThat(events).extracting(LineageEvent::eventType)
                 .containsExactly(LineageEventType.START, LineageEventType.COMPLETE);
     }
 
     @Test
-    void explicitStreamingLibrariesPreserveCheckpointsAndWatermarks() throws java.sql.SQLException {
-        var source = MigratedPostgres.create();
-        var memory = new InMemoryWatermarkStore();
-        var durable = new JdbcWatermarkPositionStore(source);
+    void explicitStreamingLibrariesPreserveCheckpointsAndWatermarks() {
+        var store = new InMemoryWatermarkStore();
         Instant watermark = Instant.parse("2026-11-28T00:00:00Z");
-        for (var store : List.of(memory, durable)) {
-            assertThat(store.advance("orders", watermark)).isEqualTo(watermark);
-            assertThat(store.advance("orders", watermark.minusSeconds(1))).isEqualTo(watermark);
-            assertThat(store.load("orders")).contains(watermark);
-            assertThat(store.load("unrelated")).isEmpty();
-        }
-        assertThat(new JdbcWatermarkPositionStore(source).load("orders")).contains(watermark);
+        assertThat(store.advance("orders", watermark)).isEqualTo(watermark);
+        assertThat(store.advance("orders", watermark.minusSeconds(1))).isEqualTo(watermark);
+        assertThat(store.load("orders")).contains(watermark);
+        assertThat(store.load("unrelated")).isEmpty();
 
-        var state = new JdbcCdcCommitStateStore(source);
+        // A durable advance requires a real publication. LiveStreamAppend checks its receipt and frontier.
         var sourceId = new SourceId("orders-checkpoint");
         var checkpoint = new CdcBatchCheckpoint(List.of(new OffsetRange("orders", 0, 0L, 10L)));
         var token = new PrepareToken(UUID.randomUUID(), sourceId, checkpoint, watermark.plusSeconds(60));
-        assertThat(state.insert(token, CdcCommitState.COMMITTED)).isTrue();
-        assertThat(new JdbcCdcCommitStateStore(source).findLastCommittedOffsets(sourceId))
+        assertThat(token.source()).isEqualTo(sourceId);
+        assertThat(token.checkpoint().nextOffsets())
                 .containsExactlyEntriesOf(Map.of(new TopicPartitionOffset("orders", 0), 11L));
-    }
-
-    private static void observeExternalSchema(DataSource source) {
-        var descriptor = new CatalogDescriptor("catalog",
-                CatalogType.FEDERATION,
-                "inventory", CatalogState.ACTIVE,
-                Map.of(), "", Set.of("tenant"));
-        new PostgresCatalogDeploymentRepository(source)
-                .saveCatalogDescriptor(descriptor);
-        var transactions = new PostgresMetadataProjectionTransactions(source);
-        long observationEpoch = transactions.beginObservation(descriptor.identity());
-        transactions.apply(observationEpoch, new MetadataProjectionMutation.ObserveSchemas(
-                UUID.randomUUID(), descriptor.identity(), List.of("observed")));
     }
 
     private static boolean liesUnderContractRoot(String className) {

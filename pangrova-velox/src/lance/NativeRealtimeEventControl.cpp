@@ -14,10 +14,10 @@
 
 #include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/OrdinaryFileProviderSession.h"
-#include "engine/resource/StorageReadLease.h"
+#include "engine/resource/storage/lease/StorageReadLease.h"
 #include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/FileContentIdentity.h"
-#include "engine/resource/ScopedVersionReadLease.h"
+#include "engine/resource/storage/lease/ScopedVersionReadLease.h"
 #include "engine/resource/TaskReadBuffer.h"
 #include "engine/resource/WorkerStorageAuthority.h"
 #include "lance/LanceRetainedS3Reader.h"
@@ -45,8 +45,8 @@ uint64_t nowMillis() {
       std::chrono::system_clock::now().time_since_epoch()).count());
 }
 
-void require(bool valid) {
-  if (!valid) throw std::invalid_argument("Invalid original realtime event control");
+void require(bool valid, const char* message = "Invalid original realtime event control") {
+  if (!valid) throw std::invalid_argument(message);
 }
 
 std::string digest(std::string_view value) {

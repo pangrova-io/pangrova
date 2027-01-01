@@ -27,6 +27,7 @@
 #include "lance_c_ffi.h"
 #include "engine/observability/PangrovaLog.h"
 #include "engine/resource/BoundedCallVersionReader.h"
+#include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "lance/LanceRetainedS3Reader.h"
 #include "lance/LanceOriginalReadOwners.h"
@@ -397,6 +398,23 @@ void validateStorageVector(const proto::LogicalType& logical) {
   require(has_dimension && has_element, "Dataset VECTOR dimension or element constraint is missing");
 }
 
+std::array<uint8_t, 16> eventTransactionUuid(const std::string& text) {
+  constexpr auto invalid = "Expected a canonical nonzero realtime event transaction UUID";
+  require(text.size() == 36, invalid);
+  std::array<uint8_t, 16> bytes{};
+  size_t position = 0;
+  for (size_t i = 0; i < bytes.size(); ++i) {
+    if (i == 4 || i == 6 || i == 8 || i == 10) require(text[position++] == '-', invalid);
+    for (int nibble = 0; nibble < 2; ++nibble) {
+      const auto c = text[position++];
+      require((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'), invalid);
+      bytes[i] = static_cast<uint8_t>(bytes[i] * 16 + (c <= '9' ? c - '0' : c - 'a' + 10));
+    }
+  }
+  require(std::any_of(bytes.begin(), bytes.end(), [](uint8_t byte) { return byte != 0; }), invalid);
+  return bytes;
+}
+
 }  // namespace
 
 void LanceDatasetPublication::validateSchemaRequest(const proto::DatasetSchemaFingerprintRequest& request) {
@@ -413,6 +431,20 @@ void LanceDatasetPublication::validateSchemaRequest(const proto::DatasetSchemaFi
   require(request.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_STANDARD ||
       ((request.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT || vectorProfile) &&
        request.managed_blob_columns().empty()), "Invalid Native dataset schema profile");
+  if (request.has_event_genesis()) {
+    const auto& intent = request.event_genesis();
+    validateOwner(intent.execution_owner());
+    require(text(intent.execution_id()) && intent.control_epoch() > 0 && text(intent.target_worker_id()) &&
+        text(intent.target_worker().admission_domain_id()) && text(intent.target_worker().incarnation_id()),
+        "Realtime event genesis requires its original execution and target Worker");
+    require(request.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT &&
+        !request.include_input_arrow_schema() && intent.schema_sha256().size() == 32 &&
+        intent.intent_sha256().size() == 32 && intent.intent_sha256().find_first_not_of('\0') != std::string::npos &&
+        intent.timestamp_millis() > 0 && intent.timestamp_millis() < request.deadline_epoch_ms() &&
+        intent.timestamp_millis() <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) / 1'000'000 &&
+        intent.metadata_budget_bytes() > 0 && intent.metadata_budget_bytes() <= 8 * 1024 * 1024,
+        "Realtime event genesis requires its bounded original event intent");
+  }
   if (vectorProfile) {
     require(std::any_of(request.column_types().begin(), request.column_types().end(), [](const auto& column) {
       return column.canonical_sql().starts_with("VECTOR(");
@@ -464,6 +496,41 @@ std::array<uint8_t, 32> LanceDatasetPublication::realtimeEventTableSchema(
         (error ? error : "no FFI diagnostic"));
   }
   return result;
+}
+
+void LanceDatasetPublication::prepareRealtimeEventGenesis(
+    const proto::DatasetSchemaFingerprintRequest& request, const ArrowSchema& exact,
+    proto::DatasetSchemaFingerprintResult& result) {
+  const auto& intent = request.event_genesis();
+  require(request.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT &&
+      exact.release != nullptr && checksum(result.physical_schema_sha256()) &&
+      equal(intent.schema_sha256(), result.physical_schema_sha256().digest()) &&
+      intent.intent_sha256().size() == 32, "Realtime event intent does not match the normalized schema");
+  const auto transaction = eventTransactionUuid(intent.transaction_uuid());
+  const auto budget = intent.metadata_budget_bytes();
+  struct Metadata final {
+    LanceCBuffer transaction{};
+    LanceCBuffer manifest{};
+    ~Metadata() {
+      if (transaction.data) lance_ffi_buffer_free(transaction);
+      if (manifest.data) lance_ffi_buffer_free(manifest);
+    }
+  } metadata;
+  if (lance_ffi_realtime_event_initial_prepare(&exact,
+          reinterpret_cast<const uint8_t*>(intent.schema_sha256().data()),
+          reinterpret_cast<const uint8_t*>(intent.intent_sha256().data()),
+          intent.timestamp_millis(), transaction.data(), budget, &metadata.transaction, &metadata.manifest) != 0) {
+    const char* error = lance_ffi_last_error();
+    throw std::invalid_argument(std::string("Realtime event candidate preparation failed: ") +
+        (error ? error : "no FFI diagnostic"));
+  }
+  require(metadata.transaction.data && metadata.transaction.len > 0 && metadata.transaction.len <= budget &&
+      metadata.manifest.data && metadata.manifest.len > 0 && metadata.manifest.len <= budget - metadata.transaction.len,
+      "Realtime event metadata is empty or exceeds its combined grant");
+  validateDeadline(request.deadline_epoch_ms());
+  auto* candidate = result.mutable_event_genesis();
+  candidate->set_transaction_bytes(metadata.transaction.data, metadata.transaction.len);
+  candidate->set_manifest_bytes(metadata.manifest.data, metadata.manifest.len);
 }
 
 std::array<uint8_t, 32> LanceDatasetPublication::managedBlobInputSchema(
@@ -679,6 +746,69 @@ proto::DatasetPlanPartitionReadResult LanceDatasetPublication::planPartitionRead
   return result;
 }
 
+// The only caller verified the enrolled Coordinator proof. This function has no
+// storage parameter. The SDK sees only these immutable, receipt-selected bytes.
+proto::DatasetScanPartitionsResult LanceDatasetPublication::scanProtectedManifest(
+    const proto::DatasetScanPartitionsRequest& request) {
+  validateKnownFields(request);
+  validateCatalog(request.catalog());
+  validateSecurity(request.security());
+  validateDeadline(request.deadline_epoch_ms());
+  const bool scalar=request.has_ordinary_scalar_manifest();
+  const bool quality=request.has_quality_manifest();
+  const auto& protectedMode=request.protected_manifest_input();
+  const auto& ordinary=request.ordinary_scalar_manifest();
+  const auto& qualityMode=request.quality_manifest();
+  const auto& pin=quality ? qualityMode.original_quality_pin() : scalar ? ordinary.original_scalar_pin() : protectedMode.original_policy_pin();
+  const auto& proof=quality ? qualityMode.coordinator_approval() : scalar ? ordinary.coordinator_approval() : protectedMode.coordinator_approval();
+  const auto& acceptance=quality ? qualityMode.original_parent_acceptance_sha256() : scalar ? ordinary.original_acceptance_sha256() : protectedMode.original_acceptance_sha256();
+  const auto& document=quality ? qualityMode.manifest_document() : scalar ? ordinary.manifest_document() : protectedMode.manifest_document();
+  require(static_cast<int>(request.has_protected_manifest_input())+static_cast<int>(scalar)+static_cast<int>(quality)==1 && !request.has_accepted_snapshot() &&
+              request.has_retained_manifest() && request.has_physical_schema_sha256() &&
+              !request.has_delete_selection() && !request.include_original_fields() &&
+              !request.has_original_oss_blob_owner() && !request.has_original_oss_blob_location() &&
+              !request.has_original_oss_selected_owner() && request.original_schema_authorization_scope().empty() &&
+              pin.size() == 125 && proof.size() <= 3072 &&
+              acceptance.size() == 32 && !document.empty() &&
+              document.size() <= 8U * 1024 * 1024 &&
+              request.metadata_budget_bytes() == document.size() &&
+              request.retained_manifest().revision().has_size_bytes() &&
+              request.retained_manifest().revision().size_bytes() == request.metadata_budget_bytes() &&
+              checksum(request.retained_manifest().content_sha256()) &&
+              equal(sha256(document), request.retained_manifest().content_sha256().digest()),
+          "Invalid original protected SQL manifest document");
+  ensureRuntime();
+  auto bytes = canonical(request);
+  LanceCBuffer page{};
+  if (lance_ffi_scan_partitions(nullptr, reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &page) != 0) {
+    const char* error = lance_ffi_last_error();
+    throw std::runtime_error(std::string("Protected manifest observation failed: ") +
+                             (error ? error : "no FFI diagnostic"));
+  }
+  proto::DatasetScanPartitionsResult result;
+  bool parsed = page.len <= 128U * 1024 && result.ParseFromArray(page.data, page.len);
+  lance_ffi_buffer_free(page);
+  require(parsed && result.version() == request.version() &&
+              result.partitions_size() <= static_cast<int>(request.page_size()) &&
+              canonical(result.manifest_sha256()) == canonical(request.retained_manifest().content_sha256()) &&
+              canonical(result.physical_schema_sha256()) == canonical(request.physical_schema_sha256()) &&
+              !result.has_accepted_snapshot() && !result.has_retained_manifest() &&
+              !result.has_retained_metadata_read_bytes() && !result.has_selected_rows() &&
+              !result.has_original_oss_blob_location() && result.original_fields_size() > 0,
+          "Invalid protected manifest SDK observation");
+  for (const auto& partition : result.partitions()) {
+    require((quality ? partition.lance_quality_pin()==pin && partition.ordinary_lance_scalar_pin().empty() && partition.protected_lance_sql_pin().empty()
+                    : partition.lance_quality_pin().empty() && (scalar ? partition.ordinary_lance_scalar_pin()==pin && partition.protected_lance_sql_pin().empty()
+                    : partition.protected_lance_sql_pin()==pin && partition.ordinary_lance_scalar_pin().empty())) &&
+                !partition.has_lance_quality_read() &&
+                !partition.has_ordinary_lance_scalar_read() && !partition.has_protected_lance_scalar_read() &&
+                !partition.has_exact_read_receipts() && !partition.has_accepted_snapshot() &&
+                !partition.has_external_lance(), "Protected fragment page cannot issue an object read");
+  }
+  validateKnownFields(result);
+  return result;
+}
+
 proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
     const proto::DatasetScanPartitionsRequest& request, const std::string& storageBinding) {
   validateKnownFields(request);
@@ -688,6 +818,7 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
   require(text(request.dataset_uri(), 8192) && request.version() > 0 &&
       request.page_size() > 0 && request.page_size() <= 256 && checksum(request.physical_schema_sha256()),
       "Dataset scan requires a bounded immutable manifest partition request");
+  require(!request.has_protected_manifest_input() && !request.has_ordinary_scalar_manifest() && !request.has_quality_manifest(), "SQL metadata cannot borrow a storage binding");
   const auto& accepted = request.accepted_snapshot();
   require(pangrova::lance::closure_profile::legacy(accepted), "Extent-pack snapshot requires a qualified original reader");
   require(request.has_accepted_snapshot() && canonical(accepted.catalog()) == canonical(request.catalog()) &&

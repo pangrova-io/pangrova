@@ -157,16 +157,15 @@ class HeartbeatMemoryVisibilityTest {
             return new HeartbeatRequest("w-send-time", "NONE", 0.0, 0, avail, HEARTBEAT_IDENTITY);
         };
 
-        HeartbeatConfig config = new HeartbeatConfig("http://localhost:9999", "w-send-time", 50);
-        HeartbeatSender sender = new HeartbeatSender(config, supplier, executor);
-
-        // Release memory before starting heartbeat
+        // Release before the scheduled telemetry sample runs on a different thread.
         arbitrator.release("query-send-time", taskMemory);
-
-        sender.start();
-        assertTrue(heartbeatFired.await(5, TimeUnit.SECONDS), "Heartbeat should fire");
-        sender.stop();
-        executor.shutdownNow();
+        try {
+            var sent = executor.submit(supplier::get);
+            assertTrue(heartbeatFired.await(5, TimeUnit.SECONDS), "Telemetry should sample memory");
+            assertEquals(TOTAL_BUDGET, sent.get(5, TimeUnit.SECONDS).availableMemoryBytes());
+        } finally {
+            executor.shutdownNow();
+        }
 
         assertEquals(TOTAL_BUDGET, latestAvailable.get(),
                 "Heartbeat payload must reflect released memory at send time");

@@ -88,7 +88,7 @@ class ExternalLanceRegistryTest {
                 return budget.owner();
             }
         };
-        return new ExternalLanceRegistry(catalog, registrations, release,
+        return new ExternalLanceRegistry(catalog, registrations::loadExternal, release,
                 (descriptor, session, request, owner) -> {
                 owner.requireCurrent().run();
                 invocations.incrementAndGet();

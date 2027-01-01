@@ -35,8 +35,20 @@ public record QuerySession(
         OptionalLong publicationRevision,
         Optional<SnapshotReadFence> snapshotReadFence,
         Optional<StageImportWritePermit> stageImportWrite,
-        Optional<SqlSessionAdmission> sqlSessionAdmission
+        Optional<SqlSessionAdmission> sqlSessionAdmission,
+        @com.fasterxml.jackson.annotation.JsonIgnore Optional<StatementAuthorityBinding> boundStatementAuthority
 ) {
+
+    public QuerySession(String queryId, Map<String, String> sessionProperties, UserIdentity userIdentity,
+            String tenantId, Optional<ConnectorQueryAuthority> queryAuthority, ExecutionTraceContext traceContext,
+            SourceSelection sourceSelection, Map<String, SnapshotRange> sourceIncrementalRanges,
+            boolean internalMaterializationExecution, OptionalLong publicationRevision,
+            Optional<SnapshotReadFence> snapshotReadFence, Optional<StageImportWritePermit> stageImportWrite,
+            Optional<SqlSessionAdmission> sqlSessionAdmission) {
+        this(queryId, sessionProperties, userIdentity, tenantId, queryAuthority, traceContext, sourceSelection,
+                sourceIncrementalRanges, internalMaterializationExecution, publicationRevision, snapshotReadFence,
+                stageImportWrite, sqlSessionAdmission, Optional.empty());
+    }
 
     public QuerySession {
         checkNotNull(queryId, "queryId must not be null");
@@ -64,6 +76,18 @@ public record QuerySession(
         snapshotReadFence = checkNotNull(snapshotReadFence, "snapshotReadFence");
         stageImportWrite = checkNotNull(stageImportWrite, "stageImportWrite");
         sqlSessionAdmission = checkNotNull(sqlSessionAdmission, "sqlSessionAdmission");
+        boundStatementAuthority = boundStatementAuthority == null
+                ? Optional.empty() : boundStatementAuthority;
+        if (boundStatementAuthority.isPresent()) {
+            var authority = boundStatementAuthority.orElseThrow();
+            if (authority instanceof SqlSessionAdmission || sqlSessionAdmission.isPresent()
+                    || authority instanceof RetainedFileAuthority && internalMaterializationExecution
+                    || stageImportWrite.isPresent() || snapshotReadFence.isPresent()
+                    || userIdentity == null || !authority.queryId().equals(queryId)
+                    || !authority.tenantId().equals(tenantId) || !authority.principal().equals(userIdentity.principal())) {
+                throw new IllegalArgumentException("Authority differs from the original statement");
+            }
+        }
         validateSqlSessionAdmission(sqlSessionAdmission, queryId, tenantId, userIdentity, sessionProperties,
                 internalMaterializationExecution, stageImportWrite.isPresent(), snapshotReadFence.isPresent());
         if (stageImportWrite.isPresent() && (internalMaterializationExecution || snapshotReadFence.isPresent()
@@ -200,12 +224,50 @@ public record QuerySession(
 
     /** Installs the owner-resolved frozen SQL configuration before execution authority is issued. */
     public QuerySession withSqlSessionAdmission(SqlSessionAdmission admitted) {
-        if (sqlSessionAdmission.isPresent() || queryAuthority.isPresent()) {
+        if (sqlSessionAdmission.isPresent() || boundStatementAuthority.isPresent() || queryAuthority.isPresent()) {
             throw new IllegalStateException("SQL session can be admitted only once before query execution");
         }
         return new QuerySession(queryId, admitted.effectiveProperties(), userIdentity, tenantId, queryAuthority,
                 traceContext, sourceSelection, sourceIncrementalRanges, internalMaterializationExecution,
-                publicationRevision, snapshotReadFence, stageImportWrite, Optional.of(admitted));
+                publicationRevision, snapshotReadFence, stageImportWrite, Optional.of(admitted), boundStatementAuthority);
+    }
+
+    /** A separately authenticated, ordinary FILE request. The issuer validates its actual accepted original. */
+    public interface RetainedFileAuthority extends StatementAuthorityBinding {}
+
+    public Optional<RetainedFileAuthority> retainedFileAuthority() {
+        return boundStatementAuthority.filter(RetainedFileAuthority.class::isInstance)
+                .map(RetainedFileAuthority.class::cast);
+    }
+
+    public Optional<StatementAuthorityBinding> maintenanceStatementAuthority() {
+        return boundStatementAuthority.filter(value -> !(value instanceof RetainedFileAuthority));
+    }
+
+    public QuerySession withRetainedFileAuthority(RetainedFileAuthority authority) {
+        return withBoundAuthority(authority);
+    }
+
+    /** Only an internal scheduler binds this after the original durable acceptance. */
+    public QuerySession withMaintenanceStatementAuthority(StatementAuthorityBinding authority) {
+        if (authority instanceof RetainedFileAuthority) {
+            throw new IllegalArgumentException("A retained FILE request cannot authorize scheduled work");
+        }
+        return withBoundAuthority(authority);
+    }
+
+    private QuerySession withBoundAuthority(StatementAuthorityBinding authority) {
+        if (boundStatementAuthority.isPresent() || sqlSessionAdmission.isPresent()
+                || queryAuthority.isPresent()) {
+            throw new IllegalStateException("Original statement authority is already selected");
+        }
+        return new QuerySession(queryId, sessionProperties, userIdentity, tenantId, queryAuthority, traceContext,
+                sourceSelection, sourceIncrementalRanges, internalMaterializationExecution, publicationRevision,
+                snapshotReadFence, stageImportWrite, sqlSessionAdmission, Optional.of(authority));
+    }
+
+    public Optional<StatementAuthorityBinding> originalStatementAuthority() {
+        return sqlSessionAdmission.<StatementAuthorityBinding>map(value -> value).or(() -> boundStatementAuthority);
     }
 
     /** Binds the admitted server-authored read to the actual ordinary compilation and split authority. */
@@ -216,7 +278,7 @@ public record QuerySession(
         return new QuerySession(queryId, sessionProperties, userIdentity, tenantId,
                 queryAuthority, traceContext, sourceSelection, sourceIncrementalRanges,
                 internalMaterializationExecution, publicationRevision, Optional.of(fence), stageImportWrite,
-                sqlSessionAdmission);
+                sqlSessionAdmission, boundStatementAuthority);
     }
 
     /** Replaces trace context without weakening trusted execution state. */
@@ -225,7 +287,7 @@ public record QuerySession(
                 queryId, sessionProperties, userIdentity, tenantId, queryAuthority, context,
                 sourceSelection, sourceIncrementalRanges, internalMaterializationExecution,
                 publicationRevision, snapshotReadFence, stageImportWrite,
-                sqlSessionAdmission);
+                sqlSessionAdmission, boundStatementAuthority);
     }
 
     /**
@@ -241,13 +303,13 @@ public record QuerySession(
         return new QuerySession(queryId, properties, userIdentity, tenantId,
                 queryAuthority, traceContext, sourceSelection, sourceIncrementalRanges,
                 internalMaterializationExecution, publicationRevision, snapshotReadFence, stageImportWrite,
-                sqlSessionAdmission);
+                sqlSessionAdmission, boundStatementAuthority);
     }
 
     /** Replaces the resolved tenant, dropping any revision for a different tenant. */
     public QuerySession withTenantId(String resolvedTenantId) {
         if ((!sourceSelection.discoveries().isEmpty() || snapshotReadFence.isPresent()
-                || stageImportWrite.isPresent() || sqlSessionAdmission.isPresent())
+                || stageImportWrite.isPresent() || sqlSessionAdmission.isPresent() || boundStatementAuthority.isPresent())
                 && !Objects.equals(tenantId, resolvedTenantId)) {
             throw new IllegalStateException("Trusted query cannot change its admitted tenant");
         }
@@ -255,14 +317,14 @@ public record QuerySession(
                 queryAuthority, traceContext, sourceSelection, sourceIncrementalRanges,
                 internalMaterializationExecution, Objects.equals(tenantId, resolvedTenantId)
                         ? publicationRevision : OptionalLong.empty(), snapshotReadFence, stageImportWrite,
-                sqlSessionAdmission);
+                sqlSessionAdmission, boundStatementAuthority);
     }
 
     /** Binds the tenant publication revision returned by execution admission. */
     public QuerySession withPublicationRevision(OptionalLong revision) {
         return new QuerySession(queryId, sessionProperties, userIdentity, tenantId,
                 queryAuthority, traceContext, sourceSelection, sourceIncrementalRanges,
-                internalMaterializationExecution, revision, snapshotReadFence, stageImportWrite, sqlSessionAdmission);
+                internalMaterializationExecution, revision, snapshotReadFence, stageImportWrite, sqlSessionAdmission, boundStatementAuthority);
     }
 
     /** Binds the actual engine-owned query lifetime without altering the authenticated actor. */
@@ -273,20 +335,20 @@ public record QuerySession(
         return new QuerySession(queryId, sessionProperties, userIdentity, tenantId,
                 Optional.of(authority), traceContext, sourceSelection, sourceIncrementalRanges,
                 internalMaterializationExecution, publicationRevision, snapshotReadFence, stageImportWrite,
-                sqlSessionAdmission);
+                sqlSessionAdmission, boundStatementAuthority);
     }
 
     /**
      * Returns a copy with a different queryId, preserving all other fields.
      */
     public QuerySession withQueryId(String newQueryId) {
-        if ((queryAuthority.isPresent() || sqlSessionAdmission.isPresent()) && !queryId.equals(newQueryId)) {
+        if ((queryAuthority.isPresent() || sqlSessionAdmission.isPresent() || boundStatementAuthority.isPresent()) && !queryId.equals(newQueryId)) {
             throw new IllegalStateException("An admitted session cannot change its query identity");
         }
         return new QuerySession(newQueryId, sessionProperties, userIdentity, tenantId, queryAuthority,
                 traceContext, sourceSelection, sourceIncrementalRanges,
                 internalMaterializationExecution, publicationRevision, snapshotReadFence, stageImportWrite,
-                sqlSessionAdmission);
+                sqlSessionAdmission, boundStatementAuthority);
     }
 
     /**
@@ -311,7 +373,7 @@ public record QuerySession(
         return new QuerySession(queryId, sessionProperties, userIdentity, tenantId,
                 queryAuthority, traceContext, selection, sourceIncrementalRanges,
                 internalMaterializationExecution, publicationRevision, snapshotReadFence, stageImportWrite,
-                sqlSessionAdmission);
+                sqlSessionAdmission, boundStatementAuthority);
     }
 
     /**
@@ -329,13 +391,13 @@ public record QuerySession(
         return new QuerySession(queryId, sessionProperties, userIdentity, tenantId,
                 queryAuthority, traceContext, sourceSelection, ranges,
                 internalMaterializationExecution, publicationRevision, snapshotReadFence, stageImportWrite,
-                sqlSessionAdmission);
+                sqlSessionAdmission, boundStatementAuthority);
     }
 
     /** Binds the durable definer identity under which kernel-authored execution runs. */
     public QuerySession withUserIdentity(UserIdentity identity) {
         if ((!sourceSelection.discoveries().isEmpty() || snapshotReadFence.isPresent()
-                || stageImportWrite.isPresent() || sqlSessionAdmission.isPresent())
+                || stageImportWrite.isPresent() || sqlSessionAdmission.isPresent() || boundStatementAuthority.isPresent())
                 && !Objects.equals(userIdentity, identity)) {
             throw new IllegalStateException("Trusted query cannot change its admitted actor");
         }
@@ -343,7 +405,7 @@ public record QuerySession(
                 checkNotNull(identity, "identity must not be null"), tenantId, queryAuthority,
                 traceContext, sourceSelection, sourceIncrementalRanges,
                 internalMaterializationExecution, publicationRevision, snapshotReadFence, stageImportWrite,
-                sqlSessionAdmission);
+                sqlSessionAdmission, boundStatementAuthority);
     }
 
     /**
@@ -361,7 +423,7 @@ public record QuerySession(
         return new QuerySession(queryId, sessionProperties, userIdentity, tenantId,
                 queryAuthority, traceContext, sourceSelection, sourceIncrementalRanges, true,
                 publicationRevision, snapshotReadFence, stageImportWrite,
-                sqlSessionAdmission);
+                sqlSessionAdmission, boundStatementAuthority);
     }
 
     /** Marks a kernel-authored exact Stage child before normal query admission. */
@@ -371,6 +433,6 @@ public record QuerySession(
         }
         return new QuerySession(queryId, sessionProperties, userIdentity, tenantId, queryAuthority, traceContext,
                 sourceSelection, sourceIncrementalRanges, internalMaterializationExecution, publicationRevision,
-                snapshotReadFence, Optional.of(permit), sqlSessionAdmission);
+                snapshotReadFence, Optional.of(permit), sqlSessionAdmission, boundStatementAuthority);
     }
 }

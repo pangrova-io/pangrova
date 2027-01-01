@@ -13,7 +13,7 @@
 #include <openssl/evp.h>
 
 #include "TestTempDirectory.h"
-#include "engine/resource/ImmutableArtifactCache.h"
+#include "engine/resource/artifact/cache/ImmutableArtifactCache.h"
 #include "TestMemoryHelper.h"
 #include "capabilities/capability/PlanFunctionDeclarations.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
@@ -22,7 +22,7 @@
 #include "command/NativeCommandDispatcher.h"
 #include "jni/RuntimeInitializer.h"
 #include "pangrova/protocol/v2/runtime.pb.h"
-#include "engine/resource/ParsedArtifactCache.h"
+#include "engine/resource/artifact/cache/ParsedArtifactCache.h"
 #include "velox/expression/FunctionRegistrySnapshot.h"
 #include "engine/velox/runtime/NativeEngineLifecycle.h"
 

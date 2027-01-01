@@ -5,6 +5,7 @@ import com.sun.net.httpserver.HttpServer;
 import com.sun.net.httpserver.HttpsServer;
 import com.sun.net.httpserver.HttpsConfigurator;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.plugin.ManagedInsertFactory;
 import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
@@ -136,6 +137,60 @@ class IcebergOssStorageContractTest {
                 assertThatThrownBy(() -> provider.accessor(null)).hasMessageContaining("provider is closed");
             }
         }
+    }
+
+    @Test
+    void originalEncryptionBindsBothTheSelectedAndCredentialedTableRoute() {
+        var config = new HashMap<>(configuration("https://fixture.example"));
+        String prefix = "native.storage.oss.";
+        var plain = IcebergStorageProfile.exactTableLocation(ROOT, StorageType.OSS, config);
+        config.put(prefix + StorageProfile.SSE_TYPE, "AES256");
+        var encrypted = IcebergStorageProfile.exactTableLocation(ROOT, StorageType.OSS, config);
+        assertThat(encrypted.profile().options()).containsEntry(StorageProfile.SSE_TYPE, "AES256");
+        assertThat(encrypted.revisionScopeSha256()).isNotEqualTo(plain.revisionScopeSha256());
+        config.put(prefix + StorageProfile.SSE_TYPE, "KMS");
+        config.put(prefix + StorageProfile.SSE_KEY, "key-a");
+        var kms = IcebergStorageProfile.exactTableLocation(ROOT, StorageType.OSS, config);
+        var resolved = IcebergStorageProfile.from(ROOT, StorageType.OSS, config);
+        assertThat(kms.profile().credentials()).isEmpty();
+        assertThat(resolved.options()).containsEntry(StorageProfile.SSE_TYPE, "KMS")
+                .containsEntry(StorageProfile.SSE_KEY, "key-a");
+        assertThat(new org.pangrova.filesystem.api.object.ObjectLocation(resolved, resolved.prefix())
+                .revisionScopeSha256()).isEqualTo(kms.revisionScopeSha256());
+        config.put(prefix + StorageProfile.SSE_KEY, "key-b");
+        assertThat(IcebergStorageProfile.exactTableLocation(ROOT, StorageType.OSS, config).revisionScopeSha256())
+                .isNotEqualTo(kms.revisionScopeSha256());
+        config.remove(prefix + StorageProfile.SSE_TYPE);
+        assertThatThrownBy(() -> IcebergStorageProfile.from(ROOT, StorageType.OSS, config))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void managedWriterRequiresTheOriginalEncryptedPrimaryBeforeOpeningOss() {
+        var config = new HashMap<>(configuration("https://fixture.example"));
+        config.put("type", "meta");
+        config.remove("uri");
+        config.put("native.storage.oss.sse-type", "KMS");
+        config.put("native.storage.oss.sse-kms-key-id", "original-key");
+        String root = ROOT + "/db/orders";
+        String metadata = "metadata/v1.metadata.json";
+        var route = IcebergStorageProfile.exactTableLocation(root, StorageType.OSS, config);
+        var revision = route.exactRevision(metadata, "original-version", 8);
+        var head = new ManagedInsertFactory.Metadata(root, root + "/" + metadata, 2, revision, "a".repeat(64), null);
+        var opened = IcebergManagedInsert.originalLocation(config, head);
+        assertThat(opened.profile().type()).isEqualTo(StorageType.OSS);
+        assertThat(opened.revisionScopeSha256()).isEqualTo(route.revisionScopeSha256());
+        var wrong = new ManagedInsertFactory.Metadata(root, root + "/metadata/other.metadata.json",
+                2, revision, head.sha256(), null);
+        assertThatThrownBy(() -> IcebergManagedInsert.originalLocation(config, wrong))
+                .isInstanceOf(IllegalArgumentException.class);
+        config.put("native.storage.oss.sse-kms-key-id", "replacement-key");
+        assertThatThrownBy(() -> IcebergManagedInsert.originalLocation(config, head))
+                .isInstanceOf(org.pangrova.common.exception.PangrovaException.class);
+        config.remove("native.storage.oss.sse-kms-key-id");
+        config.remove("native.storage.oss.sse-type");
+        assertThatThrownBy(() -> IcebergManagedInsert.originalLocation(config, head))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     private static Map<String, String> configuration(String endpoint) {

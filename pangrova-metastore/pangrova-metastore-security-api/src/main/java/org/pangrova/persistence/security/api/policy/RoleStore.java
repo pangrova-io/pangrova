@@ -2,6 +2,7 @@ package org.pangrova.persistence.security.api.policy;
 
 import org.pangrova.common.api.annotation.Experimental;
 
+import org.pangrova.security.api.authorization.AuthorizationPublication;
 import org.pangrova.security.api.policy.GroupRoleMapping;
 import org.pangrova.security.api.policy.Role;
 import org.pangrova.security.api.policy.UserRoleAssignment;
@@ -19,7 +20,7 @@ import java.util.Set;
  * Implementations perform mutations atomically and return immutable snapshots from reads.</p>
  */
 @Experimental
-public interface RoleStore {
+public interface RoleStore extends AuthorizationPublication.Participant {
 
     // ---- role catalog -------------------------------------------------------
 

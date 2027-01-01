@@ -19,8 +19,6 @@ import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
-import org.pangrova.security.api.mask.ColumnMaskRecord;
-import org.pangrova.persistence.security.api.mask.ColumnMaskStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -43,7 +41,6 @@ final class TableControlDdlOperations {
     private volatile TableControlMaintenanceService maintenancePolicyService;
     private volatile org.pangrova.coordinator.query.audit.TableControlAuditEmitter audit;
     private volatile MetadataService metadataService;
-    private volatile ColumnMaskStore columnMaskStore;
 
     TableControlDdlOperations(CatalogRegistry catalogRegistry) {
         this.catalogRegistry = catalogRegistry;
@@ -59,10 +56,6 @@ final class TableControlDdlOperations {
 
     void setMetadataService(MetadataService service) {
         this.metadataService = service;
-    }
-
-    void setColumnMaskStore(ColumnMaskStore store) {
-        this.columnMaskStore = store;
     }
 
     MetadataService metadataService() {
@@ -133,59 +126,14 @@ final class TableControlDdlOperations {
         requirePolicyAssignmentService().requireAssignableTable(ref.catalog(), ref.schema(), ref.table());
     }
 
-    /**
-     * Carries name-keyed governance across a rename. Durable tags are moved
-     * first, which re-derives tag-based masks at the new name and withdraws them
-     * from the old one; remaining masks (manually authored, not tag-derived) are
-     * re-keyed explicitly so a renamed table is never left unmasked.
-     */
-    void moveNameScopedGovernance(QualifiedTableName from, QualifiedTableName to,
-            List<String> columns, QuerySession context) {
+    /** Authored masks follow the stable identity. Only the tag projection contains names. */
+    void renameTableTags(QualifiedTableName from, QualifiedTableName to, QuerySession context) {
         MetadataService service = metadataService;
         var identity = catalogRegistry.tableControl().find(to.catalog(), to.schema(), to.table());
         if (service != null && identity.isPresent()) {
             service.renameTableTags(SessionContextConverter.toMetadataSessionContext(context),
                     new QualifiedTableRef(from.catalog(), from.schema(), from.table()),
                     new QualifiedTableRef(to.catalog(), to.schema(), to.table()));
-        }
-        var store = columnMaskStore;
-        if (store == null || identity.isEmpty()) {
-            return;
-        }
-        int moved = 0;
-        for (String column : columns) {
-            for (var mask : store.getMasks(identity.orElseThrow().tableId(),
-                    from.catalog(), from.schema(), from.table(), column)) {
-                if (!mask.maskName().startsWith("auto_pii_")) {
-                    store.saveMask(new ColumnMaskRecord(0, mask.maskName(),
-                        to.catalog(), to.schema(), to.table(), column, mask.maskExpression(),
-                        mask.applyToRoles(), mask.exemptRoles(), mask.enabled(), mask.tableId()));
-                }
-                store.deleteMask(mask.maskId());
-                moved++;
-            }
-        }
-        if (moved > 0) {
-            LOG.info("event=column_masks_migrated from={} to={} masks={}", from, to, moved);
-        }
-    }
-
-    /** Drops masks keyed by the retired name so a recreated table starts ungoverned. */
-    void purgeColumnMasks(TableControlRecord record, List<String> columns) {
-        var store = columnMaskStore;
-        if (store == null || columns.isEmpty()) {
-            return;
-        }
-        int removed = 0;
-        for (String column : columns) {
-            for (var mask : store.getMasks(record.tableId(),
-                    record.catalog(), record.schema(), record.table(), column)) {
-                store.deleteMask(mask.maskId());
-                removed++;
-            }
-        }
-        if (removed > 0) {
-            LOG.info("event=column_masks_purged table={} masks={}", record.qualifiedName(), removed);
         }
     }
 

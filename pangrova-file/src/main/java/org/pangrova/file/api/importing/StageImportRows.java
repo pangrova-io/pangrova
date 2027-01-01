@@ -107,8 +107,15 @@ public final class StageImportRows {
 
     /** Exact immutable manifest and emitted row/SQL content bind acceptance replay. */
     public static String requestFingerprint(StageImportManifest manifest, Plan plan) {
+        return requestFingerprint(manifest, plan.sqlSha256(), plan.rowManifestSha256());
+    }
+
+    /** A frozen child can be checked after restart without reconstructing or submitting SQL. */
+    public static String requestFingerprint(StageImportManifest manifest, String sqlSha256, String rowManifestSha256) {
+        Sha256Digests.requireSha256(sqlSha256, "SQL");
+        Sha256Digests.requireSha256(rowManifestSha256, "rows");
         return Sha256Digests.sha256Hex("stage-import-child-v1:" + manifest.sha256()
-                + ":" + plan.sqlSha256() + ":" + plan.rowManifestSha256());
+                + ":" + sqlSha256 + ":" + rowManifestSha256);
     }
 
     private static void requireMode(StageImportManifest manifest, StagePublicationMode mode) {

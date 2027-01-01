@@ -13,6 +13,32 @@ import java.util.Set;
 @Experimental
 public interface TableAccessControl {
 
+    /** Permit a definition to reference a SELECT source. Physical reads require a selected input and policy. */
+    default void checkCanReferenceSource(UserIdentity user, String tenant, String catalog, String schema,
+            String table) {
+        checkCanSelectFromTable(user, catalog, schema, table);
+    }
+
+    /** Admit a RUN statement. Each data read must independently authorize its selected physical input. */
+    default void checkQualityRun(UserIdentity user, String tenant, String catalog, String schema,
+            String table) {
+        checkCanSelectFromTable(user, catalog, schema, table);
+    }
+
+    /** Access to a rule definition never grants data reads, including execution of the rule. */
+    default void checkQualityRuleMetadata(UserIdentity user, String tenant, String catalog,
+            String schema, String table, boolean mutation) {
+        checkCanSelectFromTable(user, catalog, schema, table);
+        if (mutation) checkCanAlterTable(user, catalog, schema, table);
+    }
+
+    /** Registration requires CREATE_TABLE and removal requires ALTER. Neither grants a data read. */
+    default void checkExternalRegistration(UserIdentity user, String catalog, String schema,
+            String table, boolean register) {
+        if (register) checkCanCreateTable(user, catalog, schema, table);
+        else checkCanAlterTable(user, catalog, schema, table);
+    }
+
     void checkCanSelectFromTable(UserIdentity user, String catalog, String schema, String table);
 
     /**

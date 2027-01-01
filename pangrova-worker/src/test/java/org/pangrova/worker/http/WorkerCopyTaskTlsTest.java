@@ -19,14 +19,12 @@ import org.pangrova.worker.bootstrap.ownership.WorkerComponentRefs;
 import org.pangrova.worker.bootstrap.phase.WorkerHeartbeatBootstrap;
 
 import java.net.URI;
-import java.net.InetSocketAddress;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Path;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -158,19 +156,9 @@ class WorkerCopyTaskTlsTest {
         server.start();
         assertThat(server.getCopyTaskTlsPort()).isEqualTo(configuredPort);
 
-        AtomicReference<String> registration = new AtomicReference<>();
-        var coordinator = com.sun.net.httpserver.HttpServer.create(
-                new InetSocketAddress("127.0.0.1", 0), 0);
-        coordinator.createContext("/v1/workers/register", exchange -> {
-            registration.set(new String(exchange.getRequestBody().readAllBytes()));
-            byte[] response = "{\"status\":\"registered\",\"coordinator_epoch\":1}".getBytes();
-            exchange.sendResponseHeaders(200, response.length);
-            try (var output = exchange.getResponseBody()) {
-                output.write(response);
-            }
-        });
-        coordinator.start();
+        var membership = new org.pangrova.worker.bootstrap.TestWorkerBootstrap.Membership();
         WorkerComponentRefs refs = new WorkerComponentRefs();
+        refs.setMetaMembership(membership);
         refs.setHttpServer(server);
         refs.setTaskManager(taskManager);
         refs.setNativeCapabilityInventory(org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.encode(
@@ -178,7 +166,7 @@ class WorkerCopyTaskTlsTest {
         var defaults = WorkerBootstrapConfig.withDefaults("w-copy");
         var config = new WorkerBootstrapConfig(
                 "w-copy", server.getPort(), defaults.transportPort(),
-                "http://127.0.0.1:" + coordinator.getAddress().getPort(),
+                defaults.coordinatorUrl(),
                 defaults.heartbeatIntervalMs(), defaults.observabilityEnabled(),
                 defaults.observabilityBootstrapConfig(), defaults.resourceConfig(),
                 defaults.resultRetentionSeconds(), defaults.cdcEnabled(),
@@ -187,16 +175,10 @@ class WorkerCopyTaskTlsTest {
                 defaults.shuffleAdvertisedHost(), defaults.nativeFunctionConfig(),
                 defaults.transportSecurityConfig(), org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
                 defaults.fileStorageConfig());
-        try {
-            WorkerHeartbeatBootstrap.register(config, refs);
-            assertThat(registration.get()).isNotNull();
-            var request = JsonMapperFactory.shared().readValue(registration.get(),
-                    org.pangrova.protocol.rest.worker.WorkerRegistrationRequest.class);
-            assertThat(request.copyTaskTlsPort()).isEqualTo(configuredPort);
-        } finally {
-            if (refs.registrationClient() != null) refs.registrationClient().close();
-            coordinator.stop(0);
-        }
+        WorkerHeartbeatBootstrap.register(config, refs);
+        assertThat(membership.request()).isNotNull();
+        assertThat(membership.request().copyTaskTlsPort()).isEqualTo(configuredPort);
+        assertThat(membership.request().workerExecutionIdentity()).isEqualTo(taskManager.workerExecutionIdentity());
     }
 
     private static HttpRequest request(String base, byte[] body) {

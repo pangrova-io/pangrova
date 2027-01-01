@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.property.bootstrap;
 
+import org.pangrova.coordinator.metadata.TestMetadataBootstrap;
+
 import org.pangrova.planner.metadata.catalog.MetadataSchemaBuilder;
 
 import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
@@ -126,7 +128,7 @@ class MetadataToSqlCompilerChainPropertyTest {
 
         InMemoryCatalogDeployments store = new InMemoryCatalogDeployments();
         store.saveCatalogDescriptor(icebergCatalogDescriptor());
-        metadataBootstrap = MetadataBootstrap.initialize(memoryTableStores(), store, new org.pangrova.coordinator.metadata.UnsupportedTableProjectionRepository(), new org.pangrova.coordinator.metadata.UnsupportedMetadataProjectionTransactions(), new org.pangrova.coordinator.metadata.UnsupportedMetadataSyncRepository(), connectorFactory);
+        metadataBootstrap = TestMetadataBootstrap.connector(memoryTableStores(), store, connectorFactory);
 
         // Verify: CatalogRegistry loaded the connector catalog (Req 15.1, 97.1-97.5)
         assertThat(metadataBootstrap.catalogRegistry().listCatalogNames())
@@ -134,12 +136,12 @@ class MetadataToSqlCompilerChainPropertyTest {
 
         // Verify: MetadataService resolves schemas from IcebergConnector (Req 15.2-15.3)
         MetadataSessionContext session = systemSession();
-        List<String> schemas = metadataBootstrap.metadataService().listSchemas(session, CATALOG_NAME);
+        List<String> schemas = TestMetadataBootstrap.metadataService(metadataBootstrap).listSchemas(session, CATALOG_NAME);
         assertThat(schemas).contains(SCHEMA_NAME);
 
         // Verify: CalciteSchema tree has catalog → schema hierarchy (Req 15.4)
         CalciteSchema rootSchema = new MetadataSchemaBuilder(
-                metadataBootstrap.metadataService(), metadataBootstrap.catalogRegistry())
+                TestMetadataBootstrap.metadataService(metadataBootstrap), metadataBootstrap.catalogRegistry())
                 .buildRootSchema(
                 org.pangrova.coordinator.metadata.MetadataPlanningTestSessions.session());
         assertThat(rootSchema.getSubSchemaMap()).containsKey(CATALOG_NAME);

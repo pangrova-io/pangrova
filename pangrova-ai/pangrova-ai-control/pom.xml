@@ -47,16 +47,6 @@
             <scope>test</scope>
         </dependency>
         <!-- Historical model upgrade tests consume the canonical schema bundle via Testing Kit. -->
-        <dependency>
-            <groupId>org.flywaydb</groupId>
-            <artifactId>flyway-core</artifactId>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
-            <groupId>org.postgresql</groupId>
-            <artifactId>postgresql</artifactId>
-            <scope>test</scope>
-        </dependency>
     </dependencies>
 
     <build>

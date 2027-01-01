@@ -103,7 +103,9 @@ public final class RTreeBuilder {
     private static List<RTreeNode> buildLeaves(List<double[]> points) {
         int n = points.size();
         List<double[]> sorted = new ArrayList<>(points);
-        sorted.sort(Comparator.comparingDouble(p -> p[0]));
+        // STR slices are cut before sorting each slice by Y. Equal-X points must
+        // enter slices in a fixed Y order, not in the order parallel scans returned them.
+        sorted.sort(Comparator.<double[]>comparingDouble(p -> p[0]).thenComparingDouble(p -> p[1]));
 
         int leafCount = (int) Math.ceil((double) n / DEFAULT_NODE_CAPACITY);
         int numSlices = Math.max(1, (int) Math.ceil(Math.sqrt(leafCount)));

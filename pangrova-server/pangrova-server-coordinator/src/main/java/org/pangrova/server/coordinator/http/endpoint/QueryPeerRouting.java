@@ -59,7 +59,7 @@ public final class QueryPeerRouting implements AutoCloseable {
     record Route(QueryOwnerEndpoint owner, String queryId, String principal) {
     }
 
-    record Command(String coordinatorId, String incarnation, String queryId, String principal,
+    record Command(String coordinatorId, String incarnation, String queryId, String principal, String tenantClaim,
             QueryPeerOperation operation, Observation observation, UUID requestId, long expiresAtMs) {
     }
 
@@ -82,8 +82,8 @@ public final class QueryPeerRouting implements AutoCloseable {
         return new QueryOwnerEndpoint(owner.coordinatorId(), owner.incarnation(), owner.host(), owner.port(), ticket);
     }
 
-    boolean forward(String ticket, String queryId, String principal, QueryOwnerEndpoint local,
-            QueryPeerOperation operation, Observation observation, AsyncResponse response) {
+    boolean forward(String ticket, String queryId, String principal, String tenantClaim,
+            QueryOwnerEndpoint local, QueryPeerOperation operation, Observation observation, AsyncResponse response) {
         Route route = readRoute(ticket);
         if (route == null || !queryId.equals(route.queryId()) || !principal.equals(route.principal())
                 || local.coordinatorId().equals(route.owner().coordinatorId())) {
@@ -94,7 +94,7 @@ public final class QueryPeerRouting implements AutoCloseable {
             return true;
         }
         try {
-            send(route, operation, observation, response);
+            send(route, tenantClaim, operation, observation, response);
         } catch (RuntimeException failure) {
             inFlight.release();
             throw failure;
@@ -102,11 +102,12 @@ public final class QueryPeerRouting implements AutoCloseable {
         return true;
     }
 
-    private void send(Route route, QueryPeerOperation operation, Observation observation, AsyncResponse response) {
+    private void send(Route route, String tenantClaim, QueryPeerOperation operation, Observation observation,
+            AsyncResponse response) {
         long timeoutMs = DELIVERY_MS + (observation == null ? 0 : observation.waitMillis());
         var owner = route.owner();
         var command = new Command(owner.coordinatorId(), owner.incarnation(), route.queryId(), route.principal(),
-                operation, observation, UUID.randomUUID(), System.currentTimeMillis() + timeoutMs);
+                tenantClaim, operation, observation, UUID.randomUUID(), System.currentTimeMillis() + timeoutMs);
         byte[] body = encode(command);
         String signature = sign(COMMAND_DOMAIN, body);
         var request = HttpRequest.newBuilder(owner.origin("http").resolve("/" + PATH))

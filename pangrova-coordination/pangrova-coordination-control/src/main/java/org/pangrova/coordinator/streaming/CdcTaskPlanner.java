@@ -40,11 +40,16 @@ public final class CdcTaskPlanner {
      * Each task keeps its existing resource grant and per-task range limit. Eight tasks is a
      * conservative maximum for one commit; it is not an asserted throughput optimum.
      */
-    public record BatchWindow(int maxTasks, Optional<TopicPartitionOffset> startAfter) {
+    public record BatchWindow(int maxTasks, Optional<TopicPartitionOffset> startAfter, long maintenanceTerm) {
+        public BatchWindow(int maxTasks, Optional<TopicPartitionOffset> startAfter) {
+            this(maxTasks, startAfter, 0);
+        }
+
         private static final int MAX_TASKS_PER_PUBLICATION =
                 org.pangrova.persistence.query.api.commit.CdcPreparedExecution.MAX_TASKS;
 
         public BatchWindow {
+            if (maintenanceTerm < 0) throw new IllegalArgumentException("Invalid maintenance term");
             if (maxTasks <= 0 || maxTasks > MAX_TASKS_PER_PUBLICATION) {
                 throw new IllegalArgumentException("CDC publication task budget must be between 1 and 8");
             }
@@ -120,11 +125,9 @@ public final class CdcTaskPlanner {
             }
             batchLimit = Math.min(maxRecordsPerRange, batchLimit);
         }
-        source.requireCompleteCheckpoint(committedOffsets);
-        var admitted = selectWindow(partitions, committedOffsets, batchLimit, maxRecordsPerRange,
-                remainingRanges, window.startAfter());
-        CdcRangeAllocator allocator = new CdcRangeAllocator(admitted.starts(), admitted.ends(), maxRecordsPerRange);
-        List<List<CdcTaskRange>> grouped = allocator.tasks(rangesPerTask);
+        var admitted = planRanges(source, committedOffsets, batchLimit, maxRecordsPerRange,
+                remainingRanges, rangesPerTask, window.startAfter());
+        List<List<CdcTaskRange>> grouped = admitted.groups();
         List<TaskRequest> tasks = new ArrayList<>(grouped.size());
         for (int index = 0; index < grouped.size(); index++) {
             TaskAttemptId attempt = baseAttempt.toBuilder()
@@ -141,7 +144,37 @@ public final class CdcTaskPlanner {
         if (tasks.size() > window.maxTasks()) {
             throw new IllegalStateException("CDC plan exceeded its admitted task window");
         }
-        return new CdcTaskPlan(stream, tasks, admitted.starts(), admitted.ends(), inventory, admitted.lastSelected());
+        return new CdcTaskPlan(stream, tasks, admitted.starts(), admitted.ends(), inventory,
+                admitted.lastSelected(), window.maintenanceTerm());
+    }
+
+    /**
+     * Ordinary bounded source data ranges; choosing a window does not advance a checkpoint,
+     * reserve execution resources or grant any right to dispatch the resulting ranges.
+     */
+    public static RangeWindow planRanges(SourceOffsets source, Map<TopicPartitionOffset, Long> committedOffsets,
+            long batchLimit, long maxRecordsPerRange, int maxRanges, int rangesPerTask,
+            Optional<TopicPartitionOffset> startAfter) {
+        Objects.requireNonNull(source, "source");
+        Objects.requireNonNull(startAfter, "startAfter");
+        if (batchLimit <= 0 || maxRecordsPerRange <= 0 || maxRanges <= 0 || rangesPerTask <= 0) {
+            throw new IllegalArgumentException("CDC batch offset and range bounds must be positive");
+        }
+        source.requireCompleteCheckpoint(committedOffsets);
+        var selected = selectWindow(source.inventory().partitions(), committedOffsets,
+                batchLimit, maxRecordsPerRange, maxRanges, startAfter);
+        CdcRangeAllocator allocator = new CdcRangeAllocator(selected.starts(), selected.ends(), maxRecordsPerRange);
+        return new RangeWindow(selected.starts(), selected.ends(), allocator.tasks(rangesPerTask),
+                selected.lastSelected());
+    }
+
+    public record RangeWindow(Map<TopicPartitionOffset, Long> starts, Map<TopicPartitionOffset, Long> ends,
+            List<List<CdcTaskRange>> groups, Optional<TopicPartitionOffset> lastSelected) {
+        public RangeWindow {
+            starts = Map.copyOf(starts);
+            ends = Map.copyOf(ends);
+            groups = groups.stream().map(List::copyOf).toList();
+        }
     }
 
     private record AdmittedWindow(Map<TopicPartitionOffset, Long> starts, Map<TopicPartitionOffset, Long> ends,
@@ -303,13 +336,17 @@ public final class CdcTaskPlanner {
         private final String tenantId;
         private final String sourceFormat;
         private final long streamEpoch;
+        private final Optional<CdcSourceCommitIdentity.PublicationFence> publicationFence;
         private final CdcSourceCommitIdentity source;
         private final CdcSourceInventory exactInventory;
         private final Optional<TopicPartitionOffset> nextStartAfter;
 
         private CdcTaskPlan(StreamState stream, List<TaskRequest> tasks,
                 Map<TopicPartitionOffset, Long> starts, Map<TopicPartitionOffset, Long> admittedEnds,
-                CdcSourceInventory exactInventory, Optional<TopicPartitionOffset> nextStartAfter) {
+                CdcSourceInventory exactInventory, Optional<TopicPartitionOffset> nextStartAfter,
+                long maintenanceTerm) {
+            this.publicationFence = maintenanceTerm == 0 ? Optional.empty()
+                    : Optional.of(new CdcSourceCommitIdentity.PublicationFence(stream.epoch(), maintenanceTerm));
             this.nextStartAfter = Objects.requireNonNull(nextStartAfter, "window continuation");
             this.tasks = List.copyOf(tasks);
             this.tenantId = stream.tenantId();
@@ -361,7 +398,7 @@ public final class CdcTaskPlanner {
             var evidence = new CdcCommitEventTimeEvidence(stream.sourceFormat(), observed);
             var policy = qualifiedPolicy(stream, admitted, enrollment, afterStaging);
             return new CdcSourceCommitIdentity(admitted.streamId(), admitted.sourceEpoch(), admitted.ranges(),
-                    Optional.of(evidence), policy, admitted.physicalSource());
+                    Optional.of(evidence), policy, admitted.physicalSource(), publicationFence);
         }
 
         private Optional<CdcWatermarkPolicy> qualifiedPolicy(StreamState stream, CdcSourceCommitIdentity admitted,
@@ -401,6 +438,7 @@ public final class CdcTaskPlanner {
             if (source == null || committed == null || !source.streamId().equals(committed.streamId())
                     || !source.sourceEpoch().equals(committed.sourceEpoch())
                     || !source.ranges().equals(committed.ranges())
+                    || !publicationFence.equals(committed.fence())
                     || !source.physicalSource().equals(committed.physicalSource())
                     || committed.eventTimeEvidence().filter(evidence ->
                             !sourceFormat.equals(evidence.sourceFormat())).isPresent()

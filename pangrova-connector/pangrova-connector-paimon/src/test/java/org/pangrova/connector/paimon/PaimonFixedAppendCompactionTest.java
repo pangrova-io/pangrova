@@ -97,13 +97,24 @@ class PaimonFixedAppendCompactionTest {
             for (int i = 0; i < 3; i++) append(table, i);
             var parent = table.snapshotManager().latestSnapshot();
             var expected = rows(table);
+            var parentFiles = table.newSnapshotReader().withSnapshot(parent).read().dataSplits().stream()
+                    .flatMap(split -> split.dataFiles().stream()).toList();
+            assertThat(parentFiles).hasSize(12);
+            long parentBytes = parentFiles.stream().mapToLong(file -> file.fileSize()).sum();
             var summary = new PaimonProcedureExecutor(catalog, directory.resolve("dedicated-spill").toString())
                     .execute("compact", Map.of("arg0", "db.dedicated_append")).get(0);
             assertThat(summary.getLong("files_compacted")).isEqualTo(12);
             assertThat(summary.getLong("files_produced")).isEqualTo(4);
             var reopened = (FileStoreTable) catalog.getTable(id);
             assertThat(reopened.coreOptions().writeOnly()).isTrue();
-            assertThat(reopened.snapshotManager().latestSnapshot().id()).isEqualTo(parent.id() + 1);
+            var compacted = reopened.snapshotManager().latestSnapshot();
+            assertThat(compacted.id()).isEqualTo(parent.id() + 1);
+            var compactedFiles = reopened.newSnapshotReader().withSnapshot(compacted).read().dataSplits().stream()
+                    .flatMap(split -> split.dataFiles().stream()).toList();
+            assertThat(compactedFiles).hasSize(4);
+            long compactedBytes = compactedFiles.stream().mapToLong(file -> file.fileSize()).sum();
+            assertThat(summary.getLong("bytes_rewritten")).isEqualTo(parentBytes);
+            assertThat(summary.getLong("bytes_saved")).isEqualTo(parentBytes - compactedBytes);
             assertThat(rows(reopened)).isEqualTo(expected);
             assertThat(rows(reopened.copy(Map.of("scan.snapshot-id", Long.toString(parent.id())))))
                     .isEqualTo(expected);

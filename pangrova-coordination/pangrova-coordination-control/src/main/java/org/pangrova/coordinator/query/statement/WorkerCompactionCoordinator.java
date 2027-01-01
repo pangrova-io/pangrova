@@ -13,9 +13,6 @@ import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.persistence.query.api.state.QueryStateJournal;
-import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal;
-import org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAuthority;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.table.api.maintenance.CompactionPageAuthority;
@@ -40,8 +37,7 @@ public final class WorkerCompactionCoordinator {
     private final Clock clock;
 
     /** Prepares the durable stage route without changing the running report receiver. */
-    public WorkerCompactionCoordinator(TaskDispatcher transport, QueryStateJournal journal,
-            RecoveredTaskDrainJournal recovered, CompactionWorkerTaskAuthority authority,
+    public WorkerCompactionCoordinator(TaskDispatcher transport, CompactionStageJournal authority,
             CompactionPageAuthority pages, CoordinatorTaskTracker tracker, TaskStatusReceiver reports,
             WorkerSelector workers, WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants,
             LongSupplier controlEpoch, Clock clock) {
@@ -52,7 +48,7 @@ public final class WorkerCompactionCoordinator {
         Objects.requireNonNull(controlEpoch);
         this.clock = Objects.requireNonNull(clock);
         Objects.requireNonNull(reports);
-        var stages = new WorkerCompactionStageDispatcher(transport, journal, recovered, authority, tracker);
+        var stages = new WorkerCompactionStageDispatcher(transport, authority, tracker);
         reportRoute = progress ->
                 reports.setCompactionStageReports(new CompactionStageReports(tracker, stages, progress));
         // A bounded continuation shares one exact page authority for scheduling and publication.

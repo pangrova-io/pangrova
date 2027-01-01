@@ -1,8 +1,8 @@
 // Copyright (c) Pangrova contributors. All rights reserved.
 // Licensed under the Apache License, Version 2.0.
 
-#include "engine/plan/SubstraitProtocolVersion.h"
 #include "capabilities/artifact/ArtifactRetrievalPlanner.h"
+#include "engine/plan/SubstraitProtocolVersion.h"
 
 #include <algorithm>
 #include <array>
@@ -25,6 +25,7 @@
 #include "indexing/text/bm25/Bm25Analyzer.h"
 #include "indexing/text/bm25/Bm25CorpusStatsCache.h"
 #include "indexing/text/bm25/Bm25SegmentCache.h"
+#include "engine/resource/artifact/cache/ImmutableArtifactCache.h"
 #include "vector/VectorDistance.h"
 #include "vector/hnsw/HnswIndex.h"
 #include "vector/ivfpq/IvfPqIndex.h"

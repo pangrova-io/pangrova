@@ -90,7 +90,7 @@ class CatalogLifecycleTest extends PangrovaE2ETestBase {
         void createCatalog() {
             String catName = "test_cat_" + System.nanoTime();
             CatalogDdlGrantFixture.withCatalogLifecycleGrants(
-                    stateStoreDataSource(), authenticatedCatalogSession(CATALOG).getUser(),
+                    authenticatedCatalogSession(CATALOG).getUser(),
                     catName, () -> {
                         executeDdl("CREATE CATALOG " + catName
                                 + " WITH ('connector' = 'iceberg', "
@@ -112,7 +112,7 @@ class CatalogLifecycleTest extends PangrovaE2ETestBase {
         void alterPublishesOneRevisionAndDescribeOmitsConnectorProperties() {
             String catalog = "revised_" + System.nanoTime();
             CatalogDdlGrantFixture.withCatalogRevisionGrants(
-                    stateStoreDataSource(), authenticatedCatalogSession(CATALOG).getUser(), catalog, () -> {
+                    authenticatedCatalogSession(CATALOG).getUser(), catalog, () -> {
                         executeDdl("CREATE CATALOG " + catalog + " USING iceberg WITH ('warehouse' = '"
                                 + icebergWarehouse() + "')");
                         try {
@@ -125,8 +125,7 @@ class CatalogLifecycleTest extends PangrovaE2ETestBase {
                             assertThat(after.getString("provider")).isEqualTo("iceberg");
                             assertThat(after.getLong("revision")).isEqualTo(2L);
                             assertThat(after.toString()).doesNotContain("private-note", "client.note", "warehouse");
-                            var deployments = new org.pangrova.persistence.catalog.postgresql.catalog
-                                    .PostgresCatalogDeploymentRepository(stateStoreDataSource());
+                            var deployments = connectorDeployments();
                             var current = deployments.getCatalogDescriptor(catalog).orElseThrow();
                             assertThat(current.properties()).containsEntry("client.note", "private-note")
                                     .containsEntry("warehouse", icebergWarehouse().toString());
@@ -143,7 +142,7 @@ class CatalogLifecycleTest extends PangrovaE2ETestBase {
         void dropCatalog() {
             String catName = "test_cat_drop_" + System.nanoTime();
             CatalogDdlGrantFixture.withCatalogLifecycleGrants(
-                    stateStoreDataSource(), authenticatedCatalogSession(CATALOG).getUser(),
+                    authenticatedCatalogSession(CATALOG).getUser(),
                     catName, () -> {
                         executeDdl("CREATE CATALOG " + catName
                                 + " WITH ('connector' = 'iceberg', "

@@ -20,6 +20,7 @@ import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
 import org.pangrova.connector.api.metadata.ConnectorSplitSource;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
+import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.profile.StorageProfile;
@@ -41,6 +42,7 @@ import org.pangrova.protocol.v2.SystemTableSplitDetail;
 
 /** Reopen the accepted SDK closure and issue only exact version references to its physical manifests. */
 final class PaimonAcceptedManifestSource implements ConnectorSplitSource {
+    private final ConnectorSession session;
     private final PaimonServingCatalog host;
     private final PaimonAcceptedManifestReads.Input selection;
     private final SnapshotPinOwner owner;
@@ -51,8 +53,10 @@ final class PaimonAcceptedManifestSource implements ConnectorSplitSource {
     private int next;
     private boolean closed;
 
-    private PaimonAcceptedManifestSource(PaimonServingCatalog host, PaimonAcceptedManifestReads.Input selection,
-            SnapshotPinOwner owner, ConnectorQueryAuthority authority, SplitPlanningBudget budget) {
+    private PaimonAcceptedManifestSource(ConnectorSession session, PaimonServingCatalog host,
+            PaimonAcceptedManifestReads.Input selection, SnapshotPinOwner owner,
+            ConnectorQueryAuthority authority, SplitPlanningBudget budget) {
+        this.session = java.util.Objects.requireNonNull(session);
         this.host = host;
         this.selection = selection;
         this.owner = owner;
@@ -60,17 +64,18 @@ final class PaimonAcceptedManifestSource implements ConnectorSplitSource {
         this.budget = budget;
     }
 
-    static ConnectorSplitSource plan(PaimonServingCatalog host, PaimonAcceptedManifestReads.Input selection,
-            SnapshotPinOwner owner, ConnectorQueryAuthority authority, Map<String, String> config,
+    static ConnectorSplitSource plan(ConnectorSession session, PaimonServingCatalog host,
+            PaimonAcceptedManifestReads.Input selection, SnapshotPinOwner owner,
+            ConnectorQueryAuthority authority, Map<String, String> config,
             Function<StorageProfile, ObjectStoreAccessorProvider> providers, SplitPlanningBudget budget) {
-        var source = new PaimonAcceptedManifestSource(host, selection, owner, authority, budget);
+        var source = new PaimonAcceptedManifestSource(session, host, selection, owner, authority, budget);
         source.requireOwner();
         var publication = selection.boundary().publication();
-        var accepted = host.acceptedRequest(publication, owner);
+        var accepted = host.acceptedRequest(session, publication, owner);
         if (!publication.equals(accepted.accepted())) throw new IllegalStateException("Paimon metadata owner changed");
         var location = PaimonObjectStoreCatalog.retainedRoute(config, publication.root().scope().tableRoot());
         var members = publication.sdkMembers(
-                start -> host.members(publication, owner, start, PaimonRetainedFileRead.MAX_BATCH), source::checkpoint);
+                start -> host.members(session, publication, owner, start, PaimonRetainedFileRead.MAX_BATCH), source::checkpoint);
         try (var input = PaimonCatalogAppendSession.openManifestMetadata(accepted, members, location,
                 () -> providers.apply(location.profile()), source::reserve, source::checkpoint)) {
             if (members.hasNext()) throw new IOException("Incomplete Paimon metadata membership");
@@ -240,7 +245,7 @@ final class PaimonAcceptedManifestSource implements ConnectorSplitSource {
 
     private void requireOwner() {
         checkpoint();
-        host.validate(selection.boundary().publication(), owner);
+        host.validate(session, selection.boundary().publication(), owner);
         if (!host.supportsManifestMetadata(selection.boundary(), selection.kind())) {
             throw new SecurityException("Paimon metadata placement is no longer admitted");
         }

@@ -17,7 +17,6 @@ import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
@@ -66,10 +65,26 @@ public final class LanceRecordedCompactionDeployment {
         public Catalog(CatalogExecutionBinding catalog, String tenant, SourceCatalogDeclaration declaration,
                 ManagedSourceCatalog authority, Map<String, String> originalOptions,
                 LanceOrdinaryRewriteGroup.Profile profile) {
-            Objects.requireNonNull(catalog);
-            Objects.requireNonNull(declaration);
+            this(catalog, tenant, declaration, originalOptions,
+                    artifact -> artifact.recordedPlanner(declaration, authority, profile));
             Objects.requireNonNull(authority);
             Objects.requireNonNull(profile);
+        }
+
+        Catalog(CatalogExecutionBinding catalog, String tenant, SourceCatalogDeclaration declaration,
+                MetaLanceMaintenanceSource authority, Map<String, String> originalOptions,
+                LanceOrdinaryRewriteGroup.Profile profile) {
+            this(catalog, tenant, declaration, originalOptions,
+                    artifact -> artifact.recordedPlanner(declaration, authority, profile));
+            Objects.requireNonNull(authority);
+            Objects.requireNonNull(profile);
+        }
+
+        private Catalog(CatalogExecutionBinding catalog, String tenant, SourceCatalogDeclaration declaration,
+                Map<String, String> originalOptions,
+                Function<LanceCompactionPlanningArtifact, WorkerCompactionRunHost.RecordedPlanner> factory) {
+            Objects.requireNonNull(catalog);
+            Objects.requireNonNull(declaration);
             this.originalOptions = Map.copyOf(originalOptions);
             var id = declaration.deployment();
             if (tenant == null || tenant.isBlank() || !ConnectorFormat.LANCE.connectorId()
@@ -83,7 +98,7 @@ public final class LanceRecordedCompactionDeployment {
                 throw new IllegalArgumentException("Lance planner requires one exact qualified deployment and tenant");
             }
             scope = new CatalogTenant(catalog, tenant);
-            planner = artifact -> artifact.recordedPlanner(declaration, authority, profile);
+            planner = factory;
         }
 
         /** The resolved immutable options used by the planner constructor. */
@@ -116,7 +131,7 @@ public final class LanceRecordedCompactionDeployment {
         /**
          * Composes the planner and publisher from the existing Coordinator owners.
          * @param inventory installed connector service inventory
-         * @param journal live execution journal borrowed by the planner and publisher
+         * @param journal original planning and finalization task window authority
          * @param tasks existing task dispatcher
          * @param placement scheduler for the admitted worker set
          * @param liveWorkers current registered workers
@@ -124,7 +139,8 @@ public final class LanceRecordedCompactionDeployment {
          * @param originalOwner durable owner of each original planning run
          * @param originalGrants physical grants of the original publication
          */
-        public Runtime(ConnectorServiceAccess inventory, QueryStateJournal journal, TaskDispatcher tasks,
+        public Runtime(ConnectorServiceAccess inventory, LanceQualifiedFinalization.Journal journal,
+                TaskDispatcher tasks,
                 WorkerSelector placement, Supplier<List<WorkerInfo>> liveWorkers, LongSupplier controlEpoch,
                 Function<CompactionPlanningRequest, ExecutionAnchor> originalOwner,
                 LanceCompactionPlanningArtifact.GrantSource originalGrants) {
@@ -162,7 +178,7 @@ public final class LanceRecordedCompactionDeployment {
     record HostedCatalogs(org.pangrova.metadata.catalog.registry.CatalogRegistry catalog,
             org.pangrova.coordinator.metadata.PluginConnectorHandleFactory plugins,
             org.pangrova.security.api.secret.SecretResolver secrets,
-            Function<org.pangrova.metadata.api.catalog.CatalogDescriptor, Optional<ManagedSourceCatalog>> owner) {}
+            Function<org.pangrova.metadata.api.catalog.CatalogDescriptor, MetaLanceMaintenanceSource> owner) {}
 
     private record ResolvedCatalogs(List<Catalog> scopes, ConnectorServiceAccess inventory) {
         private ResolvedCatalogs {

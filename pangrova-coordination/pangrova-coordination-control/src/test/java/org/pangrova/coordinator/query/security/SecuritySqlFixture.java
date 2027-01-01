@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.security;
 
+import org.pangrova.coordinator.metadata.TestMetadataBootstrap;
+
 import org.pangrova.coordinator.materialization.PlanningMaterializations;
 import org.pangrova.planner.metadata.catalog.MetadataSchemaBuilder;
 
@@ -16,11 +18,10 @@ import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.coordinator.query.execution.security.SecurityPolicyApplier;
-import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
+import org.pangrova.coordinator.testinfra.TestCatalogDeployments;
 import org.pangrova.planner.analysis.PangrovaPlanner;
 import org.pangrova.planner.analysis.PlannerContext;
 import org.pangrova.planner.analysis.PlannedQuery;
@@ -39,27 +40,23 @@ import org.pangrova.security.mask.ColumnMaskingProcessor;
 import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
 import org.pangrova.security.api.rowfilter.RowPolicy;
 import org.pangrova.security.secret.resolution.SecretResolverRegistry;
-import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
-import org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore;
+import org.pangrova.testing.testkit.security.mask.InMemoryEnrichedColumnMaskStore;
+import org.pangrova.testing.testkit.security.policy.MutableGrantStore;
+import org.pangrova.testing.testkit.security.policy.InMemoryRoleStore;
+import org.pangrova.metadata.testinfra.CatalogPolicyRecords;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.coordinator.dynamictable.DurableDynamicTableResolver;
 import org.pangrova.coordinator.testinfra.DynamicTablePublicationFixtures;
 import org.pangrova.materialization.api.domain.InternalNamespace;
 import org.pangrova.planner.mv.DynamicTableRewriter;
-import javax.sql.DataSource;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import org.pangrova.persistence.catalog.postgresql.projection.PostgresTableProjectionRepository;
-import org.pangrova.persistence.workflow.postgresql.projection.PostgresMetadataProjectionTransactions;
-import org.pangrova.persistence.catalog.postgresql.synchronization.PostgresMetadataSyncRepository;
 
-/** Real catalog and durable authority for protected SQL compilation, not Native execution. */
+/** Iceberg catalog and mutable role policies for protected SQL compilation, not Native execution. */
 final class SecuritySqlFixture implements AutoCloseable {
     private static final Set<String> ROLES = Set.of("admin_role", "sales_team", "other_team", "us_team",
             "regional_team", "finance", "analysts", "role1", "admin_team", "no_access");
@@ -67,23 +64,21 @@ final class SecuritySqlFixture implements AutoCloseable {
     private final HadoopCatalog catalog;
     private final MetadataBootstrap metadata;
     private final PluginConnectorHandleFactory connectors;
-    private final JdbcGrantStore grants;
-    private final JdbcRowPolicyStore policies;
-    private final JdbcColumnMaskStore masks;
+    private final MutableGrantStore grants;
+    private final CatalogPolicyRecords policies;
+    private final InMemoryEnrichedColumnMaskStore masks;
     private final DynamicRbacAccessControl authority;
-    private final DataSource dataSource;
     private org.pangrova.connector.api.metadata.table.QualifiedTableName dynamicPhysical;
 
     SecuritySqlFixture(Path warehouse) throws Exception {
-        dataSource = SharedPostgresContainer.migratedDataSource("security_sql");
-        var roles = new JdbcRoleStore(dataSource);
+        var roles = new InMemoryRoleStore();
         for (String role : ROLES) {
             roles.createRole(Role.of(role));
             roles.mapGroupToRole(GroupRoleMapping.of(role, role));
         }
-        grants = new JdbcGrantStore(dataSource);
-        policies = new JdbcRowPolicyStore(dataSource);
-        masks = new JdbcColumnMaskStore(dataSource);
+        grants = new MutableGrantStore();
+        policies = new CatalogPolicyRecords();
+        masks = new InMemoryEnrichedColumnMaskStore();
         authority = new DynamicRbacAccessControl(grants, roles,
                 new RowLevelSecurityFilter(policies), new ColumnMaskingProcessor(masks));
         Configuration configuration = new Configuration();
@@ -93,14 +88,14 @@ final class SecuritySqlFixture implements AutoCloseable {
         for (String table : List.of("orders", "source_orders")) {
             catalog.createTable(TableIdentifier.of("default", table), ordersSchema());
         }
-        var store = new PostgresCatalogDeploymentRepository(dataSource);
+        var store = new TestCatalogDeployments();
         store.saveCatalogDescriptor(new CatalogDescriptor("default", CatalogType.CONNECTOR, "iceberg",
                 CatalogState.ACTIVE, Map.of("warehouse", warehouse.toString(), "type", "hadoop"), "", Set.of()));
         connectors = new PluginConnectorHandleFactory(getClass().getClassLoader(), new SecretResolverRegistry(),
                 descriptor -> Optional.empty());
-        metadata = MetadataBootstrap.initialize(memoryTableStores(), store, new PostgresTableProjectionRepository(dataSource), new PostgresMetadataProjectionTransactions(dataSource), new PostgresMetadataSyncRepository(dataSource), connectors);
+        metadata = TestMetadataBootstrap.connector(memoryTableStores(), store, connectors);
         var schema = new MetadataSchemaBuilder(
-                metadata.metadataService(), metadata.catalogRegistry())
+                TestMetadataBootstrap.metadataService(metadata), metadata.catalogRegistry())
                 .buildRootSchema(SessionContextConverter.toConnectorSession(
                 session("schema_reader", Set.of())));
         compiler = new SqlCompiler(new PangrovaPlanner(schema, List.of("default", "default")),
@@ -130,7 +125,7 @@ final class SecuritySqlFixture implements AutoCloseable {
         catalog.createTable(TableIdentifier.of(InternalNamespace.SCHEMA_NAME, dynamicPhysical.table()),
                 ordersSchema());
         var schema = new MetadataSchemaBuilder(
-                metadata.metadataService(), metadata.catalogRegistry())
+                TestMetadataBootstrap.metadataService(metadata), metadata.catalogRegistry())
                 .buildRootSchema(SessionContextConverter.toConnectorSession(
                 session("schema_reader", Set.of())));
         var rewrite = new DynamicTableRewriter(new DurableDynamicTableResolver(

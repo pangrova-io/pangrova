@@ -1124,7 +1124,7 @@ the exact projected Arrow schema of your source.
 
 ```python
 import pyarrow as pa
-from pangrova.integrations._input import InputSelection, ReadBudget, WorkerClientFactory
+from pangrova.integrations import InputSelection, ReadBudget, WorkerClientFactory
 from pangrova_ray import RayReadPlan, read_dataset, ORDINAL
 
 # Example projection contract: verify types, nullability and metadata

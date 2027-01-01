@@ -14,7 +14,10 @@ import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.coordinator.query.statement.WorkerCompactionAdmissionSelector;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergCompactionSuccessor;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.coordination.api.lease.LeaseEntry;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
 import org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat;
 import org.pangrova.protocol.v2.StageResourceGrant;
@@ -37,6 +40,24 @@ public final class IcebergCompactionCatalogs {
     private record Current(CatalogDescriptor descriptor, IcebergCompactionQualification qualification,
             SourceCatalogDeclaration declaration) {}
 
+    /** Already admitted original pages plus their publication owner, never a stage or redispatch capability. */
+    public record Reopened(IcebergCompactionAdmission.PublicationInput input,
+            IcebergCompactionAdmission.FinalAuthority authority, CompactionMaintenance.SettlementSource settlements) {
+        public Reopened {
+            requireNonNull(input);
+            requireNonNull(authority);
+            requireNonNull(settlements);
+        }
+    }
+
+    /** The catalog must bind both successor grants at settlement and publication commit. */
+    @FunctionalInterface
+    public interface Recovery {
+        Reopened reopen(CompactionPlanningRequest request, ExecutionAnchor claim, LeaseEntry lease,
+                Runnable checkpoint, IcebergCompactionAdmission.FinalPublicationVerifier verifier);
+    }
+
+    private final Optional<Recovery> recovery;
     private final Map<Key, IcebergCompactionQualification> scopes;
     private final Function<String, Optional<CatalogDescriptor>> currentCatalog;
     private final PluginConnectorHandleFactory plugins;
@@ -52,6 +73,18 @@ public final class IcebergCompactionCatalogs {
             BiFunction<SourceCatalogDeployment, IcebergCompactionAdmission.FinalPublicationVerifier,
                     IcebergCompactionAdmission.Provider> owner,
             Function<SourceCatalogDeployment, IcebergCompactionAdmission.WorkerAccess> stageOwner) {
+        this(scopes, currentCatalog, plugins, secrets, owner, stageOwner, Optional.empty());
+    }
+
+    /** Only the catalog host with an explicit successor authority may reopen recorded work. */
+    public IcebergCompactionCatalogs(List<IcebergCompactionQualification> scopes,
+            Function<String, Optional<CatalogDescriptor>> currentCatalog, PluginConnectorHandleFactory plugins,
+            SecretResolver secrets,
+            BiFunction<SourceCatalogDeployment, IcebergCompactionAdmission.FinalPublicationVerifier,
+                    IcebergCompactionAdmission.Provider> owner,
+            Function<SourceCatalogDeployment, IcebergCompactionAdmission.WorkerAccess> stageOwner,
+            Optional<Recovery> recovery) {
+        this.recovery = requireNonNull(recovery);
         this.scopes = scopes.stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
                 scope -> key(scope.catalog(), scope.tenant()), Function.identity()));
         this.currentCatalog = requireNonNull(currentCatalog);
@@ -59,6 +92,27 @@ public final class IcebergCompactionCatalogs {
         this.secrets = requireNonNull(secrets);
         this.owner = requireNonNull(owner);
         this.stageOwner = requireNonNull(stageOwner);
+    }
+
+    static IcebergCompactionCatalogs managed(List<IcebergCompactionQualification> scopes,
+            Function<String, Optional<CatalogDescriptor>> currentCatalog, PluginConnectorHandleFactory plugins,
+            SecretResolver secrets, MetaCompactionPages pages) {
+        Function<SourceCatalogDeployment, CatalogDescriptor> resolve = deployment ->
+                currentCatalog.apply(deployment.catalog()).filter(descriptor -> descriptor.state() == CatalogState.ACTIVE
+                        && descriptor.deploymentUse() == CatalogDeploymentUse.SERVING
+                        && deployment.equals(descriptor.sourceDeclaration().deployment()))
+                        .orElseThrow(() -> new IllegalStateException("Original Iceberg deployment changed"));
+        var runtime = pages.runtime();
+        return new IcebergCompactionCatalogs(scopes, currentCatalog, plugins, secrets,
+                (deployment, verifier) -> new MetaIcebergCompactionAuthority(runtime, resolve.apply(deployment),
+                        secrets, pages, requireNonNull(verifier)),
+                deployment -> new MetaIcebergCompactionAuthority(runtime, resolve.apply(deployment),
+                        secrets, pages, null)::openIssuedStage,
+                Optional.of((request, claim, lease, checkpoint, verifier) -> {
+                    var fence = new MetaCompactionObjectSession.Recovery(claim, lease, checkpoint);
+                    return new MetaIcebergCompactionAuthority(runtime, resolve.apply(request.deployment()),
+                            secrets, pages, requireNonNull(verifier), Optional.of(fence)).reopen(request);
+                }));
     }
 
     private static Key key(CatalogExecutionBinding binding, String tenant) {
@@ -119,22 +173,14 @@ public final class IcebergCompactionCatalogs {
 
     /** Narrow the existing deployment policy; its independent Worker resource grants remain required. */
     public WorkerCompactionRunHost.Policy policy(WorkerCompactionRunHost.Policy original) {
-        return policy(original, Optional.empty());
-    }
-
-    /** Enables settled publication only on the host that owns the durable recovery backend. */
-    public WorkerCompactionRunHost.Policy policy(WorkerCompactionRunHost.Policy original,
-            Optional<javax.sql.DataSource> recovery) {
-        return new QualifiedPolicy(original, recovery);
+        return new QualifiedPolicy(requireNonNull(original));
     }
 
     private final class QualifiedPolicy implements WorkerCompactionRunHost.Policy {
         private final WorkerCompactionRunHost.Policy original;
-        private final Optional<javax.sql.DataSource> recovery;
 
-        QualifiedPolicy(WorkerCompactionRunHost.Policy original, Optional<javax.sql.DataSource> recovery) {
+        QualifiedPolicy(WorkerCompactionRunHost.Policy original) {
             this.original = original;
-            this.recovery = recovery;
         }
 
         @Override public Optional<WorkerCompactionRunHost.SuccessorPublisher> successorPublisher(
@@ -143,18 +189,30 @@ public final class IcebergCompactionCatalogs {
                 return original.successorPublisher(target);
             }
             if (!qualifiesOriginalCompact(target)) return Optional.empty();
-            return recovery.map(data -> (request, claim, lease, checkpoint) -> {
+            return recovery.map(successor -> (request, claim, lease, checkpoint) -> {
                 checkpoint.run();
+                if (!target.qualifiesCatalog((catalog, tenant) -> request.catalog().equals(catalog)
+                        && request.tenant().equals(tenant)) || !request.table().equals(target.physical())
+                        || !request.run().tableId().equals(target.table().tableId())
+                        || !request.run().versionBefore().equals(target.version())
+                        || !request.run().runId().toString().equals(claim.executionId())
+                        || !lease.leaseKey().equals("table-maintenance:" + request.run().tableId())
+                        || lease.epoch() <= request.run().epoch() || lease.holderId().equals(request.run().holder())) {
+                    throw new SecurityException("Iceberg recovery differs from its original run or successor");
+                }
                 var fixed = current(request.catalog(), request.tenant());
                 fixed.qualification().metadata().requireWithin(request.budget());
                 var sdk = artifact(fixed, request.tenant());
-                var grant = new JdbcIcebergCompactionSuccessor.Grant(claim, lease.holderId(), lease.epoch());
-                var successor = new JdbcIcebergCompactionSuccessor(data, request, grant, checkpoint, sdk);
-                var input = successor.reopen(
-                        org.pangrova.persistence.workflow.postgresql.maintenance.JdbcCompactionWorkerAuthority
-                                ::settleIcebergTail);
+                var reopened = successor.reopen(request, claim, lease, checkpoint, sdk);
+                checkpoint.run();
+                if (!request.equals(reopened.input().request())
+                        || !request.deployment().equals(reopened.input().original().admission().parent()
+                                .plan().deployment())) {
+                    throw new SecurityException("Iceberg recovery returned another original publication");
+                }
                 try {
-                    return sdk.publish(successor, input, successor.settlements(input), checkpoint).publication();
+                    return sdk.publish(reopened.authority(), reopened.input(), reopened.settlements(),
+                            checkpoint).publication();
                 } catch (java.io.IOException failure) {
                     throw new java.io.UncheckedIOException(failure);
                 }

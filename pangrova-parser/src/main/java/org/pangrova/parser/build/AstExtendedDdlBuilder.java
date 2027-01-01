@@ -25,6 +25,7 @@ import org.pangrova.parser.api.ast.Expression;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.Query;
 import org.pangrova.parser.api.diagnostic.SourceLocation;
+import org.pangrova.parser.api.ast.statement.AlterAiModelStatement;
 import org.pangrova.parser.api.ast.statement.AlterDynamicTableAction;
 import org.pangrova.parser.api.ast.statement.AlterDynamicTableStatement;
 import org.pangrova.parser.api.ast.statement.AlterEmbeddingModelStatement;
@@ -38,6 +39,7 @@ import org.pangrova.parser.api.ast.statement.AlterVolumeAction;
 import org.pangrova.parser.api.ast.statement.AlterVolumeStatement;
 import org.pangrova.parser.api.ast.statement.BackfillColumnStatement;
 import org.pangrova.parser.api.ast.statement.CancelBackfillStatement;
+import org.pangrova.parser.api.ast.statement.CreateAiModelStatement;
 import org.pangrova.parser.api.ast.statement.CreateBranchStatement;
 import org.pangrova.parser.api.ast.statement.CreateEmbeddingModelStatement;
 import org.pangrova.parser.api.ast.statement.CreateIndexStatement;
@@ -590,6 +592,20 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
         return new ShowEmbeddingModelsStatement();
     }
     @Override
+    public CreateAiModelStatement visitCreateAiModel(
+            PangrovaSqlParser.CreateAiModelContext ctx) {
+        String modelName = parent.extractIdentifierText(ctx.modelName);
+        Map<String, String> properties = visitAiModelPropertyMap(ctx.aiModelPropertyList());
+        return new CreateAiModelStatement(modelName, properties);
+    }
+    @Override
+    public AlterAiModelStatement visitAlterAiModel(
+            PangrovaSqlParser.AlterAiModelContext ctx) {
+        String modelName = parent.extractIdentifierText(ctx.modelName);
+        Map<String, String> properties = visitAiModelPropertyMap(ctx.aiModelPropertyList());
+        return new AlterAiModelStatement(modelName, properties);
+    }
+    @Override
     public BackfillColumnStatement visitBackfillColumn(PangrovaSqlParser.BackfillColumnContext ctx) {
         Identifier tableName = parent.visitQualifiedName(ctx.tableName);
         String columnName = parent.extractIdentifierText(ctx.columnName);
@@ -923,6 +939,22 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
             if (props.putIfAbsent(key, value) != null) {
                 throw new IllegalArgumentException(
                         "Duplicate embedding model property: " + key);
+            }
+        }
+        return props;
+    }
+
+    private Map<String, String> visitAiModelPropertyMap(
+            PangrovaSqlParser.AiModelPropertyListContext ctx) {
+        Map<String, String> props = new LinkedHashMap<>();
+        for (PangrovaSqlParser.AiModelPropertyContext prop : ctx.aiModelProperty()) {
+            String key = parent.extractIdentifierText(prop.key);
+            String value = prop.value.getType() == PangrovaSqlParser.STRING_LITERAL
+                    ? AstDdlDmlBuilder.stripQuotes(prop.value.getText())
+                    : prop.value.getText();
+            if (props.putIfAbsent(key, value) != null) {
+                throw new IllegalArgumentException(
+                        "Duplicate AI model property: " + key);
             }
         }
         return props;

@@ -11,22 +11,29 @@ Stream syntax and dynamic-table syntax have different maturity boundaries.
 
 | Surface | Current wiring |
 |---|---|
-| Stream DDL | Registered when the streaming bootstrap supplies its executor |
-| CDC ingestion | COMBINED dispatches bounded `CDC_INGEST` tasks to Workers. MAINTENANCE stages the admitted ranges locally. Both roles journal the connector publication before acknowledging source offsets |
-| Continuous-query refresh | `CREATE CONTINUOUS QUERY ... REFRESH EVERY <interval>` creates a durable Dynamic Table whose full refresh is driven by the materialization schedule |
-| Dynamic-table DDL and lifecycle | Create/alter/drop/show/describe handlers are served by the unified materialization kernel when durable metadata publication is configured; refreshes execute Native CTAS and publish immutable generations |
-| Materialized-view DDL and lifecycle | The same kernel serves create/alter/refresh/drop/show/describe; published views are eligible for transparent query rewrite |
-| Materialization observability | `SHOW MATERIALIZATIONS`, refresh history, dependencies, and GC history project the durable kernel read model per tenant |
+| Stream DDL | Enabled on QUERY with streaming and an authenticated MetaServer SQL session |
+| CDC ingestion | The maintenance leader can assign a bounded Kafka range to a Worker for an append-only managed Iceberg table with an existing snapshot. Full recovery qualification is pending. |
+| Continuous-query refresh | On MetaServer, an accepted declaration records the target lag. It does not start a scheduled refresh. |
+| Dynamic tables and materialized views | MetaServer supports declarations, status, suspend/resume and non-cascading drop. A successful new declaration is pending its first refresh, not a published result. |
+| Manual refresh | A QUERY host with a managed writer accepts manual full refreshes for [eligible Iceberg views and dynamic tables](#refresh-materialized-view). |
+| Materialization observability | `SHOW MATERIALIZATIONS` reads declaration status. Use refresh history to trace manual attempts and published generations. See [Materialization observability](#materialization-observability). |
 
-Catalog publication and source offsets are not committed atomically. Do not infer
-exactly-once or effectively-once behavior, complete refresh, or failure recovery from
-these examples. See [Streaming Architecture](../architecture/streaming.md) for
+For a managed Iceberg stream, one MetaServer commit advances the catalog head,
+the original write receipt and the stream offsets. Kafka and object storage act
+outside that transaction. A successful CREATE records the definition. Verify
+publication and progress separately before relying on an ingest. See [Streaming Architecture](../architecture/streaming.md) for
 execution and recovery details.
 
 
 ## Stream DDL
 
 ### CREATE STREAM
+
+A creator needs current INSERT access to the target. Use a fully qualified
+target and a [protected definition provider](../architecture/streaming.md#stream-definitions-in-metaserver).
+The session owner can inspect, suspend, resume and drop the stream while that
+access remains current. Reusing the name after a drop creates a fresh checkpoint.
+Avoid inline credentials in SQL or source properties.
 
 ```sql
 CREATE STREAM IF NOT EXISTS clickstream_ingest
@@ -39,15 +46,19 @@ FORMAT 'debezium-json'
 INTO prod.analytics.events
 WITH (
   'batch_size' = '1000',
-  'cdc.write.privileges' = 'INSERT,UPDATE,DELETE'
+  'cdc.write.privileges' = 'INSERT'
 );
 ```
 
 <!-- behaviour: streaming.cdc-write-authority -->
 
-`cdc.write.privileges` is mandatory for a CDC target in either role. It must be an
-explicit comma-separated subset of `INSERT`, `UPDATE`, and `DELETE`; the
-Coordinator never infers write authority from the source format. Missing or
+Set `cdc.write.privileges` to `INSERT` for the managed Iceberg path.
+The creator needs current read access to the full input, INSERT permission
+and permission to alter the table at publication. A replacement table with
+the same name cannot inherit another table's published offsets.
+The declaration syntax also accepts comma-separated combinations of
+`INSERT`, `UPDATE` and `DELETE` for providers supporting those operations.
+The Coordinator never infers write authority from the source format. Missing or
 invalid actions fail before connector allocation. A decoded event outside the declared
 operation set fails the batch without catalog publication or offset advancement.
 A stream and its destination must declare the same target kind. The default
@@ -100,6 +111,17 @@ is still pending must be reopened at its recorded version and writer epoch.
 The successor checks the original evidence before acknowledging the Kafka
 offset. While that evidence remains unresolved, the stream cannot admit
 another batch.
+
+For an exact committed execution, MetaServer checks the current stream owner,
+table identity and permissions in the same read view. It reconstructs the
+publication digest from the original Worker results before returning the
+shard IDs, versions, writer epochs, row counts and request digests. This
+lookup issues no new publishing permission. A history listing omits these
+per-stage results. A missing or inconsistent result cannot serve as proof
+of a committed empty batch. The authorized event head identifies the original
+transaction object alongside its prepared manifest and any merged data.
+Readers must use the recorded version ID, length and SHA-256 digest for
+each object, even when the provider exposes a newer version under the key.
 
 When a batch finds incompatible target kinds, the Coordinator records
 `FAILED` on that stream revision before allocating a write. The committed
@@ -335,6 +357,13 @@ batch. Send `POST /v1/training-datasets/{catalog}/{schema}/{name}/versions/{vers
 with the single JSON field `manifestSha256` from the retained history response.
 The dataset version in the path identifies the freeze. The server resolves the
 source table, commit, storage versions and Workers. Extra fields are rejected.
+
+Enrollment, opening a stage, finding its successor and merging the base each
+require a separate authenticated request. The Coordinator records the action,
+tenant, dataset and version in the query journal through a request fingerprint.
+After publication the fingerprint also binds the exact manifest. A stage read
+cannot authorize a merge. The merge requires access to every event column and
+permission to alter the source table.
 
 On success the response includes `executionId`, `baseVersion` (2),
 `publishedVersion` (3) and `rows`. Keep the execution ID for reconciliation.
@@ -657,8 +686,10 @@ progress. Java `catalogMetadata().describeStream(name, timeout)` and Python
 
 ## Dynamic Table
 
-**Status: Dynamic Table DDL and refresh are served by the unified materialization
-kernel when durable metadata publication is configured.** Every published
+**MetaServer:** An accepted new declaration is pending its initial refresh.
+For current SQL availability, see [Current execution status](#current-execution-status).
+The refresh and scheduling examples below describe the materialization kernel contract,
+not an end-to-end execution path on MetaServer. Every published
 generation is immutable; refresh reserves a durable attempt, executes through
 the Native execution path, and publishes through the kernel head. Names must be
 unquoted `catalog.schema.table` identifiers. `CREATE ... WAREHOUSE` and
@@ -680,8 +711,9 @@ AS SELECT * FROM catalog.schema.orders WHERE status = 'ACTIVE';
 ```
 
 A continuous query is created as a Dynamic Table whose target lag is the
-`REFRESH EVERY` interval. Creation bootstraps a full generation; the durable
-materialization scheduler claims it when due. After a successful scheduled
+`REFRESH EVERY` interval. On MetaServer this records a supported declaration;
+it does not start the scheduler or publish a generation. In the kernel's full
+refresh lifecycle, creation bootstraps a generation and the scheduler claims it when due. After a successful scheduled
 refresh, the next deadline is its durable publication time plus the interval.
 This is a scheduling target, not a guaranteed execution interval. The default
 remains `FULL`. A single replay-safe current Iceberg projection/filter on an official
@@ -707,7 +739,16 @@ alone never implies eligible event-time progress.
 
 ### CREATE DYNAMIC TABLE
 
-`TARGET_LAG` is optional. Omitting it creates a manual object: the kernel
+`TARGET_LAG` is optional. On MetaServer, a positive lag alone leaves the
+schedule suspended with no next due time. A successful
+`ALTER DYNAMIC TABLE name SET TARGET_LAG = 'PT2M'` updates the objective
+for the current object incarnation. The accepted lag must be a positive
+whole number of milliseconds no greater than 365 days. The update preserves
+the current generation and the suspended flag. It does not dispatch work.
+The same limits apply to materialized views.
+
+In the kernel scheduling contract,
+omitting it creates a manual object: the kernel
 persists a disabled schedule and only `REFRESH` (or
 `ALTER ... REFRESH`) advances the published head. A positive lag such as
 `'15 minutes'` creates a durable active schedule; `PT0S` is rejected because a
@@ -984,8 +1025,18 @@ DESCRIBE DYNAMIC TABLE prod.analytics.daily_revenue_summary;
 
 ## Materialized View
 
-**Status: Materialized View DDL, refresh, and transparent query rewrite are
-served by the unified materialization kernel.** A materialized view is a kernel
+MetaServer records the tenant’s committed publication revision when it
+grants a query execution. The revision is zero before the tenant’s first
+publication. A retry of the same grant returns the original revision.
+Materialization directory and history reads require an exact match and
+current access to the requested objects. If a publication changes the
+revision before a read, submit a new statement to obtain a fresh grant.
+A missing revision cannot authorize a read.
+
+On MetaServer, declaring a view records its protected definition. It does
+not publish a generation or enable query rewrite. The dedicated manual
+refresh path is described under [REFRESH MATERIALIZED VIEW](#refresh-materialized-view).
+The lifecycle below describes the kernel contract. A materialized view is a kernel
 object with the same durable guarantees as a dynamic table: reserved attempts,
 immutable published generations, reader pins, and fenced GC. The difference is
 the optimization contract, not the storage path: a published view is eligible
@@ -1010,7 +1061,8 @@ WHERE status = 'completed'
 GROUP BY CAST(order_date AS DATE);
 ```
 
-`CREATE` publishes the first generation. `TARGET_LAG`, `REFRESH_MODE`, and
+In the full refresh lifecycle, `CREATE` publishes the first generation; on
+MetaServer it records the supported declaration only. `TARGET_LAG`, `REFRESH_MODE`, and
 `INCREMENTAL_STRATEGY` follow the dynamic-table contract: omitting `TARGET_LAG`
 means manual refresh, `SNAPSHOT`/`FULL` recomputes the full definition,
 `AUTO`/`INCREMENTAL` requires a proven incremental change set and fails closed
@@ -1026,8 +1078,9 @@ CREATE MATERIALIZED VIEW IF NOT EXISTS prod.analytics.daily_revenue_mv
 AS SELECT ...;
 ```
 
-`OR REPLACE` stores a new definition revision and immediately forces a full
-refresh. The previous published generation stays readable until the replacement
+MetaServer rejects `OR REPLACE` with `MATERIALIZATION-0007`. In the full
+replacement lifecycle, `OR REPLACE` stores a new definition revision and forces
+a full refresh. The previous published generation stays readable until the replacement
 publishes, so a failed replacement never exposes partial data; retrying the same
 command resumes the pending publication. A replacement reserved while
 the object is suspended keeps the new published generation suspended; only an
@@ -1069,7 +1122,24 @@ REPLACE`, which records a new revision and publishes it atomically.
 REFRESH MATERIALIZED VIEW prod.analytics.daily_revenue_mv;
 ```
 
-Equivalent to `ALTER ... REFRESH`; both reserve a manual attempt.
+On a MetaServer QUERY host with a managed writer, use either
+`REFRESH MATERIALIZED VIEW name` or `ALTER MATERIALIZED VIEW name REFRESH`
+for a manual full refresh. For a dynamic table use
+`ALTER DYNAMIC TABLE name REFRESH`. Select full or snapshot refresh mode.
+The declaration resolves unqualified source names using that session’s
+catalog and schema. Later refreshes check the original fully qualified
+name, catalog incarnation and table UUID even if the caller changes defaults.
+
+The supported input is an unfiltered identity projection over one managed
+Iceberg table in the same catalog, with a single eligible Parquet split.
+Use the original authenticated SQL session owner and groups. The host
+checks the source identity, permissions and current definition before
+reserving private metadata for the Worker. A suspended view cannot refresh.
+
+The reserved table is private to that execution. It cannot be listed or
+queried directly. Only a successful native commit publishes the generation.
+Check the generation and publication time with `SHOW MATERIALIZATIONS`.
+A host without a managed writer returns `MATERIALIZATION-0007`.
 
 ### DROP MATERIALIZED VIEW
 
@@ -1102,9 +1172,37 @@ DESCRIBE MATERIALIZED VIEW prod.analytics.daily_revenue_mv;
 
 ## Materialization Observability
 
-These read-only surfaces project the durable kernel state for both dynamic
-tables and materialized views. Every statement is tenant-scoped and served from
-metadata; no physical generation is opened and no definition is recompiled.
+Use `SHOW MATERIALIZATIONS` to inspect visible declarations. A row can exist
+before the first publication; it does not establish that a refresh ran.
+A successful empty status result is different from a failed history request.
+
+Use `SHOW MATERIALIZATION REFRESH HISTORY` to inspect up to 1,000 visible
+attempts in the current tenant. The optional `FOR` clause selects one current
+declaration. Recreating an object with the same name gives it a separate
+history. The result is ordered by creation time, newest first, then by attempt
+ID in descending byte order.
+
+A manual full refresh enters `BUILDING` when MetaServer records the candidate.
+This status alone cannot establish that a Worker is still running. Once the
+native commit publishes a generation, the same attempt becomes `PUBLISHED`
+and its `attempt_id` identifies that generation. A newer publication preserves
+earlier attempts. A declaration without attempts returns zero rows.
+
+When a newer generation supersedes a published one, MetaServer records a
+`DEFER` decision in state `PENDING` for the predecessor in the same commit.
+`SHOW MATERIALIZATION GC HISTORY` lists up to 1,000 of these decisions, newest
+first, for current visible declarations. Dropping the object archives its
+final generation for retention review. A new declaration cannot read the
+old decisions by reusing the name.
+
+After at least 24 hours, the maintenance leader can request removal of
+private Iceberg metadata on S3. MetaServer checks the original writer's
+terminal record, reader and source holds, dependencies and exact object
+versions. `COLLECT` with `PENDING` means that at least one removal still
+needs confirmation. `COLLECT` with `APPLIED` confirms absence of both
+metadata versions. Data files and shared artifacts remain retained.
+Use `SHOW MATERIALIZATION DEPENDENCIES` to inspect the visible dependency
+edges for the current declarations.
 
 ```sql
 SHOW MATERIALIZATIONS;
@@ -1131,7 +1229,11 @@ projection from one fresh metadata snapshot. The logical name column is
 `dt_name`, `mv_name`, or `name`, respectively. The kind-specific commands
 show only readable publications; `SHOW MATERIALIZATIONS` also shows objects
 without one. A suspended object remains readable when its previous publication
-is valid.
+is valid. On MetaServer, an authenticated declaration can appear in
+`SHOW MATERIALIZATIONS` before its first publication. A target lag without
+an admitted schedule remains suspended and has no next due time. After
+publication, the status shows the verified generation and the publication
+time. A manual publication does not set the last scheduled success time.
 
 | Group | Fields |
 | --- | --- |
@@ -1158,7 +1260,9 @@ by themselves establish that source snapshots are current. Schedule
 come from creation or a manual refresh.
 
 Listings do not open every source: they report `NOT_OBSERVED` with a null
-observation time. An explicit `DESCRIBE DYNAMIC TABLE` or
+observation time. MetaServer uses this same projection for `DESCRIBE`: it
+does not sample the source. With source observation implemented, an explicit
+`DESCRIBE DYNAMIC TABLE` or
 `DESCRIBE MATERIALIZED VIEW` can report `CURRENT` (the original exact
 published source is still the current selected source) or `CHANGED` (a
 different exact current source was observed with the same definition, schema
@@ -1177,7 +1281,13 @@ value. This status does not enable a new incremental execution strategy or
 relax the existing Native execution gates.
 
 
-The four commands require materialization authorization to be configured. Listings show objects the current principal can read. A dependency is visible when the principal can read both endpoints. A scoped request checks access to the named object before reading its history. Refresh and GC history examine the most recent 1000 rows per tenant or scoped object and return the visible rows from that window.
+The read-model contract requires materialization authorization. Listings show
+objects the current principal can read. A dependency is visible only when the
+principal can read both endpoints. A scoped request checks access to the named
+object before reading its history. MetaServer selects attempts against the same
+authorized declarations, catalog identities and source permissions used by
+the directory read. An expired observation or authorization change fails
+the request.
 
 ## Downstream Refresh
 

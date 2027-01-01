@@ -23,11 +23,29 @@ public class ColumnTagService {
 
     private final java.util.function.Function<org.pangrova.connector.api.metadata.table.QualifiedTableName,
             java.util.UUID> tableIdentities;
+    private final boolean cacheTags;
 
     /** Names are resolved through the authoritative control plane, never an event-built name cache. */
     public ColumnTagService(java.util.function.Function<
             org.pangrova.connector.api.metadata.table.QualifiedTableName, java.util.UUID> tableIdentities) {
+        this(tableIdentities, true);
+    }
+
+    private ColumnTagService(java.util.function.Function<
+            org.pangrova.connector.api.metadata.table.QualifiedTableName, java.util.UUID> tableIdentities,
+            boolean cacheTags) {
         this.tableIdentities = java.util.Objects.requireNonNull(tableIdentities, "tableIdentities");
+        this.cacheTags = cacheTags;
+    }
+
+    /**
+     * Event fan-out only. Production readers consume the authoritative Meta tag owner,
+     * so no second in-memory tag store is created for notifications.
+     */
+    public static ColumnTagService listenerOnly() {
+        return new ColumnTagService(table -> {
+            throw new IllegalStateException("Listener-only tag events use the captured table identity");
+        }, false);
     }
 
     private java.util.UUID identity(String catalog, String schema, String table) {
@@ -39,6 +57,9 @@ public class ColumnTagService {
     private final Map<String, Map<String, String>> tagStore = new ConcurrentHashMap<>();
 
     public Map<String, String> getTags(String catalog, String schema, String table, String columnName) {
+        if (!cacheTags) {
+            throw new UnsupportedOperationException("Listener-only tag service has no tag storage");
+        }
         Map<String, String> tags = tagStore.get(identity(catalog, schema, table) + ":" + columnName);
         return tags != null ? tags : Map.of();
     }
@@ -85,12 +106,14 @@ public class ColumnTagService {
         checkNotNull(newValue, "newValue must not be null for assignment");
 
         String key = java.util.Objects.requireNonNull(tableId, "tableId") + ":" + columnName;
-        tagStore.compute(key, (ignored, existing) -> {
-            var updated = existing == null ? new java.util.HashMap<String, String>()
-                    : new java.util.HashMap<>(existing);
-            updated.put(tagKey, newValue);
-            return Map.copyOf(updated);
-        });
+        if (cacheTags) {
+            tagStore.compute(key, (ignored, existing) -> {
+                var updated = existing == null ? new java.util.HashMap<String, String>()
+                        : new java.util.HashMap<>(existing);
+                updated.put(tagKey, newValue);
+                return Map.copyOf(updated);
+            });
+        }
         TagChangedEvent event = new TagChangedEvent(catalog, schema, table, columnName,
                 tagKey, oldValue, newValue, tableId);
         LOG.info("event=tag_assigned catalog={} schema={} table={} column={} tagKey={} newValue={}",
@@ -124,15 +147,31 @@ public class ColumnTagService {
         checkNotNull(oldValue, "oldValue must not be null for removal");
 
         String key = java.util.Objects.requireNonNull(tableId, "tableId") + ":" + columnName;
-        tagStore.computeIfPresent(key, (ignored, existing) -> {
-            var remaining = new java.util.HashMap<>(existing);
-            remaining.remove(tagKey);
-            return remaining.isEmpty() ? null : Map.copyOf(remaining);
-        });
+        if (cacheTags) {
+            tagStore.computeIfPresent(key, (ignored, existing) -> {
+                var remaining = new java.util.HashMap<>(existing);
+                remaining.remove(tagKey);
+                return remaining.isEmpty() ? null : Map.copyOf(remaining);
+            });
+        }
         TagChangedEvent event = new TagChangedEvent(catalog, schema, table, columnName,
                 tagKey, oldValue, null, tableId);
         LOG.info("event=tag_removed catalog={} schema={} table={} column={} tagKey={} oldValue={}",
                 catalog, schema, table, columnName, tagKey, oldValue);
+        dispatchEvent(event);
+    }
+
+    /** Publishes a table-scoped tag observation through the same listener fanout. */
+    public void publishTableTag(java.util.UUID tableId, String catalog, String schema, String table,
+            String tagKey, String oldValue, String newValue) {
+        checkNotNull(catalog, "catalog must not be null");
+        checkNotNull(schema, "schema must not be null");
+        checkNotNull(table, "table must not be null");
+        checkNotNull(tagKey, "tagKey must not be null");
+        TagChangedEvent event = new TagChangedEvent(catalog, schema, table, null,
+                tagKey, oldValue, newValue, java.util.Objects.requireNonNull(tableId, "tableId"));
+        LOG.info("event=table_tag_changed catalog={} schema={} table={} tagKey={} newValue={}",
+                catalog, schema, table, tagKey, newValue);
         dispatchEvent(event);
     }
 

@@ -23,10 +23,35 @@ class InMemoryCoordinatorRegistryTest {
     }
 
     @Test
+    void registrationMutationsAreConditionalOnTheCallerIncarnation() {
+        long now = System.currentTimeMillis();
+        registry.register(new CoordinatorSnapshot("node", "a", 8080, "LEADER", 7, now, now, -1, "first"));
+        assertThat(registry.updateLastProcessedInvalidationId("node", "first", 72)).isTrue();
+        var next = new CoordinatorSnapshot("node", "b", 9090, "STANDBY", 8, now - 5000, now, -1, "second");
+        registry.register(next);
+        assertThat(registry.heartbeat("node", "first")).isFalse();
+        assertThat(registry.updateRole("node", "first", CoordinatorRole.LEADER, 9)).isFalse();
+        assertThat(registry.updateLastProcessedInvalidationId("node", "first", 73)).isFalse();
+        assertThat(registry.unregister("node", "first")).isFalse();
+        assertThat(registry.unregister("node", null)).isFalse();
+        assertThat(registry.getCoordinator("node")).contains(next.withInvalidationProgress(72));
+        assertThat(registry.heartbeat("node", "second")).isTrue();
+        assertThat(registry.updateRole("node", "second", CoordinatorRole.LEADER, 10)).isTrue();
+        var current = registry.getCoordinator("node").orElseThrow();
+        assertThat(current.epoch()).isEqualTo(10);
+        assertThat(current.role()).isEqualTo("LEADER");
+        assertThat(current.registeredAtMs()).isEqualTo(now);
+        assertThat(current.lastHeartbeatMs()).isGreaterThan(next.lastHeartbeatMs());
+        assertThat(current.lastProcessedInvalidationId()).isEqualTo(72);
+        assertThat(registry.unregister("node", "second")).isTrue();
+        assertThat(registry.unregister("node", "second")).isFalse();
+    }
+
+    @Test
     void reregisterUpdatesMembershipAndRetainsTheLastReportedWatermark() {
         long now = System.currentTimeMillis();
         registry.register(new CoordinatorSnapshot("self", "old-host", 8080, "STANDBY", 1, now, now));
-        registry.updateLastProcessedInvalidationId("self", 181);
+        registry.updateLastProcessedInvalidationId("self", null, 181);
         registry.register(new CoordinatorSnapshot("self", "new-host", 9090, "STANDBY", 2, now + 1, now + 1));
         var current = registry.getCoordinator("self").orElseThrow();
         assertThat(current.host()).isEqualTo("new-host");
@@ -61,7 +86,7 @@ class InMemoryCoordinatorRegistryTest {
                 "c1", "host-a", 8080, "STANDBY", 5L, now - 5000, now - 60_000, -1L, "instance-c1");
         registry.register(c);
 
-        registry.heartbeat("c1");
+        registry.heartbeat("c1", "instance-c1");
 
         CoordinatorSnapshot updated = registry.getCoordinator("c1").orElseThrow();
         // timestamp updated
@@ -78,7 +103,7 @@ class InMemoryCoordinatorRegistryTest {
 
     @Test
     void heartbeatForUnregisteredCoordinatorIsNoOp() {
-        registry.heartbeat("unknown");
+        registry.heartbeat("unknown", null);
 
         assertThat(registry.getCoordinator("unknown")).isEmpty();
         assertThat(registry.coordinatorCount()).isZero();
@@ -87,7 +112,7 @@ class InMemoryCoordinatorRegistryTest {
     @Test
     void unregisterRemovesCoordinator() {
         registry.register(coordinator("c1", "STANDBY", System.currentTimeMillis()));
-        registry.unregister("c1");
+        registry.unregister("c1", null);
 
         assertThat(registry.getCoordinator("c1")).isEmpty();
         assertThat(registry.coordinatorCount()).isZero();
@@ -95,7 +120,7 @@ class InMemoryCoordinatorRegistryTest {
 
     @Test
     void unregisterUnknownCoordinatorIsNoOp() {
-        registry.unregister("ghost");
+        registry.unregister("ghost", null);
 
         assertThat(registry.coordinatorCount()).isZero();
     }
@@ -105,7 +130,7 @@ class InMemoryCoordinatorRegistryTest {
         long now = System.currentTimeMillis();
         registry.register(coordinator("c1", "STANDBY", now));
 
-        registry.updateRole("c1", CoordinatorRole.LEADER);
+        registry.updateRole("c1", null, CoordinatorRole.LEADER, 1L);
 
         CoordinatorSnapshot updated = registry.getCoordinator("c1").orElseThrow();
         assertThat(updated.role()).isEqualTo("LEADER");
@@ -113,7 +138,7 @@ class InMemoryCoordinatorRegistryTest {
 
     @Test
     void updateRoleForUnregisteredIsNoOp() {
-        registry.updateRole("ghost", CoordinatorRole.LEADER);
+        registry.updateRole("ghost", null, CoordinatorRole.LEADER, 1L);
 
         assertThat(registry.coordinatorCount()).isZero();
     }
@@ -124,8 +149,8 @@ class InMemoryCoordinatorRegistryTest {
         registry.register(coordinator("c1", "LEADER", now));
         registry.register(coordinator("c2", "STANDBY", now));
 
-        assertThat(registry.getLeader()).isPresent();
-        assertThat(registry.getLeader().get().coordinatorId()).isEqualTo("c1");
+        assertThat(registry.liveLeaderRegistration("c1", 1L)).isPresent();
+        assertThat(registry.liveLeaderRegistration("c1", 1L).get().coordinatorId()).isEqualTo("c1");
     }
 
     @Test
@@ -134,7 +159,7 @@ class InMemoryCoordinatorRegistryTest {
         registry.register(coordinator("c1", "STANDBY", now));
         registry.register(coordinator("c2", "STANDBY", now));
 
-        assertThat(registry.getLeader()).isEmpty();
+        assertThat(registry.liveLeaderRegistration("c1", 1L)).isEmpty();
     }
 
     @Test

@@ -42,6 +42,12 @@ public final class IcebergPageSink extends AbstractIcebergPageSink {
         this.typedEmptyCompletion = false;
     }
 
+    /** One signed foreground task may own one independently reserved output per actual SDK partition. */
+    public IcebergPageSink(IcebergWriteContext ctx,org.pangrova.protocol.catalog.IcebergIssuedWrite allocation) {
+        super(IcebergWriteContext.issuedPartitions(ctx,allocation));
+        this.typedEmptyCompletion=false;
+    }
+
     @Override
     protected byte[] collectCommitMetadata() {
         if (partitioned) {

@@ -11,7 +11,7 @@ import org.pangrova.coordinator.feature.TrainingDatasetStatementService;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement;
 import org.pangrova.parser.api.ast.statement.PublishTrainingDatasetStatement;
-import org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.query.api.session.QuerySession;
 
 import java.nio.charset.StandardCharsets;
@@ -30,7 +30,7 @@ final class DatasetStageReviewedRevisionAssertions {
 
     record WithdrawnStageRelease(Key key, ObjectNode definition, DatasetExternalMediaManifest root) {}
 
-    static void verify(TrainingDatasetStatementService service, JdbcTrainingDatasetLifecycleStore store,
+    static void verify(TrainingDatasetStatementService service, TrainingDatasetLifecycleStore store,
             QuerySession caller, S3SdkWireFixture.Session storage, DatasetStageDerivationFixture.OutputStage output,
             Identifier name, RetainedFeedbackInput input, WithdrawnStageRelease withdrawn) {
         var withdrawal = input.lastReview();

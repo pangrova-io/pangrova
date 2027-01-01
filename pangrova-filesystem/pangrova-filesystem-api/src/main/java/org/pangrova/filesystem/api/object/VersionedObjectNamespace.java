@@ -36,6 +36,27 @@ public interface VersionedObjectNamespace extends AutoCloseable {
     Page firstPage(String relativeDirectory, int limit);
 
     /**
+     * Reconcile a new allocation with provider-enforced exclusive write custody and complete
+     * version/multipart history. Neither a bucket listing nor an observed object checksum
+     * alone grants this capability. This operation cannot install authority or modify storage.
+     */
+    default void observeFreshAllocation(FreshAllocation expected, List<org.pangrova.common.file.ExactObjectRevision> originals, Runnable requireCurrent) {
+        throw new UnsupportedOperationException("Independent native provider ownership observation unavailable");
+    }
+
+    /** Signed allocation inputs, never credentials or an authorization decision. */
+    record FreshAllocation(String root, String providerScopeSha256, String account, String writer,
+            String observer, String providerPolicySha256) {
+        public FreshAllocation {
+            if (root == null || root.isBlank() || writer == null || writer.isBlank() || observer == null || observer.isBlank() || observer.equals(writer) || account == null || account.isBlank()) {
+                throw new IllegalArgumentException("Incomplete original provider allocation");
+            }
+            org.pangrova.common.crypto.Sha256Digests.requireSha256(providerScopeSha256, "allocation scope");
+            org.pangrova.common.crypto.Sha256Digests.requireSha256(providerPolicySha256, "original provider policy");
+        }
+    }
+
+    /**
      * Delete only addressed entries inside the caller's retired directory. All writers must be
      * durably fenced before calling: the literal "null" slot can be mutable on suspended buckets.
      * This directory retirement primitive is not exact-generation reclamation for shared objects.

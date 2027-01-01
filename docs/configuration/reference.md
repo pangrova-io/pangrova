@@ -25,10 +25,13 @@ Role and shared options are declared in `org.pangrova.config.constants`. Domain-
 | `coordinator.shuffle.endpoints` | `""` | Comma-separated `host:port`; required for `REMOTE` |
 | `coordinator.worker.heartbeat-timeout` | `"30s"` | Worker liveness timeout |
 | `coordinator.worker.max-retry` | `3` | Task dispatch retries per worker |
-| `metadata.enabled` | `true` | Enable the metadata module |
-| `metadata.jdbc-url` | — | Metadata catalog JDBC store |
 | `metadata.cache.l1-max-size` | `10000` | L1 metadata cache entries |
 | `metadata.cache.l1-ttl` | `"60s"` | L1 metadata cache TTL |
+| `meta.client.*` | — | Coordinator Meta hard membership, authoritative Worker discovery and dedicated AuthenticationIssuer/QueryJournalProvider TLS material; see [Coordinator Meta mode](coordinator.md#meta-mode) |
+| `meta.client.coordinator.enrollment-ready-directory` | — | Required directory for the [Coordinator enrollment signal](coordinator.md#meta-mode) in Meta mode |
+| `meta.query-journal-provider.storage.*` | — | Exact versioned QueryJournalProvider object route for immutable accepted query journal events in Meta mode; see [Coordinator Meta mode](coordinator.md#meta-mode) |
+| `meta.catalog-config-provider.storage.*` | — | Exact versioned catalog config provider route for verified Meta baseline descriptors; see [Coordinator Meta mode](coordinator.md#meta-mode) |
+| `meta.source-frame-provider.storage.*` | — | Exact versioned source frame provider route for original SourceAuthority task selection; see [Coordinator Meta mode](coordinator.md#meta-mode) |
 
 ## YAML Keys — Worker (`worker.yml`)
 
@@ -39,6 +42,7 @@ Role and shared options are declared in `org.pangrova.config.constants`. Domain-
 | `worker.advertised-host` | — | Hostname advertised to the coordinator |
 | `worker.id` | `"worker-1"` | Unique worker identifier |
 | `worker.coordinator-url` | — | Coordinator URL to register with |
+| `meta.client.*` | — | Typed mTLS MetaServer connection and exact initial route; see [Worker Meta hard membership](worker.md#meta-hard-membership) |
 | `worker.heartbeat-interval` | `"10s"` | Heartbeat interval |
 | `worker.transport.port` | `0` | Arrow Flight port (`0` = auto-assign) |
 | `worker.transport.tls.enabled` | `false` | Require mutual TLS for Native data transport; required in distributed production |
@@ -96,9 +100,6 @@ Coordinator:
 
 | Property | Default | Description |
 |----------|---------|-------------|
-| `pangrova.coordination.lease.backend` | `jdbc` | Lease backend: `jdbc` / `zookeeper` |
-| `pangrova.coordination.lease.zookeeper.connectString` | — | ZK ensemble (zookeeper backend) |
-| `pangrova.coordination.lease.zookeeper.basePath` | `/pangrova/leases` | ZK lease parent znode |
 | `pangrova.http.max-requests-per-minute` | `100` | HTTP request rate limit |
 | `pangrova.index.basePath` | — | Legacy process-level fallback for `indexing.base-path`; prefer YAML/`PANGROVA_INDEX_BASE_PATH` |
 

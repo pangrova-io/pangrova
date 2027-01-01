@@ -1,12 +1,11 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
-import org.apache.iceberg.HasTableOperations;
-import org.apache.iceberg.catalog.Namespace;
-import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.StaticTableOperations;
+import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.data.Record;
+import org.pangrova.server.coordinator.bootstrap.MetaMaintenanceObservation;
 import org.apache.iceberg.data.parquet.GenericParquetReaders;
-import org.apache.iceberg.inmemory.InMemoryFileIO;
-import org.apache.iceberg.jdbc.JdbcCatalog;
 import org.apache.iceberg.parquet.Parquet;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -17,11 +16,6 @@ import org.pangrova.client.jdbc.exception.PangrovaSQLException;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.PangrovaErrorCode;
-import org.pangrova.connector.api.metadata.SourceTableKey;
-import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergOriginalWriteReads;
-import org.pangrova.protocol.catalog.IcebergOriginalWriteParent;
 import org.pangrova.server.coordinator.bootstrap.SdkCompactionFixtureManifest;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
@@ -37,7 +31,6 @@ import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Map;
-import java.util.OptionalLong;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -51,7 +44,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
     private static final String CREATE = "CREATE TABLE lake.db.docs (id BIGINT) WITH ('format-version'='2')";
 
     @Test
-    void issuedWritesMatchTheJdbcCatalogAndOriginalSdk(@TempDir Path reports) throws Exception {
+    void issuedWritesMatchMetaAndOriginalSdk(@TempDir Path reports) throws Exception {
         verifyInstalledFormats(reports, Fleet.ICEBERG);
     }
 
@@ -165,33 +158,30 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
         boolean mixed = fleet == Fleet.SHARED || fleet == Fleet.CONCURRENT;
         try (var minio = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
              var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
-            var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(minio);
+            var endpoint = fleet==Fleet.RTREE ? IndependentIndexCommitScope.startRetainedMinio(minio)
+                    : IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(minio);
             try {
                 configure.accept(processes);
                 processes.allowCatalog("lake", "db");
                 if (fleet == Fleet.INDEX || fleet == Fleet.RTREE) processes.configureIcebergScalarArtifacts();
-                if (mixed) processes.allowCatalog("keyed", "db");
+                if (mixed) {
+                    processes.allowCatalog("keyed", "db");
+                    processes.enablePaimonMinio();
+                }
                 processes.enableOrdinaryWriteReceipts();
+                Path crashDirectory = fleet == Fleet.RECOVERY || fleet == Fleet.FINAL_PAGE
+                        ? IcebergCompactionCoordinatorCrash.configure(processes) : null;
                 processes.startCoordinatorAndFirstWorker();
                 declareCatalog(processes, endpoint);
-                var db = processes.metadataDataSource();
-                var catalog = new PostgresCatalogDeploymentRepository(db).getCatalogDescriptor("lake")
-                        .orElseThrow().sourceDeclaration();
-                try (var sdk = new JdbcCatalog(ignored -> new InMemoryFileIO(), null, true)) {
-                    sdk.initialize("lake", catalog.properties());
-                    sdk.createNamespace(Namespace.of("db"));
-                }
-                // Ordinary Iceberg DDL is available without the issued-write role. It cannot
-                // mint the managed original write parent used by the new writer.
-                var reads = new JdbcIcebergOriginalWriteReads(db);
-                var ordinary = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "ordinary"));
+                processes.command("CREATE SCHEMA lake.db", ResultProtocol.GRPC_TLS);
+                Path icebergReport;
                 try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
                     sql.execute(CREATE.replace("db.docs", "db.ordinary"));
+                    var refusal = org.junit.jupiter.api.Assertions.assertThrows(java.sql.SQLException.class,
+                            () -> sql.execute("INSERT INTO lake.db.ordinary VALUES (1)"));
+                    assertThat(refusal.getMessage()).containsIgnoringCase("Iceberg");
+                    icebergReport = Files.writeString(reports.resolve("ordinary-create.txt"), refusal.getMessage());
                 }
-                var refusal = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
-                        () -> reads.parent(catalog.deployment(), ordinary, OptionalLong.empty()));
-                assertThat(refusal.getMessage()).contains("No original accepted Iceberg write parent");
-                var icebergReport = Files.writeString(reports.resolve("ordinary-create.txt"), refusal.getMessage());
                 if (mixed) {
                     IndependentPaimonDatasetSnapshotE2ETest.declarePaimonCatalog(processes, endpoint, "keyed", "pk");
                     var paimonReport = IndependentPaimonCompactionE2ETest.unqualifiedCreate(processes, reports, "keyed");
@@ -219,23 +209,22 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                     }
                     return;
                 }
-                var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
                 processes.command(fleet == Fleet.REFRESH
                         ? CREATE.replace("id BIGINT", "id BIGINT, label VARCHAR") : CREATE, ResultProtocol.GRPC_TLS);
-                var empty = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
-                assertThat(empty.initial()).isTrue();
-                verifySdk(endpoint, catalog.properties(), empty);
+                var empty = head(processes);
+                assertThat(empty.snapshot()).isEqualTo(-1);
+                verifySdk(endpoint, empty);
                 if (fleet == Fleet.RANGES || fleet == Fleet.SSD_RANGES) {
                     var random = new java.util.SplittableRandom(741);
                     var values = random.longs(960, 1L << 52, 1L << 61).boxed().toArray(Long[]::new);
                     try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
                         sql.execute("INSERT INTO lake.db.docs VALUES " + java.util.Arrays.stream(values)
                                 .map(id -> "(" + id + ")").collect(java.util.stream.Collectors.joining(",")));
-                        var head = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
-                        var files = verifySdk(endpoint, catalog.properties(), head, values);
+                        var head = head(processes);
+                        var files = verifySdk(endpoint, head, values);
                         assertThat(files).hasSize(1);
                         java.util.Arrays.sort(values);
-                        long snapshot = head.identity().snapshot();
+                        long snapshot = head.snapshot();
                         if (fleet == Fleet.SSD_RANGES) {
                             // The single original file must return to the same logical Worker.
                             processes.stopAndRestartFirstWorker(() -> verifyRestartedReads(processes, snapshot, values));
@@ -250,32 +239,32 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                     try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
                         for (long id : ids) sql.execute("INSERT INTO lake.db.docs VALUES (" + id + ")");
                     }
-                    var source = reads.parent(catalog.deployment(), key, OptionalLong.empty());
-                    verifySdk(endpoint, catalog.properties(), source.parent(), ids);
+                    var source = head(processes);
+                    verifySdk(endpoint, source, ids);
                     var interrupted = IcebergCompactionCoordinatorCrash.beforePublication(
-                            processes, source.controlTableId(), fleet == Fleet.FINAL_PAGE);
+                            processes, source.table(), fleet == Fleet.FINAL_PAGE, crashDirectory);
                     var run = interrupted.run();
-                    assertThat(reads.parent(catalog.deployment(), key, OptionalLong.empty())).isEqualTo(source);
+                    assertThat(head(processes)).isEqualTo(source);
                     try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
                         assertThat(compact(sql, 7, 2)).isEqualTo(run);
-                        verifyCompaction(db, source.controlTableId(), run, 2);
+                        verifyCompaction(processes, source.table(), run, 2);
                         verifySql(sql, "", ids);
-                        verifySql(sql, " FOR VERSION AS OF " + source.parent().identity().snapshot(), ids);
+                        verifySql(sql, " FOR VERSION AS OF " + source.snapshot(), ids);
                     }
-                    var after = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
-                    assertThat(after.identity().sequence()).isEqualTo(source.parent().identity().sequence() + 1);
-                    verifySdk(endpoint, catalog.properties(), after, ids);
+                    var after = head(processes);
+                    assertThat(after.revision()).isEqualTo(source.revision() + 1);
+                    verifySdk(endpoint, after, ids);
                     IcebergCompactionCoordinatorCrash.verifyRetirement(processes, interrupted);
                     processes.restartStageCoordinatorKeepingWorkers(() -> {});
                     try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
                         verifySql(sql, "", ids);
-                        verifySql(sql, " FOR VERSION AS OF " + source.parent().identity().snapshot(), ids);
+                        verifySql(sql, " FOR VERSION AS OF " + source.snapshot(), ids);
                         sql.execute("INSERT INTO lake.db.docs VALUES (23)");
                         verifySql(sql, "", 3L, 5L, 7L, 11L, 13L, 17L, 19L, 23L);
-                        verifySql(sql, " FOR VERSION AS OF " + after.identity().snapshot(), ids);
+                        verifySql(sql, " FOR VERSION AS OF " + after.snapshot(), ids);
                     }
-                    verifySdk(endpoint, catalog.properties(),
-                            reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent(),
+                    verifySdk(endpoint,
+                            head(processes),
                             3L, 5L, 7L, 11L, 13L, 17L, 19L, 23L);
                     return;
                 }
@@ -283,35 +272,35 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                     sql.execute(fleet == Fleet.REFRESH
                             ? "INSERT INTO lake.db.docs VALUES (7, 'entry-7'), (9, 'entry-9')"
                             : "INSERT INTO lake.db.docs VALUES (7), (9)");
-                    var first = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
-                    assertThat(first.identity().sequence()).isEqualTo(1);
-                    var firstFiles = verifySdk(endpoint, catalog.properties(), first, 7L, 9L);
+                    var first = head(processes);
+                    assertThat(first.revision()).isEqualTo(empty.revision() + 1);
+                    var firstFiles = verifySdk(endpoint, first, 7L, 9L);
                     if (fleet == Fleet.REFRESH) {
                         var refresh = IcebergScalarRefreshAssertions.build(
-                                db, sql, endpoint, first.identity().snapshot(), firstFiles);
+                                processes, sql, endpoint, first.snapshot(), firstFiles);
                         sql.execute("INSERT INTO lake.db.docs VALUES (11, 'entry-11')");
                         var nextQuery = sql.unwrap(PangrovaStatement.class).lastAcceptedSubmission().orElseThrow().queryId();
-                        var next = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
-                        var files = verifySdk(endpoint, catalog.properties(), next, 7L, 9L, 11L);
-                        var second = refresh.verify(sql, next.identity().snapshot(), files, 11);
+                        var next = head(processes);
+                        var files = verifySdk(endpoint, next, 7L, 9L, 11L);
+                        var second = refresh.verify(sql, next.snapshot(), files, 11);
                         var nextFile = committedAddedFile(firstFiles, files);
                         IcebergScalarRefreshAssertions.awaitColumnStatistics(
-                                db, nextQuery, next.identity().snapshot(), nextFile, 11);
+                                processes, endpoint, nextQuery, next, nextFile, 11);
                         verifySql(sql, "", 7L, 9L, 11L);
-                        verifySql(sql, " FOR VERSION AS OF " + first.identity().snapshot(), 7L, 9L);
+                        verifySql(sql, " FOR VERSION AS OF " + first.snapshot(), 7L, 9L);
                         sql.execute("INSERT INTO lake.db.docs VALUES (13, 'entry-13')");
                         var lastQuery = sql.unwrap(PangrovaStatement.class).lastAcceptedSubmission().orElseThrow().queryId();
-                        var last = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
-                        var latest = verifySdk(endpoint, catalog.properties(), last, 7L, 9L, 11L, 13L);
-                        second.verify(sql, last.identity().snapshot(), latest, 13);
+                        var last = head(processes);
+                        var latest = verifySdk(endpoint, last, 7L, 9L, 11L, 13L);
+                        second.verify(sql, last.snapshot(), latest, 13);
                         var lastFile = committedAddedFile(files, latest);
                         assertThat(lastQuery).isNotEqualTo(nextQuery);
                         IcebergScalarRefreshAssertions.awaitColumnStatistics(
-                                db, lastQuery, last.identity().snapshot(), lastFile, 13);
+                                processes, endpoint, lastQuery, last, lastFile, 13);
                         IcebergScalarRefreshAssertions.awaitColumnStatistics(
-                                db, nextQuery, next.identity().snapshot(), nextFile, 11);
+                                processes, endpoint, nextQuery, next, nextFile, 11);
                         verifySql(sql, "", 7L, 9L, 11L, 13L);
-                        verifySql(sql, " FOR VERSION AS OF " + next.identity().snapshot(), 7L, 9L, 11L);
+                        verifySql(sql, " FOR VERSION AS OF " + next.snapshot(), 7L, 9L, 11L);
                         return;
                     }
                     verifySql(sql, "", 7L, 9L);
@@ -320,90 +309,90 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
                     sql.execute(indexed ? "INSERT INTO lake.db.docs VALUES (8), (11)"
                             : "INSERT INTO lake.db.docs VALUES (11)");
                     Long[] secondRows = indexed ? new Long[] {7L, 8L, 9L, 11L} : new Long[] {7L, 9L, 11L};
-                    var second = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
-                    assertThat(second.identity().sequence()).isEqualTo(2);
+                    var second = head(processes);
+                    assertThat(second.revision()).isEqualTo(first.revision() + 1);
                     if (fleet == Fleet.ICEBERG) {
-                        verifyMetadata(sql, first.identity().snapshot(), second.identity().snapshot());
+                        verifyMetadata(sql, first.snapshot(), second.snapshot());
                     }
-                    var secondFiles = verifySdk(endpoint, catalog.properties(), second, secondRows);
+                    var secondFiles = verifySdk(endpoint, second, secondRows);
                     verifySql(sql, "", secondRows);
-                    verifySql(sql, " FOR VERSION AS OF " + first.identity().snapshot(), 7L, 9L);
+                    verifySql(sql, " FOR VERSION AS OF " + first.snapshot(), 7L, 9L);
                     if (indexed) {
                         assertThat(secondFiles).hasSize(2);
-                        var source = reads.parent(catalog.deployment(), key, OptionalLong.empty());
-                        var pins = new IcebergScalarCompactionAssertions(db, sql);
-                        var before = pins.build("idx_before", "HASH", second.identity().snapshot());
+                        var source = head(processes);
+                        var pins = new IcebergScalarCompactionAssertions(processes, sql);
+                        var before = pins.build("idx_before", "HASH", second.snapshot());
                         verifyIndexedRead(processes, sql, secondFiles.size(), 1);
                         var run = compact(sql, 2, 1);
-                        verifyCompaction(db, source.controlTableId(), run, 1);
-                        var after = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
-                        assertThat(after.identity().sequence()).isEqualTo(second.identity().sequence() + 1);
-                        var compacted = pins.build("idx_after", "BLOOM_FILTER", after.identity().snapshot());
+                        verifyCompaction(processes, source.table(), run, 1);
+                        var after = head(processes);
+                        assertThat(after.revision()).isEqualTo(second.revision() + 1);
+                        var compacted = pins.build("idx_after", "BLOOM_FILTER", after.snapshot());
                         assertThat(compacted).isNotEqualTo(before);
-                        pins.verify("idx_before", before, second.identity().snapshot());
-                        pins.verify("idx_after", compacted, after.identity().snapshot());
+                        pins.verify("idx_before", before, second.snapshot());
+                        pins.verify("idx_after", compacted, after.snapshot());
                         verifySql(sql, "", secondRows);
-                        verifySql(sql, " FOR VERSION AS OF " + second.identity().snapshot(), secondRows);
+                        verifySql(sql, " FOR VERSION AS OF " + second.snapshot(), secondRows);
                         sql.execute("DROP INDEX idx_before ON lake.db.docs");
-                        pins.verify("idx_after", compacted, after.identity().snapshot());
-                        verifySql(sql, " FOR VERSION AS OF " + second.identity().snapshot(), secondRows);
-                        var rewritten = verifySdk(endpoint, catalog.properties(), after, secondRows);
+                        pins.verify("idx_after", compacted, after.snapshot());
+                        verifySql(sql, " FOR VERSION AS OF " + second.snapshot(), secondRows);
+                        var rewritten = verifySdk(endpoint, after, secondRows);
                         assertThat(rewritten).hasSize(1);
                         verifyIndexedRead(processes, sql, rewritten.size(), 0);
                         return;
                     }
                     sql.execute("INSERT OVERWRITE lake.db.docs VALUES (17), (19)");
-                    var third = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
-                    assertThat(third.identity().sequence()).isEqualTo(3);
-                    verifySdk(endpoint, catalog.properties(), third, 17L, 19L);
+                    var third = head(processes);
+                    assertThat(third.revision()).isEqualTo(second.revision() + 1);
+                    verifySdk(endpoint, third, 17L, 19L);
                     verifySql(sql, "", 17L, 19L);
-                    verifySql(sql, " FOR VERSION AS OF " + second.identity().snapshot(), 7L, 9L, 11L);
+                    verifySql(sql, " FOR VERSION AS OF " + second.snapshot(), 7L, 9L, 11L);
                     for (long value = 20; value < 24; value++) {
                         sql.execute("INSERT INTO lake.db.docs VALUES (" + value + ")");
                     }
-                    var selected = reads.parent(catalog.deployment(), key, OptionalLong.empty());
-                    var before = selected.parent();
+                    var selected = head(processes);
+                    var before = selected;
                     Long[] expected = {17L, 19L, 20L, 21L, 22L, 23L};
-                    verifySdk(endpoint, catalog.properties(), before, expected);
+                    verifySdk(endpoint, before, expected);
                     verifySql(sql, "", expected);
                     var run = fleet == Fleet.CONCURRENT ? overlap(processes, sql) : compact(sql, 5, 1);
-                    var after = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
-                    assertThat(after.identity().sequence()).isEqualTo(before.identity().sequence() + 1);
-                    verifyCompaction(db, selected.controlTableId(), run, 1);
-                    verifySdk(endpoint, catalog.properties(), after, expected);
+                    var after = head(processes);
+                    assertThat(after.revision()).isEqualTo(before.revision() + 1);
+                    verifyCompaction(processes, selected.table(), run, 1);
+                    verifySdk(endpoint, after, expected);
                     verifySql(sql, "", expected);
-                    verifySql(sql, " FOR VERSION AS OF " + before.identity().snapshot(), expected);
+                    verifySql(sql, " FOR VERSION AS OF " + before.snapshot(), expected);
                     // A skipped rewrite returns no JDBC result set. Check the durable terminal separately.
                     assertThat(sql.execute("COMPACT lake.db.docs")).isFalse();
                     assertThat(sql.getResultSet()).isNull();
-                    assertThat(reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent()).isEqualTo(after);
-                    verifyNoRewrite(db, selected.controlTableId());
+                    assertThat(head(processes)).isEqualTo(after);
+                    verifyNoRewrite(processes, selected.table());
                     if (mixed) {
                         if (fleet == Fleet.SHARED) {
                             IndependentPaimonCompactionE2ETest.verifyRewrite(
                                     processes, "keyed", false, new CyclicBarrier(1));
                         }
                         verifySql(sql, "", expected);
-                        assertThat(reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent())
+                        assertThat(head(processes))
                                 .isEqualTo(after);
                     }
-                    verifySdk(endpoint, catalog.properties(), after, expected);
+                    verifySdk(endpoint, after, expected);
                     if (fleet == Fleet.ICEBERG) {
                         // Six new files and the original rewrite form two groups (5 + 2).
                         for (long value = 24; value < 30; value++) {
                             sql.execute("INSERT INTO lake.db.docs VALUES (" + value + ")");
                         }
-                        var source = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
+                        var source = head(processes);
                         Long[] all = {17L, 19L, 20L, 21L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L};
-                        verifySdk(endpoint, catalog.properties(), source, all);
+                        verifySdk(endpoint, source, all);
                         var paged = compact(sql, 7, 2);
-                        verifyCompaction(db, selected.controlTableId(), paged, 2);
-                        var published = reads.parent(catalog.deployment(), key, OptionalLong.empty()).parent();
-                        assertThat(published.identity().sequence()).isEqualTo(source.identity().sequence() + 1);
-                        verifySdk(endpoint, catalog.properties(), published, all);
+                        verifyCompaction(processes, selected.table(), paged, 2);
+                        var published = head(processes);
+                        assertThat(published.revision()).isEqualTo(source.revision() + 1);
+                        verifySdk(endpoint, published, all);
                         verifySql(sql, "", all);
-                        verifySql(sql, " FOR VERSION AS OF " + source.identity().snapshot(), all);
-                        verifySql(sql, " FOR VERSION AS OF " + after.identity().snapshot(), expected);
+                        verifySql(sql, " FOR VERSION AS OF " + source.snapshot(), all);
+                        verifySql(sql, " FOR VERSION AS OF " + after.snapshot(), expected);
                     }
                 }
             } catch (Exception | Error failure) {
@@ -431,18 +420,9 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
             throws Exception {
         // JDBC can finish reading the setup rows before the distributed query retires.
         // Release both clients together only when both original tenant slots are free.
+        var authority = processes.stageAuthority();
         var ready = new CyclicBarrier(2, () -> org.awaitility.Awaitility.await("setup queries retired")
-                .atMost(10, TimeUnit.SECONDS).until(() -> {
-                    try (var connection = processes.metadataDataSource().getConnection();
-                            var query = connection.prepareStatement("""
-                                    SELECT active_count FROM tenant_concurrency_slots WHERE tenant_id=?
-                                    """)) {
-                        query.setString(1, ProcessSecurityAuthority.TENANT);
-                        try (var row = query.executeQuery()) {
-                            return row.next() && row.getInt(1) == 0;
-                        }
-                    }
-                }));
+                .atMost(10, TimeUnit.SECONDS).until(() -> authority.meta().active(authority.coordinator()) == 0));
         var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
         try {
             var peer = executor.submit(() -> IndependentPaimonCompactionE2ETest.verifyRewrite(
@@ -450,24 +430,15 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
             ready.await(60, TimeUnit.SECONDS);
             var iceberg = compact(sql, 5, 1);
             var paimon = peer.get(120, TimeUnit.SECONDS);
-            try (var connection = processes.metadataDataSource().getConnection();
-                    var query = connection.prepareStatement("""
-                            SELECT i.started_at, i.finished_at, p.started_at, p.finished_at
-                            FROM table_control_maintenance_run i CROSS JOIN table_control_maintenance_run p
-                            WHERE i.run_id=? AND p.run_id=? AND i.table_id<>p.table_id
-                              AND i.state='SUCCEEDED' AND p.state='SUCCEEDED'
-                              AND i.started_at<p.finished_at AND p.started_at<i.finished_at
-                            """)) {
-                query.setObject(1, iceberg);
-                query.setObject(2, paimon);
-                try (var row = query.executeQuery()) {
-                    assertThat(row.next()).as("Both durable rewrite intervals must overlap").isTrue();
-                    org.slf4j.LoggerFactory.getLogger(IndependentIcebergWriteE2ETest.class).info(
-                            "Concurrent COMPACT iceberg={}..{} paimon={}..{}", row.getTimestamp(1),
-                            row.getTimestamp(2), row.getTimestamp(3), row.getTimestamp(4));
-                    assertThat(row.next()).isFalse();
-                }
-            }
+            var left = MetaMaintenanceObservation.compact(
+                    authority.meta().maintenance(authority.coordinator(), iceberg, false), iceberg);
+            var right = MetaMaintenanceObservation.compact(
+                    authority.meta().maintenance(authority.coordinator(), paimon, false), paimon);
+            assertThat(left.tableId()).isNotEqualTo(right.tableId());
+            assertThat(left.state().name()).isEqualTo("SUCCEEDED");
+            assertThat(right.state().name()).isEqualTo("SUCCEEDED");
+            assertThat(left.startedAt()).isBefore(right.finishedAt());
+            assertThat(right.startedAt()).isBefore(left.finishedAt());
             return iceberg;
         } finally {
             executor.shutdownNow();
@@ -475,60 +446,47 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void verifyNoRewrite(javax.sql.DataSource db, java.util.UUID table) throws java.sql.SQLException {
-        try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
-                SELECT a.run_id, i.task_id FROM iceberg_compaction_admissions a
-                  JOIN table_control_maintenance_run r ON r.run_id=a.run_id
-                  LEFT JOIN compaction_group_worker_issuances i ON i.run_id=a.run_id
-                 WHERE r.table_id=? AND r.state='SKIPPED'
-                """)) {
-            statement.setObject(1, table);
-            try (var rows = statement.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getString("task_id")).isNull();
-                org.slf4j.LoggerFactory.getLogger(IndependentIcebergWriteE2ETest.class).info(
-                        "Iceberg COMPACT run={} skipped without issuance", rows.getString("run_id"));
-                assertThat(rows.next()).isFalse();
-            }
-        }
+    static ProcessMetaAuthority.IcebergHead head(IndependentLocalProcesses processes) throws Exception {
+        var authority = processes.stageAuthority();
+        var selected = authority.meta().iceberg(authority.coordinator(), "lake", "db", "docs");
+        assertThat(selected.deployment()).isEqualTo(processes.sourceDeclaration("lake").deployment());
+        assertThat(selected.revision()).isPositive();
+        assertThat(selected.digest()).matches("[0-9a-f]{64}");
+        return selected;
     }
 
-    static void verifyCompaction(javax.sql.DataSource db, java.util.UUID table, java.util.UUID run,
-            int pages) throws java.sql.SQLException {
-        try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
-                SELECT a.run_id, i.task_id, i.worker_id, i.drained_at, r.state, p.page_ordinal, p.group_count,
-                       p.settled_at, g.output_inventory_sha256, g.receipt_reference, g.group_ordinal
-                  FROM iceberg_compaction_admissions a
-                  JOIN table_control_maintenance_run r ON r.run_id=a.run_id
-                  JOIN compaction_pages p ON p.run_id=a.run_id
-                  LEFT JOIN compaction_group_attempts g ON g.run_id=p.run_id AND g.page_ordinal=p.page_ordinal
-                  LEFT JOIN compaction_group_worker_issuances i ON i.run_id=g.run_id
-                       AND i.page_ordinal=g.page_ordinal AND i.group_ordinal=g.group_ordinal
-                 WHERE r.table_id=? AND a.run_id=? ORDER BY p.page_ordinal
-                """)) {
-            statement.setObject(1, table);
-            statement.setObject(2, run);
-            try (var rows = statement.executeQuery()) {
-                var tasks = new java.util.HashSet<String>();
-                for (int page = 0; page < pages; page++) {
-                    assertThat(rows.next()).isTrue();
-                    assertThat(rows.getObject("run_id", java.util.UUID.class)).isEqualTo(run);
-                    assertThat(rows.getString("state")).isEqualTo("SUCCEEDED");
-                    assertThat(rows.getLong("page_ordinal")).isEqualTo(page);
-                    assertThat(rows.getLong("group_ordinal")).isEqualTo(page);
-                    assertThat(rows.getInt("group_count")).isOne();
-                    assertThat(rows.getObject("drained_at")).isNotNull();
-                    assertThat(rows.getObject("settled_at")).isNotNull();
-                    assertThat(rows.getString("receipt_reference")).isNotBlank();
-                    assertThat(rows.getString("output_inventory_sha256")).matches("[0-9a-f]{64}");
-                    assertThat(tasks.add(rows.getString("task_id"))).isTrue();
-                    org.slf4j.LoggerFactory.getLogger(IndependentIcebergWriteE2ETest.class).info(
-                            "Iceberg COMPACT run={} task={} worker={} page={} output={}", run,
-                            rows.getString("task_id"), rows.getString("worker_id"), page,
-                            rows.getString("output_inventory_sha256"));
-                }
-                assertThat(rows.next()).isFalse();
+    private static void verifyNoRewrite(IndependentLocalProcesses processes, java.util.UUID table) throws Exception {
+        var authority = processes.stageAuthority();
+        var run = MetaMaintenanceObservation.latestCompact(
+                authority.meta().maintenance(authority.coordinator(), table, true), table);
+        var result = MetaMaintenanceObservation.compact(
+                authority.meta().maintenance(authority.coordinator(), run, false), table, run);
+        assertThat(result.state().name()).isEqualTo("SKIPPED");
+        assertThat(result.isWorkerCompaction()).isFalse();
+    }
+
+    static void verifyCompaction(IndependentLocalProcesses processes, java.util.UUID table, java.util.UUID run,
+            int pages) throws Exception {
+        var authority = processes.stageAuthority();
+        var result = MetaMaintenanceObservation.compact(
+                authority.meta().maintenance(authority.coordinator(), run, false), table, run);
+        assertThat(result.state().name()).isEqualTo("SUCCEEDED");
+        assertThat(result.isWorkerCompaction()).isTrue();
+        var tasks = new java.util.HashSet<String>();
+        long epoch = Long.parseLong(result.details().get("lease_epoch"));
+        ProcessCompactionPage previous = null;
+        for (int ordinal = 0; ordinal < pages; ordinal++) {
+            var page = authority.meta().settled(authority.coordinator(), table, run, epoch, ordinal);
+            if (previous != null) {
+                assertThat(previous.plan().next().orElseThrow()).isEqualTo(page.plan().cursor());
             }
+            assertThat(page.groups()).hasSize(1);
+            var group = page.groups().get(0);
+            assertThat(tasks.add(group.task())).isTrue();
+            assertThat(group.receipt().outputFiles()).isOne();
+            assertThat(group.receipt().outputBytes()).isPositive();
+            assertThat(page.plan().next().isPresent()).isEqualTo(ordinal + 1 < pages);
+            previous = page;
         }
     }
 
@@ -690,53 +648,44 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
     }
 
     // Read this bounded fixture directly from MinIO, without the engine's connector or file service.
-    private static Map<String, Long> verifySdk(URI endpoint, Map<String, String> properties,
-            IcebergOriginalWriteParent head, Long... expected) throws Exception {
+    private static Map<String, Long> verifySdk(URI endpoint,
+            ProcessMetaAuthority.IcebergHead head, Long... expected) throws Exception {
         try (var objects = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
                 .region(Region.US_EAST_1).credentialsProvider(StaticCredentialsProvider.create(
                         AwsBasicCredentials.create("minioadmin", "minioadmin"))).build();
-             var io = new InMemoryFileIO();
-             var sdk = new JdbcCatalog(ignored -> io, null, true)) {
-            var root = URI.create(head.identity().tableRoot());
+             var io = new OriginalIcebergSdkFiles()) {
+            var root = URI.create(head.root());
             assertThat(root.getHost()).isEqualTo(BUCKET);
-            var prefix = root.getPath().substring(1) + "/";
-            var listing = objects.listObjectsV2Paginator(r -> r.bucket(BUCKET).prefix(prefix).maxKeys(64));
-            int objectsRead = 0;
-            for (var item : listing.contents()) {
-                assertThat(++objectsRead).isLessThanOrEqualTo(128);
-                assertThat(item.size()).isLessThan(1024L * 1024);
-                var uri = "s3://" + BUCKET + "/" + item.key();
-                var file = objects.getObjectAsBytes(r -> r.bucket(BUCKET).key(item.key()));
-                if (uri.equals(head.metadata().uri())) {
-                    assertThat(file.response().versionId()).isEqualTo(head.metadata().revision().versionId());
-                    assertThat(Sha256Digests.sha256Hex(file.asByteArray())).isEqualTo(head.metadata().sha256());
-                }
-                // Iceberg's in-memory files are shared across instances. Reopen
-                // prior immutable objects and compare them with the fresh MinIO read.
-                if (io.fileExists(uri)) {
-                    try (var prior = io.newInputFile(uri).newStream()) {
-                        assertThat(prior.readAllBytes()).isEqualTo(file.asByteArray());
-                    }
-                } else {
-                    try (var out = io.newOutputFile(uri).create()) {
-                        out.write(file.asByteArray());
-                    }
-                }
+            var members = new java.util.LinkedHashSet<>(head.members());
+            members.add(head.metadata());
+            assertThat(members.size()).isLessThanOrEqualTo(128);
+            for (var member : members) {
+                var entry = member.revision();
+                var uri = member.uri();
+                assertThat(uri).startsWith(head.root() + "/");
+                assertThat(entry.sizeBytes()).isLessThan(1024L * 1024);
+                var file = objects.getObjectAsBytes(r -> r.bucket(BUCKET).key(entry.objectKey())
+                        .versionId(entry.versionId()));
+                assertThat(file.response().versionId()).isEqualTo(entry.versionId());
+                byte[] original = file.asByteArray();
+                assertThat(original).hasSize(Math.toIntExact(entry.sizeBytes()));
+                assertThat(Sha256Digests.sha256Hex(original)).isEqualTo(member.sha256());
+                io.add(uri, original);
             }
-            sdk.initialize("lake", properties);
-            var table = sdk.loadTable(TableIdentifier.of("db", "docs"));
-            var metadata = ((HasTableOperations) table).operations().current();
+            var metadata = TableMetadataParser.read(io, head.metadata().uri());
+            assertThat(metadata.uuid()).isEqualTo(head.table().toString());
+            assertThat(metadata.location()).isEqualTo(head.root());
             assertThat(metadata.metadataFileLocation()).isEqualTo(head.metadata().uri());
-            assertThat(metadata.lastSequenceNumber()).isEqualTo(head.identity().sequence());
-            org.slf4j.LoggerFactory.getLogger(IndependentIcebergWriteE2ETest.class).info(
-                    "Iceberg SDK snapshot={} membership={} metadata={}", head.identity().snapshot(),
-                    head.identity().membershipDigest(), head.metadata().sha256());
-            if (head.initial()) {
+            var table = new BaseTable(new StaticTableOperations(metadata, io), "lake.db.docs");
+            if (head.snapshot() == -1) {
+                assertThat(metadata.lastSequenceNumber()).isZero();
                 assertThat(metadata.currentSnapshot()).isNull();
                 assertThat(expected).isEmpty();
                 return Map.of();
             }
-            assertThat(metadata.currentSnapshot().snapshotId()).isEqualTo(head.identity().snapshot());
+            assertThat(metadata.currentSnapshot().snapshotId()).isEqualTo(head.snapshot());
+            assertThat(metadata.lastSequenceNumber()).isEqualTo(metadata.currentSnapshot().sequenceNumber());
+            assertThat(head.members()).isNotEmpty();
             var found = new ArrayList<Long>();
             var files = new java.util.HashMap<String, Long>();
             try (var tasks = table.newScan().planFiles()) {
@@ -768,20 +717,7 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
 
     static void declareCatalog(IndependentLocalProcesses processes, URI endpoint, String catalog,
             String prefix) throws Exception {
-        var db = processes.metadataDataSource();
-        String database;
-        String schema;
-        try (var connection = db.getConnection()) {
-            database = connection.getMetaData().getURL().split("\\?", 2)[0];
-            schema = connection.getSchema();
-        }
-        processes.command("CREATE CATALOG " + catalog + " WITH ('connector'='iceberg','type'='jdbc',"
-                + "'uri'='" + database.replace("'", "''") + "','jdbc.user'='pangrova',"
-                + "'jdbc.password'='pangrova_test','jdbc.schema-version'='V1',"
-                + "'jdbc.currentSchema'='" + schema + "','warehouse'='s3://fixture-bucket/" + prefix + "',"
-                + "'native.storage.s3.endpoint'='" + endpoint + "','native.storage.s3.region'='us-east-1',"
-                + "'native.storage.s3.path-style-access'='true','native.storage.s3.tls-enabled'='false',"
-                + "'native.storage.s3.access-key'='minioadmin','native.storage.s3.secret-key'='minioadmin')",
-                ResultProtocol.GRPC_TLS);
+        processes.command("CREATE CATALOG " + catalog + " WITH ('connector'='iceberg','type'='meta',"
+                + IndependentMixedPhysicalDatasetE2ETest.storage(prefix, endpoint) + ")", ResultProtocol.GRPC_TLS);
     }
 }

@@ -42,7 +42,7 @@ See the [SQL reference](../sql-reference/index.md) for statement-specific bounda
 
 ## 3. Component Topology
 
-![Pangrova architecture: JDBC, REST, CLI and Python clients; the Coordinator, Metastore, native Workers and Arrow Flight; lakehouse storage and external training data consumption. Rust client planned.](../../website/static/img/architecture-overview.svg)
+See the [current distributed deployment topology](../deployment/distributed.md#architecture-overview) for the Coordinator, Worker, MetaServer and object-storage roles.
 
 For a single-page map of all four views — process topology, Maven module layering,
 statement lifecycle, and the Java/Native plus external-state boundary — see the
@@ -67,7 +67,7 @@ through real Kafka and Paimon, including Worker loss after staging and
 Coordinator restart after a snapshot is published. Other failure windows and
 connectors remain subject to release acceptance.
 
-Coordinator leases use JDBC by default; ZooKeeper is an optional backend.
+Coordinators require MetaServer for membership and maintenance terms.
 Durable metadata/journal storage and external catalogs remain availability
 dependencies. Redis, automatic Worker scaling, additional connectors, and a
 particular deployment topology are not prerequisites implied by this diagram.
@@ -132,7 +132,7 @@ unlimited scaling nor automatic transparent result recovery is established here.
 | Communication path | Protocol / representation | Purpose |
 |---|---|---|
 | Client → Coordinator | HTTP REST | Submission, status, cancellation, endpoint discovery |
-| Coordinator ↔ Worker | HTTP REST | Task control, registration, heartbeats, reports |
+| Coordinator ↔ Worker | HTTP REST | Task control and status reports |
 | Worker ↔ Worker | Arrow Flight | Data exchange; Native shuffle implementation |
 | Output Worker → Client | Arrow Flight | Query results |
 | Worker Java ↔ Native | Canonical v2 Protobuf; Arrow interoperability where applicable | Task bindings, lifecycle/status/reporting, typed data boundaries |
@@ -261,10 +261,10 @@ This is a selected ownership map, not a fixed count of Maven reactor modules.
 | Shared contracts/configuration | `pangrova-protocol`, `pangrova-common`, `pangrova-config`, `pangrova-types`, `pangrova-batch` |
 | Parsing and planning | `pangrova-parser`, `pangrova-planner` |
 | Coordination and metadata | `pangrova-coordination/pangrova-coordination-control`, `pangrova-metadata/pangrova-metadata-catalog` |
-| Query and durable generation contracts/runtime | `pangrova-query`; `pangrova-generation` contains API, codec and core leaves; immutable generation values belong to Generation API, wire layouts/encoding to Codec, and storage contracts and PostgreSQL implementations live in `pangrova-metastore/pangrova-metastore-generation-api` / `pangrova-metastore-generation-postgresql`, with borrowed-connection ports in `pangrova-metastore/pangrova-metastore-jdbc-api` (cross-domain transaction providers live in Workflow PostgreSQL, publication stores in Generation PostgreSQL, and Server composes them) |
+| Query and generation | `pangrova-query` owns execution services. `pangrova-generation` owns job contracts, codecs and routing. MetaServer persists control records. |
 | Execution | `pangrova-worker`, `pangrova-velox`, `pangrova-shuffle`, `pangrova-transport` |
 | Connectors | `pangrova-connector/pangrova-connector-api` (API/SPI), `pangrova-connector/pangrova-connector-runtime`, `pangrova-connector-{iceberg,paimon,lance}` providers |
-| Platform services | Security API/Core, PostgreSQL/Tenant-memory persistence, and authentication/policy/secret/KMS Providers, `pangrova-governance`, `pangrova-streaming`, `pangrova-observability`, `pangrova-indexing` |
+| Platform services | Security API/Core, MetaServer authorization, and authentication/policy/secret/KMS Providers, `pangrova-governance`, `pangrova-streaming`, `pangrova-observability`, `pangrova-indexing` |
 | Server, clients and packaging | `pangrova-server/pangrova-server-coordinator`, `pangrova-client`, `pangrova-standalone`, `pangrova-bundle` |
 | Validation | `pangrova-testing` and module-local test sources |
 | Documentation | `docs/`, `website/`; open work is tracked in the public roadmap |
@@ -320,14 +320,10 @@ by the [Roadmap](../getting-started/roadmap.md) and current tests.
 Connector contracts are now owned exclusively by the `.api` packages of
 `pangrova-connector-api`, whose dependencies are only Common, Types, and Batch
 API. Write-commit journal/outbox and other Query storage ports belong to
-`pangrova-metastore-query-api`; the same-connection execution fence belongs to
-`pangrova-metastore-jdbc-api`. Existing persistence contracts and backends for
-File, Table, Query, Coordination, Security, and Generation are split by domain;
-the generic Persistence API/JDBC artifacts have been retired. Generation's
-same-connection input, commit, authority, and fence ports belong exclusively to
-JDBC API and do not enter the ordinary storage contracts. Backend separation for
-Metadata and other domains, cross-domain workflows, and backend isolation for all
-Core modules are still incomplete. Connector Runtime owns fixed split pagination
+`pangrova-metastore-query-api`. The Java client submits typed changes and
+retrieves the original outcome after an uncertain response. The MetaServer
+state machine checks the current execution owner at commit.
+Connector Runtime owns fixed split pagination
 and CUSTOM_BINARY encoding and no longer depends on the central SPI. The
 deployment, table identity, state, and snapshot values of `ManagedSourceCatalog`
 were split out of nested types into Connector API; existing authority, fencing,

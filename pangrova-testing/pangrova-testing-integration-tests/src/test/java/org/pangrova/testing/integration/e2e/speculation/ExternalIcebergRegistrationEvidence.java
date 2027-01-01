@@ -11,7 +11,6 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
-import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
@@ -19,9 +18,7 @@ import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
-import org.pangrova.metadata.api.catalog.CatalogDescriptor;
-import org.pangrova.persistence.catalog.postgresql.source.ExternalIcebergInventoryFixture;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcExternalTableMetadata;
+import org.pangrova.testfixtures.iceberg.ExternalIcebergInventoryFixture;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.ConnectorServiceContracts;
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
@@ -54,7 +51,7 @@ final class ExternalIcebergRegistrationEvidence {
     record Plan(DataSplit split, String cohort, Path planningReport, Path readerReport) {}
 
     /** Replay the installed planner over the exact immutable bytes observed in the registration. */
-    static Plan plan(LocalRuntimeArtifacts artifacts, CatalogDescriptor descriptor, ExternalIcebergReadSnapshot source,
+    static Plan plan(LocalRuntimeArtifacts artifacts, SourceCatalogDeclaration descriptor, ExternalIcebergReadSnapshot source,
             Measured measured, MixedIcebergOssSdkFixture.Published seed, MixedIcebergOssSdkFixture.StagedFileIO staging,
             Path directory) throws IOException {
         var bytes = new HashMap<String, byte[]>();
@@ -65,8 +62,10 @@ final class ExternalIcebergRegistrationEvidence {
                 throw new IOException("Fixture no longer matches the signed original external inventory");
             }
         }
-        var declaration = new SourceCatalogDeclaration(source.deployment(), descriptor.provider(),
-                descriptor.properties(), descriptor.allowedTenants(), descriptor.storageContract());
+        if (!source.deployment().equals(descriptor.deployment())) {
+            throw new IOException("The selected deployment differs from the registered source");
+        }
+        var declaration = descriptor;
         String root = descriptor.properties().get("external_read_root");
         try (var plugins = ConnectorPluginInventory.open(packagedParent(), ConnectorRole.COORDINATOR,
                 artifacts.coordinatorPlugins(), ConnectorServiceContracts.INSTANCE);
@@ -109,7 +108,7 @@ final class ExternalIcebergRegistrationEvidence {
         }
     }
 
-    static Measured measure(LocalRuntimeArtifacts artifacts, CatalogDescriptor descriptor, SourceTableKey key,
+    static Measured measure(LocalRuntimeArtifacts artifacts, SourceCatalogDeclaration descriptor, SourceTableKey key,
             MixedIcebergOssSdkFixture.Published seed, ObjectStoreAccessorProvider accessProvider,
             Map<String, String> fixtureEnv, Path report) throws IOException {
         String root = descriptor.properties().get("external_read_root");
@@ -123,7 +122,7 @@ final class ExternalIcebergRegistrationEvidence {
                     credentials.put(name, Objects.requireNonNull(
                             fixtureEnv.get(reference.substring("${ENV:".length(), reference.length() - 1))));
                 });
-        var location = ObjectLocation.forRoot(JdbcExternalTableMetadata.PROFILE, StorageType.OSS, root,
+        var location = ObjectLocation.forRoot(ExternalTableMetadataFormat.OBSERVATION_PROFILE, StorageType.OSS, root,
                 route.endpoint(), route.region(), credentials, route.options());
         String directory = StorageObjectScope.directory("oss", root, root);
         String tableRoot = StorageObjectScope.directory("oss", root, seed.tableRoot());
@@ -191,8 +190,7 @@ final class ExternalIcebergRegistrationEvidence {
                 || !seed.tableRoot().equals(observation.tableRoot()) || seed.snapshotId() != observation.version()) {
             throw new IOException("Official measured table differs from original SDK seed");
         }
-        var deployment = new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(),
-                descriptor.revision());
+        var deployment = descriptor.deployment();
         var members = List.copyOf(roster.values());
         byte[] document = ExternalIcebergInventoryFixture.encodeObserved(deployment, key,
                 UUID.randomUUID().toString(), selection, observation, seed.sequenceNumber(), members);

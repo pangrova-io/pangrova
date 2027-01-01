@@ -4,6 +4,8 @@ import org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification;
 import org.pangrova.protocol.stage.ExactStagePreparationQualification;
 import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.common.concurrency.NotThreadSafe;
+import org.pangrova.protocol.task.admission.GeneratedInputWitnessReadRole;
+import org.pangrova.protocol.task.admission.GeneratedInputWitnessVersionedRole;
 import org.pangrova.worker.resource.ResourceManager;
 import org.pangrova.worker.dataset.OrdinaryPublicationControl;
 import org.pangrova.worker.resource.memory.RootMemoryPool;
@@ -14,14 +16,13 @@ import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.shuffle.exchange.ExchangeTransport;
 import org.pangrova.worker.PangrovaWorker;
-import org.pangrova.worker.bootstrap.registration.WorkerRegistrationClient;
 import org.pangrova.worker.buffer.ShuffleBufferManager;
-import org.pangrova.worker.heartbeat.HeartbeatSender;
 import org.pangrova.worker.http.WorkerHttpServer;
 import org.pangrova.worker.catalog.CatalogResourceResolver;
 import org.pangrova.worker.write.NativeWriteExecutor;
 import org.pangrova.worker.task.TaskManager;
 import org.pangrova.worker.execution.WorkerExecutedTaskBackend;
+import org.pangrova.protocol.meta.v1.ReportWorkerSoftTelemetryRequest;
 import org.pangrova.worker.task.report.RemoteTaskStatusReporter;
 import org.pangrova.observability.sdk.metrics.runtime.NativeMetricsPublisher;
 
@@ -58,6 +59,7 @@ public final class WorkerComponentRefs {
     private TaskManager taskManager;
     private WorkerTaskOwnership taskOwnership;
     private Runnable closeStatusReporter;
+    private volatile java.util.function.Consumer<ReportWorkerSoftTelemetryRequest> telemetry;
     private java.util.Optional<OrdinaryPublicationControl.Transport> publicationTransport = java.util.Optional.empty();
     private java.util.Optional<org.pangrova.worker.dataset.NativeRealtimeEventControl.OriginalProof> eventProof =
             java.util.Optional.empty();
@@ -110,14 +112,51 @@ public final class WorkerComponentRefs {
     }
 
     private WorkerHttpServer httpServer;
-    private HeartbeatSender heartbeatSender;
-    private ScheduledExecutorService heartbeatExecutor;
+    private AutoCloseable softTelemetrySender;
+    private ScheduledExecutorService softTelemetryExecutor;
     private ScheduledExecutorService metricsExecutor;
     private PangrovaWorker worker;
-    private WorkerRegistrationClient registrationClient;
     private NativeMetricsPublisher nativeMetricsPublisher;
     private org.pangrova.observability.sdk.metrics.WorkerMetrics workerMetrics;
     private ShuffleBufferManager shuffleBufferManager;
+    public record MaterializationReadRole(
+            org.pangrova.worker.task.admission.MaterializationReadVerifier verifier, AutoCloseable provider) {
+        public MaterializationReadRole {
+            java.util.Objects.requireNonNull(verifier);
+            java.util.Objects.requireNonNull(provider);
+        }
+    }
+
+    private java.util.Optional<org.pangrova.worker.task.admission.MaterializationEmptyVerifier> materializationEmptyVerifier =
+            java.util.Optional.empty();
+    public synchronized void installMaterializationEmptyVerifier(org.pangrova.worker.task.admission.MaterializationEmptyVerifier verifier){
+        if(materializationEmptyVerifier.isPresent())throw new IllegalStateException("Original empty verification already installed");
+        materializationEmptyVerifier=java.util.Optional.of(java.util.Objects.requireNonNull(verifier));
+    }
+    public synchronized java.util.Optional<org.pangrova.worker.task.admission.MaterializationEmptyVerifier> materializationEmptyVerifier(){
+        return materializationEmptyVerifier;
+    }
+
+    private java.util.Optional<MaterializationReadRole> materializationReadRole = java.util.Optional.empty();
+
+    public synchronized void installMaterializationReadRole(MaterializationReadRole role) {
+        if (materializationReadRole.isPresent()) throw new IllegalStateException("Native materialization role already installed");
+        materializationReadRole = java.util.Optional.of(java.util.Objects.requireNonNull(role));
+    }
+
+    public synchronized java.util.Optional<MaterializationReadRole> materializationReadRole() {
+        return materializationReadRole;
+    }
+
+    public synchronized void closeMaterializationReadRole() {
+        var role = materializationReadRole;
+        materializationReadRole = java.util.Optional.empty();
+        if (role.isPresent()) {
+            try { role.orElseThrow().provider().close(); }
+            catch (Exception failure) { throw new IllegalStateException("Cannot close original Native proof reader", failure); }
+        }
+    }
+
     private AutoCloseable cdcConsumer;
     private final List<WorkerExecutedTaskBackend> workerExecutedTaskBackends = new ArrayList<>();
     private volatile int resultServerPort = -1;
@@ -174,6 +213,7 @@ public final class WorkerComponentRefs {
     /** Retains the original status reporter and its private proof transports. */
     public void retainStatusReporter(RemoteTaskStatusReporter reporter) {
         closeStatusReporter = reporter::close;
+        telemetry = reporter::offerWorkerTelemetry;
         publicationTransport = reporter.ordinaryPublicationTransport();
         eventProof = reporter.realtimeEventProof();
         officialIndexProof = reporter.officialIndexProof();
@@ -473,15 +513,15 @@ public final class WorkerComponentRefs {
         }
     }
 
-    private java.util.Optional<org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole> generatedInputWitness =
+    private java.util.Optional<GeneratedInputWitnessReadRole> generatedInputWitness =
             java.util.Optional.empty();
 
-    public java.util.Optional<org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole> generatedInputWitness() {
+    public java.util.Optional<GeneratedInputWitnessReadRole> generatedInputWitness() {
         return generatedInputWitness;
     }
 
     public record GeneratedInputWitnessVersionedEnrollment(
-            org.pangrova.protocol.catalog.GeneratedInputWitnessVersionedRole role,
+            GeneratedInputWitnessVersionedRole role,
             java.util.function.Supplier<org.pangrova.protocol.v2.ObjectStoreExecutionBinding> storage) {
         public GeneratedInputWitnessVersionedEnrollment {
             java.util.Objects.requireNonNull(role);
@@ -505,7 +545,7 @@ public final class WorkerComponentRefs {
     }
 
     /** Trusted startup only; ordinary source/index roles never install this proof. */
-    public void installGeneratedInputWitness(org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole role) {
+    public void installGeneratedInputWitness(GeneratedInputWitnessReadRole role) {
         if (generatedInputWitness.isPresent() || generatedInputWitnessVersioned.isPresent()) {
             throw new IllegalStateException("Generated witness already configured");
         }
@@ -649,9 +689,16 @@ public final class WorkerComponentRefs {
         scalarReadQualification.ifPresent(role -> role.requireInventory(actual));
     }
 
+    /** The sender borrows the private channel only for the lifetime of its owner. */
+    public void offerWorkerTelemetry(ReportWorkerSoftTelemetryRequest report) {
+        var offer = telemetry;
+        if (offer != null) offer.accept(report);
+    }
+
     /** Stops both original status reporting and its private publication transport. */
     public void closeStatusReporter() {
         if (closeStatusReporter == null) return;
+        telemetry = null;
         publicationTransport = java.util.Optional.empty();
         eventProof = java.util.Optional.empty();
         officialIndexProof = java.util.Optional.empty();
@@ -684,20 +731,20 @@ public final class WorkerComponentRefs {
         this.httpServer = v;
     }
 
-    public HeartbeatSender heartbeatSender() {
-        return heartbeatSender;
+    public AutoCloseable softTelemetrySender() {
+        return softTelemetrySender;
     }
 
-    public void setHeartbeatSender(HeartbeatSender v) {
-        this.heartbeatSender = v;
+    public void setSoftTelemetrySender(AutoCloseable v) {
+        this.softTelemetrySender = v;
     }
 
-    public ScheduledExecutorService heartbeatExecutor() {
-        return heartbeatExecutor;
+    public ScheduledExecutorService softTelemetryExecutor() {
+        return softTelemetryExecutor;
     }
 
-    public void setHeartbeatExecutor(ScheduledExecutorService v) {
-        this.heartbeatExecutor = v;
+    public void setSoftTelemetryExecutor(ScheduledExecutorService v) {
+        this.softTelemetryExecutor = v;
     }
 
     public ScheduledExecutorService metricsExecutor() {
@@ -724,12 +771,22 @@ public final class WorkerComponentRefs {
         this.worker = v;
     }
 
-    public WorkerRegistrationClient registrationClient() {
-        return registrationClient;
+    private org.pangrova.worker.bootstrap.membership.WorkerMembership metaMembership;
+
+    public org.pangrova.worker.bootstrap.membership.WorkerMembership metaMembership() {
+        return metaMembership;
     }
 
-    public void setRegistrationClient(WorkerRegistrationClient v) {
-        this.registrationClient = v;
+    public void setMetaMembership(org.pangrova.worker.bootstrap.membership.WorkerMembership v) {
+        this.metaMembership = v;
+    }
+
+    /** Registration and task admission share the same live Meta process identity. */
+    public org.pangrova.worker.bootstrap.membership.WorkerMembership requireMetaMembership() {
+        if (metaMembership == null) {
+            throw new IllegalStateException("Worker requires MetaServer membership");
+        }
+        return metaMembership;
     }
 
     public NativeMetricsPublisher nativeMetricsPublisher() {

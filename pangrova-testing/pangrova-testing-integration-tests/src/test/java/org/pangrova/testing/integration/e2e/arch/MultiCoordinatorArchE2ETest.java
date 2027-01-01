@@ -4,13 +4,10 @@ import org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrapConfig.Core
 import org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole;
 import org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection;
 import org.pangrova.types.value.TypedRow;
-import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
-import org.pangrova.testing.integration.e2e.SharedTestContainers;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
-import org.pangrova.testing.integration.e2e.fixture.TestLeaseNamespace;
+import org.pangrova.server.coordinator.bootstrap.MetaElectionFixture;
 import org.pangrova.testing.integration.e2e.fixture.TableInvalidationProbe;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.api.AfterEach;
@@ -20,7 +17,6 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
-import javax.sql.DataSource;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -35,7 +31,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <p>Three scenarios:
  * <ol>
  *   <li>2 QUERY + 1 MAINTENANCE deployment: role separation with shared query results</li>
- *   <li>Schema evolution propagation: ALTER TABLE → sync → invalidation_log → QUERY coordinators see new schema</li>
+ *   <li>Schema evolution propagation: ALTER TABLE → sync → catalog revision invalidation → QUERY coordinators see new schema</li>
  *   <li>Coordinator crash mid-query: crash → LB routes to survivor → journal recovery → no data loss</li>
  * </ol>
  */
@@ -48,7 +44,6 @@ class MultiCoordinatorArchE2ETest extends SqlE2ETestBase {
     private static final String FQN_PREFIX = CATALOG + "." + SCHEMA + ".";
     private static final String LEASE_KEY = "maintenance-control";
 
-    private static DataSource stateDs;
     private MaintenanceLeaderElection coordinator1;
     private MaintenanceLeaderElection coordinator2;
     private MaintenanceLeaderElection coordinator3;
@@ -61,31 +56,26 @@ class MultiCoordinatorArchE2ETest extends SqlE2ETestBase {
 
     @BeforeAll
     static void setupCatalog() throws Exception {
-        stateDs = MigratedPostgres.createOwnedDatabase(SharedTestContainers.POSTGRES, "multi_coordinator_arch");
         registerTestConnectors(List.of(
                 ConnectorTestConfig.icebergLocal(CATALOG, SCHEMA, icebergWarehouse().toString())));
     }
 
+    private MetaElectionFixture election;
+
     @BeforeEach
     void initMultiCoordinatorInfra() throws Exception {
-
-        TestLeaseNamespace leaseNamespace = new TestLeaseNamespace();
-        DistributedLease lease1 = leaseNamespace.jdbc(stateDs);
-        DistributedLease lease2 = leaseNamespace.jdbc(stateDs);
-        DistributedLease lease3 = leaseNamespace.jdbc(stateDs);
-        coordinator1 = new MaintenanceLeaderElection(lease1, "query-coord-1");
-        coordinator2 = new MaintenanceLeaderElection(lease2, "query-coord-2");
-        coordinator3 = new MaintenanceLeaderElection(lease3, "maint-coord-1");
+        election = new MetaElectionFixture(tempDir);
+        coordinator1 = new MaintenanceLeaderElection(election, "coordinator-1");
+        coordinator2 = new MaintenanceLeaderElection(election, "coordinator-2");
+        coordinator3 = new MaintenanceLeaderElection(election, "coordinator-3");
     }
 
     @AfterEach
-    void cleanupLeases() {
-        try {
+    void cleanupLeases() throws Exception {
+        try (var authority = election) {
             coordinator1.release();
             coordinator2.release();
             coordinator3.release();
-        } catch (Exception ignored) {
-            // Best-effort cleanup
         }
     }
 
@@ -194,9 +184,9 @@ class MultiCoordinatorArchE2ETest extends SqlE2ETestBase {
                     .isFalse();
 
             // Verify role config separation
-            CoreConfig queryCore = new CoreConfig("query-coord-1", 8080,
+            CoreConfig queryCore = new CoreConfig("coordinator-1", 8080,
                     CoreConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS, CoordinatorDeploymentRole.QUERY, "0.0.0.0");
-            CoreConfig maintenanceCore = new CoreConfig("maint-coord-1", 8082,
+            CoreConfig maintenanceCore = new CoreConfig("coordinator-3", 8082,
                     CoreConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS, CoordinatorDeploymentRole.MAINTENANCE, "0.0.0.0");
 
             assertThat(queryCore.role().isQuery()).isTrue();
@@ -267,8 +257,8 @@ class MultiCoordinatorArchE2ETest extends SqlE2ETestBase {
     class SchemaEvolutionPropagation {
 
         @Test
-        @DisplayName("ALTER TABLE propagates via invalidation_log to QUERY coordinators")
-        void alterTablePropagatesViaInvalidationLog() throws Exception {
+        @DisplayName("ALTER TABLE propagates via catalog revision invalidation to QUERY coordinators")
+        void alterTablePropagatesAfterCacheInvalidation() throws Exception {
             // Create table and insert initial data
             String tableName = "t_arch_schema_evo_" + System.nanoTime();
             String fqn = FQN_PREFIX + tableName;
@@ -287,7 +277,7 @@ class MultiCoordinatorArchE2ETest extends SqlE2ETestBase {
             List<TypedRow> initial2 = sqlRunner.execute("SELECT * FROM " + fqn);
             assertThat(initial2).hasSize(2);
 
-            TableInvalidationProbe.verify(stateDs, CATALOG, SCHEMA, tableName);
+            TableInvalidationProbe.verify(metadataBootstrap, CATALOG, SCHEMA, tableName);
 
             // Both QUERY coordinators can still query the table (cache invalidation
             // triggers re-fetch from CatalogDeploymentRepository, not failure)
@@ -325,7 +315,7 @@ class MultiCoordinatorArchE2ETest extends SqlE2ETestBase {
             long totalBefore = ((Number) before.get(0).getRaw("total")).longValue();
             assertThat(totalBefore).isEqualTo(300L);
 
-            TableInvalidationProbe.verify(stateDs, CATALOG, SCHEMA, tableName);
+            TableInvalidationProbe.verify(metadataBootstrap, CATALOG, SCHEMA, tableName);
 
             // Insert more data (simulating data arriving after schema evolution)
             sqlRunner.execute("INSERT INTO " + fqn
@@ -369,8 +359,8 @@ class MultiCoordinatorArchE2ETest extends SqlE2ETestBase {
             sqlRunner.execute("INSERT INTO " + fqn2
                     + " (id, label) VALUES (1, 'test')");
 
-            TableInvalidationProbe.verify(stateDs, CATALOG, SCHEMA, table1);
-            TableInvalidationProbe.verify(stateDs, CATALOG, SCHEMA, table2);
+            TableInvalidationProbe.verify(metadataBootstrap, CATALOG, SCHEMA, table1);
+            TableInvalidationProbe.verify(metadataBootstrap, CATALOG, SCHEMA, table2);
 
             // Both tables still queryable after invalidation
             List<TypedRow> rows1 = sqlRunner.execute("SELECT * FROM " + fqn1);

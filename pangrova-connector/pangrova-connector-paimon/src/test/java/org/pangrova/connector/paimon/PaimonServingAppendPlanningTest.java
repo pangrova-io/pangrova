@@ -170,7 +170,13 @@ class PaimonServingAppendPlanningTest {
         var evolved = new PaimonRetainedPublication.Root(root.deployment(), root.tenant(), root.tableUuid(),
                 root.branch(), root.schema(), root.table(), root.scope(), 1, next.fingerprint());
         var current = new PaimonServingCatalog.Initial(evolved, UUID.randomUUID(), next, original.declaration());
-        assertThat(format.metadataInitial(current).handle().tableIdentity().orElseThrow().schemaFingerprint())
+        var empty = format.emptySelection(current);
+        assertThat(empty.snapshotId()).isEmpty();
+        for (String unavailable : List.of("-1", "0", "1")) {
+            assertThatThrownBy(() -> empty.handle().withTimeTravelSnapshot(unavailable))
+                    .hasMessageContaining("immutable");
+        }
+        assertThat(empty.handle().tableIdentity().orElseThrow().schemaFingerprint())
                 .isEqualTo(next.fingerprint());
         assertThatThrownBy(() -> format.addUnpublishedBigint(root, seed, "ID"))
                 .isInstanceOf(IllegalArgumentException.class);
@@ -221,8 +227,16 @@ class PaimonServingAppendPlanningTest {
     }
 
     private static PaimonServingCatalog.Selected selected(Map<String, String> options) {
-        String location = "s3://fixture-bucket/warehouse/events";
-        var properties = Map.of("warehouse", "s3://fixture-bucket/warehouse", "metastore", "pangrova",
+        var original = initial(options);
+        return new PaimonServingCatalog.Selected(
+                new PaimonRetainedPublication(original.root(), UUID.randomUUID(), 4, HASH, HASH, HASH, 1),
+                original.seed(), original.declaration());
+    }
+
+    static PaimonServingCatalog.Initial initial(Map<String, String> options) {
+        var uuid = UUID.randomUUID();
+        String location = "s3://fixture-bucket/warehouse/pg-" + uuid;
+        var properties = Map.of("warehouse", "s3://fixture-bucket/warehouse", "type", "meta",
                 "native.storage.s3.endpoint", "https://fixture.invalid", "native.storage.s3.region", "us-west-1",
                 "native.storage.s3.path-style-access", "true", "native.storage.s3.tls-enabled", "true",
                 "native.storage.s3.access-key", "fixture", "native.storage.s3.secret-key", "fixture");
@@ -232,11 +246,10 @@ class PaimonServingAppendPlanningTest {
         var seed = format.initialSchema(new ConnectorTableMetadata(TABLE, List.of("id"),
                 List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT)),
                 options), location);
-        var root = new PaimonRetainedPublication.Root(declaration.deployment(), "tenant", UUID.randomUUID(), "main",
+        var root = new PaimonRetainedPublication.Root(declaration.deployment(), "tenant", uuid, "main",
                 TABLE.schema(), TABLE.table(), format.scope(properties, location), 0,
                 seed.fingerprint());
-        return new PaimonServingCatalog.Selected(
-                new PaimonRetainedPublication(root, UUID.randomUUID(), 4, HASH, HASH, HASH, 1), seed, declaration);
+        return new PaimonServingCatalog.Initial(root, UUID.randomUUID(), seed, declaration);
     }
 
     private static PaimonServingConnector connector(AtomicReference<PaimonServingCatalog.Selected> state) {
@@ -253,12 +266,14 @@ class PaimonServingAppendPlanningTest {
                         return false;
                     }
                     if (!method.getName().equals("select")) throw new AssertionError(method);
-                    assertThat(arguments[0]).isEqualTo(new SourceTableKey("tenant", TABLE));
+                    var args = arguments.length == 3 && arguments[0] instanceof org.pangrova.connector.api.session.ConnectorSession
+                            ? java.util.Arrays.copyOfRange(arguments, 1, 3) : arguments;
+                    assertThat(args[0]).isEqualTo(new SourceTableKey("tenant", TABLE));
                     if (lookup) {
-                        assertThat(arguments[1]).isIn(OptionalLong.empty(),
+                        assertThat(args[1]).isIn(OptionalLong.empty(),
                                 OptionalLong.of(state.get().publication().snapshot()));
                     } else {
-                        assertThat(arguments[1]).isEqualTo(OptionalLong.empty());
+                        assertThat(args[1]).isEqualTo(OptionalLong.empty());
                     }
                     return Optional.of(state.get());
                 });
@@ -267,13 +282,17 @@ class PaimonServingAppendPlanningTest {
         });
     }
 
-    private static ConnectorSession session() {
+    static ConnectorSession session() {
+        return session("tenant", "writer", Optional.empty());
+    }
+
+    static ConnectorSession session(String tenant, String actor, Optional<ConnectorQueryAuthority> authority) {
         return new ConnectorSession() {
-            @Override public Optional<ConnectorQueryAuthority> getQueryAuthority() { return Optional.empty(); }
-            @Override public String getUser() { return "writer"; }
+            @Override public Optional<ConnectorQueryAuthority> getQueryAuthority() { return authority; }
+            @Override public String getUser() { return actor; }
             @Override public Optional<String> getCatalog() { return Optional.of("lake"); }
             @Override public Optional<String> getSchema() { return Optional.of("db"); }
-            @Override public Map<String, String> getProperties() { return Map.of("tenant_id", "tenant"); }
+            @Override public Map<String, String> getProperties() { return Map.of("tenant_id", tenant); }
         };
     }
 }

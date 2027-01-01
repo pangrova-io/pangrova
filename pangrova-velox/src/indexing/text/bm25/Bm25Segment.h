@@ -89,7 +89,7 @@ class Bm25PreparedQuery final {
  private:
   friend class Bm25Segment;
   struct TermWeight final {
-    double document_frequency;
+    uint64_t document_frequency;
     double idf;
   };
 

@@ -7,11 +7,11 @@ import org.pangrova.server.coordinator.http.CoordinatorHttpServerContext;
 import org.pangrova.server.coordinator.http.endpoint.QueryPeerRouting;
 import org.pangrova.server.coordinator.http.endpoint.SqlSessionResource;
 import org.pangrova.common.lifecycle.ResourceCloser;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcLanceSnapshotRegistry;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.coordinator.query.task.TaskStatusReceiver;
 import org.pangrova.coordinator.worker.WorkerManager;
-import org.pangrova.metadata.api.resolution.MetadataService;
+import org.pangrova.persistence.coordination.api.membership.WorkerRegistry;
+import org.pangrova.metadata.api.catalog.CatalogDeploymentLookup;
 import org.pangrova.observability.noop.UnavailableProfiler;
 import org.pangrova.observability.profiling.ProfilerEndpoint;
 import org.pangrova.query.profiling.QueryProfileService;
@@ -38,17 +38,18 @@ final class HttpBootstrap {
     private final org.pangrova.observability.api.metrics.MetricsProvider metricsProvider;
     private final QueryProfileService queryProfileService;
     private final WorkerManager workerManager;
+    private final WorkerRegistry workerRegistry;
     private final CdcLifecycleManager cdcLifecycleManager;
     private final CoordinatorBootstrap coordinatorBootstrap;
-    private final MetadataService metadataService;
+    private final CatalogDeploymentLookup catalogDeployments;
     private final org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource;
     private final SqlSessionResource sqlSessionResource;
     private final org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource stageImportsResource;
     private final org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource
             stageImportSourceResource;
-    private final org.pangrova.security.tenant.TenantResolver tenantResolver;
+    private final org.pangrova.security.api.tenant.ActiveTenantResolver tenantResolver;
     private final org.pangrova.security.api.authorization.AccessControl accessControl;
-    private final org.pangrova.server.coordinator.http.endpoint.LineageResource lineageResource;
+    private final CoordinatorHttpServerContext.GovernanceRoutes governance;
     private final org.pangrova.server.coordinator.http.endpoint.LanceSnapshotResource lanceSnapshotResource;
 
     private CoordinatorHttpServer httpServer;
@@ -62,7 +63,7 @@ final class HttpBootstrap {
                   WorkerManager workerManager,
                   CdcLifecycleManager cdcLifecycleManager,
                   CoordinatorBootstrap coordinatorBootstrap,
-                  MetadataService metadataService) {
+                  CatalogDeploymentLookup catalogDeployments) {
         this.config = config;
         this.tracingProvider = tracingProvider;
         this.authenticationManager = authenticationManager;
@@ -71,21 +72,22 @@ final class HttpBootstrap {
         this.metricsProvider = queryBootstrap.metricsProvider();
         this.queryProfileService = queryBootstrap.queryAuditServices().profileService();
         this.workerManager = workerManager;
+        // Reuse the selected authority; private custody must not reconstruct a backend.
+        this.workerRegistry = queryBootstrap.workerRegistry();
         this.cdcLifecycleManager = cdcLifecycleManager;
         this.coordinatorBootstrap = coordinatorBootstrap;
-        this.metadataService = metadataService;
+        this.catalogDeployments = catalogDeployments;
         this.trainingDatasetsResource = queryBootstrap.trainingDatasetsResource();
-        this.sqlSessionResource = queryBootstrap.sqlSessionResource();
+        this.sqlSessionResource = queryBootstrap.sqlSessionResource(authenticationManager);
         this.stageImportsResource = queryBootstrap.stageImportsResource();
         this.stageImportSourceResource = queryBootstrap.stageImportSourceResource();
         this.tenantResolver = queryBootstrap.tenantResolver();
         this.accessControl = queryBootstrap.accessControl();
-        this.lineageResource = queryBootstrap.lineageResource();
-        var snapshotDataSource = coordinatorBootstrap.metadataDataSource();
-        this.lanceSnapshotResource = snapshotDataSource != null
-                ? new org.pangrova.server.coordinator.http.endpoint.LanceSnapshotResource(
-                        new JdbcLanceSnapshotRegistry(snapshotDataSource))
-                : null;
+        this.governance = new CoordinatorHttpServerContext.GovernanceRoutes(
+                queryBootstrap.lineageResource(), queryBootstrap.qualityMeasurementResource());
+        this.lanceSnapshotResource = new org.pangrova.server.coordinator.http.endpoint.LanceSnapshotResource(
+                user -> new MetaLanceSnapshotRegistry(coordinatorBootstrap.metaRuntime(),
+                        tenantResolver.requireActiveTenant(user), user.principal()));
     }
 
     int bind() {
@@ -96,14 +98,14 @@ final class HttpBootstrap {
             var httpDeps = new CoordinatorHttpServerContext(
                     taskStatusReceiver, queryManager, tracingFilter,
                     authenticationManager, healthEndpoint, workerManager,
-                    profilerEndpoint, cdcLifecycleManager, queryProfileService, metadataService,
+                    profilerEndpoint, cdcLifecycleManager, queryProfileService,
+                    new CoordinatorHttpServerContext.CatalogRoutes(catalogDeployments, coordinatorBootstrap.restCatalog()),
                     config.internalAuthSecret(),
-                    coordinatorBootstrap::currentCoordinatorEpoch,
                     coordinatorBootstrap.copySourceReadResource(),
                     coordinatorBootstrap.fileSpaceFilesResource(), metricsProvider,
                     CoordinatorHttpServerContext.datasetRoutes(trainingDatasetsResource),
                     stageImportsResource, stageImportSourceResource, sqlSessionResource,
-                    tenantResolver, accessControl, lineageResource, lanceSnapshotResource);
+                    tenantResolver, accessControl, governance, lanceSnapshotResource);
             String peerKey = config.securityConfig() == null ? null : config.securityConfig().queryPeerKey();
             if (peerKey != null) {
                 queryPeers = new QueryPeerRouting(peerKey);
@@ -114,19 +116,24 @@ final class HttpBootstrap {
                     config.transport().fileCustodyPeerRoster().map(path -> {
                         if (authenticationManager == null || config.internalAuthSecret() == null
                                 || config.internalAuthSecret().isBlank()
-                                || coordinatorBootstrap.metadataDataSource() == null) {
-                            throw new IllegalStateException("Ordinary custody requires authenticated durable owners");
+                                || !(workerRegistry instanceof MetaWorkerRegistry)) {
+                            throw new IllegalStateException("Private tasks require authenticated Meta membership");
                         }
                         var roster = OrdinaryFileDeployment.readRoster(path);
                         coordinatorBootstrap.enrollDatasetWorkers(roster);
-                        return OrdinaryFileDeployment.control(roster, config.transport().shuffleTls(),
-                                new org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry(
-                                        coordinatorBootstrap.metadataDataSource()), config.workerHealth(),
-                                coordinatorBootstrap.ordinaryFileExchange(),
+                        var control = OrdinaryFileDeployment.services(roster, config.transport().shuffleTls(),
+                                workerRegistry, config.workerHealth(),
+                                coordinatorBootstrap.datasetFileExchange(),
+                                coordinatorBootstrap.historyProof(),
                                 coordinatorBootstrap.originalPaimonReadExchange(),
                                 coordinatorBootstrap.originalIcebergReadExchange(),
-                                java.util.Optional.of(coordinatorBootstrap.generationMultipart()),
+                                coordinatorBootstrap.generationMultipart(),
                                 coordinatorBootstrap.externalIcebergProof());
+                        // Only an explicit separate observer role is exposed on the existing mTLS listener.
+                        var original=roster.indexReferenceObserver()
+                                ? control.withIndexReferenceObserver(coordinatorBootstrap.indexSnapshotReferenceObserver())
+                                : control;
+                        return coordinatorBootstrap.nativeSlotObserver().map(original::withManagedNativeObserver).orElse(original);
                     }));
             httpServer.bind();
             return httpServer.getPort();

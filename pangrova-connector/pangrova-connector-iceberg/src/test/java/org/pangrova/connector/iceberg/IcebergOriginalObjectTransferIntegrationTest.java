@@ -10,10 +10,8 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
-import org.pangrova.testing.testkit.postgres.SharedPostgres;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
-import org.postgresql.ds.PGSimpleDataSource;
 
 import java.io.ByteArrayInputStream;
 import java.nio.file.Path;
@@ -22,7 +20,7 @@ import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Actual physical Iceberg writer, original PostgreSQL fixture ledger and official OSS V2 transport. */
+/** Actual physical Iceberg writer, durable SDK receipt fixture and official OSS V2 transport. */
 class IcebergOriginalObjectTransferIntegrationTest {
     private static final String ROOT = "oss://fixture-bucket/root";
     private static final String PATH = "data/immutable.bin";
@@ -32,9 +30,7 @@ class IcebergOriginalObjectTransferIntegrationTest {
 
     @Test
     void originalWriterReopensOnlyItsDurableHistoricalVersionThroughSharedFilesystem() throws Exception {
-        var database = (PGSimpleDataSource) SharedPostgres.isolatedDataSource();
-        try (var ledger = new IcebergReceiptLedgerFixture(database.getURL(), database.getUser(), database.getPassword());
-                var ca = new TestTlsAuthority(directory);
+        try (var ca = new TestTlsAuthority(directory);
                 var wire = new OssVersionedObjectFixture(TestHttpsEndpoint.serverContext(
                         ca.root(), ca.issue("iceberg-transfer", "localhost", false)), bytes -> {
                     var crc = new CRC64();
@@ -50,7 +46,8 @@ class IcebergOriginalObjectTransferIntegrationTest {
             input[SIZE] = 91;
             String digest = Sha256Digests.sha256Hex(Arrays.copyOf(input, SIZE));
             CatalogObjectMembership.Receipt receipt;
-            try (var owner = new OssObjectStoreAccessorProvider(new StaticCredentialsProvider(
+            try (var ledger = new IcebergReceiptLedgerFixture(directory.resolve("receipts"));
+                    var owner = new OssObjectStoreAccessorProvider(new StaticCredentialsProvider(
                     "fixture-id", "fixture-secret", "fixture-token"), tls)) {
                 var accessor = owner.accessor(location.profile());
                 var writer = new IcebergReservedObjectWriter("execution", scope,
@@ -66,7 +63,8 @@ class IcebergOriginalObjectTransferIntegrationTest {
                         SIZE, null).immutableVersionId()).isNotEqualTo(receipt.version());
             }
             wire.clearRequests();
-            try (var owner = new OssObjectStoreAccessorProvider(new StaticCredentialsProvider(
+            try (var ledger = new IcebergReceiptLedgerFixture(directory.resolve("receipts"));
+                    var owner = new OssObjectStoreAccessorProvider(new StaticCredentialsProvider(
                     "fixture-id", "fixture-secret", "fixture-token"), tls)) {
                 var reopened = new IcebergReservedObjectWriter("execution", scope,
                         new IcebergExactObjectScope(ROOT, location, owner), location,

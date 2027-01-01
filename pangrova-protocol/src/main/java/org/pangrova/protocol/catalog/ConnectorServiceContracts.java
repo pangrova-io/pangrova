@@ -35,6 +35,9 @@ public final class ConnectorServiceContracts implements ConnectorServiceDiscover
         if (service == LanceCompactionCatalogFormat.class) {
             return cast(ServiceLoader.load(LanceCompactionCatalogFormat.class, loader).stream().toList());
         }
+        if (service == LanceDeclarationFormat.class) {
+            return cast(ServiceLoader.load(LanceDeclarationFormat.class, loader).stream().toList());
+        }
         if (service == LanceRecordedCompactionPlanningFormat.class) {
             return cast(ServiceLoader.load(LanceRecordedCompactionPlanningFormat.class, loader).stream().toList());
         }

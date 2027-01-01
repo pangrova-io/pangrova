@@ -13,9 +13,10 @@ import java.util.ServiceLoader;
 final class LineageBackendConfiguration {
     private LineageBackendConfiguration() {}
 
-    static LineageEventEmitter createEmitter(QueryLineageOutbox outbox) {
-        return createEmitter(System.getProperty("pangrova.lineage.backend", "LOG"),
-                System.getProperty("pangrova.lineage.namespace", "pangrova"), outbox,
+    static LineageEventEmitter createEmitter(CoordinatorMetaRuntime runtime) {
+        var namespace = System.getProperty("pangrova.lineage.namespace", "pangrova");
+        return createEmitter(System.getProperty("pangrova.lineage.backend", "LOG"), namespace,
+                runtime == null ? null : new MetaLineageOutbox(runtime, namespace),
                 ServiceLoader.load(LineageBackendFactory.class, LineageBackendConfiguration.class.getClassLoader()));
     }
 

@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.query.task.write;
 
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.protocol.substrait.InsertLiteralRows;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.v2.TaskKind;

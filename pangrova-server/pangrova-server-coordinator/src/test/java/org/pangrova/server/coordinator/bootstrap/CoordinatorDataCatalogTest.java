@@ -1,8 +1,8 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores;
-import org.postgresql.ds.PGSimpleDataSource;
+import org.pangrova.ai.control.feature.CatalogExportBuildStore;
+import org.pangrova.ai.control.feature.FeatureCatalogStore;
 
 import java.util.ArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -10,40 +10,35 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
-import org.pangrova.persistence.ai.postgresql.controlplane.AiInfrastructureStores;
-
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class CoordinatorDataCatalogTest {
     @Test
-    void publishesOneCatalogAndRetainsTheSameExplicitCompatibilityView() {
+    void publishesOnlyOneSelectedCatalogComposition() {
         var catalog = new CoordinatorDataCatalog();
-        var source = new PGSimpleDataSource();
-        var stores = stores(source);
+        var stores = stores();
         assertThat(catalog.stores()).isNull();
-        assertThat(catalog.legacyView()).isNull();
-        catalog.publish(source, stores);
+        assertThatThrownBy(() -> catalog.publish(null))
+                .isInstanceOf(NullPointerException.class).hasMessage("dataCatalogStores");
+        assertThat(catalog.stores()).isNull();
+        catalog.publish(stores);
         assertThat(catalog.stores()).isSameAs(stores);
-        var legacy = catalog.legacyView();
-        assertThat(legacy.features()).isSameAs(stores.features());
-        assertThat(legacy.catalogExports()).isSameAs(stores.catalogExports());
-        assertThat(catalog.legacyView()).isSameAs(legacy);
-        assertThatThrownBy(() -> catalog.publish(source, stores(source)))
+        assertThat(catalog.stores().features()).isSameAs(stores.features());
+        assertThat(catalog.stores().catalogExports()).isSameAs(stores.catalogExports());
+        assertThatThrownBy(() -> catalog.publish(stores()))
                 .isInstanceOf(IllegalStateException.class);
         assertThat(catalog.stores()).isSameAs(stores);
-        assertThat(catalog.legacyView()).isSameAs(legacy);
     }
 
     @Test
-    void concurrentLegacyReadersReuseThePublishedCatalogAndOneCompatibilityView() throws Exception {
+    void concurrentReadersReuseTheOnlyPublishedCatalog() throws Exception {
         var catalog = new CoordinatorDataCatalog();
-        var source = new PGSimpleDataSource();
-        var stores = stores(source);
+        var stores = stores();
         var readers = Executors.newFixedThreadPool(4);
         var ready = new CountDownLatch(4);
         var release = new CountDownLatch(1);
-        var results = new ArrayList<Future<AiInfrastructureStores>>();
+        var results = new ArrayList<Future<CoordinatorDataCatalog.Stores>>();
         try {
             for (int i = 0; i < 4; i++) {
                 results.add(readers.submit(() -> {
@@ -52,11 +47,11 @@ class CoordinatorDataCatalogTest {
                         throw new AssertionError("Catalog publication not released");
                     }
                     assertThat(catalog.stores()).isSameAs(stores);
-                    return catalog.legacyView();
+                    return catalog.stores();
                 }));
             }
             assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
-            catalog.publish(source, stores);
+            catalog.publish(stores);
             release.countDown();
             var first = results.get(0).get(5, TimeUnit.SECONDS);
             for (var result : results) {
@@ -64,6 +59,7 @@ class CoordinatorDataCatalogTest {
             }
             assertThat(first.features()).isSameAs(stores.features());
             assertThat(first.catalogExports()).isSameAs(stores.catalogExports());
+            assertThat(first.trainingDatasets()).isSameAs(stores.trainingDatasets());
         } finally {
             release.countDown();
             readers.shutdownNow();
@@ -71,9 +67,22 @@ class CoordinatorDataCatalogTest {
         }
     }
 
-    private static DataCatalogStores stores(PGSimpleDataSource source) {
-        return DataCatalogStores.jdbc(source, (connection, job, dispatch, pages) -> {
-            throw new AssertionError("Catalog composition must not submit a job");
-        });
+    @Test
+    void publicationNeedsTheOriginalDatasetLifecycleAtInstallation() {
+        var selected = stores();
+        assertThatThrownBy(() -> new CoordinatorDataCatalog.Stores(selected.features(), selected.catalogExports(), null))
+                .isInstanceOf(NullPointerException.class).hasMessage("trainingDatasets");
+    }
+
+    private static CoordinatorDataCatalog.Stores stores() {
+        return new CoordinatorDataCatalog.Stores(unopened(FeatureCatalogStore.class),
+                unopened(CatalogExportBuildStore.class), unopened(CoordinatorDataCatalog.DatasetOwner.class));
+    }
+
+    private static <T> T unopened(Class<T> type) {
+        return type.cast(java.lang.reflect.Proxy.newProxyInstance(type.getClassLoader(),
+                new Class<?>[] {type}, (proxy, method, args) -> {
+                    throw new AssertionError("Installing a catalog cannot call " + method.getName());
+                }));
     }
 }

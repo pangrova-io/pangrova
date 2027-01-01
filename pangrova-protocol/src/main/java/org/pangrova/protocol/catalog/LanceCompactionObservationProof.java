@@ -10,7 +10,6 @@ import org.pangrova.protocol.catalog.LanceCompactionFinalJoin.ObservedIndex;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin.PhysicalReads;
 import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.protocol.catalog.LanceCompactionVerifiedClosure.Observed;
-import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -56,22 +55,21 @@ public record LanceCompactionObservationProof(String retainedBitmap, PhysicalRea
      */
     public static LanceCompactionObservationProof freeze(LanceCompactionFinalJoin reply,
             SourcePrepareInvocation issuance, LanceCompactionFinalWorkerLease lease,
-            LanceCompactionAuthority.FinalIdentity identity, String authenticatedWorker,
-            WorkerExecutionIdentity authenticatedProcess, List<Required> original) {
+            LanceCompactionAuthority.FinalIdentity identity,
+            LanceCompactionFinalWorkerLease.Target authenticated, List<Required> original) {
         LanceCompactionFinalCommand.from(LanceFinalizationRole.OBSERVER, issuance);
-        byte[] response = reply.verifyOriginal(issuance, lease, identity, authenticatedWorker, authenticatedProcess);
+        byte[] response = reply.verifyOriginal(issuance, lease, identity, authenticated);
         return freezeVerified(reply, original, response);
     }
 
     /** Record the original independent indexed observation without copying output receipts into the witness. */
     public static LanceCompactionObservationProof freezeIndexed(LanceCompactionFinalJoin reply,
             LanceFinalizationPlanContext.Expected expected, LanceCompactionAuthority.StageSource source,
-            LanceCompactionAuthority.FinalPublication publication, String authenticatedWorker,
-            WorkerExecutionIdentity authenticatedProcess, List<Required> original) {
+            LanceCompactionAuthority.FinalPublication publication,
+            LanceCompactionFinalWorkerLease.Target authenticated, List<Required> original) {
         LanceCompactionFinalCommand.from(LanceFinalizationRole.OBSERVER, expected.role().invocation());
         var response = LanceIndexedCompactionProof.verifyObserverDigest(
-                reply, expected, source, publication, authenticatedWorker,
-                authenticatedProcess);
+                reply, expected, source, publication, authenticated);
         return freezeVerified(reply, original, response);
     }
 
@@ -103,7 +101,7 @@ public record LanceCompactionObservationProof(String retainedBitmap, PhysicalRea
             LanceCompactionAuthority.FinalIdentity identity, List<Required> original, ObservationFacts facts) {
         var reply = rebuild(issuance, lease, original, facts, null);
         var target = lease.target();
-        requireResponse(reply.verifyOriginal(issuance, lease, identity, target.workerId(), target.identity()));
+        requireResponse(reply.verifyOriginal(issuance, lease, identity, target));
         return reply;
     }
 
@@ -120,7 +118,7 @@ public record LanceCompactionObservationProof(String retainedBitmap, PhysicalRea
         var reply = rebuild(expected.role().invocation(), lease, original, facts, index);
         var target = lease.target();
         requireResponse(LanceIndexedCompactionProof.verifyObserverDigest(reply, expected, source, publication,
-                target.workerId(), target.identity()));
+                target));
         return reply;
     }
 

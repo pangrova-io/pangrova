@@ -35,7 +35,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
-import javax.sql.DataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -88,8 +87,7 @@ class IndependentTypedShuffleDatasetE2ETest extends ContainerTestBase {
             processes.startCoordinatorAndFirstWorker();
             processes.enrollOrdinaryWorkers();
             processes.createSourceCatalog();
-            var db = processes.metadataDataSource();
-            var snapshots = publishStoredVectorSources(processes, db, endpoint);
+            var snapshots = publishStoredVectorSources(processes, endpoint);
             processes.startSecondWorker();
             processes.enrollOrdinaryWorkers();
 
@@ -110,16 +108,8 @@ class IndependentTypedShuffleDatasetE2ETest extends ContainerTestBase {
     }
 
     private static Map<String, String> publishStoredVectorSources(
-            IndependentLocalProcesses processes, DataSource db, URI endpoint) throws Exception {
-        String database;
-        String schema;
-        try (var connection = db.getConnection()) {
-            database = connection.getMetaData().getURL().split("\\?", 2)[0];
-            schema = connection.getSchema();
-        }
-        processes.command("CREATE CATALOG lake WITH ('connector'='iceberg','type'='jdbc','uri'='"
-                + database.replace("'", "''") + "','jdbc.user'='pangrova','jdbc.password'='pangrova_test',"
-                + "'jdbc.schema-version'='V1','jdbc.currentSchema'='" + schema + "',"
+            IndependentLocalProcesses processes, URI endpoint) throws Exception {
+        processes.command("CREATE CATALOG lake WITH ('connector'='iceberg','type'='meta',"
                 + IndependentMixedPhysicalDatasetE2ETest.storage("warehouse", endpoint) + ")", FLIGHT);
         processes.command("CREATE SCHEMA IF NOT EXISTS lake.db", FLIGHT);
         processes.command("CREATE TABLE " + WHOLE_SOURCE + " (id BIGINT, va VECTOR(3))", FLIGHT);
@@ -143,12 +133,12 @@ class IndependentTypedShuffleDatasetE2ETest extends ContainerTestBase {
                 + " VALUES (1, CAST(ARRAY[7.0,8.0,9.0,10.0] AS ARRAY(FLOAT)))", FLIGHT);
         processes.command("INSERT INTO " + PARTITION_SOURCE
                 + " VALUES (2, CAST(ARRAY[11.0,12.0,13.0,14.0] AS ARRAY(FLOAT)))", FLIGHT);
-        long lance = IndependentMixedPhysicalDatasetE2ETest.acceptedLanceVersion(db);
+        long lance = IndependentMixedPhysicalDatasetE2ETest.acceptedLanceVersion(processes);
         processes.command("INSERT INTO " + WHOLE_SOURCE
                 + " VALUES (999, CAST(ARRAY[0.0,0.0,0.0] AS ARRAY(FLOAT)))", FLIGHT);
         processes.command("INSERT INTO " + PARTITION_SOURCE
                 + " VALUES (999, CAST(ARRAY[0.0,0.0,0.0,0.0] AS ARRAY(FLOAT)))", FLIGHT);
-        assertThat(IndependentMixedPhysicalDatasetE2ETest.acceptedLanceVersion(db)).isGreaterThan(lance);
+        assertThat(IndependentMixedPhysicalDatasetE2ETest.acceptedLanceVersion(processes)).isGreaterThan(lance);
         return Map.of(WHOLE_SOURCE, Long.toString(iceberg), PARTITION_SOURCE, Long.toString(lance));
     }
 
@@ -225,7 +215,7 @@ class IndependentTypedShuffleDatasetE2ETest extends ContainerTestBase {
             Map<String, String> snapshots, List<ProcessWorkerHttpRelay> relays) throws Exception {
         String execution = new GenerationJobKey(ProcessSecurityAuthority.TENANT, status.jobId()).executionId();
         var reports = IndependentMixedPhysicalDatasetE2ETest.completedAttempts(
-                processes.metadataDataSource(), status.jobId(), execution, new HashMap<>());
+                processes, status.jobId(), execution, new HashMap<>());
         var sources = new HashMap<String, String>();
         int terminal = 0;
         for (var relay : relays) {

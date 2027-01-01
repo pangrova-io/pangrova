@@ -3,7 +3,6 @@ package org.pangrova.connector.lance;
 import com.lancedb.lance.Dataset;
 import com.lancedb.lance.ReadOptions;
 import org.apache.arrow.memory.RootAllocator;
-import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
@@ -28,10 +27,7 @@ import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.query.ConnectorQueryOperation;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
-import org.pangrova.connector.lance.LanceHistoricalReadTestData.SdkPair;
 import org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
-import org.pangrova.testing.testkit.postgres.SharedPostgres;
 import org.pangrova.types.enums.PangrovaType;
 
 import java.nio.charset.StandardCharsets;
@@ -44,26 +40,22 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicInteger;
-import javax.sql.DataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.pangrova.connector.lance.LanceHistoricalReadTestData.CATALOG;
 import static org.pangrova.connector.lance.LanceHistoricalReadTestData.EXECUTION;
-import static org.pangrova.connector.lance.LanceHistoricalReadTestData.LEASE;
 import static org.pangrova.connector.lance.LanceHistoricalReadTestData.TABLE;
 import static org.pangrova.connector.lance.LanceHistoricalReadTestData.TENANT;
 import static org.pangrova.connector.lance.LanceHistoricalReadTestData.assertRows;
-import static org.pangrova.connector.lance.LanceHistoricalReadTestData.authority;
 import static org.pangrova.connector.lance.LanceHistoricalReadTestData.catalogFixtureWire;
 import static org.pangrova.connector.lance.LanceHistoricalReadTestData.digest;
 import static org.pangrova.connector.lance.LanceHistoricalReadTestData.fileHistory;
 import static org.pangrova.connector.lance.LanceHistoricalReadTestData.hex;
-import static org.pangrova.connector.lance.LanceHistoricalReadTestData.installLegacyPendingFixture;
 import static org.pangrova.connector.lance.LanceHistoricalReadTestData.sdkPage;
 import static org.pangrova.connector.lance.LanceHistoricalReadTestData.session;
 
-/** Real independent SDK historical manifest fixtures; no V189 target is prepared or accepted by this test. */
+/** Real historical SDK manifests and publication checks for supported schema changes. */
 class LancePublishedSchemaEvolutionAuthorityTest {
     @TempDir Path warehouse;
 
@@ -73,15 +65,12 @@ class LancePublishedSchemaEvolutionAuthorityTest {
 
     @Test
     void nullableAdditionPlansExactLogicalTargetFromActualSdkSchemaWithoutPublishing() throws Exception {
-        verifyNullableDeclaration(MigratedPostgres.create(), warehouse);
-    }
-
-    static void verifyNullableDeclaration(DataSource source, Path warehouse) throws Exception {
         var data = new LanceHistoricalReadTestData(warehouse);
         var pair = data.sdkNullablePair();
-        var deployment = data.installHistoricalFixture(source, List.of(pair.before()));
-        var fixture = authority(source, deployment);
-        var store = new LanceCatalogStore(fixture.catalog());
+        var deployment = new org.pangrova.connector.api.metadata.SourceCatalogDeployment(
+                CATALOG, java.util.UUID.randomUUID().toString(), 1);
+        var fixture = LanceHistoricalReadFixture.readOnly(deployment, List.of(pair.before()));
+        var store = new LanceCatalogStore(fixture);
         var accepted = store.loadSnapshot(store.load(CATALOG, TENANT, TABLE));
         var column = new ConnectorTableMetadata.Column("quality", PangrovaType.BIGINT);
         var intent = LanceSchemaEvolutionPlan.nullableAdditionIntent(EXECUTION, accepted, column, pair.fieldId(),
@@ -93,36 +82,14 @@ class LancePublishedSchemaEvolutionAuthorityTest {
                 java.nio.ByteBuffer.wrap(addition.arrowFieldSchema())).getFields().get(0);
         assertThat(field).isEqualTo(org.apache.arrow.vector.types.pojo.Field.nullable("quality",
                 new org.apache.arrow.vector.types.pojo.ArrowType.Int(64, true)));
-        assertThat(store.reopenSchemaEvolutionIntent(EXECUTION, accepted)).isEmpty();
-        store.recordSchemaEvolutionIntent(intent);
-        var original = fixture.owner().get();
-        assertThat(fixture.anchors().yield(original)).isTrue();
-        fixture.owner().set(fixture.anchors().tryAcquire(EXECUTION, "recovery", "process-2", LEASE).orElseThrow());
-        var reopenedStore = new LanceCatalogStore(fixture.catalog());
-        var current = reopenedStore.loadSnapshot(reopenedStore.load(CATALOG, TENANT, TABLE));
-        var recovered = reopenedStore.reopenSchemaEvolutionIntent(EXECUTION, current).orElseThrow();
-        // No new Native observation and no nominated ID are needed to reopen this exact original proposal.
-        var same = LanceSchemaEvolutionPlan.requireRecoveredNullableAddition(recovered, current, column,
+        var same = LanceSchemaEvolutionPlan.requireRecoveredNullableAddition(intent, accepted, column,
                 OptionalInt.empty());
         assertThat(same.fieldAllocationId()).isEqualTo(intent.fieldAllocationId());
         assertThat(same.change()).isEqualTo(addition);
         assertThat(same.target().payload()).containsExactly(intent.target().payload());
         assertThat(same.target().schemaSha256()).containsExactly(intent.target().schemaSha256());
         verifyRecoveredNullableDispatch(same);
-        assertThat(fixture.catalog().load(intent.base().table().key()).orElseThrow().version()).isOne();
-        try (var connection = source.getConnection(); var query = connection.prepareStatement("""
-                SELECT field_id,field_arrow_schema,field_allocation_id FROM managed_source_mutation_intents
-                WHERE execution_id=?
-                """)) {
-            query.setString(1, EXECUTION);
-            try (var row = query.executeQuery()) {
-                assertThat(row.next()).isTrue();
-                assertThat(row.getInt(1)).isEqualTo(pair.fieldId());
-                assertThat(row.getBytes(2)).containsExactly(addition.arrowFieldSchema());
-                assertThat(row.getString(3)).isEqualTo(intent.fieldAllocationId());
-                assertThat(row.next()).isFalse();
-            }
-        }
+        assertThat(fixture.load(intent.base().table().key()).orElseThrow().version()).isOne();
     }
 
     /** Dispatch the recovered proposal through the SQL publication gate and reject an unchanged head. */
@@ -197,11 +164,11 @@ class LancePublishedSchemaEvolutionAuthorityTest {
 
     @Test
     void actualHistoricalFileDeclarationUsesAcceptedSelectedSchemaWithoutReadingDataFiles() throws Exception {
-        var source = MigratedPostgres.create();
         var uri = warehouse.resolve("file-declaration.lance");
         var history = fileHistory(uri);
-        var deployment = testData().installHistoricalFixture(source, history);
-        var fixture = authority(source, deployment);
+        var deployment = new org.pangrova.connector.api.metadata.SourceCatalogDeployment(
+                CATALOG, java.util.UUID.randomUUID().toString(), 1);
+        var fixture = LanceHistoricalReadFixture.readOnly(deployment, history);
         var catalog = catalogFixtureWire(deployment);
         // No row payload exists at these original fixture paths during metadata observations.
         // The temporary local data directory is restored even if the proof fails.
@@ -215,7 +182,7 @@ class LancePublishedSchemaEvolutionAuthorityTest {
                 return sdkPage(allocator, reference, catalog, after, limit);
             });
             var connector = new LanceConnector(CATALOG, warehouse.toString(), Map.of(),
-                    Optional.of(control), Optional.of(fixture.catalog()));
+                    Optional.of(control), Optional.of(fixture));
             var session = session();
             var metadata = connector.getMetadata(session);
             var live = metadata.getTableHandle(session, TABLE);
@@ -230,19 +197,14 @@ class LancePublishedSchemaEvolutionAuthorityTest {
     }
 
     @Test
-    void v188UpgradeRetainsExactRenameIntentWithoutPublishingTarget() throws Exception {
-        var source = SharedPostgres.isolatedDataSource();
-        Flyway.configure().dataSource(source).locations("classpath:db/migration").target("188").load().migrate();
+    void localSdkSchemaRenameCannotSupplyAnExactPublicationProof() throws Exception {
         var pair = testData().sdkPair();
-        var deployment = testData().installHistoricalFixture(source, List.of(pair.before()));
-        installLegacyPendingFixture(source, deployment, pair.before().state());
-        Flyway.configure().dataSource(source).locations("classpath:db/migration").load().migrate();
-
-        var fixture = authority(source, deployment);
-        var base = fixture.catalog().snapshot(pair.before().state());
-        assertThat(fixture.catalog().acceptedExactClosure(base.reference())).isEmpty();
+        var deployment = new org.pangrova.connector.api.metadata.SourceCatalogDeployment(
+                CATALOG, java.util.UUID.randomUUID().toString(), 1);
+        var fixture = LanceHistoricalReadFixture.readOnly(deployment, List.of(pair.before()));
+        var base = fixture.snapshot(pair.before().state());
         assertThat(base.reference().manifestSha256()).containsExactly(digest(pair.before().manifest()));
-        var store = new LanceCatalogStore(fixture.catalog());
+        var store = new LanceCatalogStore(fixture);
         var accepted = store.loadSnapshot(store.load(CATALOG, TENANT, TABLE));
         var intent = LanceSchemaEvolutionPlan.renameIntent(EXECUTION, accepted,
                 pair.rename(), pair.after().state().schemaSha256());
@@ -255,79 +217,22 @@ class LancePublishedSchemaEvolutionAuthorityTest {
                 "_pangrova/prepared/" + candidate + ".manifest", Optional.of(base.reference()));
         assertThatThrownBy(() -> LanceSchemaEvolutionCandidateProof.requireExactScope(intent, unqualified))
                 .hasMessageContaining("original exact storage scope");
-        assertThatThrownBy(() -> fixture.catalog().recordSchemaEvolutionIntent(intent))
-                .hasStackTraceContaining("unpublished source candidate");
-        // Resolve only the isolated historical metadata fixture, which has never produced any object.
-        try (var connection = source.getConnection(); var statement = connection.createStatement()) {
-            assertThat(statement.executeUpdate(
-                    "UPDATE managed_source_publications SET state='ABORTED' WHERE execution_id='legacy-pending'"))
-                    .isEqualTo(1);
-        }
-        fixture.catalog().recordSchemaEvolutionIntent(intent);
-        fixture.catalog().recordSchemaEvolutionIntent(intent);
-        requireStoredIntent(source, pair, fixture.owner().get().fencingToken());
-        assertThat(fixture.catalog().load(base.table().key()).orElseThrow().version()).isEqualTo(1);
-        assertThatThrownBy(() -> fixture.catalog().snapshot(pair.after().state())).hasMessageContaining("not visible");
-        try (var connection = source.getConnection(); var statement = connection.createStatement();
-                var row = statement.executeQuery("SELECT count(*) FROM managed_source_publications WHERE state='ACCEPTED'")) {
-            assertThat(row.next()).isTrue();
-            assertThat(row.getLong(1)).isEqualTo(1);
-        }
-
-        var differentRename = new SourceSchemaEvolutionIntent.RenameColumn(pair.rename().fieldId(), "label", "other");
-        assertThatThrownBy(() -> fixture.catalog().recordSchemaEvolutionIntent(
-                LanceSchemaEvolutionPlan.renameIntent(EXECUTION, accepted,
-                        differentRename, pair.after().state().schemaSha256())))
-                .hasMessageContaining("replay differs");
-        var original = fixture.owner().get();
-        assertThat(fixture.anchors().yield(original)).isTrue();
-        var recovery = fixture.anchors().tryAcquire(EXECUTION, "recovery", "process-2", LEASE).orElseThrow();
-        assertThat(recovery.fencingToken()).isGreaterThan(original.fencingToken());
-        fixture.owner().set(recovery);
-        fixture.catalog().recordSchemaEvolutionIntent(intent);
-        requireStoredIntent(source, pair, original.fencingToken());
-        fixture.owner().set(original);
-        assertThatThrownBy(() -> fixture.catalog().recordSchemaEvolutionIntent(intent))
-                .isInstanceOf(RuntimeException.class);
-        fixture.owner().set(recovery);
-        try (var connection = source.getConnection(); var statement = connection.createStatement()) {
-            assertThatThrownBy(() -> statement.executeUpdate(
-                    "UPDATE managed_source_mutation_intents SET target_name='other'"))
-                    .hasMessageContaining("immutable");
-            // PostgreSQL checks the original preparation FK before firing the truncate trigger.
-            assertThatThrownBy(() -> statement.execute("TRUNCATE managed_source_mutation_intents"))
-                    .hasMessageContaining("foreign key constraint")
-                    .hasMessageContaining("managed_source_mutation_preparations");
-            try (var trigger = statement.executeQuery("""
-                    SELECT pg_get_triggerdef(oid) FROM pg_trigger
-                    WHERE tgrelid='managed_source_mutation_intents'::regclass
-                      AND tgname='retain_managed_source_schema_evolution_intent_truncate'
-                      AND tgenabled='O' AND NOT tgisinternal
-                    """)) {
-                assertThat(trigger.next()).isTrue();
-                assertThat(trigger.getString(1)).contains("BEFORE TRUNCATE",
-                        "retain_managed_source_schema_evolution_intent()");
-                assertThat(trigger.next()).isFalse();
-            }
-        }
-        assertThat(fixture.catalog().snapshot(pair.before().state()).reference().manifestSha256())
-                .containsExactly(digest(pair.before().manifest()));
+        assertThatThrownBy(() -> fixture.snapshot(pair.after().state()))
+                .hasMessageContaining("Selected source differs");
     }
 
     @Test
     void exactHistoricalDefinitionDoesNotUseCurrentRenameSchema() throws Exception {
-        var source = MigratedPostgres.create();
         var pair = testData().sdkPair();
-        // Import both genuine previous SDK versions as an isolated historical-read fixture.
-        // Neither is a V189 publication. The new intent path cannot advance this head.
-        var deployment = testData().installHistoricalFixture(source, List.of(pair.before(), pair.after()));
-        var fixture = authority(source, deployment);
-        var first = fixture.catalog().snapshot(pair.before().state());
+        var deployment = new org.pangrova.connector.api.metadata.SourceCatalogDeployment(
+                CATALOG, java.util.UUID.randomUUID().toString(), 1);
+        var fixture = LanceHistoricalReadFixture.readOnly(deployment, List.of(pair.before(), pair.after()));
+        var first = fixture.snapshot(pair.before().state());
         assertThat(first.reference().manifestSha256()).containsExactly(digest(pair.before().manifest()));
         assertThat(first.table().schemaSha256()).containsExactly(pair.before().state().schemaSha256());
         assertThat(first.table().payload()).containsExactly(pair.before().state().payload());
         var metadata = new LanceMetadata(CATALOG, warehouse.toString(),
-                () -> new LanceCatalogStore(fixture.catalog()), Optional.empty());
+                () -> new LanceCatalogStore(fixture), Optional.empty());
         var session = session();
         var current = metadata.getTableHandle(session, TABLE);
         var selector = current.withTimeTravelSnapshot("1");
@@ -339,26 +244,18 @@ class LancePublishedSchemaEvolutionAuthorityTest {
                 TableVersionToken.of("LANCE", pair.before().state().tableId(), "1", "2"));
         assertThat(metadata.observeVersion(session, current)).contains(
                 TableVersionToken.of("LANCE", pair.after().state().tableId(), "2", "3"));
-        assertThatThrownBy(() -> fixture.catalog().recordSchemaEvolutionIntent(
-                new SourceSchemaEvolutionIntent(EXECUTION, first, pair.after().state(), pair.rename())))
-                .isInstanceOf(RuntimeException.class);
-        try (var connection = source.getConnection(); var query = connection.createStatement();
-                var row = query.executeQuery("SELECT count(*) FROM managed_source_mutation_intents")) {
-            assertThat(row.next()).isTrue();
-            assertThat(row.getLong(1)).isZero();
-        }
     }
 
     @Test
     void boundReaderUsesOneExactHistoricalObservationAndPhysicalProjection() throws Exception {
-        verifyBoundRead(MigratedPostgres.create());
+        verifyBoundRead();
     }
 
-    /** Runs the same independent SDK fixture against an already migrated test database. */
-    ConnectorReadSelection verifyBoundRead(DataSource source) throws Exception {
+    ConnectorReadSelection verifyBoundRead() throws Exception {
         var pair = testData().sdkPair(true);
-        var deployment = testData().installHistoricalFixture(source, List.of(pair.before(), pair.after()));
-        var fixture = authority(source, deployment);
+        var deployment = new org.pangrova.connector.api.metadata.SourceCatalogDeployment(
+                CATALOG, java.util.UUID.randomUUID().toString(), 1);
+        var fixture = LanceHistoricalReadFixture.readOnly(deployment, List.of(pair.before(), pair.after()));
         var catalog = catalogFixtureWire(deployment);
         var calls = new AtomicInteger();
         try (var allocator = new RootAllocator(64L * 1024 * 1024)) {
@@ -369,7 +266,7 @@ class LancePublishedSchemaEvolutionAuthorityTest {
                 return sdkPage(allocator, reference, catalog, after, limit);
             });
             var connector = new LanceConnector(CATALOG, warehouse.toString(), Map.of(),
-                    Optional.of(control), Optional.of(fixture.catalog()));
+                    Optional.of(control), Optional.of(fixture));
             var session = session();
             var metadata = connector.getMetadata(session);
             var manager = connector.getSplitManager();
@@ -450,31 +347,4 @@ class LancePublishedSchemaEvolutionAuthorityTest {
         assertThatThrownBy(() -> metadata.validateReadBinding(session, wrongVersion))
                 .hasMessageContaining("declaration differs");
     }
-
-    private static void requireStoredIntent(DataSource source, SdkPair pair, long originalToken) throws Exception {
-        try (var connection = source.getConnection(); var query = connection.createStatement();
-                var row = query.executeQuery("SELECT * FROM managed_source_mutation_intents")) {
-            assertThat(row.next()).isTrue();
-            assertThat(row.getString("execution_id")).isEqualTo(EXECUTION);
-            assertThat(row.getBytes("base_manifest_sha256")).containsExactly(digest(pair.before().manifest()));
-            assertThat(row.getBytes("base_schema_sha256")).containsExactly(pair.before().state().schemaSha256());
-            assertThat(row.getBytes("base_payload_sha256")).containsExactly(digest(pair.before().state().payload()));
-            assertThat(row.getLong("base_manifest_size")).isEqualTo(pair.before().manifest().length);
-            assertThat(row.getString("base_naming_scheme")).isEqualTo("V2");
-            assertThat(row.getString("base_revision_scope_sha256")).isEmpty();
-            assertThat(row.getBytes("target_schema_sha256")).containsExactly(pair.after().state().schemaSha256());
-            assertThat(row.getBytes("target_payload")).containsExactly(pair.after().state().payload());
-            assertThat(row.getLong("base_version")).isEqualTo(1);
-            assertThat(row.getLong("target_version")).isEqualTo(2);
-            assertThat(row.getLong("base_revision")).isEqualTo(2);
-            assertThat(row.getLong("target_revision")).isEqualTo(3);
-            assertThat(row.getInt("field_id")).isEqualTo(pair.rename().fieldId());
-            assertThat(row.getString("source_name")).isEqualTo("label");
-            assertThat(row.getString("target_name")).isEqualTo("title");
-            assertThat(row.getLong("row_count")).isEqualTo(3);
-            assertThat(row.getLong("owner_token")).isEqualTo(originalToken);
-            assertThat(row.next()).isFalse();
-        }
-    }
-
 }

@@ -13,10 +13,12 @@ import org.pangrova.indexing.strategies.rtree.serializer.RTreeSerializer;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -31,6 +33,25 @@ class RTreePruningSafetyTest {
                 new SpatialQuery("geo", -1, -1, 1, 1, SpatialOp.WITHIN)));
         assertEquals(IndexEvalResult.SKIP, provider.evaluate(tree,
                 new SpatialQuery("geo", 11, 11, 12, 12, SpatialOp.WITHIN)));
+    }
+
+    @Test
+    void coincidentXAcrossSlicesPreservesPackingAndGapPruningAfterRebuild() {
+        List<List<Comparable<?>>> points = new ArrayList<>();
+        for (int i = 0; i < 16; i++) points.add(List.of(5.0, (double) i));
+        for (int i = 0; i < 16; i++) points.add(List.of(5.0, 100.0 + i));
+        var codec = new RTreeSerializer();
+        var first = (RTreeIndexData) provider.build(points.iterator(), Map.of());
+        Collections.swap(points, 15, 16); // Same two vertical clusters; change only the scan order.
+        var rebuilt = (RTreeIndexData) provider.build(points.iterator(), Map.of());
+
+        assertArrayEquals(codec.serialize(first), codec.serialize(rebuilt));
+        var gap = new SpatialQuery("geo", 5, 50, 5, 50, SpatialOp.INTERSECTS);
+        var boundary = new SpatialQuery("geo", 5, 100, 5, 100, SpatialOp.INTERSECTS);
+        for (var tree : List.of(first, rebuilt)) {
+            assertEquals(IndexEvalResult.SKIP, provider.evaluate(tree, gap));
+            assertEquals(IndexEvalResult.KEEP, provider.evaluate(tree, boundary));
+        }
     }
 
     @Test

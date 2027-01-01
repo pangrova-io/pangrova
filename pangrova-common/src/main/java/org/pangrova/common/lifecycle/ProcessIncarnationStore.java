@@ -90,8 +90,11 @@ public final class ProcessIncarnationStore {
     private static ProcessIncarnationStore initialize(Path root, FileChannel channel,
                                                               FileLock lock) throws IOException {
         Path ledger = root.resolve(LEDGER);
-        if (!Files.exists(ledger, LinkOption.NOFOLLOW_LINKS)) createLedger(root, ledger);
-        try (FileChannel data = FileChannel.open(ledger, StandardOpenOption.READ,
+        // Enrollment observes the published name from another JVM. Never expose a header without
+        // the first complete, forced incarnation record at that name.
+        boolean first = !Files.exists(ledger, LinkOption.NOFOLLOW_LINKS);
+        Path target = first ? prepareLedger(root) : ledger;
+        try (FileChannel data = FileChannel.open(target, StandardOpenOption.READ,
                 StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
             LedgerHistory history = readHistory(data);
             // A torn final startup record was never durably published to an admission caller.
@@ -103,6 +106,10 @@ public final class ProcessIncarnationStore {
             record.put(recordHash(history.lastHash(), incarnation)).flip();
             writeFully(data, record);
             data.force(true);
+            if (first) {
+                Files.move(target, ledger, StandardCopyOption.ATOMIC_MOVE);
+                syncDirectory(root);
+            }
             return new ProcessIncarnationStore(root, channel, lock,
                     new Identity(history.domain().toString(), incarnation.toString()), history.incarnations());
         }
@@ -153,7 +160,7 @@ public final class ProcessIncarnationStore {
         return new LedgerHistory(domain, latest, incarnations, previous);
     }
 
-    private static void createLedger(Path root, Path ledger) throws IOException {
+    private static Path prepareLedger(Path root) throws IOException {
         Path pending = root.resolve("incarnations.pending");
         ByteBuffer header = ByteBuffer.allocate(HEADER_BYTES);
         header.putInt(MAGIC);
@@ -163,10 +170,8 @@ public final class ProcessIncarnationStore {
         try (FileChannel data = FileChannel.open(pending, StandardOpenOption.CREATE,
                 StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
             writeFully(data, header);
-            data.force(true);
         }
-        Files.move(pending, ledger, StandardCopyOption.ATOMIC_MOVE);
-        syncDirectory(root);
+        return pending;
     }
 
     public Identity identity() {
@@ -185,6 +190,41 @@ public final class ProcessIncarnationStore {
                 throw new IllegalStateException("Execution authority is already claimed or invalid: " + authority);
             }
         }
+    }
+
+    /**
+     * Fixed original physical Stage positive-ACK custody directory under this same process-exclusive lock.
+     * No general storage capability, additional process identity or distributed authorization.
+     */
+    public Path claimOriginalStagePositiveAckDirectory() throws IOException {
+        claimAuthority("original-stage-positive-ack-custody");
+        return privateDirectory("original-stage-positive-ack");
+    }
+
+    /** Original operation locators live only under the exclusive coordinator ledger lock. */
+    public Path claimCoordinatorReservationDirectory() throws IOException {
+        claimAuthority("coordinator-reservation-operations");
+        return privateDirectory("coordinator-reservations");
+    }
+
+    private Path privateDirectory(String name) throws IOException {
+        Path custody = directory.resolve(name);
+        try {
+            Files.createDirectory(custody, java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                    java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")));
+            syncDirectory(directory);
+        } catch (java.nio.file.FileAlreadyExistsException existing) {
+            if (!Files.isDirectory(custody, LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("Invalid process directory " + name, existing);
+            }
+        }
+        if (!Files.isDirectory(custody, LinkOption.NOFOLLOW_LINKS)
+                || !directory.equals(custody.toRealPath().getParent())
+                || !Files.getPosixFilePermissions(custody, LinkOption.NOFOLLOW_LINKS).equals(
+                        java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))) {
+            throw new IOException("Process directory changed ownership " + name);
+        }
+        return custody;
     }
 
     /** Unknown domains/incarnations never establish physical exit. */

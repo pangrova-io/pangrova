@@ -91,8 +91,7 @@ public final class MaterializationKernelFactory {
      */
     public MaterializationService service(StatementExecutionContext context) {
         TenantId tenant = tenant(context);
-        CoordinatorExecutionFence fence = new CoordinatorExecutionFence(
-                coordination, context.queryId(), coordination::getActiveLeaderEpoch);
+        CoordinatorExecutionFence fence = fence(context.queryId());
         CoordinatorMaterializationPlanner planner = new CoordinatorMaterializationPlanner(
                 compiler.get(), context.session(), catalogs, catalog, tenant, accessControl);
         return new MaterializationService(new KernelPorts(
@@ -136,8 +135,7 @@ public final class MaterializationKernelFactory {
     }
 
     public CoordinatorExecutionFence fence(String queryId) {
-        return new CoordinatorExecutionFence(
-                coordination, queryId, coordination::getActiveLeaderEpoch);
+        return new CoordinatorExecutionFence(coordination, queryId);
     }
 
     public PublicationVerifier verifier() {

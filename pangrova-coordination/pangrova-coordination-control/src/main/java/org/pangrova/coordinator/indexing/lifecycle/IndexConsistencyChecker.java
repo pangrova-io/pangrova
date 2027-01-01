@@ -98,7 +98,8 @@ public final class IndexConsistencyChecker implements AutoCloseable {
     @org.pangrova.common.VisibleForTesting
     void checkAll() {
         MaintenanceLeaderElection leaderElection = deps.leaderElection();
-        if (!leaderElection.tryAcquireOrRenew()) {
+        var held = leaderElection.acquireOrRenewEpoch();
+        if (held.isEmpty()) {
             LOG.debug("action=consistency_check_skipped reason=not_leader");
             return;
         }
@@ -107,24 +108,26 @@ public final class IndexConsistencyChecker implements AutoCloseable {
         ConsistencyConfig config = deps.config().lifecycle().consistency();
 
         // Phase 1: Check READY indexes for coverage degradation.
-        paginateAndCheck(store, IndexState.READY, config);
+        paginateAndCheck(store, IndexState.READY, config, held.orElseThrow());
 
         // Phase 2: Rebuild STALE indexes back to READY (if auto-rebuild enabled).
         if (config.autoRebuildEnabled()) {
-            paginateAndCheck(store, IndexState.STALE, config);
+            paginateAndCheck(store, IndexState.STALE, config, held.orElseThrow());
         }
     }
 
     private void paginateAndCheck(IndexMetadataStore store, IndexState state,
-                                  ConsistencyConfig config) {
+                                  ConsistencyConfig config, long epoch) {
         // Persist progress only after processing; a crash replays at most one page.
-        while (deps.leaderElection().tryAcquireOrRenew()) {
+        while (deps.leaderElection().holdsEpoch(epoch)) {
             var page = store.loadMaintenancePage(state, null, 100);
             for (IndexDescriptor descriptor : page.candidates()) {
+                if (!deps.leaderElection().holdsEpoch(epoch)) return;
                 reconcileIndex(descriptor, config, state == IndexState.STALE
                         && !ScalarGenerationRefreshPlan.destructiveReuseCandidate(descriptor));
             }
-            if (!store.completeMaintenancePage(page) || page.exhausted()) return;
+            if (!deps.leaderElection().holdsEpoch(epoch) || !store.completeMaintenancePage(page)
+                    || page.exhausted()) return;
         }
     }
 

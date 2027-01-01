@@ -192,7 +192,7 @@ class QueryManagerAuditTest {
                 withOperators ? List.of(metric) : List.of(), null, null,
                 new OperatorStatsSource.ArtifactCache(1, 0, 64, 0, 0, 0));
         var audit = QueryManagerCollaborators.audit(emitter, new QueryAuditService(store), null,
-                orchestrator, null, false, ignored -> List.of(attempt));
+                orchestrator, null, ignored -> List.of(attempt));
         var qm = new QueryManager(new QueryManagerContext(orchestrator, TestObservability.TRACING, null, null,
                 QueryManagerCollaborators.admission(null, null), audit,
                 QueryManagerCollaborators.journal(new InMemoryQueryStateJournal(), audit), null,

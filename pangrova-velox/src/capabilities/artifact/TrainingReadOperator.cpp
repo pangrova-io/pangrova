@@ -13,7 +13,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#include "engine/resource/ImmutableArtifactCache.h"
+#include "engine/resource/artifact/cache/ImmutableArtifactCache.h"
 #include "capabilities/artifact/TabularExportWriter.h"
 #include "engine/resource/VerifiedTabularRangeReader.h"
 #include "capabilities/capability/FunctionContractEncoding.h"

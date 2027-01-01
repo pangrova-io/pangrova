@@ -2,6 +2,7 @@ package org.pangrova.standalone;
 
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.server.bootstrap.ServerConfigurationLoader;
+import org.pangrova.common.lifecycle.ProcessShutdown;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.server.coordinator.embedding.EmbeddedCoordinator;
 import org.pangrova.server.worker.embedding.EmbeddedWorker;
@@ -37,28 +38,23 @@ public final class PangrovaStandaloneMain {
             EmbeddedCoordinator.validator().validate(config);
             EmbeddedWorker.validator().validate(config);
 
-            EmbeddedCoordinator coordinator = EmbeddedCoordinator.start(config);
-            LOG.info("event=standalone_coordinator_started coordinatorId={} port={}",
-                    coordinator.coordinatorId(), coordinator.httpPort());
-
+            var shutdown = new ProcessShutdown();
+            EmbeddedCoordinator runningCoordinator = null;
             EmbeddedWorker worker;
             try {
+                Runtime.getRuntime().addShutdownHook(new Thread(shutdown, "standalone-shutdown"));
+                var coordinator = EmbeddedCoordinator.start(config);
+                runningCoordinator = coordinator;
+                LOG.info("event=standalone_coordinator_started coordinatorId={} port={}",
+                        coordinator.coordinatorId(), coordinator.httpPort());
                 worker = EmbeddedWorker.start(config, coordinator.httpPort());
+                shutdown.started(() -> shutdownBoth(worker, coordinator));
             } catch (RuntimeException | Error failure) {
-                ResourceCloser.closeAll(failure, coordinator::close);
-                throw failure;
-            }
-            LOG.info("event=standalone_worker_started workerId={}",
-                    worker.workerId());
-
-            try {
-                Runtime.getRuntime().addShutdownHook(new Thread(
-                        () -> shutdownBoth(worker, coordinator), "standalone-shutdown"));
-            } catch (RuntimeException | Error failure) {
-                ResourceCloser.closeAll(failure, worker::close, coordinator::close);
+                shutdown.failed(failure, ResourceCloser.present(runningCoordinator, EmbeddedCoordinator::close));
                 throw failure;
             }
 
+            LOG.info("event=standalone_worker_started workerId={}", worker.workerId());
             LOG.info("event=standalone_process_started mode=coordinator+worker");
         } catch (Exception e) {
             LOG.error("event=standalone_startup_failed error={}", e.getMessage(), e);

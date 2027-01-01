@@ -1,5 +1,6 @@
 package org.pangrova.connector.runtime.lifecycle;
 
+import org.pangrova.common.client.query.PublicQuerySettingSchema;
 import org.pangrova.connector.api.constants.ConnectorFactoryContract;
 
 import org.pangrova.connector.api.enums.ConnectorRole;
@@ -21,6 +22,12 @@ public final class TestConnectorFactory implements ConnectorFactory {
         @Override public String get() { return "plugin-owned"; }
     }
 
+
+    @Override
+    public java.util.Map<String, PublicQuerySettingSchema.Rule> publicQuerySettings(
+            PublicQuerySettingSchema.CatalogResourceBounds bounds) {
+        return java.util.Map.of();
+    }
 
     @Override
     public int apiVersion() {

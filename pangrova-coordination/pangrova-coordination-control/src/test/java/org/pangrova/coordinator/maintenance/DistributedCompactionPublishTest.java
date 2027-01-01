@@ -43,6 +43,44 @@ class DistributedCompactionPublishTest {
     private static final CompactionPlanPage.Cursor FIRST = CompactionPlanPage.Cursor.start(PLAN);
 
     @Test
+    void successorRequiresTheExactSealedChainBeforePublicationAndDuringReplay() {
+        var fixture = new PublishFixture();
+        var second = new CompactionPlanPage.Cursor(PLAN, 2, Optional.of("cont-1"));
+        fixture.pages.put(FIRST, new CompactionPlanPage(FIRST, List.of(group(0), group(1)), Optional.of(second)));
+        fixture.pages.put(second, new CompactionPlanPage(second, List.of(group(2)), Optional.empty()));
+        var execution = fixture.execution();
+        var first = execution.advance(FIRST, fixture::requireAuthority);
+        assertThatThrownBy(() -> CompactionSettlementReplay.reopen(PLAN, fixture::loadWindow, fixture::requireAuthority))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("missing");
+        var last = execution.advance(second, fixture::requireAuthority);
+        var outstanding = new CompactionPageAuthority.State(last.issued(), Optional.empty());
+        assertThatThrownBy(() -> CompactionSettlementReplay.reopen(PLAN, (cursor, count) -> List.of(first, outstanding),
+                fixture::requireAuthority)).isInstanceOf(IllegalStateException.class).hasMessageContaining("settlement");
+        assertThatThrownBy(() -> CompactionSettlementReplay.reopen(PLAN, (cursor, count) -> List.of(last, first),
+                fixture::requireAuthority)).isInstanceOf(IllegalStateException.class).hasMessageContaining("cursor");
+        var source = CompactionSettlementReplay.reopen(PLAN, fixture::loadWindow, fixture::requireAuthority);
+        var received = new ArrayList<CompactionPlanPage.Cursor>();
+        source.visit(page -> received.add(page.page().cursor()));
+        assertThat(received).containsExactly(FIRST, second);
+        fixture.records.remove(second);
+        assertThatThrownBy(() -> source.visit(page -> {})).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("missing");
+    }
+
+    @Test
+    void successorRechecksOwnershipBeforeUsingTheReturnedWindow() {
+        var fixture = new PublishFixture();
+        fixture.pages.put(FIRST, new CompactionPlanPage(FIRST, List.of(group(0)), Optional.empty()));
+        fixture.execution().advance(FIRST, fixture::requireAuthority);
+        var lost = new AtomicBoolean();
+        fixture.afterWindowRead = () -> lost.set(true);
+        assertThatThrownBy(() -> CompactionSettlementReplay.reopen(PLAN, fixture::loadWindow, () -> {
+            if (lost.get()) throw new IllegalStateException("lost successor");
+        })).isInstanceOf(IllegalStateException.class).hasMessage("lost successor");
+        assertThat(fixture.windowReads).isOne();
+    }
+
+    @Test
     void publishCollectsAllSettlementsFromMultiplePages() {
         var fixture = new PublishFixture();
         // Create 3 pages with 2 groups each

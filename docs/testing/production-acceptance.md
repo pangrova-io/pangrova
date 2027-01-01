@@ -118,9 +118,14 @@ does not replace or lower those release gates.
 
 Run `pangrova-client/pangrova-client-python/acceptance/multimodal_file_read_benchmark.py`
 once with `--cache-observation initial` and once with `--cache-observation repeated`.
-Keep the immutable request roster, build, reader platform, parallelism, and range
-window the same. Keep each unmodified report separately. The observation label
-does not prove that the provider cache was cold or warm.
+Keep the immutable request roster, build, reader platform, parallelism, placement
+and range window the same. Keep each unmodified report separately. The
+observation label does not prove that a remote provider cache was cold or warm;
+receipts record observed provider/placement labels, a source-unchanged digest
+re-observed before and after the measured reads, and cold-fill timing. The local
+verified cache provider is available only through loopback `--provider LOCAL
+--cache-root` evidence; `JUICEFS` and `ALLUXIO` require separate qualified
+backends and must not be claimed from this harness.
 
 Run the paired comparator using the same independently approved manifest and
 the p99 thresholds set before either run:
@@ -135,12 +140,21 @@ python3 pangrova-client/pangrova-client-python/acceptance/compare_multimodal_fil
 These numeric limits illustrate the format only. The comparator verifies the
 original manifest digest, exact range roster and each request count for both
 observations; then it recomputes latency distributions and checks the declared
-limits. It rejects omitted, substituted, or mismatched cohorts without producing
-a passing report. A result named `passed-observed-file-cohort` is only paired FILE
-evidence. Package attestation, deployment topology, physically separate
-processes on multiple hosts, measured dataset scale and objective cache state
-must be qualified independently. This does not certify SQL/Flight, provider
-parity, 24/72-hour soak, fault recovery, rollback or production readiness.
+limits. It rejects omitted, substituted, provider/placement/source-unchanged
+mismatches or mismatched cohorts without producing a passing report. A result
+named `passed-observed-file-cohort` is only paired FILE evidence.
+
+For a matched unaccelerated baseline versus one configured serving provider,
+use `--baseline`, `--provider`, `--baseline-p99-ns` and `--provider-p99-ns`
+instead of the initial/repeated pair. The comparator requires an explicit
+provider `NONE` baseline, one configured non-baseline provider receipt, equal
+placement/platform/config/roster/source-unchanged digest, observed cold fill
+on an `initial` provider receipt, verified cache misses on a `repeated` one,
+and both p99 limits. A result named `passed-observed-baseline-provider-file-cohort`
+is still only observed local FILE evidence; real JuiceFS/Alluxio, deployment
+topology, separate physical hosts, scale and independent provider telemetry must
+be qualified separately. This does not certify SQL/Flight, provider parity,
+24/72-hour soak, fault recovery, rollback or production readiness.
 
 ## Multi-shard FILE campaign and local recovery
 

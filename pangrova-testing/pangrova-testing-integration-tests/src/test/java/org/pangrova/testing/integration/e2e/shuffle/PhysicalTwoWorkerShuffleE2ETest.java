@@ -36,7 +36,6 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HashSet;
@@ -259,55 +258,9 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
     }
 
     @Test
-    void decimalSumAndAvgShareOneTypedStageAndKeepNullableStates(TestReporter metrics) throws SQLException {
-        try (var connection = stateStoreDataSource().getConnection(); var statement = connection.createStatement()) {
-            statement.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements WITH SCHEMA public");
-        }
-        String catalogTemplate = "SELECT name, type, provider, state, properties, comment, allowed_tenants,"
-                + "%FROM catalog_definitions WHERE name=$1";
-        String roleTemplate = "SELECT registered.role_name FROM pangrova_roles registered%";
-        String grantTemplate = "SELECT grant_id, role_name, privilege,%FROM security_grants WHERE role_name = ANY%";
-        String subjectTemplate = "WITH effective AS (%SELECT registered.role_name%LEFT JOIN security_grants grants%";
-        String identityTemplate = "SELECT name, incarnation_id, revision FROM catalog_definitions WHERE name=$1";
-        String tableNameTemplate = "SELECT table_id, catalog_name, schema_name, table_name, %"
-                + "FROM table_control_registry WHERE state <>%FROM table_control_name_reservation%";
-        long tableReadsBefore = statementCalls(tableNameTemplate);
-        String admissionTemplate = "SELECT control.*, catalog.incarnation_id AS observed_catalog_incarnation%";
-        long readAdmissionBefore = statementCalls(admissionTemplate);
-        String fullOwnerTemplate = "SELECT table_id, catalog_name, schema_name, table_name,%"
-                + "FROM table_control_registry WHERE table_id%$1";
-        String compactOwnerTemplate = "SELECT %FROM table_control_name_reservation reservation%"
-                + "JOIN table_control_registry control%JOIN catalog_definitions catalog%";
-        long joinedBefore = statementCalls(READ_POLICY_SNAPSHOT);
-        long fullOwnerBefore = statementCalls(fullOwnerTemplate);
-        long compactOwnerBefore = statementCalls(compactOwnerTemplate);
-        long identityBefore = statementCalls(identityTemplate);
-        long catalogBefore = statementCalls(catalogTemplate);
-        long rolesBefore = statementCalls(roleTemplate);
-        long grantsBefore = statementCalls(grantTemplate);
-        long subjectBefore = statementCalls(subjectTemplate);
+    void decimalSumAndAvgShareOneTypedStageAndKeepNullableStates(TestReporter metrics) {
         String sql = decimalStateSql(decimalOrders);
         var result = executeWithScanAggregates(sql, "PartialAggregation");
-        assertThat(statementCalls(catalogTemplate) - catalogBefore)
-                .as("full catalog descriptor reads for one physical query").isZero();
-        assertThat(statementCalls(identityTemplate) - identityBefore)
-                .as("separate catalog deployment reads for one physical query").isZero();
-        assertThat(statementCalls(tableNameTemplate) - tableReadsBefore)
-                .as("separate table registration reads for one physical query").isZero();
-        assertThat(statementCalls(admissionTemplate) - readAdmissionBefore)
-                .as("joined table and catalog admissions for one physical query").isOne();
-        assertThat(statementCalls(READ_POLICY_SNAPSHOT) - joinedBefore)
-                .as("authoritative table policy snapshot reads for one physical query").isOne();
-        assertThat(statementCalls(fullOwnerTemplate) - fullOwnerBefore)
-                .as("complete table control records used for current owner checks").isZero();
-        assertThat(statementCalls(compactOwnerTemplate) - compactOwnerBefore)
-                .as("two snapshot binding checks and checks before and after split enumeration").isEqualTo(4);
-        assertThat(statementCalls(roleTemplate) - rolesBefore)
-                .as("separate effective role reads during protected query planning").isZero();
-        assertThat(statementCalls(grantTemplate) - grantsBefore)
-                .as("separate grant reads during protected query planning").isZero();
-        assertThat(statementCalls(subjectTemplate) - subjectBefore)
-                .as("joined role and grant reads during protected query planning").isOne();
         assertThat(result.scannedRows()).isEqualTo(800);
         assertThat(result.exchangeRows()).isPositive().isLessThan(result.scannedRows());
         assertThat(result.exchangeBytes()).isPositive();
@@ -335,21 +288,6 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
             assertThat(row.getRaw("mean")).isEqualTo(new java.math.BigDecimal("1.50"));
             assertThat(row.getRaw("empty_total")).isNull();
         });
-    }
-
-    private static long statementCalls(String template) throws SQLException {
-        try (var connection = stateStoreDataSource().getConnection(); var statement = connection.prepareStatement("""
-                SELECT COALESCE(SUM(calls), 0)
-                FROM public.pg_stat_statements
-                WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database())
-                  AND toplevel AND query LIKE ?
-                """)) {
-            statement.setString(1, template);
-            try (var result = statement.executeQuery()) {
-                assertThat(result.next()).isTrue();
-                return result.getLong(1);
-            }
-        }
     }
 
     private static String decimalStateSql(String table) {

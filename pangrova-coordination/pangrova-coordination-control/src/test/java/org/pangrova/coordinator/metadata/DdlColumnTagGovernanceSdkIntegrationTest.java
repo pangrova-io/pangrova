@@ -16,7 +16,6 @@ import org.pangrova.metadata.api.object.QualifiedTableRef;
 import org.pangrova.metadata.api.session.MetadataSessionContext;
 import org.pangrova.parser.api.ast.statement.AlterTableStatement;
 import org.pangrova.planner.analysis.SqlCompiler;
-import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.testing.testkit.ContainerTestBase;
 
@@ -28,7 +27,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Parser, admitted query identity, migrated PG, plugin and real Paimon SDK; not HTTP/Native E2E. */
+/** Parser, admitted query identity, stable table policies, plugin and real Paimon SDK; not HTTP/Native E2E. */
 class DdlColumnTagGovernanceSdkIntegrationTest extends ContainerTestBase {
 
     @TempDir Path warehouse;
@@ -54,12 +53,11 @@ class DdlColumnTagGovernanceSdkIntegrationTest extends ContainerTestBase {
             long rowsBefore = committedRows(table);
             assertThat(rowsBefore).isEqualTo(2);
 
-            var metadataService = fixture.bootstrap.metadataService();
-            var maskStore = new JdbcColumnMaskStore(fixture.dataSource);
+            var metadataService = TestMetadataBootstrap.metadataService(fixture.bootstrap);
+            var maskStore = new org.pangrova.metadata.testinfra.CatalogPolicyRecords();
             var boundMasks = new org.pangrova.metadata.security.TableControlColumnMaskStore(
                     fixture.bootstrap.catalogRegistry().tableGovernance(), maskStore);
-            var bindingStore = new org.pangrova.persistence.table.postgresql.policy
-                    .PostgresTablePolicyRepository(fixture.dataSource);
+            var bindingStore = fixture.stores.governance();
             AtomicInteger invalidations = new AtomicInteger();
             var executor = new DdlExecutor(fixture.bootstrap.catalogRegistry(), null,
                     invalidations::incrementAndGet);
@@ -84,12 +82,8 @@ class DdlColumnTagGovernanceSdkIntegrationTest extends ContainerTestBase {
                         .isInstanceOf(AccessDeniedException.class)
                         .hasMessageContaining("OBSERVED");
                 assertThat(invalidations).hasValue(0);
-                try (var connection = fixture.dataSource.getConnection();
-                     var statement = connection.createStatement();
-                     var rows = statement.executeQuery("SELECT count(*) FROM table_control_governance_binding")) {
-                    assertThat(rows.next()).isTrue();
-                    assertThat(rows.getLong(1)).isZero();
-                }
+                assertThat(fixture.stores.control().listAll())
+                        .flatExtracting(owner -> bindingStore.list(owner.tableId())).isEmpty();
 
                 executor.executeAlterTable(adopt, admitted);
                 String tableId = fixture.bootstrap.catalogRegistry().tableControl()

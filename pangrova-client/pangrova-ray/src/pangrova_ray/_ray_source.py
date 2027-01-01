@@ -4,7 +4,7 @@ from functools import partial
 from ray.data.block import BlockMetadata
 from ray.data.datasource import Datasource, ReadTask
 
-from pangrova.integrations._input import InputShard
+from pangrova.integrations import InputShard
 
 from .source import PhysicalRayReadPlan, RayReadPlan, _blocks, _row_limit, _task
 

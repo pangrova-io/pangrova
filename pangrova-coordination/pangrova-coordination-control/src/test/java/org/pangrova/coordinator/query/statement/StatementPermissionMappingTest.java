@@ -58,14 +58,14 @@ class StatementPermissionMappingTest {
     void delete_requiresDeletePrivilege() {
         StatementDispatcher dispatcher = dispatcherWithGrants(grant(Privilege.DELETE));
         // DELETE privilege granted → no AuthorizationDeniedException
-        assertThatCode(() -> executeDirect(dispatcher, deleteStmt()))
+        assertThatCode(() -> dispatchAsUser(dispatcher, deleteStmt()))
                 .doesNotThrowAnyException();
     }
 
     @Test
     void delete_rejectedWithoutDeletePrivilege() {
         StatementDispatcher dispatcher = dispatcherWithGrants(grant(Privilege.INSERT));
-        assertThatThrownBy(() -> executeDirect(dispatcher, deleteStmt()))
+        assertThatThrownBy(() -> dispatchAsUser(dispatcher, deleteStmt()))
                 .isInstanceOf(AuthorizationDeniedException.class);
     }
 
@@ -74,7 +74,7 @@ class StatementPermissionMappingTest {
     @Test
     void insert_rejectedWithoutInsertPrivilege() {
         StatementDispatcher dispatcher = dispatcherWithGrants(grant(Privilege.DELETE));
-        assertThatThrownBy(() -> executeDirect(dispatcher, insertStmt()))
+        assertThatThrownBy(() -> dispatchAsUser(dispatcher, insertStmt()))
                 .isInstanceOf(AuthorizationDeniedException.class);
     }
 
@@ -83,14 +83,14 @@ class StatementPermissionMappingTest {
     @Test
     void update_rejectedWithOnlyInsertPrivilege() {
         StatementDispatcher dispatcher = dispatcherWithGrants(grant(Privilege.INSERT));
-        assertThatThrownBy(() -> executeDirect(dispatcher, updateStmt()))
+        assertThatThrownBy(() -> dispatchAsUser(dispatcher, updateStmt()))
                 .isInstanceOf(AuthorizationDeniedException.class);
     }
 
     @Test
     void update_rejectedWithOnlyDeletePrivilege() {
         StatementDispatcher dispatcher = dispatcherWithGrants(grant(Privilege.DELETE));
-        assertThatThrownBy(() -> executeDirect(dispatcher, updateStmt()))
+        assertThatThrownBy(() -> dispatchAsUser(dispatcher, updateStmt()))
                 .isInstanceOf(AuthorizationDeniedException.class);
     }
 
@@ -99,7 +99,7 @@ class StatementPermissionMappingTest {
     @Test
     void dropTable_rejectedWithoutDropPrivilege() {
         StatementDispatcher dispatcher = dispatcherWithGrants(grant(Privilege.ALTER));
-        assertThatThrownBy(() -> executeDirect(dispatcher, dropTableStmt()))
+        assertThatThrownBy(() -> dispatchAsUser(dispatcher, dropTableStmt()))
                 .isInstanceOf(AuthorizationDeniedException.class);
     }
 
@@ -108,7 +108,7 @@ class StatementPermissionMappingTest {
     @Test
     void createTable_rejectedWithoutAlterPrivilege() {
         StatementDispatcher dispatcher = dispatcherWithGrants(grant(Privilege.INSERT));
-        assertThatThrownBy(() -> executeDirect(dispatcher, createTableStmt()))
+        assertThatThrownBy(() -> dispatchAsUser(dispatcher, createTableStmt()))
                 .isInstanceOf(AuthorizationDeniedException.class);
     }
 
@@ -117,7 +117,7 @@ class StatementPermissionMappingTest {
     @Test
     void alterTable_rejectedWithoutAlterPrivilege() {
         StatementDispatcher dispatcher = dispatcherWithGrants(grant(Privilege.INSERT));
-        assertThatThrownBy(() -> executeDirect(dispatcher, alterTableStmt()))
+        assertThatThrownBy(() -> dispatchAsUser(dispatcher, alterTableStmt()))
                 .isInstanceOf(AuthorizationDeniedException.class);
     }
 
@@ -126,11 +126,11 @@ class StatementPermissionMappingTest {
     @Test
     void createMaterializedView_requiresCreateTablePrivilege() {
         StatementDispatcher allowed = dispatcherWithGrants(grant(Privilege.CREATE_TABLE));
-        assertThatCode(() -> executeDirect(allowed, createMvStmt()))
+        assertThatCode(() -> dispatchAsUser(allowed, createMvStmt()))
                 .doesNotThrowAnyException();
 
         StatementDispatcher denied = dispatcherWithGrants(grant(Privilege.ALTER));
-        assertThatThrownBy(() -> executeDirect(denied, createMvStmt()))
+        assertThatThrownBy(() -> dispatchAsUser(denied, createMvStmt()))
                 .isInstanceOf(AuthorizationDeniedException.class);
     }
 
@@ -139,11 +139,11 @@ class StatementPermissionMappingTest {
     @Test
     void refreshMaterializedView_requiresAlterPrivilege() {
         StatementDispatcher allowed = dispatcherWithGrants(grant(Privilege.ALTER));
-        assertThatCode(() -> executeDirect(allowed, refreshMvStmt()))
+        assertThatCode(() -> dispatchAsUser(allowed, refreshMvStmt()))
                 .doesNotThrowAnyException();
 
         StatementDispatcher denied = dispatcherWithGrants(grant(Privilege.SELECT));
-        assertThatThrownBy(() -> executeDirect(denied, refreshMvStmt()))
+        assertThatThrownBy(() -> dispatchAsUser(denied, refreshMvStmt()))
                 .isInstanceOf(AuthorizationDeniedException.class);
     }
 
@@ -152,11 +152,11 @@ class StatementPermissionMappingTest {
     @Test
     void dropMaterializedView_requiresDropPrivilege() {
         StatementDispatcher allowed = dispatcherWithGrants(grant(Privilege.DROP));
-        assertThatCode(() -> executeDirect(allowed, dropMvStmt()))
+        assertThatCode(() -> dispatchAsUser(allowed, dropMvStmt()))
                 .doesNotThrowAnyException();
 
         StatementDispatcher denied = dispatcherWithGrants(grant(Privilege.ALTER));
-        assertThatThrownBy(() -> executeDirect(denied, dropMvStmt()))
+        assertThatThrownBy(() -> dispatchAsUser(denied, dropMvStmt()))
                 .isInstanceOf(AuthorizationDeniedException.class);
     }
 
@@ -166,18 +166,18 @@ class StatementPermissionMappingTest {
     void noAccessControl_neverRejects() {
         StatementDispatcher dispatcher = buildDispatcher(null);
         // No AccessControl — permission check skipped, factory executes normally
-        assertThatCode(() -> executeDirect(dispatcher, deleteStmt()))
+        assertThatCode(() -> dispatchAsUser(dispatcher, deleteStmt()))
                 .doesNotThrowAnyException();
     }
 
     // ── Helpers ──
 
-    private void executeDirect(StatementDispatcher dispatcher, Statement stmt) {
+    private void dispatchAsUser(StatementDispatcher dispatcher, Statement stmt) {
         var session = new QuerySession("q-perm", Map.of(), USER, null, java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
                 new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
                 java.util.Map.of(), false, java.util.OptionalLong.empty(),
                 java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
-        dispatcher.executeDirect(stmt, null, "q-perm", session);
+        dispatcher.tryDispatch(null, stmt, session.queryId(), session).toCompletableFuture().join();
     }
 
     private static StatementDispatcher dispatcherWithGrants(PrivilegeGrant... grants) {

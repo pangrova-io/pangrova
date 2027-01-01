@@ -85,4 +85,36 @@ public interface CompactionWorkerTaskAuthority {
             }
         }
     }
+
+    /** Exact original external dispatch retained before any Worker transport entry. */
+    record OriginalDispatch(String operationId, String attemptId, String workerId, String workerHost,
+                            int workerHttpPort, long fencingToken, byte[] canonicalRequest, boolean resolved) {
+        public OriginalDispatch {
+            if (operationId == null || operationId.isBlank() || attemptId == null || attemptId.isBlank()
+                    || workerId == null || workerId.isBlank() || workerHost == null || workerHost.isBlank()
+                    || workerHttpPort <= 0 || workerHttpPort > 65_535 || fencingToken <= 0) {
+                throw new IllegalArgumentException("Incomplete original dispatch binding");
+            }
+            Objects.requireNonNull(canonicalRequest, "canonicalRequest");
+            if (canonicalRequest.length == 0) {
+                throw new IllegalArgumentException("Missing original dispatch request");
+            }
+            canonicalRequest = canonicalRequest.clone();
+        }
+
+        @Override public byte[] canonicalRequest() { return canonicalRequest.clone(); }
+
+        @Override public boolean equals(Object other) {
+            return other instanceof OriginalDispatch value && operationId.equals(value.operationId)
+                    && attemptId.equals(value.attemptId) && workerId.equals(value.workerId)
+                    && workerHost.equals(value.workerHost) && workerHttpPort == value.workerHttpPort
+                    && fencingToken == value.fencingToken && resolved == value.resolved
+                    && Arrays.equals(canonicalRequest, value.canonicalRequest);
+        }
+
+        @Override public int hashCode() {
+            return Objects.hash(operationId, attemptId, workerId, workerHost, workerHttpPort, fencingToken,
+                    resolved, Arrays.hashCode(canonicalRequest));
+        }
+    }
 }

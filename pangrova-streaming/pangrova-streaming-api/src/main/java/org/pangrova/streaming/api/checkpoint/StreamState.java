@@ -2,6 +2,7 @@ package org.pangrova.streaming.api.checkpoint;
 
 import org.pangrova.streaming.api.enums.StreamLifecycleState;
 import org.pangrova.common.enums.CdcTargetKind;
+import org.pangrova.metastore.api.MetadataReadSchema;
 
 import java.time.Instant;
 import java.util.Map;
@@ -58,6 +59,14 @@ public record StreamState(
         Instant createdAt,
         Instant updatedAt
 ) {
+
+    /** Complete bounded stream-definition reads; point selection and list share the same business schema. */
+    public static final MetadataReadSchema READ_SCHEMA =
+            new MetadataReadSchema("streaming", "stream-definitions", 1);
+
+    /** Running stream enumeration uses an actual cursor and expiration, never a complete-list projection. */
+    public static final MetadataReadSchema RUNNING_PAGE_SCHEMA =
+            new MetadataReadSchema("streaming", "running-streams", 1);
 
     /** Hard upper bound and default for the admitted offset width of one partition per publication. */
     public static final int MAX_BATCH_OFFSETS_PER_PARTITION = 1_000;

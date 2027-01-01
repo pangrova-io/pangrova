@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.execution;
 
+import org.pangrova.coordinator.metadata.TestMetadataBootstrap;
+
 import org.pangrova.planner.metadata.catalog.MetadataSchemaBuilder;
 
 import org.pangrova.security.api.enums.AuthorizedReadMode;
@@ -17,18 +19,16 @@ import org.apache.iceberg.types.Types;
 import org.pangrova.connector.iceberg.IcebergMetadata;
 import org.pangrova.connector.iceberg.handle.IcebergOutputHandleCodec;
 import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
-import org.pangrova.coordinator.metadata.MetadataBootstrap;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.coordinator.query.execution.security.SecurityPolicyApplier;
 import org.pangrova.coordinator.query.security.AccessControlEnforcer;
-import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.metadata.connector.ConnectorCatalogHandle;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
+import org.pangrova.coordinator.testinfra.TestCatalogDeployments;
 import org.pangrova.planner.analysis.PangrovaPlanner;
 import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.planner.security.ColumnMaskApplier;
@@ -52,10 +52,10 @@ import org.pangrova.security.api.mask.ColumnMask;
 import org.pangrova.security.mask.ColumnMaskingProcessor;
 import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
 import org.pangrova.security.api.rowfilter.RowPolicy;
-import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
-import org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore;
+import org.pangrova.testing.testkit.security.mask.InMemoryEnrichedColumnMaskStore;
+import org.pangrova.testing.testkit.security.policy.MutableGrantStore;
+import org.pangrova.testing.testkit.security.policy.InMemoryRoleStore;
+import org.pangrova.metadata.testinfra.CatalogPolicyRecords;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
@@ -75,9 +75,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import org.pangrova.persistence.catalog.postgresql.projection.PostgresTableProjectionRepository;
-import org.pangrova.persistence.workflow.postgresql.projection.PostgresMetadataProjectionTransactions;
-import org.pangrova.persistence.catalog.postgresql.synchronization.PostgresMetadataSyncRepository;
 
 /** Real SDK allocation and serialization; the leaf catalog router is not an HTTP or Native fixture. */
 final class SchedulingWriteFixture implements AutoCloseable {
@@ -148,26 +145,25 @@ final class SchedulingWriteFixture implements AutoCloseable {
     }
 
     WritePolicyObservation compileProtectedWrite(QuerySession actor, String sql) throws Exception {
-        var dataSource = SharedPostgresContainer.migratedDataSource("write_read_binding");
-        var roles = new JdbcRoleStore(dataSource);
+        var roles = new InMemoryRoleStore();
         roles.createRole(Role.of("reader"));
         roles.grantRoleToUser(UserRoleAssignment.of(actor.userIdentity().principal(), "reader"));
-        var grants = new JdbcGrantStore(dataSource);
+        var grants = new MutableGrantStore();
         grants.addGrant(PrivilegeGrant.of("reader", Privilege.SELECT, "TABLE", "catalog", "schema", "other", null));
-        var policies = new JdbcRowPolicyStore(dataSource);
+        var policies = new CatalogPolicyRecords();
         policies.savePolicy(new RowPolicy(0, "positive-id", "catalog", "schema", "other",
                 "id > 0", List.of("reader"), true, 1, null));
-        var masks = new JdbcColumnMaskStore(dataSource);
+        var masks = new InMemoryEnrichedColumnMaskStore();
         masks.saveColumnMask(new ColumnMask(0, "hide-title", "catalog", "schema", "other", "title",
                 "'masked'", List.of("reader"), List.of(), true, null));
         var authority = new DynamicRbacAccessControl(grants, roles,
                 new RowLevelSecurityFilter(policies), new ColumnMaskingProcessor(masks));
-        var directory = new PostgresCatalogDeploymentRepository(dataSource);
+        var directory = new TestCatalogDeployments();
         directory.saveCatalogDescriptor(catalogHandle.getDescriptor());
-        var bootstrap = MetadataBootstrap.initialize(memoryTableStores(), directory, new PostgresTableProjectionRepository(dataSource), new PostgresMetadataProjectionTransactions(dataSource), new PostgresMetadataSyncRepository(dataSource), ignored -> catalogHandle);
+        var bootstrap = TestMetadataBootstrap.connector(memoryTableStores(), directory, ignored -> catalogHandle);
         try {
             var schema = new MetadataSchemaBuilder(
-                    bootstrap.metadataService(), bootstrap.catalogRegistry())
+                    TestMetadataBootstrap.metadataService(bootstrap), bootstrap.catalogRegistry())
                     .buildRootSchema(SessionContextConverter.toConnectorSession(actor));
             var compiler = new SqlCompiler(new PangrovaPlanner(schema, List.of("catalog", "schema")),
                     new SubstraitConverter(), new SubstraitPlanSerializer());

@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.execution.identity.TaskAttemptIdentity;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 
 import com.google.protobuf.ByteString;
@@ -76,7 +77,7 @@ public final class CanonicalTaskAdmissionSeals {
             throw new IllegalArgumentException("Admission seal is missing its exact control authority");
         }
         CanonicalProtocolIdentity.validate(request.getProtocol());
-        CanonicalTaskRequests.validateAttempt(request.getAttempt());
+        TaskAttemptIdentity.requireValid(request.getAttempt());
         var checksum = request.getCanonicalRequestChecksum();
         if (!checksum.getUnknownFields().asMap().isEmpty()
                 || checksum.getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
@@ -149,7 +150,7 @@ public final class CanonicalTaskAdmissionSeals {
                         && actual.getState() != TaskState.TASK_STATE_CANCELLED) {
             throw new IllegalArgumentException("Cannot compact a report without actual terminal drain evidence");
         }
-        CanonicalTaskRequests.validateAttempt(actual.getAttempt());
+        TaskAttemptIdentity.requireValid(actual.getAttempt());
         requireDrainAuthority(actual);
         var result = TaskReport.newBuilder().setAttempt(actual.getAttempt()).setState(actual.getState())
                 .setReportOrigin(actual.getReportOrigin()).setExecutionDrainState(actual.getExecutionDrainState());

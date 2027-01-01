@@ -20,6 +20,8 @@ import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.PhysicalProjecti
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.catalog.IcebergReadTaskContract;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.catalog.PaimonAcceptedSnapshotReadContract;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import java.util.LinkedHashMap;
@@ -63,6 +65,63 @@ public final class WorkerNativeStorageTasks {
         }
     }
 
+    static void requireCurrent(TaskRequest task,
+            org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner owner) {
+        var attempt = task.getAttempt();
+        if (!owner.workerExecutionIdentity().toProto().equals(attempt.getWorkerExecutionIdentity())
+                || task.getDeadlineEpochMs() <= System.currentTimeMillis()) {
+            throw new IllegalStateException("Managed read lost its original Worker or deadline");
+        }
+        owner.verifyCurrentOwner(attempt);
+    }
+
+    /** A verified managed scan needs the selected storage declaration, never a mutable SDK catalog. */
+    @org.pangrova.common.api.annotation.Internal
+    public static TaskRequest prepareManagedIceberg(SubmitTaskRequest submission,
+            WorkerCatalogRuntime catalogs,
+            org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner owner) {
+        if (catalogs == null || owner == null || submission.copySourceRead() != null) {
+            throw new IllegalStateException("Missing managed Iceberg read owner");
+        }
+        var request = submission.taskRequest();
+        var materialization = org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(submission.taskApproval());
+        if (submission.taskApproval().startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)) {
+            org.pangrova.protocol.catalog.MaterializationReaderTaskContract.require(request, submission.taskApproval());
+        } else if (!materialization && submission.taskApproval().startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)) {
+            IcebergReadTaskContract.requireQuality(request, submission.taskApproval());
+        } else if (!materialization) {
+            IcebergReadTaskContract.require(request, submission.taskApproval());
+        }
+        requireCurrent(request, owner);
+        if (materialization && request.getSplitsCount() == 0) {
+            // No source split, path, or scan grant. The independently verified
+            // original empty proof binds the same pre-enrolled sink marker.
+            var writer=catalogs.resolve(request.getAttempt().getTaskId());
+            var marker=writer.materialization().orElseThrow(()->new SecurityException("Missing original empty output"));
+            MaterializationReadMarker.require(submission,marker);
+            var deployment=request.getExecutionOptions().getWrite().getOutputBinding().getConnector().getCatalog();
+            try(var lease=catalogs.leaseControl(deployment,request.getSecurity(),java.util.Optional.empty())){
+                var binding=lease.storageBinding().toBuilder().setQualifiedMaterializationRead(marker).build();
+                requireCurrent(request,owner);
+                return request.toBuilder().addWorkerLocalStorageBindings(binding).build();
+            }
+        }
+        var split = request.getSplits(0);
+        try (var lease = catalogs.leaseManagedIceberg(split, request.getSecurity().getTenantId())) {
+            requireSplitLocations(request, split.getCatalog(), lease, null);
+            var binding = lease.storageBinding();
+            if (materialization) {
+                var writer = catalogs.resolve(request.getAttempt().getTaskId());
+                var marker = writer.materialization().orElseThrow(() ->
+                        new SecurityException("Materialization requires its own bound output"));
+                MaterializationReadMarker.require(submission, marker);
+                binding = binding.toBuilder().setQualifiedMaterializationRead(marker).build();
+            }
+            requireCurrent(request, owner);
+            return request.toBuilder().addWorkerLocalStorageBindings(binding).build();
+        }
+    }
+
     /** Only the registered Worker may project its one local read grant for the original task. */
     @org.pangrova.common.api.annotation.Internal
     public static TaskRequest prepareManagedOssRead(TaskRequest request, WorkerCatalogRuntime catalogs,
@@ -82,15 +141,15 @@ public final class WorkerNativeStorageTasks {
                 CanonicalTaskRequests.requireTypedManagedOssExport(request);
             }
         }
-        ManagedOssParquetRead.requireCurrent(request, owner);
+        requireCurrent(request, owner);
         try (var lease = catalogs.leaseManagedOssRead(request)) {
             var storage = lease.storageBinding();
             ManagedOssParquetRead.requireExclusiveRole(storage);
             requireSplitLocations(request, storage.getCatalog(), lease, null);
-            ManagedOssParquetRead.requireCurrent(request, owner);
+            requireCurrent(request, owner);
             if (typed) {
                 var composed = prepare(request, catalogs, Optional.empty(), Optional.of(storage));
-                ManagedOssParquetRead.requireCurrent(request, owner);
+                requireCurrent(request, owner);
                 return composed;
             }
             return request.toBuilder().addWorkerLocalStorageBindings(storage).build();

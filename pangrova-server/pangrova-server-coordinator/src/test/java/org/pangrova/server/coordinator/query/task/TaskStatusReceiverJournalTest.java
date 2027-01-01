@@ -15,15 +15,10 @@ import java.time.Duration;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
-/** Real Native reports, authenticated Coordinator HTTP and PostgreSQL commit waits; single-JVM routing integration. */
+/** Real Native reports, authenticated Coordinator HTTP and synchronous journal commit waits; single-JVM routing integration. */
 @Tag("native-required")
 @Tag("routing-integration")
 class TaskStatusReceiverJournalTest extends ContainerTestBase {
-    private static final String SEPARATE_PURGE_FENCE = "WITH locked AS MATERIALIZED (%FROM execution_anchor%"
-            + "SELECT % FROM authorized";
-    private static final String ATOMIC_RETIREMENT = "WITH owner(execution_id,%FROM removed%"
-            + "DELETE FROM task_state_journal j USING removed r%"
-            + "DELETE FROM query_state_journal q USING removed r%";
     @TempDir Path directory;
 
     @Test
@@ -38,8 +33,8 @@ class TaskStatusReceiverJournalTest extends ContainerTestBase {
              var fixture = new NativeReportDeliveryFixture(directory, "RUNNING", false, 0, 0, store);
              var blocker = store.blockTaskReportInserts()) {
             var queryId = fixture.queryId();
-            long previousPurgeFences = store.statementCalls(SEPARATE_PURGE_FENCE);
-            long previousAtomicRetirements = store.retirementStatements(ATOMIC_RETIREMENT);
+            long previousPurgeFences = store.separatePurges();
+            long previousAtomicRetirements = store.retirements.get();
             try {
                 fixture.startWithoutConsumingResult();
                 var attempt = actualAttempt(fixture, store);
@@ -63,10 +58,10 @@ class TaskStatusReceiverJournalTest extends ContainerTestBase {
             assertThat(store.queryStates(queryId)).containsExactly("QUEUED", "FINISHED");
             assertThat(store.taskStates(queryId)).startsWith("SCHEDULED").contains("FINISHED")
                     .allMatch(state -> state.equals("SCHEDULED") || state.equals("FINISHED"));
-            assertThat(store.statementCalls(SEPARATE_PURGE_FENCE) - previousPurgeFences)
+            assertThat(store.separatePurges() - previousPurgeFences)
                     .as("separate journal purge fence reads").isZero();
-            assertThat(store.retirementStatements(ATOMIC_RETIREMENT) - previousAtomicRetirements)
-                    .as("atomic journal and execution retirements committed in this schema").isOne();
+            assertThat(store.retirements.get() - previousAtomicRetirements)
+                    .as("exact owned execution retirements").isOne();
         }
     }
 
@@ -82,7 +77,7 @@ class TaskStatusReceiverJournalTest extends ContainerTestBase {
                 var attempt = actualAttempt(fixture, store);
                 var report = TaskStatusWire.decode(attempt.body());
                 var issuedAttempt = fixture.issuedAttempt(report);
-                await("Actual task INSERT waits on table lock").atMost(Duration.ofSeconds(5)).until(store::actualInsertWaiting);
+                await("Task terminal waits at the journal write barrier").atMost(Duration.ofSeconds(5)).until(store::actualInsertWaiting);
                 assertThat(attempt.response().get()).as("Terminal HTTP handler must await the actual journal commit").isNull();
                 assertThat(report.state()).isEqualTo(state);
                 assertThat(store.committed(report, issuedAttempt)).isZero();

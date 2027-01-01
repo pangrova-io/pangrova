@@ -16,6 +16,11 @@ import java.util.Optional;
 @Experimental
 public interface WorkerExecutedTaskBackend extends AutoCloseable {
 
+    /** A managed CDC Worker receives the head proven during task admission, never a mutable catalog lookup. */
+    interface ManagedCdc extends WorkerExecutedTaskBackend {
+        long createManaged(TaskRequest request, org.pangrova.protocol.catalog.IcebergWriteTaskContract.Head head);
+    }
+
     boolean supports(TaskKind taskKind);
 
     /** COMPACT requires positive qualification of the exact request, not a task-kind advertisement. */

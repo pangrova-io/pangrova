@@ -126,7 +126,8 @@ public record TrustedExactStageRelease(TrustedReleaseEvidence.VerifiedRole verif
     }
 
     void requireDeployment(CoordinatorBootstrapConfig config) {
-        if (!config.role().isQuery() || !config.metadataEnabled() || !config.securityEnabled()
+        if (!config.role().isQuery()
+                || !config.securityEnabled()
                 || !config.tenantEnabled() || config.shuffleTlsConfig() == null
                 || config.securityConfig() == null || !config.securityConfig().authenticatesClients()
                 || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {

@@ -6,7 +6,7 @@ import org.pangrova.connector.api.materialization.PartitionChange;
 import org.pangrova.materialization.api.domain.PartitionAlignment;
 
 /** Builds one bounded canonical inline partition membership, preserving null-safe base copy semantics. */
-final class PartitionReplacementSql {
+public final class PartitionReplacementSql {
     static final String LIMIT_REASON = "Partition replacement SQL exceeds the bounded inline membership strategy limit";
     private static final String WHERE = " WHERE ";
     private static final String OR = " OR ";
@@ -34,6 +34,15 @@ final class PartitionReplacementSql {
         String changed = predicates.changed.toString();
         String sql = copy + WHERE + predicates.unchanged + target + changed;
         return Optional.of(new Rendered(sql, changed));
+    }
+
+    /** Same null-safe base complement used by a retained native interval; the
+     * caller separately proves the actual target replacement file roster. */
+    public static Optional<String> unchangedPredicate(List<PartitionChange> changes,PartitionAlignment alignment) {
+        if(changes.isEmpty())return Optional.empty();
+        var predicates=new Predicates(RefreshSql.MAX_INLINE_MEMBERSHIP_SQL_CHARS);
+        for(var change:changes)if(!predicates.partition(change,alignment))return Optional.empty();
+        return Optional.of(predicates.unchanged.toString());
     }
 
     private static final class Predicates {

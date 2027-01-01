@@ -761,7 +761,10 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
                         queryContext == null || queryContext.writeConfig() == null
                                 ? null : queryContext.writeConfig().writeMode(), state.filterForProbe(plan.stageId()),
                         allowsRanges ? FileGranularity.BYTE_RANGES : FileGranularity.WHOLE_OBJECT,
-                        materializationScan(queryContext)),
+                        materializationScan(queryContext),
+                        remoteShuffle && !outputStage && isLiveRelationalRead(queryContext)
+                                && compiled.retrievalTopKHints().isEmpty()
+                                ? java.util.Optional.of(state.dag()) : java.util.Optional.empty()),
                 result -> result.splits().size());
         List<QuerySplit> splits = fetched.splits();
         long planEpoch = Math.addExact(generation, 1L);
@@ -779,6 +782,7 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
                             state.workerSelector(), outputStage));
                     return nativeReadReceiptPorts.bindNativeIndexResources(state.session().tenantId(), bound);
                 }, null);
+        fetched.selected().ifPresent(selected -> selected.bindPlan().accept(boundPlan.planBytes()));
         // Only the terminal stage owns the table write. Upstream stages must
         // produce their ExchangeRel shuffle output with a shuffle task binding.
         var writeConfig = queryContext == null

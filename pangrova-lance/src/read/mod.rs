@@ -31,3 +31,6 @@ pub(crate) mod managed;
 #[cfg(any(feature = "arrow-fence", feature = "staged-writer"))]
 #[cfg_attr(not(any(test, feature = "qualification")), allow(dead_code))]
 pub(crate) mod reader_output;
+
+#[cfg(feature = "official-candidate")]
+pub(crate) mod protected_manifest;

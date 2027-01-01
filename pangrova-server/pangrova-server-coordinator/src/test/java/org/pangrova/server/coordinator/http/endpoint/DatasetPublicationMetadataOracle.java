@@ -11,7 +11,7 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Maps actual PostgreSQL publication lifecycle observations through the existing public REST wire codec. */
+/** Maps actual MetaServer publication lifecycle observations through the existing public REST wire codec. */
 public final class DatasetPublicationMetadataOracle {
     private DatasetPublicationMetadataOracle() {}
 

@@ -1142,6 +1142,17 @@ impl SnapshotReadSession {
         Ok(ReadMembership::CatalogV3 { id, schema_identity: SemanticSchemaIdentityV3::from_arrow(&schema) })
     }
 
+    pub(crate) fn scalar_blob_carrier(manifest: &Manifest) -> bool {
+        manifest.has_managed_blobs()
+            && manifest.uses_stable_row_ids()
+            && manifest.uses_non_reusable_field_ids()
+            && manifest.data_storage_format.lance_file_format() == lance_file::version::ConcreteFileVersion::V2_2
+            && manifest.index_section.is_none()
+            && manifest.branch.is_none()
+            && manifest.schema.fields.iter().filter(|field| field.is_blob_v2()).count() == 1
+            && manifest.fragments.iter().all(|f| f.deletion_file.is_none() && f.overlays.is_empty())
+    }
+
     /// Planning and the joined reader independently verify the same exact manifest.
     /// Only a managed S3 Blob v2 carrier can accompany ordinary projected fields.
     /// This does not give the SQL reader an authority to open a Blob payload.
@@ -1171,12 +1182,7 @@ impl SnapshotReadSession {
             if !manifest.has_managed_blobs() {
                 return Ok(original);
             }
-            if !s3 || !manifest.uses_stable_row_ids() || !manifest.uses_non_reusable_field_ids()
-                || manifest.data_storage_format.lance_file_format() != lance_file::version::ConcreteFileVersion::V2_2
-                || manifest.index_section.is_some() || manifest.branch.is_some()
-                || manifest.schema.fields.iter().filter(|field| field.is_blob_v2()).count() != 1
-                || manifest.fragments.iter().any(|f| f.deletion_file.is_some() || !f.overlays.is_empty())
-            {
+            if !s3 || !Self::scalar_blob_carrier(manifest) {
                 return Err(invalid("Unqualified managed Blob carrier for SQL projection"));
             }
             Self::retained_schema(original, manifest)
@@ -1797,6 +1803,50 @@ impl PartitionReader {
         }
         let original = select_schema(&self.session.manifest, &names)?;
         self.children = StructChildren::bind(&original, pairs)?;
+        Ok(())
+    }
+
+    /// Only the official schema reopened from the immutable selected manifest can admit these physical fields.
+    /// There is no synthetic field ID, extension/Blob projection or read-time schema inference.
+    pub(crate) fn require_ordinary_scalar_fields(&self, columns: &[&str], blob_quality: bool) -> Result<()> {
+        let m = &self.session.manifest;
+        let mut schema = arrow_schema::Schema::from(&m.schema);
+        let mut ids = HashSet::new();
+        let mut names = HashSet::new();
+        if m.branch.is_some() || !m.base_paths.is_empty() || m.has_managed_blobs() != blob_quality
+            || !(1..=256).contains(&m.schema.fields.len()) || columns.is_empty() || columns.len()>256
+            || m.schema.fields.iter().any(|f|f.id<0 || f.name.is_empty() || !ids.insert(f.id) || !names.insert(f.name.as_str()))
+            || columns.iter().any(|name|name.starts_with('$') || !names.contains(name)) {
+            return Err(invalid("Ordinary SQL task differs from official scalar manifest fields"));
+        }
+        if blob_quality {
+            // Only the borrowed quality purpose may project scalar columns of a managed Blob table.
+            // Check SDK identities before opening any physical DATA callback.
+            let mut indices = Vec::with_capacity(columns.len());
+            for name in columns {
+                let index = schema.index_of(name).map_err(|_| invalid("Missing quality column"))?;
+                let field = m.schema.fields.get(index).ok_or_else(|| invalid("Missing original quality field"))?;
+                if field.name != *name || field.is_blob() || field.is_blob_v2() {
+                    return Err(invalid("Quality check cannot read Blob columns"));
+                }
+                indices.push(index);
+            }
+            schema = schema.project(&indices).map_err(|_| invalid("Invalid quality projection"))?;
+        }
+        if !crate::read::physical_file::ordinary_sql_scalar_schema(&schema) {
+            return Err(invalid("Expected primitive physical SQL fields"));
+        }
+        Ok(())
+    }
+
+    /// Reopen the actual protected source, including the official field IDs; a same-looking Arrow display schema is insufficient.
+    pub(crate) fn require_protected_original_fields(&self, expected:&[(String,i32)], blob:bool)->Result<()>{
+        let m=&self.session.manifest;
+        if m.branch.is_some() || !m.base_paths.is_empty() || m.has_managed_blobs()!=blob
+            || !m.uses_stable_row_ids() || !(1..=256).contains(&expected.len()) || expected.len()!=m.schema.fields.len()
+            || m.schema.fields.iter().any(|f| !expected.iter().any(|(name,id)| *id==f.id && *name==f.name)) {
+            return Err(invalid("Protected task differs from the real Lance stable field/row identity"));
+        }
         Ok(())
     }
 

@@ -1,11 +1,11 @@
 package org.pangrova.persistence.file.api.profile;
 
+import org.pangrova.file.api.exception.FileStorageException;
 import org.pangrova.file.api.profile.StorageProfileRevision;
-
 import org.pangrova.filesystem.api.profile.StorageProfile;
-
 import org.pangrova.file.api.profile.CurrentStorageProfile;
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.metastore.api.MetadataWriteSchema;
 
 import java.util.List;
 import java.util.Optional;
@@ -19,11 +19,7 @@ import java.util.Optional;
 @Experimental
 public interface StorageProfileRegistry extends CurrentStorageProfile {
 
-    /**
-     * Legacy test/configuration registration. Durable authorities reject replacement;
-     * SQL creation must use {@link #createIfAbsent(StorageProfile)}.
-     */
-    void register(StorageProfile profile);
+    MetadataWriteSchema WRITE_SCHEMA = new MetadataWriteSchema("storage-profile", "definition", 1);
 
     /** Atomically creates a name if absent; never overwrites an existing definition. */
     boolean createIfAbsent(StorageProfile profile);
@@ -43,7 +39,6 @@ public interface StorageProfileRegistry extends CurrentStorageProfile {
      * @return the profile if found
      */
     Optional<StorageProfile> get(String name);
-
 
     /** Returns an exact historical definition; missing revisions must never rebind to current. */
     Optional<StorageProfileRevision> findRevision(String name, String incarnationId, long revision);
@@ -65,5 +60,26 @@ public interface StorageProfileRegistry extends CurrentStorageProfile {
      * @param url the object storage URL (e.g. {@code s3://bucket/key})
      * @return the matching profile with the longest prefix match, or empty if none match
      */
-    Optional<StorageProfile> resolveByUrl(String url);
+    default Optional<StorageProfile> resolveByUrl(String url) {
+        StorageProfile match = null;
+        int longest = -1;
+        boolean ambiguous = false;
+        for (StorageProfile candidate : list()) {
+            if (!candidate.matchesUrl(url)) {
+                continue;
+            }
+            int length = candidate.prefix().length();
+            if (length > longest) {
+                match = candidate;
+                longest = length;
+                ambiguous = false;
+            } else if (length == longest) {
+                ambiguous = true;
+            }
+        }
+        if (ambiguous) {
+            throw new FileStorageException("Ambiguous storage profiles match source URL");
+        }
+        return Optional.ofNullable(match);
+    }
 }

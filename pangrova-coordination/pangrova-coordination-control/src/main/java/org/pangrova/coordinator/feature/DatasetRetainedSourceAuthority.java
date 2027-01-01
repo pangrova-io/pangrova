@@ -372,7 +372,7 @@ public final class DatasetRetainedSourceAuthority {
                 Intent intent, java.time.Instant now, QuerySession caller, AuthorizedRelation relation) {
             requireCandidateCaller(key, intent, caller);
             try (var operation = caller.queryAuthority().orElseThrow().enterOperation()) {
-                return lifecycle.snapshotQualifications().recordQualification(key, intent, now, receipt ->
+                return lifecycle.recordSnapshotQualification(key, intent, now, receipt ->
                         inspect(receipt, caller, relation).coverageSha256());
             }
         }
@@ -555,7 +555,7 @@ public final class DatasetRetainedSourceAuthority {
         var ordinary = relation.sources().stream().filter(scan ->
                 !retention.usesAuthoritativePublication(members.get(scan.qualifiedName()))).toList();
         for (var scan : ordinary) {
-            retention.requireQualifiedReadUse(version, members.get(scan.qualifiedName()),
+            retention.requireQualifiedReadUse(guarded, version, members.get(scan.qualifiedName()),
                     scan.readBinding().orElseThrow());
         }
         SplitFetcher.visitBoundConnectorSplits(ordinary, catalogs, guarded.sourceSnapshots(),

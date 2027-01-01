@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -14,7 +15,7 @@ import java.util.HashSet;
 
 /**
  * Private original publication and selected immutable object receipt; this is neither a query
- * admission nor owner/drain proof. The SDK selects the file, PG confirms its ordinal, and the
+ * admission nor owner/drain proof. The SDK selects the file, Meta confirms its ordinal, and the
  * receiving Worker must independently reconstitute the exact admitted table-root storage route.
  */
 @Internal
@@ -26,6 +27,11 @@ public record PaimonRetainedFileRead(PaimonRetainedPublication publication, Cand
 
     /** Prepared by the retained SDK file scan, not by a mutable name or client-supplied locator. */
     public record Candidate(List<Long> ordinals, DataSplit descriptor) {
+        public boolean matchesFingerprint(SourceCatalogDeclaration declaration) {
+            return CatalogDeploymentFingerprint.matches(
+                    descriptor.getCatalog().getConfigurationFingerprint(), declaration);
+        }
+
         public Candidate(long ordinal, DataSplit descriptor) {
             this(List.of(ordinal), descriptor);
         }

@@ -61,7 +61,7 @@ class PaimonObjectStoreCatalogTest {
     void validatesOnlyEnrolledS3WithOneCompleteStorageAuthority() {
         var factory = new PaimonConnectorFactory();
         var settings = new HashMap<>(configuration("s3", "https://storage.example", StorageAddressingMode.PATH_STYLE));
-        settings.put("metastore", "pangrova");
+        settings.put("type", "meta");
         factory.validateConfiguration(settings);
         settings.put("s3.access-key", "other");
         assertThatThrownBy(() -> factory.validateConfiguration(settings)).hasMessageContaining("native storage authority");
@@ -72,6 +72,21 @@ class PaimonObjectStoreCatalogTest {
         // Canonical routing validates the provider-specific configuration before the public storage gate.
         assertThatThrownBy(() -> factory.validateConfiguration(settings))
                 .hasMessageContaining("another provider's settings");
+    }
+
+    @Test
+    void oneManagedPaimonOwnerCannotBeEnabledByAnSdkOrAlternateCatalogSetting() {
+        var factory = new PaimonConnectorFactory();
+        var scoped = configuration("s3", "https://storage.example", StorageAddressingMode.PATH_STYLE);
+        for (var competing : List.of(Map.of("metastore", "pangrova"), Map.of("catalog-type", "meta"),
+                Map.of("type", "meta", "metastore", "rest"), Map.of("type", "meta", "catalog-impl", "example.Foo"))) {
+            var settings = new HashMap<>(scoped);
+            settings.putAll(competing);
+            assertThatThrownBy(() -> factory.validateConfiguration(settings)).hasMessageContaining("type=meta");
+        }
+        // External SDK catalogs keep their own independently qualified path, not a Pangrova-managed owner.
+        factory.validateConfiguration(Map.of("metastore", "rest", "uri", "https://catalog.example"));
+        factory.validateConfiguration(Map.of("metastore", "filesystem", "warehouse", "file:///warehouse"));
     }
 
     @Test

@@ -201,6 +201,93 @@ particular query used the index.
 | `hive` | Hive Metastore backed catalog | `warehouse`, `uri` |
 | `rest` | REST catalog (e.g., Polaris, Unity) | `uri` |
 | `jdbc` | JDBC backed catalog | `warehouse`, `uri`, `jdbc.user`, `jdbc.password` |
+| `meta` | Internal Meta-managed catalog (official SDK with Meta pointer CAS) | `warehouse`; verified Meta descriptor with internal native-format owner |
+
+### Meta-managed catalog
+
+In explicit Coordinator Meta mode, a serving Iceberg catalog may select
+`type=meta` only when its verified Meta catalog descriptor records internal Meta
+native-format ownership (and selects the matching `meta` configuration). The
+Coordinator then binds the catalog-owner authority port and routes every
+namespace/table binding and current metadata-location compare-and-set through
+the selected mTLS SourceAuthority channel. A configured `type=meta` without that
+verified owner, or an internally owned descriptor configured as an external
+catalog type, is rejected. External `jdbc`, `rest`, `hive` and `hadoop`
+catalogs keep their own catalog as sole commit authority and are never routed
+through Meta-managed table operations.
+
+For a Meta-managed catalog the official Iceberg SDK still writes metadata JSON,
+manifests, snapshots, history, statistics and data files to the configured
+warehouse. Meta stores only small namespace bindings and the current/previous
+metadata-location pointer with a monotonic head revision. A concurrent
+writer whose expected pointer or revision is stale receives a commit conflict.
+
+To create a table, use the fully qualified name of an existing namespace.
+The authenticated principal needs `CREATE_TABLE` on that schema or a broader
+scope. For example, in the `lake` catalog run
+
+```sql
+CREATE TABLE lake.sales.orders (id BIGINT);
+```
+
+This path accepts ordinary column declarations without defaults, embeddings,
+Z-ordering or `IF NOT EXISTS`. The Coordinator binds the SDK metadata to the
+original SQL request and its execution owner. MetaServer publishes the name,
+table UUID, warehouse root and first head revision together. Replaying the
+original request returns its receipt. A new request for the same name fails
+with a conflict.
+
+On load and refresh, the SDK checks the table UUID, warehouse root,
+metadata location and format version against the catalog binding. Managed
+tables cannot move to a different root. A create or update acknowledgement
+must identify the submitted metadata location and expected next revision.
+A mismatch leaves the commit outcome unknown. Preserve the files and check
+the authoritative table state before attempting another operation.
+
+Planning from an already selected Meta-managed snapshot uses the original
+SDK metadata summary's row-count and file-size values as costing estimates.
+Missing or invalid summary values remain unknown. These estimates are not
+exact COUNT results; the declaration alone does not establish source work
+units or column-level statistics without the original manifest inventory.
+
+Keep `write.metadata.delete-after-commit.enabled` disabled. The managed
+catalog rejects automatic deletion of old metadata and direct SDK snapshot
+expiration, including transactional expiration. Use the connector's
+metadata-only expiration procedure to retire snapshots. It updates the
+catalog pointer and retains the physical files.
+
+For a Meta-managed table, `ALTER TABLE lake.sales.orders RENAME TO purchases`
+keeps the table UUID. An unqualified destination uses the source schema.
+Cross-catalog moves are rejected. The caller needs `RENAME_TABLE` on both
+schemas and `CREATE_TABLE` on the destination.
+
+SQL `DROP TABLE` requires `DROP` on the source schema and removes the binding.
+Both operations bind the accepted SQL statement, table UUID, head revision and
+metadata location to the current authorization revision. A stale handle cannot drop
+a replacement under the same name. Metadata, manifests and data files
+remain in the warehouse for readers and backups. Recreating the name does
+not reclaim this storage. Physical cleanup requires separate proof that
+no protected snapshot still references the files.
+
+Use `dropTable(identifier, false)` to remove a binding through the Iceberg
+SDK. The single-argument overload requests a purge, as does an explicit
+`true` argument. Both fail before changing the binding. Automatic physical
+retirement of materializations is unavailable for this catalog type.
+
+If a mutation acknowledgement is lost, the client can query the exact
+original operation once within the remaining request deadline, for at most
+two seconds. It never resends the mutation. An absent receipt at the observed
+revision does not exclude a later commit. If the result of a table creation
+or pointer update remains uncertain, the Iceberg SDK raises
+`CommitStateUnknownException` and preserves the files that the commit may
+reference. Check the current table metadata and snapshot history before
+retrying or removing any files.
+
+Meta never receives manifest lists, manifest files, snapshot bodies or data
+files, and no PostgreSQL JDBC `iceberg_tables` connection is opened for this
+catalog type. The current qualified scope uses a local warehouse SDK fixture
+plus typed client/state-machine qualification; live external REST deployment
+and a full SQL deployment path remain separate qualification work.
 
 For a PostgreSQL-backed JDBC catalog, a query that names a table using its exact catalog spelling can resolve it without enumerating the namespace. The planner still binds the selected snapshot and authorizes the source. Case-insensitive aliases use the catalog spelling.
 

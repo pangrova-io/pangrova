@@ -6,19 +6,31 @@ import org.pangrova.protocol.stage.ExactStagePreparationQualification;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
 import org.pangrova.security.audit.LoggingAuditEventWriter;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
+import org.pangrova.config.MetaDeploymentSettings;
 import org.pangrova.config.PangrovaConfiguration;
+import org.pangrova.config.constants.MetaDeploymentOptions;
 import org.pangrova.config.constants.WorkerOptions;
+import org.pangrova.server.bootstrap.MetaEnrollmentReadiness;
 import org.pangrova.server.bootstrap.ServerConfigurationLoader;
+import org.pangrova.common.lifecycle.ProcessShutdown;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.VerifiedRealtimeDeployment;
 import org.pangrova.server.bootstrap.VerifiedSdkWriteDeployment;
+import org.pangrova.worker.catalog.WorkerCatalogRuntime;
 import org.pangrova.server.bootstrap.VerifiedRoleDeployment;
 import org.pangrova.worker.dataset.NativeRealtimeHistoryControl;
 import org.pangrova.protocol.catalog.LanceOssBlobReadQualification;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.time.Duration;
 
 /**
  * Process entry point for the Pangrova Worker.
@@ -40,6 +52,13 @@ public final class PangrovaWorkerMain {
 
     private PangrovaWorkerMain() {}
 
+    static java.util.Optional<WorkerCatalogRuntime.OriginalIcebergRole> readIcebergWriter(String[] args, java.nio.file.Path workerArtifact)
+            throws java.io.IOException, java.security.GeneralSecurityException {
+        return VerifiedSdkWriteDeployment.worker(OriginalSdkWriter.ICEBERG_112, args, workerArtifact)
+                .map(role -> new WorkerCatalogRuntime.OriginalIcebergRole(
+                        role.drafts(), 1024L * 1024 * 1024, role.qualification()));
+    }
+
     /** Worker process entry point. */
     public static void main(String[] args) {
         try {
@@ -48,12 +67,11 @@ public final class PangrovaWorkerMain {
             validateProductionConfig(config);
             var workerArtifact = VerifiedRoleDeployment.runningArtifact(PangrovaWorkerMain.class);
             var history = VerifiedRealtimeDeployment.workerHistory(args, workerArtifact);
-            var paimon = VerifiedSdkWriteDeployment.worker(OriginalSdkWriter.PAIMON_211, args, workerArtifact)
-                    .map(role -> new org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole(
-                            role.drafts(), 1024L * 1024 * 1024, role.qualification()));
-            var iceberg = VerifiedSdkWriteDeployment.worker(OriginalSdkWriter.ICEBERG_112, args, workerArtifact)
-                    .map(role -> new org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole(
-                            role.drafts(), 1024L * 1024 * 1024, role.qualification()));
+            var paimonRelease = VerifiedSdkWriteDeployment.worker(OriginalSdkWriter.PAIMON_211, args, workerArtifact);
+            var privateSource = PrivatePaimonWorkerDeployment.load(args, paimonRelease);
+            var paimon = paimonRelease.map(role -> new org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole(
+                    role.drafts(), 1024L * 1024 * 1024, role.qualification(), privateSource));
+            var iceberg = readIcebergWriter(args, workerArtifact);
             var lancePlanner = LancePlanningReleaseDeployment.load(args);
             var lanceFinalizer = LanceFinalizationReleaseDeployment.loadConfigured(args, pangrovaConfig);
             var exactStage = FrozenStageWorkerReleaseDeployment.load(args, pangrovaConfig, config.fileStorageConfig());
@@ -69,7 +87,9 @@ public final class PangrovaWorkerMain {
             org.pangrova.server.bootstrap.GeneratedInputWitnessVersionedDeployment.requireExclusivePrivateMode(
                     generatedInputWitness.isPresent(), generatedInputWitnessVersioned.isPresent());
             WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
+            var shutdown = new ProcessShutdown();
             try {
+                Runtime.getRuntime().addShutdownHook(new Thread(shutdown, "worker-shutdown"));
                 var datasets = WorkerDatasetReleaseDeployment.loadForStartup(args,
                         bootstrap::prepareLocalAdmissionIdentity);
                 installConfiguredRoles(pangrovaConfig, bootstrap, paimon,
@@ -125,10 +145,10 @@ public final class PangrovaWorkerMain {
                 generatedValuesRead.ifPresent(bootstrap::installQualifiedGeneratedValuesRead);
                 generatedInputWitness.ifPresent(bootstrap::installQualifiedGeneratedInputWitness);
                 generatedInputWitnessVersioned.ifPresent(bootstrap::installQualifiedGeneratedInputWitnessVersioned);
-                Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdownForProcessExit, "worker-shutdown"));
                 bootstrap.start();
+                shutdown.started(bootstrap::shutdownForProcessExit);
             } catch (Exception | Error failure) {
-                org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, bootstrap::shutdown);
+                shutdown.failed(failure, bootstrap::shutdownForProcessExit);
                 throw failure;
             }
             LOG.info("event=worker_process_started workerId={}", config.workerId());
@@ -136,7 +156,7 @@ public final class PangrovaWorkerMain {
                 bootstrap.awaitShutdown();
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
-                bootstrap.shutdown();
+                shutdown.run();
             }
         } catch (Exception e) {
             LOG.error("event=worker_startup_failed error={}", e.getMessage(), e);
@@ -257,6 +277,7 @@ public final class PangrovaWorkerMain {
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> paimonOssLogicalReadAcceptance,
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> exactStageAcceptance,
             QualifiedLanceCatalogRoles lanceCatalogRoles) {
+        installMembership(configuration, bootstrap);
         var selectedOssAcceptance = lanceCatalogRoles.selectedOss();
         var lancePlanner = lanceCatalogRoles.lancePlanner();
         var lanceFinalization = lanceCatalogRoles.lanceFinalization();
@@ -284,6 +305,7 @@ public final class PangrovaWorkerMain {
             bootstrap.installProductionCatalogRuntime();
         }
         WorkerCompactionRuntimeBootstrap.install(configuration, bootstrap, lancePlanner, lanceFinalization);
+        installMaterializationReader(configuration, bootstrap);
         CdcWorkerRuntimeBootstrap.install(configuration, bootstrap);
         realtimeHistory.ifPresent(bootstrap::installQualifiedRealtimeHistoryRead);
         ossBlobReadAcceptance.ifPresent(verified -> bootstrap.installQualifiedOriginalOssBlobRead(
@@ -300,6 +322,79 @@ public final class PangrovaWorkerMain {
         scalarReadQualification.ifPresent(role -> bootstrap.installQualifiedScalarIndexRead(
                 org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarReadWorkerId(
                         officialIndex.scalarRead().orElseThrow()), role));
+    }
+
+    /** Dedicated original read-only Native proof namespace; no catalog or write-provider fallback. */
+    private static void installMaterializationReader(PangrovaConfiguration configuration, WorkerBootstrap bootstrap) {
+        if (bootstrap.catalogResourceResolver() instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime catalogs) {
+            bootstrap.installMaterializationEmptyVerifier(new WorkerMaterializationEmptyVerifier(catalogs));
+        }
+        if (configuration.toMap().keySet().stream().noneMatch(key -> key.startsWith("meta.native-proof-reader.storage."))) {
+            return;
+        }
+        if (!(bootstrap.catalogResourceResolver() instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime catalogs)) {
+            throw new IllegalStateException("No original Native catalog runtime for materialization reads");
+        }
+        var root = org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.read(configuration,
+                org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.Purpose.NATIVE_PROOF_READER);
+        var provider = org.pangrova.filesystem.api.object.ObjectStoreProviders.openExplicit(root.profile());
+        boolean retained = false;
+        try {
+            var archive = new org.pangrova.server.bootstrap.IcebergMembershipArchiveReader(
+                    root, provider, 64L * 1024 * 1024 * 1024);
+            bootstrap.installMaterializationReadRole(new WorkerMaterializationReadVerifier(catalogs, archive), provider);
+            retained = true;
+        } finally {
+            if (!retained) provider.close();
+        }
+    }
+
+    static void installMembership(PangrovaConfiguration configuration, WorkerBootstrap bootstrap) {
+        var membership = MetaDeploymentSettings.selectWorker(configuration).orElseThrow(
+                () -> new IllegalArgumentException("Worker requires meta.client.host"));
+        Path ready = workerEnrollmentDirectory(configuration);
+        validateInternalSecret(configuration.getString(WorkerOptions.INTERNAL_AUTH_SECRET));
+        var frameLocation = configuration.toMap().keySet().stream().anyMatch(key -> key.startsWith("meta.source-frame-provider.storage."))
+                ? org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.read(configuration,
+                        org.pangrova.server.bootstrap.MetaPrivateObjectRouteSettings.Purpose.SOURCE_FRAME_PROVIDER)
+                : null;
+        bootstrap.configureMetaMembership(process -> {
+            awaitWorkerEnrollment(ready, process.identity(), membership.leafSha256());
+            return new WorkerMetaMembership(membership, process, frameLocation);
+        });
+        LOG.info("event=worker_membership_selected type=MetaServer workerId={}",
+                configuration.getString(WorkerOptions.WORKER_ID));
+    }
+
+    private static Path workerEnrollmentDirectory(PangrovaConfiguration configuration) {
+        var option = MetaDeploymentOptions.WORKER_ENROLLMENT_READY_DIRECTORY;
+        String value = configuration.getString(option);
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException("Missing explicit " + option.key());
+        }
+        Path directory = Path.of(value).toAbsolutePath();
+        if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IllegalArgumentException("Missing Worker enrollment directory for " + option.key());
+        }
+        return directory;
+    }
+
+    private static void awaitWorkerEnrollment(Path directory, ProcessIncarnationStore.Identity identity,
+            String leafSha256) {
+        try {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException("Interrupted before Worker Meta enrollment");
+            }
+            MetaEnrollmentReadiness.await(directory, identity, leafSha256, Duration.ofMinutes(10));
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException("Worker stopped while confirming Meta enrollment");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Worker Meta enrollment interrupted", interrupted);
+        } catch (IOException failure) {
+            throw new IllegalStateException("Worker Meta enrollment synchronization failed", failure);
+        }
     }
 
     /** Optional same-release catalog installations that never activate from defaults. */
@@ -403,7 +498,10 @@ public final class PangrovaWorkerMain {
         if (config.coordinatorUrl() == null || config.coordinatorUrl().isBlank()) {
             throw new IllegalStateException("Production Worker requires worker.coordinator-url");
         }
-        String secret = config.internalAuthSecret();
+        validateInternalSecret(config.internalAuthSecret());
+    }
+
+    private static void validateInternalSecret(String secret) {
         if (secret == null || secret.getBytes(java.nio.charset.StandardCharsets.UTF_8).length < 32) {
             throw new IllegalStateException(
                     "Production Worker requires an internal auth secret of at least 32 bytes");

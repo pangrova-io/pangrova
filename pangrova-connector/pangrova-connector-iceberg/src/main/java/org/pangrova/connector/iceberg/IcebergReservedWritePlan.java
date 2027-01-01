@@ -34,10 +34,13 @@ public final class IcebergReservedWritePlan {
         var properties = declaration.properties();
         String type = properties.get("type");
         String alias = properties.get("catalog-type");
+        // This selects only the physical route. The caller proves the original
+        // deployment, scope and admitted membership before opening a retained view.
+        String selected = type == null ? alias : type;
         if (!"iceberg".equals(declaration.provider()) || properties.containsKey("catalog-impl")
-                || (type != null && alias != null && !type.equals(alias))
-                || !"jdbc".equals(type == null ? alias : type)) {
-            throw new IllegalArgumentException("Reserved Iceberg objects require the private SDK JDBC catalog cohort");
+                || selected == null || type != null && alias != null && !type.equals(alias)
+                || !("meta".equals(selected) || "jdbc".equals(selected))) {
+            throw new IllegalArgumentException("Reserved Iceberg objects require an explicit Meta or SDK JDBC catalog");
         }
         String provider = URI.create(tableRoot).getScheme();
         StorageObjectScope.object(provider, properties.get("warehouse"), tableRoot);
@@ -65,6 +68,13 @@ public final class IcebergReservedWritePlan {
         return profile;
     }
 
+    static void requireDeployment(SourceCatalogDeclaration declaration, CatalogWriteObjectReservation.Plan plan) {
+        if (!declaration.deployment().equals(plan.deployment())
+                || !declaration.allowedTenants().isEmpty() && !declaration.allowedTenants().contains(plan.tenant())) {
+            throw new IllegalArgumentException("Iceberg write plan differs from the authorized catalog deployment");
+        }
+    }
+
     /** Revalidate the actual original handle, exact storage route and each qualified immutable SDK output. */
     public static void verify(IcebergOriginalWriteIntent intent, SourceCatalogDeclaration declaration,
             CatalogWriteObjectReservation.Plan plan, String objectUri) {
@@ -80,6 +90,8 @@ public final class IcebergReservedWritePlan {
 
     static IcebergOutputTableHandle verifiedHandle(IcebergOriginalWriteIntent intent,
             SourceCatalogDeclaration declaration, CatalogWriteObjectReservation.Plan plan) {
+        requireDeployment(declaration, plan);
+        requireJournalIdentity(intent, plan);
         var binding = parse(intent.writeOutputBinding());
         var connector = binding.getConnector();
         var catalog = connector.getCatalog();
@@ -87,7 +99,7 @@ public final class IcebergReservedWritePlan {
         var deployment = declaration.deployment();
         var codec = new IcebergOutputHandleCodec();
         if (!binding.hasConnector() || !connector.hasCatalog() || !connector.hasOutputHandle()
-                || !deployment.equals(plan.deployment()) || !"iceberg".equals(catalog.getConnectorProvider())
+                || !"iceberg".equals(catalog.getConnectorProvider())
                 || !deployment.catalog().equals(catalog.getCatalogName())
                 || !deployment.incarnation().equals(catalog.getCatalogIncarnationId())
                 || deployment.revision() != catalog.getCatalogRevision()
@@ -99,6 +111,17 @@ public final class IcebergReservedWritePlan {
         }
         return (IcebergOutputTableHandle) codec.deserialize(output.getCodecVersion(),
                 output.getPayload().toByteArray());
+    }
+
+    private static void requireJournalIdentity(IcebergOriginalWriteIntent intent,
+            CatalogWriteObjectReservation.Plan plan) {
+        if (!plan.executionId().equals(intent.queryId()) || !plan.tenant().equals(intent.tenantId())
+                || !plan.fingerprint().equals(intent.commitFingerprint())
+                || !plan.deployment().catalog().equals(intent.catalogName())
+                || !plan.qualifiedTable().equals(intent.tableName())
+                || plan.baseSnapshot() != intent.baseSnapshotId()) {
+            throw new IllegalArgumentException("Iceberg write plan differs from the original journal identity");
+        }
     }
 
     private static void requireTable(IcebergOriginalWriteIntent intent, CatalogWriteObjectReservation.Plan plan,

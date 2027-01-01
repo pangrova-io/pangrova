@@ -1,0 +1,490 @@
+syntax = "proto3";
+
+package pangrova.protocol.meta.v1;
+option java_package = "org.pangrova.protocol.meta.v1";
+option java_multiple_files = true;
+
+import "pangrova/protocol/meta/v1/meta_types.proto";
+import "pangrova/protocol/meta/v1/meta_rpc_common.proto";
+import "pangrova/protocol/meta/v1/meta_worker.proto";
+
+message ReadCurrentExecutionAnchorRequest {
+  ReadRoute route = 1;
+  string execution_id = 2;
+  AnchorInstant absolute_deadline = 3;
+  optional uint64 minimum_applied_revision = 4; // Only from a prior verified observation of this exact route.
+  // Requester identity, role and effective scope must be authenticated out of band.
+}
+
+message CurrentExecutionAnchor {
+  string execution_id = 1;
+  string owner_id = 2;
+  string owner_incarnation = 3;
+  optional int64 fencing_token = 4;
+  AnchorInstant acquired_at = 5;
+  AnchorInstant expires_at = 6;
+}
+
+message CurrentAnchorAbsent {}
+
+// Only a successful authoritative read barrier may produce this observation.
+message CurrentAnchorObservation {
+  ReadRoute route = 1;
+  optional uint64 applied_revision = 2;
+  AnchorInstant observed_at = 3;
+  oneof value {
+    CurrentExecutionAnchor live = 4;
+    CurrentAnchorAbsent absent = 5;
+  }
+  string execution_id = 6; // Exact request binding even if no live anchor exists.
+}
+
+message ReadCurrentExecutionAnchorResponse {
+  oneof result {
+    CurrentAnchorObservation observation = 1;
+    CurrentAnchorUnavailable unavailable = 2;
+  }
+}
+
+// Internal coordinator-only port. A read result never authorizes later publication.
+message ReadWorkerExecutionAuthorityRequest {
+  ReadRoute root_route = 1;
+  ReadRoute worker_registry_route = 2;
+  string execution_id = 3;
+  string task_id = 4;
+  string owner_id = 5;
+  string owner_incarnation = 6;
+  optional int64 fencing_token = 7;
+  bytes attempt_sha256 = 8;
+  bytes original_request_sha256 = 9;
+  bytes admission_seal_sha256 = 10;
+  optional uint64 original_control_epoch = 11;
+  AnchorInstant status_deadline = 12;
+  bytes canonical_attempt_body = 13;
+  // Nonempty selects signed table-free execution exclusively. Never implies write authority.
+  bytes table_free_approval = 14;
+  // A sealed Iceberg read is never a constant task or a source write.
+  bytes iceberg_read_approval = 15;
+  // Mutually exclusive signed approval for a single borrowed quality read.
+  bytes quality_read_approval = 16;
+  // Signed single-task managed INSERT. Exclusive with all read proofs.
+  bytes iceberg_write_approval = 17;
+  bytes paimon_write_approval = 18;
+  // Exact active external Lance registration and original OSS read. Exclusive with every other approval.
+  bytes external_lance_read_approval = 19;
+  // Includes the immutable model digest and the original SQL admission.
+  bytes embedding_approval = 20;
+  // Mutually exclusive authorization for a source-bound materialization refresh.
+  bytes materialization_approval = 21;
+  bytes realtime_event_approval = 22;
+  bytes lance_ordinary_approval = 23;
+  bytes remote_shuffle_approval = 24;
+  bytes iceberg_cdc_approval = 25;
+  bytes paimon_read_approval = 26;
+  // Separate signed approval for the exact original pinned materialization reader.
+  bytes materialization_reader_approval = 27;
+  bytes protected_lance_read_approval = 28;
+  bytes ordinary_lance_scalar_approval = 29; // Exclusive admitted foreground ordinary SQL; never a borrowed quality child.
+  bytes dataset_blob_flight_approval = 30;
+  bytes lance_quality_approval = 31;
+  // The page issuance binds the original attempt, request, seal and selected Worker.
+  bytes generation_approval = 33;
+  bytes dataset_snapshot_scan_approval = 32; // Same original DSR1 and independently retained ordinary SDK source.
+  // True only for closing a committed compaction assignment. Mutually exclusive
+  // with task approvals. An exit observation never authorizes execution.
+  optional bool compaction_seal_only = 34;
+}
+
+// Canonical reference to the selected metadata object. Only a Worker admitted
+// for this exact write receives the root and version from the pinned view.
+message IcebergWriteHead {
+  bytes canonical_metadata_ref = 1;
+  string table_location = 2;
+  string metadata_location = 3;
+  uint32 format_version = 4;
+}
+
+message WorkerExecutionAuthorityObservation {
+  ReadRoute root_route = 1;
+  ReadRoute worker_registry_route = 2;
+  ReadRoute selected_source_route = 3;
+  ReadRoute selected_execution_route = 4;
+  RaftLogId applied = 5;
+  AnchorInstant observed_at = 6;
+  AnchorInstant expires_at = 7;
+  optional uint64 task_revision = 8;
+  WorkerProcessFence selected_worker = 9;
+  optional uint64 worker_enrollment_revision = 10;
+  optional uint64 worker_registration_revision = 11;
+  bytes attempt_sha256 = 12;
+  bytes original_request_sha256 = 13;
+  bytes admission_seal_sha256 = 14;
+  optional uint64 original_control_epoch = 15;
+  bytes table_free_approval_sha256 = 16;
+  bytes iceberg_read_approval_sha256 = 17;
+  bytes quality_read_approval_sha256 = 18;
+  bytes iceberg_write_approval_sha256 = 19;
+  bytes external_lance_read_approval_sha256 = 21;
+  IcebergWriteHead iceberg_write_head = 20;
+  bytes embedding_approval_sha256 = 22;
+  bytes paimon_write_approval_sha256 = 23;
+  bytes materialization_approval_sha256 = 24;
+  bytes realtime_event_approval_sha256 = 25;
+  bytes lance_ordinary_approval_sha256 = 26;
+  bytes remote_shuffle_approval_sha256 = 27;
+  bytes iceberg_cdc_approval_sha256 = 28;
+  bytes paimon_read_approval_sha256 = 29;
+  bytes materialization_reader_approval_sha256 = 30;
+  // Exact accepted originals, exclusively in the materialization reader branch.
+  bytes materialization_reader_original_membership = 31;
+  bytes materialization_reader_generation = 32;
+  // Only the original selected Blob Worker receives its exact source-frame policy commitment.
+  optional bytes original_source_frame_policy_sha256 = 33;
+  // Exact original empty source proof, only for an admitted no-input materialization task.
+  bytes materialization_empty_declaration = 34;
+  bytes materialization_native_input = 35; // Actual selected MAT Native membership, never a synthetic roster.
+  bytes protected_lance_read_approval_sha256 = 36;
+  bytes ordinary_lance_scalar_approval_sha256 = 38;
+  bytes ordinary_lance_scalar_input = 39; // Worker-only actual native scalar DATA closure, no Blob.
+  bytes dataset_blob_flight_approval_sha256 = 40;
+  bytes lance_quality_approval_sha256 = 41;
+  bytes lance_quality_input = 42; // Admitted borrowed child exact DATA roster only.
+  bytes dataset_snapshot_scan_approval_sha256 = 43;
+  bytes generation_approval_sha256 = 44;
+  bytes protected_lance_input = 37; // Exact original protected SQL policy and admitted native input.
+  // True only for closing a committed compaction assignment. Mutually exclusive
+  // with task approvals. An exit observation never authorizes execution.
+  optional bool compaction_seal_only = 45;
+  // Authenticated Iceberg files for a single Shuffle input. Excludes materialization_native_input.
+  bytes shuffle_iceberg_native_input = 46;
+}
+
+message ReadWorkerExecutionAuthorityResponse {
+  oneof result {
+    WorkerExecutionAuthorityObservation observation = 1;
+    CurrentAnchorUnavailable unavailable = 2;
+  }
+}
+
+service ExecutionOwnerService {
+  rpc ReadWorkerExecutionAuthority(ReadWorkerExecutionAuthorityRequest) returns (ReadWorkerExecutionAuthorityResponse);
+  rpc ReadCurrentExecutionAnchor(ReadCurrentExecutionAnchorRequest) returns (ReadCurrentExecutionAnchorResponse);
+  rpc ReadLeadershipTerm(ReadLeadershipTermRequest) returns (ReadLeadershipTermResponse);
+  rpc ReadExecutionOwnership(ReadExecutionOwnershipRequest) returns (ReadExecutionOwnershipResponse);
+  rpc MutateExecutionOwner(ExecutionOwnerMutationRequest) returns (ExecutionOwnerMutationResponse);
+  rpc ResolveExecutionOwner(ResolveExecutionOwnerRequest) returns (ResolveExecutionOwnerResponse);
+}
+
+// Exact original global ExecutionAnchor owner. A read is not a mutation grant.
+message ExecutionExpectedOwner {
+  string owner_id = 1;
+  string owner_incarnation = 2;
+  optional int64 fencing_token = 3;
+  optional int64 version = 4;
+}
+
+// The limit is a ceiling from the resolved tenant, checked against the selected policy.
+message ExecutionTenantPermit {
+  string tenant_id = 1;
+  optional uint32 max_concurrent_queries = 2;
+}
+
+// A child borrows its live parent's charged tenant slot. It cannot own
+// another child, and the parent cannot retire before the child does.
+message ExecutionAcquireQualityRead {
+  string parent_execution_id = 1;
+  optional int64 parent_fencing_token = 2;
+  string tenant_id = 3;
+  optional int64 lease_millis = 4;
+}
+
+message ExecutionAcquireFresh {
+  optional int64 lease_millis = 1;
+  ExecutionTenantPermit tenant_permit = 2;
+}
+
+// Retirement requires the exact current grant and completed physical work.
+// Atomically stop new Shuffle registrations under the current execution grant.
+// Cleanup still needs the original scope, transfer proofs and physical drain.
+message ExecutionSealShuffle { ExecutionExpectedOwner expected = 1; }
+message ExecutionShuffleSealed { optional bool has_scope = 1; }
+
+message ExecutionRetireOwner { ExecutionExpectedOwner expected = 1; }
+
+message ExecutionReplaceExpired { ExecutionExpectedOwner expected = 1; optional int64 lease_millis = 2; }
+
+message ExecutionYieldOwner { ExecutionExpectedOwner expected = 1; }
+
+message ExecutionRenewOwned { optional int64 lease_millis = 1; }
+
+message ExecutionYieldOwned {}
+
+message ExecutionClaimExpired { optional int64 lease_millis = 1; optional uint32 max_batch = 2; }
+
+// The caller must own both the selected execution and the local process domain.
+// The process incarnation is taken from the authenticated Coordinator fence.
+message ExecutionCoordinatorWorkAction {
+  ExecutionExpectedOwner expected = 1;
+  string domain_id = 2;
+}
+
+// A newly enrolled process can only retire an expired, terminal predecessor
+// under the same logical id and exclusive process directory. Never grants work.
+message ExecutionRecoverCoordinatorWork {
+  ExecutionExpectedOwner expected = 1;
+  string domain_id = 2;
+  string reservation_operation_id = 3;
+}
+
+// Two independent singletons in the execution scope. A term can fence only
+// its stated purpose. Every operation requires an empty execution_id.
+enum LeadershipPurpose {
+  LEADERSHIP_PURPOSE_UNSPECIFIED = 0;
+  MAINTENANCE_CONTROL = 1;
+  COORDINATOR_LEADER = 2;
+  TABLE_MAINTENANCE = 3;
+}
+
+// A stable table UUID and one acquisition attempt. The Coordinator process
+// remains independently authenticated by the execution-owner fence.
+message TableMaintenanceTarget {
+  bytes table_id = 1;
+  bytes attempt_id = 2;
+}
+message ExecutionAcquireLeadership {
+  optional int64 lease_millis = 1;
+  LeadershipPurpose purpose = 2;
+  TableMaintenanceTarget table = 3;
+}
+message ExecutionRenewLeadership {
+  optional int64 epoch = 1;
+  optional int64 lease_millis = 2;
+  LeadershipPurpose purpose = 3;
+  TableMaintenanceTarget table = 4;
+}
+message ExecutionReleaseLeadership {
+  optional int64 epoch = 1;
+  LeadershipPurpose purpose = 2;
+  TableMaintenanceTarget table = 3;
+}
+
+// Resume strictly after the selected expiry key. No authority is conveyed by this cursor.
+message ScheduledQualityCursor {
+  AnchorInstant eligible_after = 1;
+  string execution_id = 2;
+}
+
+// A single bounded page, at most one verified but never accepted initial event.
+// The original term recorded by the query must have ended before the caller's term.
+message ExecutionCloseExpiredScheduledQuality {
+  optional int64 maintenance_epoch = 1;
+  ScheduledQualityCursor after = 2;
+}
+
+message ClosedScheduledQuality {
+  string execution_id = 1;
+  bytes event_id = 2;
+  bytes draft_sha256 = 3;
+  optional uint64 verified_revision = 4;
+}
+
+message ScheduledQualityPage {
+  ClosedScheduledQuality closed = 1;
+  ScheduledQualityCursor next = 2;
+}
+
+message LeadershipTerm {
+  CoordinatorProcessFence holder = 1;
+  optional int64 epoch = 2;
+  AnchorInstant expires_at = 3;
+  optional bool released = 4;
+  AnchorInstant acquired_at = 5;
+  LeadershipPurpose purpose = 6;
+  TableMaintenanceTarget table = 7;
+}
+
+message ExecutionOwnerMutationRequest {
+  ReadRoute route = 1;
+  bytes operation_id = 2;
+  string execution_id = 3;
+  CoordinatorProcessFence owner = 4;
+  AnchorInstant absolute_deadline = 5;
+  bytes intent_sha256 = 6;
+  oneof action {
+    ExecutionAcquireFresh acquire_fresh = 7;
+    ExecutionReplaceExpired replace_expired = 8;
+    ExecutionYieldOwner yield_owner = 9;
+    ExecutionRenewOwned renew_owned = 10;
+    ExecutionYieldOwned yield_owned = 11;
+    ExecutionClaimExpired claim_expired = 12;
+    ExecutionRetireOwner retire_owner = 13;
+    ExecutionCoordinatorWorkAction reserve_coordinator_work = 14;
+    ExecutionCoordinatorWorkAction exit_coordinator_work = 15;
+    ExecutionAcquireLeadership acquire_leadership = 16;
+    ExecutionRenewLeadership renew_leadership = 17;
+    ExecutionReleaseLeadership release_leadership = 18;
+    ExecutionCloseExpiredScheduledQuality close_expired_scheduled_quality = 19;
+    ExecutionRecoverCoordinatorWork recover_coordinator_work = 21;
+    ExecutionAcquireQualityRead acquire_quality_read = 20;
+    ExecutionSealShuffle seal_shuffle = 22;
+  }
+}
+
+message ExecutionOwnerMutationReceipt {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  AnchorInstant original_deadline = 3;
+  optional uint64 applied_revision = 4;
+  CoordinatorProcessFence owner = 5;
+  oneof outcome {
+    PersistedExecutionOwnership anchor = 6;
+    ExecutionRenewedOwned renewed_owned = 7;
+    ExecutionOwnedLeaseCapacity owned_lease_capacity = 8;
+    ExecutionYieldedOwned yielded_owned = 9;
+    ExecutionClaimedExpired claimed_expired = 10;
+    LeadershipTerm leadership = 11;
+    ScheduledQualityPage scheduled_quality = 12;
+    ExecutionShuffleSealed shuffle_sealed = 14;
+  }
+  // Original tenant publication clock sampled by a fresh query or a quality child.
+  // Explicit zero is a qualified empty history. Omission never authorizes a read.
+  optional uint64 publication_revision = 13;
+}
+
+message ExecutionRenewedOwned { repeated CurrentExecutionAnchor anchors = 1; }
+
+message ExecutionOwnedLeaseCapacity {}
+
+message ExecutionYieldedOwned { optional uint32 count = 1; }
+
+message ExecutionClaimedExpired { repeated CurrentExecutionAnchor anchors = 1; }
+
+message ExecutionOwnerRejected {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    PERMISSION_DENIED = 1;
+    STALE_ROUTE = 2;
+    CLOCK_REGRESSION = 3;
+    CONFLICT = 4;
+    PROTECTED = 5;
+    CAPACITY = 6;
+    TENANT_CAPACITY = 7;
+  }
+  Reason reason = 1;
+}
+
+// No event was changed on this page. It has no durable operation receipt.
+message ScheduledQualityScan {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  optional uint64 applied_revision = 3;
+  ScheduledQualityCursor next = 4;
+}
+
+message ExecutionOwnerMutationResponse {
+  oneof result {
+    ExecutionOwnerMutationReceipt receipt = 1;
+    ExecutionOwnerRejected rejected = 2;
+    CurrentAnchorUnavailable unavailable = 3;
+    ScheduledQualityScan scheduled_quality_scan = 4;
+  }
+}
+
+message ResolveExecutionOwnerRequest {
+  ExecutionOwnerMutationRequest original = 1;
+  AnchorInstant status_deadline = 2;
+}
+
+message ExecutionOwnerMissing {
+  bytes operation_id = 1;
+  bytes intent_sha256 = 2;
+  RaftLogId applied = 3;
+  AnchorInstant observed_at = 4;
+}
+
+message ResolveExecutionOwnerResponse {
+  oneof result {
+    ExecutionOwnerMutationReceipt receipt = 1;
+    ExecutionOwnerMissing missing = 2;
+    CurrentAnchorUnavailable unavailable = 3;
+  }
+}
+
+message ReadExecutionOwnershipRequest {
+  ReadRoute route = 1;
+  string execution_id = 2;
+  AnchorInstant absolute_deadline = 3;
+}
+
+// Preserved across ownership transfer. Expiry alone never proves physical exit.
+message ExecutionCoordinatorWork {
+  optional int64 token = 1;
+  string domain_id = 2;
+  string incarnation_id = 3;
+  optional bool exited = 4;
+}
+
+message ExecutionQualityParent {
+  string execution_id = 1;
+  optional int64 fencing_token = 2;
+}
+
+message PersistedExecutionOwnership {
+  CurrentExecutionAnchor anchor = 1;
+  optional int64 version = 2;
+  optional uint32 recovery_drain_state = 3;
+  optional bool retired = 4;
+  ExecutionCoordinatorWork coordinator_work = 5;
+  ExecutionQualityParent quality_parent = 6;
+  optional string query_tenant = 7;
+}
+
+message ExecutionOwnershipObservation {
+  ReadRoute route = 1;
+  string execution_id = 2;
+  RaftLogId applied = 3;
+  AnchorInstant observed_at = 4;
+  oneof value {
+    PersistedExecutionOwnership owner = 5;
+    CurrentAnchorAbsent missing = 6;
+  }
+  // Advisory at the pinned revision. Retire rechecks all proofs atomically.
+  optional bool retirement_ready = 7;
+  // Advisory for an explicit replay. Replacement must recheck the original owner and drained proof.
+  optional bool resumable_shuffle = 8;
+}
+
+message ReadExecutionOwnershipResponse {
+  oneof result {
+    ExecutionOwnershipObservation observation = 1;
+    CurrentAnchorUnavailable unavailable = 2;
+  }
+}
+
+// A released or expired term remains visible as a fencing high-water mark.
+// Only a current, unexpired, unreleased term can pass a subsequent apply check.
+message ReadLeadershipTermRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+  LeadershipPurpose purpose = 3;
+  bytes table_id = 4;
+}
+
+message LeadershipTermObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  oneof value {
+    LeadershipTerm term = 4;
+    CurrentAnchorAbsent missing = 5;
+  }
+  LeadershipPurpose purpose = 6;
+  bytes table_id = 7;
+}
+
+message ReadLeadershipTermResponse {
+  oneof result {
+    LeadershipTermObservation observation = 1;
+    CurrentAnchorUnavailable unavailable = 2;
+  }
+}

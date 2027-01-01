@@ -9,7 +9,7 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.query.api.enums.RecoveredTaskDrainOutcome;
 import org.pangrova.query.api.journal.TaskStateEvent;
 
-/** Bounded issued-attempt recovery under an exact PostgreSQL execution claim. */
+/** Bounded issued-attempt recovery under an exact MetaServer execution claim. */
 @Experimental
 public interface RecoveredTaskDrainJournal {
     int PAGE_SIZE = 16;

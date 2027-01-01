@@ -28,7 +28,7 @@ import org.pangrova.observability.api.metrics.DoubleHistogram;
 import org.pangrova.observability.api.metrics.LongCounter;
 import org.pangrova.observability.api.metrics.MetricsProvider;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
-import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
+import org.pangrova.persistence.indexing.api.metadata.IndexQueryMetadata;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.enums.IndexType;
@@ -151,8 +151,8 @@ class IndexSplitFilterContractTest {
     private static ConnectorSplit remoteSelection(ConnectorSplit source, IndexHint hint, IndexFileMapping mapping) {
         var scope = new ObjectScope("tenant", "lake", "raw", "original", 2);
         var selected = new IndexFileSelection(0, "1", "source", IndexType.BTREE, Optional.of(scope));
-        var metadata = (IndexMetadataStore) Proxy.newProxyInstance(IndexMetadataStore.class.getClassLoader(),
-                new Class<?>[] {IndexMetadataStore.class}, (proxy, method, arguments) -> {
+        var metadata = (IndexQueryMetadata) Proxy.newProxyInstance(IndexQueryMetadata.class.getClassLoader(),
+                new Class<?>[] {IndexQueryMetadata.class}, (proxy, method, arguments) -> {
                     assertThat(method.getName()).isEqualTo("batchGetIndexArtifacts");
                     assertThat(arguments[0]).isEqualTo(Map.of(hint.indexId(), selected));
                     return Map.of(hint.indexId(), Map.of(mapping.dataFilePath(), mapping));
@@ -321,7 +321,7 @@ class IndexSplitFilterContractTest {
         }
     }
 
-    private record HintOnlyFixture(List<ConnectorSplit> splits, IndexHint hint, IndexMetadataStore metadata) {}
+    private record HintOnlyFixture(List<ConnectorSplit> splits, IndexHint hint, IndexQueryMetadata metadata) {}
 
     private static HintOnlyFixture hintOnlyFixture(boolean interrupt) {
         var hint = hint(List.of("value"), new EqualTo("value", 7L));
@@ -336,8 +336,8 @@ class IndexSplitFilterContractTest {
                         1, 12, "a".repeat(64), 0, "1", 0, Instant.EPOCH, 0));
             }
         }
-        var metadata = (IndexMetadataStore) Proxy.newProxyInstance(IndexMetadataStore.class.getClassLoader(),
-                new Class<?>[] {IndexMetadataStore.class}, (proxy, method, arguments) -> {
+        var metadata = (IndexQueryMetadata) Proxy.newProxyInstance(IndexQueryMetadata.class.getClassLoader(),
+                new Class<?>[] {IndexQueryMetadata.class}, (proxy, method, arguments) -> {
                     if (!method.getName().equals("batchGetIndexArtifacts")) {
                         throw new AssertionError("Unexpected metadata method: " + method.getName());
                     }

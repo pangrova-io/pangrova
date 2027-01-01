@@ -2,6 +2,8 @@ package org.pangrova.worker.task.report;
 
 import org.pangrova.worker.task.TaskStatusReporter;
 
+import org.pangrova.protocol.meta.v1.ReportWorkerSoftTelemetryRequest;
+import org.pangrova.protocol.rest.task.WorkerTelemetryWire;
 import org.pangrova.worker.jni.OrdinaryFileTransport;
 
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
@@ -579,12 +581,18 @@ public final class RemoteTaskStatusReporter implements TaskStatusReporter, AutoC
             return java.util.Optional.empty();
         }
         return java.util.Optional.of((command, deadline) -> {
-            byte[] original = command.toByteArray();
+            boolean history = command.getCommandType() == org.pangrova.protocol.v2.RuntimeCommandType
+                    .RUNTIME_COMMAND_TYPE_LANCE_REALTIME_HISTORY_OBSERVE;
+            byte[] original = history
+                    ? org.pangrova.protocol.checksum.ProtocolChecksums.sha256(command.toByteString())
+                            .getDigest().toByteArray()
+                    : command.toByteArray();
+            String endpoint = history ? "/v1/task/realtime-history/proof" : "/v1/task/realtime-event/proof";
+            int limit = history ? 32 : org.pangrova.worker.dataset.NativeDatasetControlService.MAX_REQUEST_BYTES;
             byte[] confirmed = OriginalTaskControlExchange.exchange(file.client().httpClient(),
                     () -> !progressClosed && fileTransport == file,
-                    (path, body) -> postRequest(file.origin() + path, body), "/v1/task/realtime-event/proof",
-                    original, org.pangrova.worker.dataset.NativeDatasetControlService.MAX_REQUEST_BYTES,
-                    original.length, deadline);
+                    (path, body) -> postRequest(file.origin() + path, body), endpoint,
+                    original, limit, original.length, deadline);
             if (progressClosed || fileTransport != file
                     || !java.security.MessageDigest.isEqual(original, confirmed)) {
                 throw new IllegalStateException("Original realtime event proof did not confirm its exact command");
@@ -666,6 +674,32 @@ public final class RemoteTaskStatusReporter implements TaskStatusReporter, AutoC
         } catch (IOException | ExecutionException | TimeoutException failure) {
             pending.cancel(true);
             throw new IllegalStateException("File custody outcome unknown", failure);
+        }
+    }
+
+    /** One best-effort delivery after Meta acceptance. No retry or public HTTP route. */
+    public void offerWorkerTelemetry(ReportWorkerSoftTelemetryRequest report) {
+        var transport = fileTransport;
+        if (transport == null || progressClosed || internalAuthSecret == null || internalAuthSecret.isBlank()
+                || transport.client().httpClient().followRedirects() != HttpClient.Redirect.NEVER
+                || report.getSerializedSize() > WorkerTelemetryWire.MAX_BYTES) return;
+        var request = postRequest(transport.origin() + WorkerTelemetryWire.PATH,
+                HttpRequest.BodyPublishers.ofByteArray(report.toByteArray()))
+                .timeout(Duration.ofSeconds(1)).build();
+        var call = transport.client().httpClient().sendAsync(request, HttpResponse.BodyHandlers.discarding());
+        try {
+            var reply = call.get(1, TimeUnit.SECONDS);
+            if (reply.statusCode() != java.net.HttpURLConnection.HTTP_NO_CONTENT
+                    || !request.uri().equals(reply.uri()) || progressClosed || fileTransport != transport) {
+                throw new IllegalStateException("Direct Worker telemetry was not accepted");
+            }
+        } catch (InterruptedException interrupted) {
+            call.cancel(true);
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Worker telemetry delivery interrupted", interrupted);
+        } catch (ExecutionException | TimeoutException failure) {
+            call.cancel(true);
+            throw new IllegalStateException("Worker telemetry delivery unavailable", failure);
         }
     }
 

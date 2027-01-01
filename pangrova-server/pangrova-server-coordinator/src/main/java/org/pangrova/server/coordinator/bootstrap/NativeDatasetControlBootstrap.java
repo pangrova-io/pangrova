@@ -1,34 +1,17 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.coordinator.metadata.NativeDatasetControlClient;
 import org.pangrova.coordinator.metadata.WorkerNativeDatasetControl;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
-import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
-import org.pangrova.common.enums.StorageType;
-import org.pangrova.common.file.StorageObjectScope;
-import org.pangrova.connector.api.metadata.ExternalSourceRegistration;
+import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
-import org.pangrova.connector.api.metadata.SourceTableKey;
-import org.pangrova.connector.api.session.ConnectorSession;
-import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
-import org.pangrova.filesystem.api.object.ObjectLocation;
-import org.pangrova.persistence.catalog.postgresql.source.ExternalLanceObservation;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcExternalLanceEvidence;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
-import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
+import org.pangrova.protocol.catalog.RealtimeMergeAuthority;
+import org.pangrova.protocol.catalog.StageFileSnapshotAuthority;
+import org.pangrova.common.enums.StorageType;
 import org.pangrova.protocol.catalog.LanceGeneratedSourceQualification;
-import org.pangrova.protocol.checksum.ProtocolChecksums;
-import org.pangrova.protocol.v2.LanceExternalManifestObservationRequest;
-import org.pangrova.protocol.v2.SecurityContext;
-import org.pangrova.security.secret.resolution.SecretTemplates;
-import com.google.protobuf.ByteString;
-import java.io.IOException;
-import java.util.HashMap;
-import java.util.Map;
 
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -39,20 +22,14 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private final NativeDatasetControlClient client;
     private final java.util.function.Predicate<org.pangrova.coordinator.worker.WorkerInfo> readyForPrivateControl;
     private final WorkerNativeDatasetControl.Dependencies dependencies;
-    private final javax.sql.DataSource metadataDataSource;
-    private final CurrentModelAuthority modelAuthority;
-    private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow;
-    private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification paimonDynamicHash;
-    private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.LookupMorQualification paimonLookupMor;
+    private final MetaNativeDatasetAuthorities meta;
     private final org.pangrova.security.api.secret.SecretResolver secrets;
-    private boolean closed;
+    private volatile boolean closed;
     private TrustedScalarIndexCoordinatorRelease scalarIndexRelease;
     private TrustedScalarIndexCoordinatorRelease.SelectedRead scalarIndexReadRelease;
     private EnrolledWorker scalarReadEnrollment;
     private org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher realtimeEvents;
     private org.pangrova.coordinator.metadata.WorkerRealtimeEventInitializer realtimeInitializer;
-    private final java.util.Map<StorageType, ExternalLanceRegistry.ReleaseAuthority> externalRegistrations =
-            new java.util.EnumMap<>(StorageType.class);
     private WorkerNativeDatasetControl.OriginalOssBlobReader originalOssBlobReader;
     private CoordinatorBlobExtentDeployment blobExtent;
     private EnrolledWorker retainedBlobEnrollment;
@@ -63,41 +40,9 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             java.util.List.of();
 
     NativeDatasetControlBootstrap(String secret, Supplier<QueryBootstrap> queries,
-                                 Supplier<HighAvailabilityCoordinationService> coordination,
-                                 javax.sql.DataSource metadataDataSource, CurrentModelAuthority modelAuthority,
-                                 org.pangrova.security.api.secret.SecretResolver secrets) {
-        this(secret, queries, coordination, metadataDataSource, modelAuthority, secrets,
-                org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification.NONE);
-    }
-
-    NativeDatasetControlBootstrap(String secret, Supplier<QueryBootstrap> queries,
-            Supplier<HighAvailabilityCoordinationService> coordination, javax.sql.DataSource metadataDataSource,
-            CurrentModelAuthority modelAuthority, org.pangrova.security.api.secret.SecretResolver secrets,
-            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow) {
-        this(secret, queries, coordination, metadataDataSource, modelAuthority, secrets, paimonMow,
-                org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification.NONE);
-    }
-
-    NativeDatasetControlBootstrap(String secret, Supplier<QueryBootstrap> queries,
-            Supplier<HighAvailabilityCoordinationService> coordination, javax.sql.DataSource metadataDataSource,
-            CurrentModelAuthority modelAuthority, org.pangrova.security.api.secret.SecretResolver secrets,
-            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow,
-            org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification paimonDynamicHash) {
-        this(secret, queries, coordination, metadataDataSource, modelAuthority, secrets, paimonMow, paimonDynamicHash,
-                org.pangrova.protocol.catalog.PaimonCompactionAuthority.LookupMorQualification.NONE);
-    }
-
-    NativeDatasetControlBootstrap(String secret, Supplier<QueryBootstrap> queries,
-            Supplier<HighAvailabilityCoordinationService> coordination, javax.sql.DataSource metadataDataSource,
-            CurrentModelAuthority modelAuthority, org.pangrova.security.api.secret.SecretResolver secrets,
-            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow,
-            org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification paimonDynamicHash,
-            org.pangrova.protocol.catalog.PaimonCompactionAuthority.LookupMorQualification paimonLookupMor) {
-        this.paimonLookupMor = java.util.Objects.requireNonNull(paimonLookupMor);
-        this.paimonDynamicHash = java.util.Objects.requireNonNull(paimonDynamicHash);
-        this.paimonMow = java.util.Objects.requireNonNull(paimonMow);
-        this.metadataDataSource = java.util.Objects.requireNonNull(metadataDataSource);
-        this.modelAuthority = java.util.Objects.requireNonNull(modelAuthority, "modelAuthority");
+            Supplier<HighAvailabilityCoordinationService> coordination, MetaNativeDatasetAuthorities owners,
+            org.pangrova.security.api.secret.SecretResolver secrets) {
+        this.meta = java.util.Objects.requireNonNull(owners, "owners");
         this.secrets = java.util.Objects.requireNonNull(secrets, "secrets");
         client = new NativeDatasetControlClient(secret);
         readyForPrivateControl = worker ->
@@ -106,25 +51,65 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 () -> requireStarted(requireStarted(queries.get()).workerManager()).getActiveWorkers(),
                 () -> requireStarted(requireStarted(queries.get()).writeCommitJournal()),
                 () -> WriteCommitComponentFactory.createFencer(requireStarted(coordination.get())),
-                () -> requireStarted(coordination.get()).getCurrentEpoch(), this::currentGeneratedSourceQualification,
+                owners::executionAuthorityEpoch, this::currentGeneratedSourceQualification,
                 this::currentScalarIndexQualification, this::currentBlobExtentQualification, readyForPrivateControl);
+    }
+
+    /** This capability does not expose the legacy private source or its repositories. */
+    synchronized MetaBlobGenesis metaBlobGenesis(java.util.function.Supplier<MetaSourceObjects> sourceFrames) {
+        if (closed) throw new IllegalStateException("Missing current Meta dataset authority");
+        return new MetaBlobGenesis(dependencies, client,this::currentOriginalOssBlobReadRelease, sourceFrames);
+    }
+
+    synchronized MetaNativeDatasetAuthorities meta() {
+        if (closed) throw new IllegalStateException("Native metadata control bootstrap is closed");
+        return meta;
     }
 
     synchronized Optional<NativeDatasetControlPlane> forCatalog(CatalogDescriptor catalog) {
         if (closed) {
             throw new IllegalStateException("Native metadata control bootstrap is closed");
         }
-        var source = sourceCatalog(catalog);
-        Optional<org.pangrova.connector.api.metadata.ExternalSourceRegistrationService> external =
-                externalRegistrationFor(catalog, source);
-        var control = new WorkerNativeDatasetControl(catalog, dependencies, client, source, secrets,
-                Optional.ofNullable(realtimeEvents), external, Optional.ofNullable(realtimeInitializer),
-                this::currentOriginalOssBlobReadRelease, this::currentOfficialIndexQualification);
-        control.installQualifiedOssSelectedRead(this::currentOriginalOssSelectedRead);
-        control.installOssScalarManifestReader(this::currentOssScalarManifestReader);
-        control.installQualifiedOssOverwrite(this::currentOriginalOssOverwrite);
-        control.installQualifiedOssStableMutation(this::currentOriginalOssStableMutation);
-        return Optional.of(control);
+        return Optional.of(meta.controlPlane(catalog, dependencies, client, Optional.ofNullable(realtimeEvents),
+                () -> ordinaryReader(catalog)));
+    }
+
+    /** A receipt planner belongs to a single leased export, never the general catalog resolver. */
+    org.pangrova.coordinator.feature.TrainingDatasetStatementService.OrdinaryExportPlanner exportPlanner(
+            java.util.function.Function<org.pangrova.protocol.v2.DataSplit, java.util.List<
+                    org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt>> originals) {
+        return (descriptor, session, candidate, limits) -> {
+            limits.requireCurrent();
+            if (!"lance".equals(descriptor.provider()) || candidate.page().isEmpty()) {
+                throw new SecurityException("Expected the original managed Lance export page");
+            }
+            var input = originals.apply(candidate.split());
+            limits.requireCurrent();
+            var planner = ordinaryReader(descriptor);
+            return planner.planHeldExport(session, candidate.split(), candidate.projection(), limits, input);
+        };
+    }
+
+    private synchronized WorkerNativeDatasetControl ordinaryReader(CatalogDescriptor descriptor) {
+        var selected = sourceForCatalog(descriptor).orElseThrow(
+                () -> new SecurityException("No current managed Lance deployment for planning"));
+        return new WorkerNativeDatasetControl(descriptor, dependencies, client, selected, secrets,
+                Optional.ofNullable(realtimeEvents));
+    }
+
+    /** Resolve the live deployment on every use. History grants never become generic connector capabilities. */
+    synchronized Optional<org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority.ReadPlanner>
+            realtimeHistory(CatalogDescriptor catalog) {
+        return sourceForCatalog(catalog)
+                .filter(org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority.class::isInstance)
+                .map(selected -> new WorkerNativeDatasetControl(catalog, dependencies, client, selected, secrets,
+                        Optional.ofNullable(realtimeEvents)));
+    }
+
+    void confirmHistory(String id, org.pangrova.protocol.execution.identity.WorkerExecutionIdentity peer,
+            com.google.protobuf.ByteString digest) {
+        if (closed) throw new IllegalStateException("Native metadata control bootstrap is closed");
+        dependencies.confirmHistory(id, peer, digest);
     }
 
     synchronized void installBlobExtent(CoordinatorBlobExtentDeployment installed) {
@@ -153,25 +138,6 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     }
 
     /** Only the independent trusted release owner may install the qualified metadata registration role. */
-    synchronized void installExternalRegistration(StorageType storage, ExternalLanceRegistry.ReleaseAuthority release) {
-        if (closed || (storage != StorageType.S3 && storage != StorageType.OSS)
-                || externalRegistrations.putIfAbsent(storage, java.util.Objects.requireNonNull(release)) != null) {
-            throw new IllegalStateException("Original external registration release cannot be replaced");
-        }
-    }
-
-    private Optional<org.pangrova.connector.api.metadata.ExternalSourceRegistrationService> externalRegistrationFor(
-            CatalogDescriptor catalog, JdbcManagedSourceCatalog source) {
-        if (externalRegistrations.isEmpty() || !ConnectorFormat.LANCE.connectorId().equals(catalog.provider())) {
-            return Optional.empty();
-        }
-        var storage = StorageObjectScope.remoteProvider(catalog.properties().get("external_read_root"));
-        return storage.flatMap(provider -> Optional.ofNullable(externalRegistrations.get(provider)).map(release ->
-                new ExternalLanceRegistry(catalog, source, release, this::observeExternalLance,
-                        (registration, owner) -> source.unregisterExternal(registration, owner.anchor(),
-                                owner.requireLocal()), () -> requireExternalRelease(provider, release))));
-    }
-
     private org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification paimonOssLogicalRead;
     private org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification paimonSnapshotHistory;
     private java.util.Map<String, org.pangrova.coordination.api.membership.WorkerRegistrationIdentity> historyWorkers =
@@ -296,7 +262,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 && installed.inventoryMatches(worker.capabilityInventory());
     }
 
-    private synchronized boolean supportsPaimonOssLogicalRoot(
+    synchronized boolean supportsPaimonOssLogicalRoot(
             org.pangrova.protocol.catalog.PaimonOssLogicalReadSource source) {
         return !closed && paimonOssLogicalRead != null
                 && dependencies.workers().get().stream()
@@ -495,6 +461,30 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 java.util.UUID.fromString(identity.incarnationId()));
     }
 
+    private final MetaBtreeWorkerCommands btreeCommands = new MetaBtreeWorkerCommands();
+
+    void requireScalarProof(org.pangrova.protocol.catalog.LanceScalarIndexEvidence.Worker worker,
+            org.pangrova.protocol.v2.RuntimeCommand command) {
+        btreeCommands.require(worker, command);
+    }
+
+    synchronized MetaBtreeWorkerCommands.Pair scalarWorkers(CoordinatorMetaRuntime runtime) {
+        if (!scalarIndexPublicationInstalled() || scalarIndexRelease.provider() != StorageType.OSS
+                || scalarIndexRelease.segmentCount() != 1) {
+            throw new IllegalStateException("Original OSS B-tree Worker roles are not qualified");
+        }
+        var selected = scalarIndexRelease;
+        long epoch = runtime.executionAuthorityEpoch();
+        return new MetaBtreeWorkerCommands.Pair(btreeCommands, client, selected, epoch, () -> {
+            var live = dependencies.workers().get();
+            if (!scalarIndexPublicationInstalled() || runtime.executionAuthorityEpoch() != epoch
+                    || live.stream().filter(selected.producer()::matches).noneMatch(readyForPrivateControl)
+                    || live.stream().filter(selected.observer()::matches).noneMatch(readyForPrivateControl)) {
+                throw new SecurityException("Original OSS B-tree epoch or Worker process changed");
+            }
+        });
+    }
+
     private record ScalarEnrollment(EnrolledWorker build, EnrolledWorker observe) {
         TrustedScalarIndexCoordinatorRelease resolve(java.util.List<org.pangrova.coordinator.worker.WorkerInfo> live) {
             return new TrustedScalarIndexCoordinatorRelease(resolve(build, live), resolve(observe, live));
@@ -568,7 +558,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 return Optional.empty();
             }
             var owner = query.queryAuthority().orElseThrow();
-            var catalog = catalogAuthority(source.deployment());
+            var catalog = requireAuthority(source.deployment(), org.pangrova.protocol.catalog.NativeObservedIndexPins.class);
             return dependencies.indexReads().acquire(owner, key, source, catalog,
                     pin -> catalog.pinObservedSearchIndex(key, source, intent.getFieldName(), owner.queryId(), pin))
                     .filter(held -> held.fieldId() == intent.getFieldId())
@@ -579,7 +569,8 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
 
     synchronized void enrollScalarRead(org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole proof,
             OrdinaryFileDeployment.Roster roster,
-            org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts ports) {
+            org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts ports,
+            java.util.function.Function<String, org.pangrova.query.lifecycle.QueryStateMachine> states) {
         if (closed || scalarIndexReadRelease != null || scalarReadEnrollment != null) {
             throw new IllegalStateException("Original scalar index selected-read release cannot be replaced");
         }
@@ -596,9 +587,27 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             if (worker.isEmpty()) return Optional.empty();
             var reader = worker.orElseThrow();
             var owner = query.queryAuthority().orElseThrow();
-            var catalog = catalogAuthority(source.deployment());
             var target = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarget(
                     id, reader.workerExecutionIdentity().toProto(), reader.capabilityInventory(), profile);
+            if (profile == org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile.OSS_SINGLE) {
+                var state = states.apply(owner.queryId());
+                if (state == null || state.connectorAuthority() != owner || owner.isClosed()
+                        || !state.isOwnedBy(query.userIdentity().principal())
+                        || !query.tenantId().equals(state.getTenantId())) throw new SecurityException("Retired SQL reader");
+                if (!(state.requireSelectedReadPlan() instanceof MetaOrdinaryLanceEvidence evidence)) {
+                    return Optional.empty();
+                }
+                return MetaBtreeSelection.qualify(evidence, owner, key, source, predicate, target, eligibleReads(),
+                        dependencies, client, btreeCommands, () -> {
+                            if (states.apply(owner.queryId()) != state || state.requireSelectedReadPlan() != evidence
+                                    || currentScalarReader(enrolled).filter(readyForPrivateControl)
+                                            .filter(peer -> peer.workerExecutionIdentity().toProto().equals(target.identity())
+                                                    && peer.capabilityInventory().equals(target.inventory())).isEmpty()) {
+                                throw new SecurityException("Changed original OSS B-tree reader");
+                            }
+                        });
+            }
+            var catalog = requireAuthority(source.deployment(), org.pangrova.protocol.catalog.NativeObservedIndexPins.class);
             if (profile == org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL) {
                 return dependencies.indexReads().acquireQualified(owner, key, source, catalog,
                         pin -> catalog.pinObservedResidualScalarIndex(
@@ -627,7 +636,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         return role.matches(current) ? Optional.of(current) : Optional.empty();
     }
 
-    private synchronized Optional<org.pangrova.coordinator.worker.WorkerInfo> currentOssScalarManifestReader() {
+    synchronized Optional<org.pangrova.coordinator.worker.WorkerInfo> currentOssScalarManifestReader() {
         if (closed) return Optional.empty();
         if (scalarReadEnrollment != null) {
             var cohort = org.pangrova.server.bootstrap.VerifiedDatasetDeployment
@@ -731,120 +740,39 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         return dependencies.workers().get();
     }
 
-    private synchronized void requireExternalRelease(StorageType storage,
-            ExternalLanceRegistry.ReleaseAuthority expected) {
-        if (closed || externalRegistrations.get(storage) != expected) {
-            throw new IllegalStateException("Original external registration release is not current");
-        }
-    }
-
-    /**
-     * Private original host role. Its caller must establish the existing table authorization and
-     * independent same-version external registration qualification; ordinary startup never calls this method.
-     */
-    private ExternalSourceRegistration observeExternalLance(CatalogDescriptor catalog, ConnectorSession session,
-            ExternalLanceRegistration registration, ExternalLanceRegistry.OriginalOwner owner) throws IOException {
-        Runnable requireCurrent = owner.requireCurrent();
-        requireCurrent.run();
-        JdbcManagedSourceCatalog source;
-        WorkerNativeDatasetControl control;
-        synchronized (this) {
-            if (closed) throw new IllegalStateException("Native metadata control bootstrap is closed");
-            source = catalogAuthority(new SourceCatalogDeployment(
-                    catalog.name(), catalog.incarnationId(), catalog.revision()));
-            control = new WorkerNativeDatasetControl(catalog, dependencies, client, source, secrets);
-        }
-        var security = SecurityContext.newBuilder()
-                .setTenantId(session.getProperties().getOrDefault("tenant_id", ""))
-                .setPrincipal(session.getUser())
-                .setPolicyContextHash(session.getProperties().getOrDefault("pangrova.policy_context_hash", "")).build();
-        if (!security.getTenantId().equals(registration.key().tenant()) || security.getPrincipal().isBlank()
-                || !session.getCatalog().equals(Optional.of(catalog.name()))
-                || (!catalog.allowedTenants().isEmpty()
-                        && !catalog.allowedTenants().contains(registration.key().tenant()))) {
-            throw new SecurityException("External registration differs from its original tenant and catalog");
-        }
-        var intent = new JdbcExternalLanceEvidence.ObservationIntent(registration.key(),
-                registration.registrationId(), registration.datasetUri(), registration.version(),
-                externalLanceRoute(catalog, registration), registration.byteBudget(), registration.deadlineEpochMs());
-        return source.externalLanceEvidence().observeAndRegister(intent, (path, bytes, version, deadline) -> {
-            requireCurrent.run();
-            var request = LanceExternalManifestObservationRequest.newBuilder()
-                    .setCatalog(CatalogExecutionBindingFactory.from(catalog)).setSecurity(security)
-                    .setVersion(version).setManifestRelativePath(path).setManifestBytes(ByteString.copyFrom(bytes))
-                    .setManifestSha256(ProtocolChecksums.sha256(bytes)).setMetadataBudgetBytes(bytes.length)
-                    .setDeadlineEpochMs(deadline).build();
-            var observed = org.pangrova.protocol.catalog.LanceExternalManifestCodec.observed(
-                    request, control.observeExternalManifest(session, request,
-                            registration.workerId(), registration.workerIdentity()));
-            requireCurrent.run();
-            return observed;
-        }, requireCurrent, new JdbcExternalLanceEvidence.OriginalRegistrationOwner(owner.anchor(),
-                owner.requireLocal()));
-    }
-
-    /** No provider route, credential or fabricated observation enters the host registration adapter. */
-    record ExternalLanceRegistration(SourceTableKey key, String registrationId, String datasetUri, long version,
-            long byteBudget, long deadlineEpochMs, String workerId,
-            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity workerIdentity) {}
-
-    private ObjectLocation externalLanceRoute(CatalogDescriptor catalog, ExternalLanceRegistration intent) {
-        var properties = catalog.properties();
-        String root = properties.get("external_read_root");
-        if (StorageObjectScope.requireRemoteProvider(root) == StorageType.OSS) {
-            StorageObjectScope.object("oss", root, intent.datasetUri());
-            return ExternalOssMetadataLocation.forRoot(properties, secrets, intent.key().tenant(),
-                    intent.datasetUri(), ExternalLanceObservation.PROFILE);
-        }
-        StorageObjectScope.object("s3", root, intent.datasetUri());
-        // PostgreSQL independently rechecks distinct roots and this exact route before provider I/O.
-        CatalogStorageRoutingContract.requireS3Routing(properties);
-        String prefix = "native.storage.s3.";
-        String tenant = intent.key().tenant();
-        var credentials = new HashMap<String, String>();
-        credentials.put("access-key-id", externalSecret(properties.get(prefix + "access-key"), tenant));
-        credentials.put("secret-access-key", externalSecret(properties.get(prefix + "secret-key"), tenant));
-        String token = properties.getOrDefault(prefix + "security-token", "");
-        if (!token.isEmpty()) credentials.put("session-token", externalSecret(token, tenant));
-        return ObjectLocation.forRoot(ExternalLanceObservation.PROFILE, StorageType.S3, intent.datasetUri(),
-                properties.get(prefix + "endpoint"), properties.get(prefix + "region"), credentials,
-                Map.of("path-style-access", properties.get(prefix + "path-style-access")));
-    }
-
-    private String externalSecret(String template, String tenant) {
-        String resolved = SecretTemplates.resolve(secrets, template, tenant);
-        if (resolved == null || resolved.isBlank()) {
-            throw new IllegalArgumentException("External registration requires its configured original credentials");
-        }
-        return resolved;
-    }
-
     /** The private release owner may enroll only an independently proved running artifact and Native cohort. */
     synchronized void installRealtimeEventPublication(String runningArtifact,
             org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher.Qualification proof) {
         if (closed || realtimeEvents != null) {
             throw new IllegalStateException("Original realtime event release cannot be replaced");
         }
-        var authority = new org.pangrova.persistence.catalog.postgresql.source.JdbcRealtimeEventPublicationAuthority(
-                metadataDataSource, modelAuthority, CoordinatorTableWriteAuthority.create());
+        var authority = meta().eventPublication();
         realtimeEvents = new org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher(
                 runningArtifact, proof, dependencies, client, authority, readyForPrivateControl);
     }
 
     /** Only the separately verified same-version initializer release can install this private role. */
     synchronized void installRealtimeEventInitialization(String runningArtifact,
-            org.pangrova.coordinator.metadata.WorkerRealtimeEventInitializer.Qualification proof) {
+            org.pangrova.coordinator.metadata.WorkerRealtimeEventInitializer.Qualification proof,
+            Optional<Supplier<org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider>> conditionalCreator) {
         if (closed || realtimeInitializer != null) {
             throw new IllegalStateException("Original realtime initialization cannot be replaced");
         }
-        realtimeInitializer = new org.pangrova.coordinator.metadata.WorkerRealtimeEventInitializer(
+        var initializer = new org.pangrova.coordinator.metadata.WorkerRealtimeEventInitializer(
                 runningArtifact, proof, dependencies, client);
+        meta.installRealtimeCreation(initializer, client, secrets, conditionalCreator);
+        realtimeInitializer = initializer;
     }
 
     /** No trusted release is enrolled by ordinary Native metadata startup. */
     org.pangrova.protocol.v2.RuntimeCommand requireRealtimeEventProof(String workerId,
             org.pangrova.protocol.execution.identity.WorkerExecutionIdentity peer,
             org.pangrova.protocol.v2.RuntimeCommand command) throws com.google.protobuf.InvalidProtocolBufferException {
+        if (command.getCommandType() == org.pangrova.protocol.v2.RuntimeCommandType
+                .RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT) {
+            meta().requireGenesis(workerId, peer, command);
+            return command;
+        }
         if (command.getCommandType() == org.pangrova.protocol.v2.RuntimeCommandType
                 .RUNTIME_COMMAND_TYPE_PREPARE_REALTIME_EVENT_INITIALIZATION
                 || command.getCommandType() == org.pangrova.protocol.v2.RuntimeCommandType
@@ -857,7 +785,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 initializer = realtimeInitializer;
             }
             var proof = initializer.requirePeer(workerId, peer, command);
-            catalogAuthority(proof.source().deployment()).requireRealtimeInitializationProof(proof);
+            meta().requireInitialization(proof);
             return command;
         }
         org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher role;
@@ -871,60 +799,46 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 .RUNTIME_COMMAND_TYPE_LANCE_REALTIME_MERGE) {
             var request = role.mergeControl().requirePeer(workerId, peer, command);
             var source = org.pangrova.protocol.catalog.NativeRealtimeMergeCodec.requireRequest(request).source();
-            catalogAuthority(source.deployment()).realtimeMergeAuthority().requireMergeProof(request);
+            requireAuthority(source.deployment(), RealtimeMergeAuthority.Provider.class)
+                    .realtimeMergeAuthority().requireMergeProof(request);
             return command;
         }
         return role.requireProof(workerId, peer, command);
     }
 
-    synchronized Optional<org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort> receiptPortForCatalog(
-            CatalogDescriptor catalog) {
-        if (closed) {
-            throw new IllegalStateException("Native metadata control bootstrap is closed");
-        }
-        var control = new WorkerNativeDatasetControl(
-                catalog, dependencies, client, sourceCatalog(catalog), secrets,
-                Optional.ofNullable(realtimeEvents), Optional.empty(), Optional.empty(),
-                this::currentOriginalOssBlobReadRelease, this::currentOfficialIndexQualification);
-        control.installQualifiedOssSelectedRead(this::currentOriginalOssSelectedRead);
-        control.installOssScalarManifestReader(this::currentOssScalarManifestReader);
-        control.installQualifiedOssStableMutation(this::currentOriginalOssStableMutation);
-        return Optional.of(control);
-    }
-
     synchronized Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog> sourceForCatalog(
             CatalogDescriptor catalog) {
         if (closed) throw new IllegalStateException("Native metadata control bootstrap is closed");
-        return Optional.of(sourceCatalog(catalog));
+        return meta.sourceCatalog(catalog, eligibleReads());
     }
 
-    private JdbcManagedSourceCatalog sourceCatalog(CatalogDescriptor catalog) {
-        return catalogAuthority(new org.pangrova.connector.api.metadata.SourceCatalogDeployment(
-                catalog.name(), catalog.incarnationId(), catalog.revision()));
-    }
-
-    synchronized org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog catalogAuthority(
-            org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment) {
-        if (closed) throw new IllegalStateException("Native metadata control bootstrap is closed");
-        return new org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog(metadataDataSource,
-                deployment,
-                executionId -> requireStarted(dependencies.fencer().get()).currentAnchor(executionId),
-                new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence(),
-                        modelAuthority,
-                CoordinatorTableWriteAuthority.create()::requireCurrent, paimonMow,
+    private MetaNativeDatasetAuthorities.EligibleReads eligibleReads() {
+        return new MetaNativeDatasetAuthorities.EligibleReads(
                 this::supportsPaimonOssLogicalRoot, this::supportsPaimonHistorySource,
-                this::supportsIcebergEqualityRoot, this::supportsIcebergMixedRoot, paimonDynamicHash, paimonLookupMor);
+                this::supportsIcebergEqualityRoot, this::supportsIcebergMixedRoot);
     }
 
-    /** Separate original-task authority. Ordinary source catalog handles retain their disabled verifier. */
-    synchronized org.pangrova.protocol.catalog.IcebergCompactionAdmission.Provider qualifiedIcebergAuthority(
-            org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment,
-            org.pangrova.protocol.catalog.IcebergCompactionAdmission.FinalPublicationVerifier verifier) {
+    synchronized ManagedSourceCatalog catalogAuthority(SourceCatalogDeployment deployment) {
         if (closed) throw new IllegalStateException("Native metadata control bootstrap is closed");
-        return new org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog(metadataDataSource,
-                deployment, executionId -> requireStarted(dependencies.fencer().get()).currentAnchor(executionId),
-                new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence(),
-                modelAuthority, CoordinatorTableWriteAuthority.create()::requireCurrent, verifier);
+        var selected = meta.catalog(deployment, eligibleReads());
+        if (!deployment.equals(selected.deployment())) {
+            throw new SecurityException("Native catalog deployment changed");
+        }
+        return selected;
+    }
+
+    StageFileSnapshotAuthority stageFiles(SourceCatalogDeployment deployment) {
+        if (closed) throw new IllegalStateException("Native metadata control bootstrap is closed");
+        return meta.stageFiles(deployment);
+    }
+
+
+    private <T> T requireAuthority(SourceCatalogDeployment deployment, Class<T> capability) {
+        var selected = catalogAuthority(deployment);
+        if (!capability.isInstance(selected)) {
+            throw new IllegalStateException("Catalog does not own " + capability.getSimpleName());
+        }
+        return capability.cast(selected);
     }
 
     private static <T> T requireStarted(T service) {

@@ -1,17 +1,14 @@
 #include <gtest/gtest.h>
 
 #include <array>
-#include <algorithm>
 #include <chrono>
 #include <filesystem>
-#include <fstream>
 #include <functional>
-#include <iterator>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
-#include <unordered_set>
 
 #include <arrow/array/builder_nested.h>
 #include <arrow/buffer.h>
@@ -25,23 +22,19 @@
 
 #include "TestTempDirectory.h"
 #include "TestMemoryHelper.h"
-#include "google/protobuf/unknown_field_set.h"
 #include "command/NativeCommandDispatcher.h"
-#include "lance/LanceBatchReader.h"
-#include "lance/LanceDatasetPublication.h"
 #include "lance/LanceBlobInputSchema.h"
 #include "lance/LanceClosureProfile.h"
+#include "lance/LanceDatasetPublication.h"
 #include "lance/LanceOrdinaryVectorProjection.h"
+#include "lance/LanceTestDataset.h"
 #include "engine/write/WriteArrowExport.h"
 #include "engine/columnar/ArrowCData.h"
 #include "engine/memory/ColumnarMemoryPool.h"
-#include "lance/LanceBatchWriter.h"
-#include "lance/LanceTestDataset.h"
 #include "lance_c_ffi.h"
 #include "pangrova/protocol/v2/runtime.pb.h"
 #include "velox/vector/arrow/Bridge.h"
 #include "velox/vector/FlatVector.h"
-#include "velox/vector/DecodedVector.h"
 
 namespace pangrova::jni::test {
 namespace {
@@ -61,11 +54,6 @@ std::string digest(const std::string& bytes) {
   return {reinterpret_cast<const char*>(output.data()), output.size()};
 }
 
-void checksum(proto::Checksum* checksum, const std::string& bytes) {
-  checksum->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
-  checksum->set_digest(digest(bytes));
-}
-
 template <typename Request>
 proto::RuntimeCommandResponse dispatch(proto::RuntimeCommandType type, const Request& request) {
   proto::RuntimeCommand command;
@@ -73,19 +61,8 @@ proto::RuntimeCommandResponse dispatch(proto::RuntimeCommandType type, const Req
   command.set_command_type(type);
   command.mutable_payload()->PackFrom(request);
   proto::ObjectStoreExecutionBinding binding;
-  if constexpr (std::is_same_v<Request, proto::PrepareDistributedWriteRequest>) {
-    binding.ParseFromString(pangrova::test::testStorageBinding(request.output_binding().lance().dataset_uri(),
-        request.output_binding().lance().catalog(), request.security().tenant_id()));
-  } else if constexpr (std::is_same_v<Request, proto::DatasetScanPartitionsRequest>) {
-    binding.ParseFromString(pangrova::test::testStorageBinding(request.dataset_uri(),
-        request.catalog(), request.security().tenant_id()));
-  } else {
-    *binding.mutable_catalog() = request.catalog();
-    binding.set_tenant_id(request.security().tenant_id());
-    if constexpr (!std::is_same_v<Request, proto::DatasetSchemaFingerprintRequest>) {
-      binding.set_warehouse_uri(pangrova::test::LanceManagedSourceTestAuthority::warehouse().string());
-    }
-  }
+  *binding.mutable_catalog() = request.catalog();
+  binding.set_tenant_id(request.security().tenant_id());
   *command.add_worker_local_storage_bindings() = binding;
   const auto serialized = command.SerializeAsString();
   const auto bytes = dispatchCommand({serialized.begin(), serialized.end()});
@@ -95,14 +72,14 @@ proto::RuntimeCommandResponse dispatch(proto::RuntimeCommandType type, const Req
 }
 
 void catalog(proto::CatalogExecutionBinding* value) {
-  *value = pangrova::test::LanceManagedSourceTestAuthority::catalog();
+  *value = pangrova::test::testDatasetCatalog();
 }
 
 proto::DatasetSchemaFingerprintRequest schemaRequest() {
   proto::DatasetSchemaFingerprintRequest request;
   catalog(request.mutable_catalog());
   request.mutable_security()->set_tenant_id("tenant-a");
-  request.mutable_security()->set_principal("lance-fixture-writer");
+  request.mutable_security()->set_principal("test-principal");
   request.set_deadline_epoch_ms(deadline());
   request.mutable_schema()->add_names("id");
   auto* type = request.mutable_schema()->mutable_struct_()->add_types();
@@ -113,14 +90,6 @@ proto::DatasetSchemaFingerprintRequest schemaRequest() {
   return request;
 }
 
-bool isPersistedManifestDigest(const std::filesystem::path& dataset,
-    const proto::AcceptedSourceSnapshotRef& expected) {
-  std::ifstream input(dataset / expected.manifest_relative_path(), std::ios::binary);
-  if (!input) return false;
-  const std::string bytes((std::istreambuf_iterator<char>(input)), {});
-  return bytes.size() == expected.size_bytes() && digest(bytes) == expected.manifest_sha256().digest();
-}
-
 class NativeDatasetControlTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -128,128 +97,12 @@ class NativeDatasetControlTest : public ::testing::Test {
   }
 
   void TearDown() override {
-    preparation_actor_.reset();
     pool_.reset();
   }
 
-  lance::LanceWriterConfig allocationConfig(const std::string& writeId,
-      proto::LanceWriteOperation operation, uint64_t base, int32_t partition) {
-    const auto response = dispatch(proto::RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT, schemaRequest());
-    EXPECT_TRUE(response.success()) << response.error().message();
-    proto::DatasetSchemaFingerprintResult fingerprint;
-    EXPECT_TRUE(response.payload().UnpackTo(&fingerprint));
-    lance::LanceWriterConfig config;
-    config.outputPath = (directory_.path() / "dataset.lance").string();
-    config.storageBinding = pangrova::test::testStorageBinding(config.outputPath);
-    config.writeId = writeId; config.tenantId = "tenant-a"; config.generation = "generation-1";
-    config.operation = static_cast<lance::LanceWriteOperation>(operation); config.expectedReadVersion = base;
-    std::copy(fingerprint.physical_schema_sha256().digest().begin(),
-        fingerprint.physical_schema_sha256().digest().end(), config.schemaFenceSha256.begin());
-    const auto empty = BaseVector::create(ROW({"id"}, {BIGINT()}), 0, pool_.get());
-    ArrowSchema physical{}; exportToArrow(empty, physical);
-    auto schema = arrow::ImportSchema(&physical);
-    if (!schema.ok()) throw std::runtime_error(schema.status().ToString());
-    auto ipc = arrow::ipc::SerializeSchema(**schema, arrow::default_memory_pool());
-    if (!ipc.ok()) throw std::runtime_error(ipc.status().ToString());
-    pangrova::test::LanceManagedSourceTestAuthority::allocate(config,
-        std::string(reinterpret_cast<const char*>((*ipc)->data()), (*ipc)->size()), partition);
-    return config;
-  }
-
-  proto::PrepareDistributedWriteRequest publication(const std::string& writeId,
-      proto::LanceWriteOperation operation = proto::LANCE_WRITE_OPERATION_CREATE, uint64_t base = 0) {
-    const auto config = allocationConfig(writeId, operation, base, 0);
-    proto::TaskAttemptId issued;
-    EXPECT_TRUE(issued.ParseFromArray(config.taskAttempt.data(), config.taskAttempt.size()));
-    proto::PrepareDistributedWriteRequest request;
-    request.mutable_security()->set_tenant_id("tenant-a");
-    request.mutable_security()->set_principal("lance-fixture-writer");
-    *request.mutable_output_binding() = pangrova::test::LanceManagedSourceTestAuthority::allocationBinding(config);
-    request.set_execution_id(issued.query_or_job_id()); request.set_deadline_epoch_ms(deadline());
-    request.set_control_epoch(issued.control_epoch());
-    *request.mutable_execution_owner() = issued.execution_owner();
-    *request.mutable_intent_execution_owner() = issued.execution_owner();
-    return request;
-  }
-
-  void addWinner(proto::PrepareDistributedWriteRequest& request, int32_t partition) {
-    const auto& output = request.output_binding().lance();
-    auto config = allocationConfig(output.write_id(), output.operation(), output.expected_read_version(), partition);
-    const auto type = ROW({"id"}, {BIGINT()});
-    lance::LanceBatchWriter writer(pool_, type, config);
-    auto values = BaseVector::create(BIGINT(), 2, pool_.get());
-    values->asFlatVector<int64_t>()->set(0, partition * 10);
-    values->asFlatVector<int64_t>()->set(1, partition * 10 + 1);
-    auto rows = std::make_shared<RowVector>(pool_.get(), type, nullptr, 2, std::vector<VectorPtr>{values});
-    writer.writeBatch(rows);
-    const auto bytes = writer.finish();
-    auto* winner = request.add_fragments();
-    EXPECT_TRUE(winner->mutable_task_attempt()->ParseFromArray(config.taskAttempt.data(), config.taskAttempt.size()));
-    winner->set_commit_metadata(bytes.data(), bytes.size());
-    checksum(winner->mutable_sha256(), winner->commit_metadata());
-  }
-
-  void seal(proto::PrepareDistributedWriteRequest& request) {
-    if (!request.commit_fingerprint().empty()) return;
-    std::vector<std::vector<uint8_t>> fragments;
-    for (const auto& winner : request.fragments()) {
-      fragments.emplace_back(winner.commit_metadata().begin(), winner.commit_metadata().end());
-    }
-    if (!preparation_actor_) preparation_actor_ = std::make_unique<pangrova::test::LanceSdkPreparationActor>();
-    request = pangrova::test::LanceManagedSourceTestAuthority::issue(
-        pangrova::test::LanceManagedSourceTestAuthority::reserve(request.execution_id(), fragments), *preparation_actor_);
-  }
-
-  proto::PrepareDistributedWriteResult prepare(proto::PrepareDistributedWriteRequest& request) {
-    seal(request);
-    if (!invoked_.insert(request.invocation_id()).second || !preparation_actor_->matches(request)) {
-      request = pangrova::test::LanceManagedSourceTestAuthority::issue(request, *preparation_actor_);
-      EXPECT_TRUE(invoked_.insert(request.invocation_id()).second);
-    }
-    const auto response = preparation_actor_->prepare(request);
-    EXPECT_TRUE(response.success()) << response.error().message();
-    proto::PrepareDistributedWriteResult result;
-    EXPECT_TRUE(response.payload().UnpackTo(&result)); EXPECT_FALSE(response.has_error());
-    return result;
-  }
-
-  proto::AcceptedSourceSnapshotRef accept(const proto::PrepareDistributedWriteRequest& request,
-      const proto::PrepareDistributedWriteResult& prepared) {
-    const auto accepted = pangrova::test::LanceManagedSourceTestAuthority::registerPrepared(request.execution_id(), prepared);
-    if (!accepted) throw std::runtime_error("Actual PG did not accept complete SDK candidate");
-    EXPECT_EQ(accepted->SerializeAsString(), prepared.publication().candidate().SerializeAsString());
-    return *accepted;
-  }
-
   std::shared_ptr<facebook::velox::memory::MemoryPool> pool_;
-  pangrova::test::TestTempDirectory directory_{pangrova::test::LanceManagedSourceTestAuthority::warehouse()};
-  std::unordered_set<std::string> invoked_;
-  std::unique_ptr<pangrova::test::LanceSdkPreparationActor> preparation_actor_;
+  pangrova::test::TestTempDirectory directory_;
 };
-
-TEST_F(NativeDatasetControlTest, ExactPgIssuanceRunsOnItsListeningSdkActorBeforeAcceptedRead) {
-  auto request = publication("actual-sdk-actor");
-  addWinner(request, 0);
-  seal(request);
-  const auto endpoint = preparation_actor_->endpoint();
-  ASSERT_TRUE(std::filesystem::exists(endpoint));
-  const auto result = prepare(request);
-  ASSERT_EQ(result.outcome(), proto::WRITE_PREPARATION_OUTCOME_PREPARED);
-  ASSERT_TRUE(result.sdk_joined());
-  EXPECT_EQ(result.invocation_id(), request.invocation_id());
-  const auto accepted = accept(request, result);
-  EXPECT_TRUE(isPersistedManifestDigest(directory_.path() / "dataset.lance", accepted));
-  pangrova::test::PartitionedTestDatasetReader reader(pool_.get(), ROW({"id"}, {BIGINT()}),
-      accepted.dataset_uri(), accepted.version(), {});
-  std::vector<int64_t> rows;
-  while (auto batch = reader.next(8192)) {
-    const DecodedVector values(*batch->childAt(0));
-    for (vector_size_t row = 0; row < batch->size(); ++row) rows.push_back(values.valueAt<int64_t>(row));
-  }
-  EXPECT_EQ(rows, (std::vector<int64_t>{0, 1}));
-  preparation_actor_.reset();
-  EXPECT_FALSE(std::filesystem::exists(endpoint));
-}
 
 TEST_F(NativeDatasetControlTest, SchemaMetadataObservationRetainsTheSameNativePhysicalFence) {
   auto request = schemaRequest();
@@ -273,6 +126,98 @@ TEST_F(NativeDatasetControlTest, SchemaMetadataObservationRetainsTheSameNativePh
   ASSERT_EQ(observed.schema()->num_fields(), request.schema().struct_().types_size());
   EXPECT_EQ(observed.schema()->field(0)->name(), request.schema().names(0));
   EXPECT_EQ(observed.schema()->field(0)->type()->id(), arrow::Type::INT64);
+}
+
+
+TEST_F(NativeDatasetControlTest, EventGenesisIsBoundToNormalizedSchemaAndOneCombinedMetadataGrant) {
+  auto request = schemaRequest();
+  request.clear_schema();
+  request.clear_column_types();
+  request.set_schema_profile(proto::LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT);
+  for (const std::string_view name : {"event_id", "source_provider", "source_incarnation", "topic",
+           "partition", "offset", "decode_ordinal", "operation", "before_image", "after_image",
+           "source_table", "source_schema_sha256", "source_record_sha256"}) {
+    request.mutable_schema()->add_names(std::string(name));
+    auto* physical = request.mutable_schema()->mutable_struct_()->add_types();
+    auto* logical = request.add_column_types();
+    if (name == "partition" || name == "decode_ordinal") {
+      physical->mutable_i32()->set_nullability(substrait::Type_Nullability_NULLABILITY_NULLABLE);
+      logical->set_canonical_sql("INTEGER");
+    } else if (name == "offset") {
+      physical->mutable_i64()->set_nullability(substrait::Type_Nullability_NULLABILITY_NULLABLE);
+      logical->set_canonical_sql("BIGINT");
+    } else if (name == "before_image" || name == "after_image") {
+      physical->mutable_binary()->set_nullability(substrait::Type_Nullability_NULLABILITY_NULLABLE);
+      logical->set_canonical_sql("VARBINARY");
+    } else {
+      physical->mutable_string()->set_nullability(substrait::Type_Nullability_NULLABILITY_NULLABLE);
+      logical->set_canonical_sql("VARCHAR");
+    }
+    *logical->mutable_substrait_type() = *physical;
+  }
+  constexpr auto type = proto::RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT;
+  const auto observed = dispatch(type, request);
+  ASSERT_TRUE(observed.success()) << observed.error().message();
+  proto::DatasetSchemaFingerprintResult baseline;
+  ASSERT_TRUE(observed.payload().UnpackTo(&baseline));
+  ASSERT_FALSE(baseline.has_event_genesis());
+
+  auto* genesis = request.mutable_event_genesis();
+  genesis->set_schema_sha256(baseline.physical_schema_sha256().digest());
+  genesis->set_intent_sha256(digest("original event publication"));
+  genesis->set_transaction_uuid("2eabbcb1-c4b8-4ea2-8c64-3f3126dd619a");
+  genesis->set_timestamp_millis(1'700'000'000'000ULL);
+  genesis->set_metadata_budget_bytes(8 * 1024 * 1024);
+  genesis->set_execution_id("create-event-table");
+  genesis->mutable_execution_owner()->set_owner_id("coordinator");
+  genesis->mutable_execution_owner()->set_owner_incarnation("coordinator-one");
+  genesis->mutable_execution_owner()->set_fencing_token(3);
+  genesis->set_control_epoch(2);
+  genesis->set_target_worker_id("worker");
+  genesis->mutable_target_worker()->set_admission_domain_id("domain");
+  genesis->mutable_target_worker()->set_incarnation_id("worker-one");
+  const auto prepared = dispatch(type, request);
+  ASSERT_TRUE(prepared.success()) << prepared.error().message();
+  proto::DatasetSchemaFingerprintResult result;
+  ASSERT_TRUE(prepared.payload().UnpackTo(&result));
+  ASSERT_TRUE(result.has_event_genesis());
+  EXPECT_EQ(result.physical_schema_sha256().digest(), baseline.physical_schema_sha256().digest());
+  EXPECT_TRUE(result.input_arrow_schema_ipc().empty());
+  const auto& candidate = result.event_genesis();
+  ASSERT_FALSE(candidate.transaction_bytes().empty());
+  ASSERT_FALSE(candidate.manifest_bytes().empty());
+  const auto bytes = candidate.transaction_bytes().size() + candidate.manifest_bytes().size();
+  ASSERT_LE(bytes, genesis->metadata_budget_bytes());
+
+  const std::vector<std::function<void(proto::DatasetSchemaFingerprintRequest&)>> mutations{
+      [](auto& r) { r.set_schema_profile(proto::LANCE_DATASET_SCHEMA_PROFILE_STANDARD); },
+      [](auto& r) { r.set_schema_profile(proto::LANCE_DATASET_SCHEMA_PROFILE_ORDINARY_VECTOR); },
+      [](auto& r) { r.set_include_input_arrow_schema(true); },
+      [](auto& r) { r.add_managed_blob_columns("before_image"); },
+      [](auto& r) { r.mutable_schema()->set_names(0, "wrong_event_key"); },
+      [](auto& r) { r.mutable_event_genesis()->set_schema_sha256(digest("different schema")); },
+      [](auto& r) { r.mutable_event_genesis()->set_intent_sha256(std::string(32, '\0')); },
+      [](auto& r) { r.mutable_event_genesis()->set_transaction_uuid("2Eabbcb1-c4b8-4ea2-8c64-3f3126dd619a"); },
+      [](auto& r) { r.mutable_event_genesis()->set_transaction_uuid("00000000-0000-0000-0000-000000000000"); },
+      [](auto& r) { r.mutable_event_genesis()->clear_execution_id(); },
+      [](auto& r) { r.mutable_event_genesis()->mutable_execution_owner()->clear_fencing_token(); },
+      [](auto& r) { r.mutable_event_genesis()->clear_control_epoch(); },
+      [](auto& r) { r.mutable_event_genesis()->clear_target_worker_id(); },
+      [](auto& r) { r.mutable_event_genesis()->mutable_target_worker()->clear_incarnation_id(); },
+      [](auto& r) { r.mutable_event_genesis()->set_timestamp_millis(0); },
+      [](auto& r) { r.mutable_event_genesis()->set_timestamp_millis(r.deadline_epoch_ms()); },
+      [](auto& r) { r.mutable_event_genesis()->set_metadata_budget_bytes(0); },
+      [](auto& r) { r.mutable_event_genesis()->set_metadata_budget_bytes(8 * 1024 * 1024 + 1); },
+      [bytes](auto& r) { r.mutable_event_genesis()->set_metadata_budget_bytes(bytes - 1); }};
+  for (size_t index = 0; index < mutations.size(); ++index) {
+    SCOPED_TRACE(index);
+    auto invalid = request;
+    mutations[index](invalid);
+    const auto rejected = dispatch(type, invalid);
+    EXPECT_FALSE(rejected.success());
+    EXPECT_EQ(rejected.error().error_class(), proto::ERROR_CLASS_INVALID_REQUEST);
+    EXPECT_FALSE(rejected.has_payload());
+  }
 }
 
 TEST_F(NativeDatasetControlTest, ManagedBlobInputObservationSeparatesOfficialTargetFromSqlRow) {
@@ -318,6 +263,7 @@ TEST_F(NativeDatasetControlTest, ManagedBlobInputObservationSeparatesOfficialTar
   ASSERT_TRUE(unselected);
   EXPECT_EQ(unselected->type()->field(0)->type()->id(), arrow::Type::BINARY);
 }
+
 
 TEST_F(NativeDatasetControlTest, DeclaredOrdinaryVectorSchemaAndActualBatchShareTheSamePhysicalFence) {
   auto request = schemaRequest();
@@ -433,6 +379,7 @@ TEST_F(NativeDatasetControlTest, DeclaredOrdinaryVectorSchemaAndActualBatchShare
       std::invalid_argument);
 }
 
+
 TEST_F(NativeDatasetControlTest, SchemaCommandUsesExecutionTypesAndRealPhysicalArrowFingerprint) {
   auto request = schemaRequest();
   request.mutable_schema()->add_names("embedding");
@@ -484,6 +431,7 @@ TEST_F(NativeDatasetControlTest, SchemaCommandUsesExecutionTypesAndRealPhysicalA
             std::string(reinterpret_cast<const char*>(expected.data()), expected.size()));
 }
 
+
 TEST_F(NativeDatasetControlTest, NestedNamesFollowStandardDepthFirstOrder) {
   auto request = schemaRequest();
   for (const auto* name : {"items", "quantity", "description"}) request.mutable_schema()->add_names(name);
@@ -513,6 +461,7 @@ TEST_F(NativeDatasetControlTest, NestedNamesFollowStandardDepthFirstOrder) {
   EXPECT_FALSE(dispatch(proto::RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT, request).success());
 }
 
+
 TEST_F(NativeDatasetControlTest, SchemaCommandRejectsIncompleteTypedMetadata) {
   const std::vector<std::function<void(proto::DatasetSchemaFingerprintRequest&)>> mutations{
       [](auto& r) { r.set_deadline_epoch_ms(0); },
@@ -532,108 +481,6 @@ TEST_F(NativeDatasetControlTest, SchemaCommandRejectsIncompleteTypedMetadata) {
   }
 }
 
-TEST_F(NativeDatasetControlTest, PublishesAllWinningFragmentsAndReturnsPersistedManifestDigest) {
-  auto request = publication("create-1"); addWinner(request, 0); addWinner(request, 1);
-  auto result = prepare(request);
-  ASSERT_EQ(result.outcome(), proto::WRITE_PREPARATION_OUTCOME_PREPARED);
-  EXPECT_EQ(result.commit_fingerprint(), request.commit_fingerprint());
-  const auto recovered = prepare(request);
-  const auto accepted = accept(request, result);
-  EXPECT_EQ(accepted.version(), 1u);
-  EXPECT_TRUE(isPersistedManifestDigest(directory_.path() / "dataset.lance", accepted));
-  EXPECT_NE(accepted.manifest_sha256().digest(), request.output_binding().lance().schema_fence_sha256().digest());
-  EXPECT_FALSE(std::filesystem::exists(directory_.path() / "dataset.lance" / "_versions"));
-  pangrova::test::PartitionedTestDatasetReader reader(pool_.get(), ROW({"id"}, {BIGINT()}),
-      request.output_binding().lance().dataset_uri(), accepted.version(), {});
-  int64_t rows = 0; while (auto batch = reader.next(8192)) rows += batch->size(); EXPECT_EQ(rows, 4);
-  EXPECT_EQ(recovered.outcome(), proto::WRITE_PREPARATION_OUTCOME_PREPARED);
-  EXPECT_EQ(recovered.publication().candidate().version(), accepted.version());
-  EXPECT_EQ(recovered.publication().candidate().manifest_sha256().digest(), accepted.manifest_sha256().digest());
-  EXPECT_EQ(pangrova::test::LanceManagedSourceTestAuthority::reference(accepted.dataset_uri(), accepted.version()).SerializeAsString(),
-      accepted.SerializeAsString());
-  // A forged manifest proof cannot claim a successful read/publication acknowledgement.
-  proto::DatasetScanPartitionsRequest forged;
-  *forged.mutable_catalog() = accepted.catalog(); *forged.mutable_security() = request.security();
-  forged.set_dataset_uri(accepted.dataset_uri()); forged.set_version(accepted.version());
-  *forged.mutable_accepted_snapshot() = accepted;
-  forged.mutable_accepted_snapshot()->mutable_manifest_sha256()->set_digest(std::string(32, 'x'));
-  *forged.mutable_physical_schema_sha256() = accepted.physical_schema_sha256();
-  forged.set_page_size(1); forged.set_deadline_epoch_ms(deadline());
-  const auto mismatched = dispatch(proto::RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS, forged);
-  EXPECT_FALSE(mismatched.success()); EXPECT_FALSE(mismatched.has_payload());
-}
-
-TEST_F(NativeDatasetControlTest, EnumeratesPinnedManifestPagesAndReadsEachPartitionExactlyOnce) {
-  auto create = publication("partition-pages");
-  addWinner(create, 0);
-  addWinner(create, 1);
-  const auto prepared = prepare(create);
-  ASSERT_EQ(prepared.outcome(), proto::WRITE_PREPARATION_OUTCOME_PREPARED);
-  const auto published = accept(create, prepared);
-  const auto& output = create.output_binding().lance();
-  proto::DatasetScanPartitionsRequest request;
-  *request.mutable_catalog() = output.catalog();
-  *request.mutable_security() = create.security();
-  request.set_dataset_uri(output.dataset_uri());
-  request.set_version(published.version());
-  *request.mutable_accepted_snapshot() = published;
-  *request.mutable_physical_schema_sha256() = output.schema_fence_sha256();
-  request.set_page_size(1);
-  request.set_deadline_epoch_ms(deadline());
-  auto response = dispatch(proto::RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS, request);
-  ASSERT_TRUE(response.success()) << response.error().message();
-  proto::DatasetScanPartitionsResult first;
-  ASSERT_TRUE(response.payload().UnpackTo(&first));
-  ASSERT_EQ(first.partitions_size(), 1);
-  ASSERT_EQ(first.total_partitions(), 2u);
-  ASSERT_TRUE(first.has_more());
-  EXPECT_EQ(first.manifest_sha256().digest(), published.manifest_sha256().digest());
-  request.set_has_cursor(true);
-  request.set_after_partition_id(first.next_partition_id());
-  response = dispatch(proto::RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS, request);
-  ASSERT_TRUE(response.success()) << response.error().message();
-  proto::DatasetScanPartitionsResult second;
-  ASSERT_TRUE(response.payload().UnpackTo(&second));
-  ASSERT_EQ(second.partitions_size(), 1);
-  EXPECT_FALSE(second.has_more());
-  EXPECT_EQ(second.total_partitions(), 2u);
-  EXPECT_EQ(second.manifest_sha256().digest(), first.manifest_sha256().digest());
-  EXPECT_GT(second.partitions(0).partition_id(), first.partitions(0).partition_id());
-  const auto storage = pangrova::test::testStorageBinding(output.dataset_uri(), output.catalog());
-  std::vector<int64_t> ids;
-  for (const auto* page : {&first, &second}) {
-    const auto& partition = page->partitions(0);
-    lance::LanceBatchReader reader(pool_.get(), ROW({"id"}, {BIGINT()}), output.dataset_uri(),
-        request.version(), {}, storage, pangrova::test::testReadDetail(partition), 0);
-    uint64_t count = 0;
-    while (auto rows = reader.next(1)) {
-      for (vector_size_t row = 0; row < rows->size(); ++row) {
-        ids.push_back(rows->childAt(0)->asFlatVector<int64_t>()->valueAt(row));
-      }
-      count += rows->size();
-    }
-    EXPECT_EQ(count, partition.physical_rows());
-    EXPECT_EQ(count, 2u);
-  }
-  std::sort(ids.begin(), ids.end());
-  EXPECT_EQ(ids, (std::vector<int64_t>{0, 1, 10, 11}));
-  auto forged = first.partitions(0);
-  forged.set_physical_rows(forged.physical_rows() + 1);
-  EXPECT_THROW(lance::LanceBatchReader(pool_.get(), ROW({"id"}, {BIGINT()}), output.dataset_uri(),
-      request.version(), {}, storage, pangrova::test::testReadDetail(forged), 0), std::runtime_error);
-  forged = first.partitions(0);
-  forged.set_partition_id(UINT64_MAX);
-  EXPECT_THROW(lance::LanceBatchReader(pool_.get(), ROW({"id"}, {BIGINT()}), output.dataset_uri(),
-      request.version(), {}, storage, pangrova::test::testReadDetail(forged), 0), std::runtime_error);
-  forged = first.partitions(0);
-  forged.mutable_manifest_sha256()->set_digest(std::string(32, 'x'));
-  EXPECT_THROW(lance::LanceBatchReader(pool_.get(), ROW({"id"}, {BIGINT()}), output.dataset_uri(),
-      request.version(), {}, storage, pangrova::test::testReadDetail(forged), 0), std::runtime_error);
-  request.set_after_partition_id(UINT64_MAX);
-  EXPECT_FALSE(dispatch(proto::RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS, request).success());
-  request.set_page_size(257);
-  EXPECT_FALSE(dispatch(proto::RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS, request).success());
-}
 
 TEST_F(NativeDatasetControlTest, SchemaRequiresOnlyItsExactWorkerLocalIdentity) {
   const auto request = schemaRequest();
@@ -668,103 +515,6 @@ TEST_F(NativeDatasetControlTest, SchemaRequiresOnlyItsExactWorkerLocalIdentity) 
   EXPECT_FALSE(execute().success());
 }
 
-TEST_F(NativeDatasetControlTest, AppendAndOverwritePublishOnlyExactBasePlusOne) {
-  auto create = publication("create-1"); addWinner(create, 0);
-  const auto first = accept(create, prepare(create)); ASSERT_EQ(first.version(), 1u);
-  auto append = publication("append-1", proto::LANCE_WRITE_OPERATION_APPEND, 1); addWinner(append, 0);
-  const auto appendPrepared = prepare(append);
-  ASSERT_EQ(appendPrepared.outcome(), proto::WRITE_PREPARATION_OUTCOME_PREPARED);
-  const auto appended = accept(append, appendPrepared); ASSERT_EQ(appended.version(), 2u);
-  EXPECT_TRUE(isPersistedManifestDigest(directory_.path() / "dataset.lance", appended));
-  auto overwrite = publication("overwrite-1", proto::LANCE_WRITE_OPERATION_OVERWRITE, 2); addWinner(overwrite, 0);
-  const auto overwritePrepared = prepare(overwrite);
-  ASSERT_EQ(overwritePrepared.outcome(), proto::WRITE_PREPARATION_OUTCOME_PREPARED);
-  const auto overwritten = accept(overwrite, overwritePrepared); ASSERT_EQ(overwritten.version(), 3u);
-  auto stale = publication("stale-append", proto::LANCE_WRITE_OPERATION_APPEND, 1); addWinner(stale, 0);
-  // The actual PG base CAS rejects before issuing a preparation RPC; no fake Native COMMITTED/UNKNOWN is returned.
-  EXPECT_THROW(seal(stale), std::runtime_error);
-  const auto current = pangrova::test::LanceManagedSourceTestAuthority::reference(
-      stale.output_binding().lance().dataset_uri(), 0);
-  EXPECT_EQ(current.version(), 3u); EXPECT_EQ(current.SerializeAsString(), overwritten.SerializeAsString());
-}
-
-TEST_F(NativeDatasetControlTest, ValidationErrorsCannotPublishOrClaimAnOutcome) {
-  auto original = publication("validate-1");
-  addWinner(original, 0);
-  seal(original);
-  const std::vector<std::function<void(proto::PrepareDistributedWriteRequest&)>> mutations{
-      [](auto& r) { r.set_deadline_epoch_ms(0); },
-      [](auto& r) { r.clear_execution_owner(); },
-      [](auto& r) { r.clear_intent_execution_owner(); },
-      [](auto& r) { r.mutable_execution_owner()->set_fencing_token(r.intent_execution_owner().fencing_token() - 1); },
-      [](auto& r) { r.mutable_execution_owner()->set_owner_incarnation("different-at-same-real-token"); },
-      [](auto& r) { r.set_control_epoch(0); },
-      [](auto& r) { r.mutable_security()->set_tenant_id("other-tenant"); },
-      [](auto& r) { r.mutable_output_binding()->mutable_lance()->set_generation("other-generation"); },
-      [](auto& r) { r.mutable_output_binding()->mutable_lance()->set_expected_read_version(1); },
-      [](auto& r) { r.mutable_output_binding()->mutable_lance()->mutable_schema_fence_sha256()->set_digest(std::string(32, 'x')); },
-      [](auto& r) { r.mutable_output_binding()->mutable_lance()->set_allocation_staging_prefix("../escape"); },
-      [](auto& r) { r.mutable_output_binding()->mutable_lance()->set_transaction_staging_prefix("bound-attempt"); },
-      [](auto& r) { r.mutable_fragments(0)->mutable_sha256()->set_digest(std::string(32, 'x')); },
-      [](auto& r) { r.mutable_fragments(0)->mutable_task_attempt()->set_attempt_id(3); },
-      [](auto& r) { r.mutable_fragments(0)->mutable_task_attempt()->set_control_epoch(r.control_epoch() + 1); },
-      [](auto& r) { r.mutable_fragments(0)->mutable_task_attempt()->mutable_execution_owner()->set_owner_incarnation("wrong-real-winner-owner"); },
-      [](auto& r) { *r.add_fragments() = r.fragments(0); },
-      [](auto& r) { r.GetReflection()->MutableUnknownFields(&r)->AddVarint(9, 1); },
-      [](auto& r) { r.GetReflection()->MutableUnknownFields(&r)->AddVarint(10, 1); r.GetReflection()->MutableUnknownFields(&r)->AddVarint(9, 1); },
-      [](auto& r) { r.clear_fragments(); }};
-  for (const auto& mutate : mutations) {
-    auto request = original;
-    mutate(request);
-    const auto response = dispatch(proto::RUNTIME_COMMAND_TYPE_PREPARE_DISTRIBUTED_WRITE, request);
-    EXPECT_FALSE(response.success());
-    EXPECT_EQ(response.error().error_class(), proto::ERROR_CLASS_INVALID_REQUEST);
-    EXPECT_FALSE(response.has_payload());
-  }
-  EXPECT_FALSE(std::filesystem::exists(directory_.path() / "dataset.lance" / "_versions"));
-}
-
-TEST_F(NativeDatasetControlTest, CurrentAuthorityDoesNotRewriteOriginalWinnerEvidence) {
-  auto request = publication("owner-fence"); addWinner(request, 0); seal(request);
-  const auto original = request.intent_execution_owner();
-  const auto winnerBefore = request.fragments(0).SerializeAsString();
-  const auto current = pangrova::test::LanceManagedSourceTestAuthority::handoff(request.execution_id());
-  *request.mutable_execution_owner() = current;
-  ASSERT_GT(request.execution_owner().fencing_token(), original.fencing_token());
-  ASSERT_EQ(request.intent_execution_owner().SerializeAsString(), original.SerializeAsString());
-  ASSERT_EQ(request.fragments(0).task_attempt().execution_owner().SerializeAsString(), original.SerializeAsString());
-  ASSERT_LE(request.fragments(0).task_attempt().control_epoch(), request.control_epoch());
-  auto future = request;
-  future.mutable_fragments(0)->mutable_task_attempt()->set_control_epoch(request.control_epoch() + 1);
-  auto response = dispatch(proto::RUNTIME_COMMAND_TYPE_PREPARE_DISTRIBUTED_WRITE, future);
-  EXPECT_FALSE(response.success()); EXPECT_EQ(response.error().error_class(), proto::ERROR_CLASS_INVALID_REQUEST);
-  EXPECT_NE(response.error().message().find("execution owner/control fence"), std::string::npos);
-  auto wrongOwner = request;
-  *wrongOwner.mutable_fragments(0)->mutable_task_attempt()->mutable_execution_owner() = request.execution_owner();
-  response = dispatch(proto::RUNTIME_COMMAND_TYPE_PREPARE_DISTRIBUTED_WRITE, wrongOwner);
-  EXPECT_FALSE(response.success()); EXPECT_NE(response.error().message().find("execution owner/control fence"), std::string::npos);
-  const auto result = prepare(request); EXPECT_EQ(result.outcome(), proto::WRITE_PREPARATION_OUTCOME_PREPARED);
-  const auto accepted = accept(request, result); EXPECT_EQ(accepted.version(), 1u);
-  EXPECT_EQ(request.fragments(0).SerializeAsString(), winnerBefore);
-}
-
-TEST_F(NativeDatasetControlTest, RejectsOversizedMetadataAndTooManyFragmentsBeforeFfi) {
-  auto request = publication("bounded-1");
-  addWinner(request, 0);
-  seal(request);
-  const auto winner = request.fragments(0);
-  while (request.fragments_size() <= 4096) *request.add_fragments() = winner;
-  const auto many = dispatch(proto::RUNTIME_COMMAND_TYPE_PREPARE_DISTRIBUTED_WRITE, request);
-  EXPECT_FALSE(many.success());
-  EXPECT_EQ(many.error().error_class(), proto::ERROR_CLASS_INVALID_REQUEST);
-  request = publication("bounded-2");
-  request.mutable_output_binding()->mutable_lance()->mutable_output_handle()
-      ->set_payload(std::string(16 * 1024 * 1024, 'x'));
-  const auto oversized = dispatch(proto::RUNTIME_COMMAND_TYPE_PREPARE_DISTRIBUTED_WRITE, request);
-  EXPECT_FALSE(oversized.success());
-  EXPECT_EQ(oversized.error().error_class(), proto::ERROR_CLASS_INVALID_REQUEST);
-  EXPECT_FALSE(std::filesystem::exists(directory_.path() / "dataset.lance" / "_versions"));
-}
 
 TEST_F(NativeDatasetControlTest, ExtentProfileCannotEnterOriginalFlatReaders) {
   using lance::closure_profile::legacy;
@@ -811,6 +561,7 @@ TEST_F(NativeDatasetControlTest, ExtentProfileCannotEnterOriginalFlatReaders) {
   EXPECT_FALSE(response.has_payload());
 }
 
+
 TEST_F(NativeDatasetControlTest, PlanPartitionReadRejectsAnUnboundedRequestBeforeFfi) {
   proto::DatasetPlanPartitionReadRequest request;
   const auto response = dispatch(proto::RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ, request);
@@ -818,6 +569,7 @@ TEST_F(NativeDatasetControlTest, PlanPartitionReadRejectsAnUnboundedRequestBefor
   EXPECT_EQ(response.error().error_class(), proto::ERROR_CLASS_INVALID_REQUEST);
   EXPECT_FALSE(response.has_payload());
 }
+
 
 }  // namespace
 }  // namespace pangrova::jni::test

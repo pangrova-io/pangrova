@@ -6,9 +6,8 @@ from daft.io import DataSink
 from daft.io.sink import WriteResult
 from daft.recordbatch import MicroPartition
 
-from pangrova.integrations import submit_stage_output_with_authority
-from pangrova.integrations._stage_authority import require_stage_output_authority
-from pangrova.integrations._receipt_roster import StageReceiptRoster, SUMMARY_COLUMNS
+from pangrova.integrations import (SUMMARY_COLUMNS, StageReceiptRoster,
+                                  require_stage_output_authority, submit_stage_output_with_authority)
 from pangrova.stage import StageClient
 
 

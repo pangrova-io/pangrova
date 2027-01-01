@@ -18,7 +18,7 @@ import java.util.Set;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Protected source compilation using real catalog metadata and PostgreSQL authority. */
+/** Protected source compilation using real catalog metadata and role grants. */
 class DmlWriteSecurityEnforcementTest extends ContainerTestBase {
     @TempDir Path warehouse;
     private SecuritySqlFixture fixture;

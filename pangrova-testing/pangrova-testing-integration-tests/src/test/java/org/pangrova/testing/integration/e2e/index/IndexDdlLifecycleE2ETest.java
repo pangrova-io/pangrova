@@ -2,6 +2,12 @@ package org.pangrova.testing.integration.e2e.index;
 
 import org.pangrova.indexing.codec.data.TypeSerializerRegistry;
 import org.pangrova.indexing.api.strategy.IndexStrategyProvider;
+import org.pangrova.metastore.client.IndexAuthorityClient;
+import org.pangrova.metastore.client.IndexPublication;
+import org.pangrova.server.coordinator.bootstrap.MetaIndexHistoryFixture;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.util.ServiceLoader;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -81,18 +87,64 @@ class IndexDdlLifecycleE2ETest extends SqlE2ETestBase {
         org.awaitility.Awaitility.await("index generation " + generation + ": " + indexName)
                 .atMost(Duration.ofSeconds(30))
                 .until(() -> {
-                    try (var connection = stateStoreDataSource().getConnection();
-                            var statement = connection.prepareStatement(
-                                    "SELECT generation, state FROM index_descriptors "
-                                            + "WHERE table_name=? AND index_name=?")) {
-                        statement.setString(1, tableName);
-                        statement.setString(2, indexName);
-                        try (var rows = statement.executeQuery()) {
-                            return rows.next() && rows.getInt("generation") == generation
-                                    && "READY".equals(rows.getString("state"));
-                        }
+                    try {
+                        var row = requireActiveIndex(indexName);
+                        return row.generation() == generation && row.activeRevision().isPresent();
+                    } catch (AssertionError | RuntimeException notYet) {
+                        return false;
                     }
                 });
+    }
+
+    /** MetaServer is the sole index directory; the session is the same authenticated SQL actor. */
+    private MetaIndexHistoryFixture history() {
+        return new MetaIndexHistoryFixture(fileAuthorityFixture(), authenticatedCatalogSession(CATALOG),
+                CATALOG, SCHEMA, tableName);
+    }
+
+    private IndexAuthorityClient.Row requireActiveIndex(String name) {
+        var rows = history().directory().rows().stream()
+                .filter(row -> row.definition().name().equals(name)).toList();
+        assertThat(rows).as("unique active Meta index declaration %s", name).hasSize(1);
+        var row = rows.get(0);
+        assertThat(row.activeRevision()).as("published Meta index generation %s", name).isPresent();
+        return row;
+    }
+
+    private List<IndexPublication.Mapping> mappings(java.util.UUID id, int generation) {
+        var retained = history().retained(id, generation);
+        assertThat(retained.dropped()).isFalse();
+        return retained.original().content().files();
+    }
+
+    private byte[] artifactBytes(java.util.UUID id, int generation, IndexPublication.Mapping mapping)
+            throws IOException {
+        String location = mapping.artifact();
+        try {
+            Path path = location.startsWith("file:") ? Path.of(java.net.URI.create(location)) : Path.of(location);
+            if (Files.isRegularFile(path)) return Files.readAllBytes(path);
+        } catch (IllegalArgumentException notAPath) {
+            // Fall through to the original versioned object read.
+        }
+        throw new IOException("Original retained Meta artifact bytes are unavailable locally: " + location
+                + " index=" + id + " generation=" + generation);
+    }
+
+    private void verifyPhysicalArtifact(java.util.UUID id, int generation, IndexPublication.Mapping mapping)
+            throws IOException {
+        if (mapping.original().isPresent()) {
+            var descriptor = metadataBootstrap.catalogRegistry().getCatalogDescriptor(CATALOG).orElseThrow();
+            history().requireArtifact(id, generation, mapping, descriptor);
+            return;
+        }
+        byte[] bytes = artifactBytes(id, generation, mapping);
+        assertThat(bytes.length).isEqualTo(Math.toIntExact(mapping.size()));
+        try {
+            assertThat(java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)))
+                    .isEqualTo(mapping.checksum());
+        } catch (java.security.NoSuchAlgorithmException failure) {
+            throw new IllegalStateException("SHA-256 unavailable", failure);
+        }
     }
 
     // --- 35.1.1: CREATE INDEX ---
@@ -226,35 +278,20 @@ class IndexDdlLifecycleE2ETest extends SqlE2ETestBase {
             sqlRunner.executeDdl("ALTER INDEX idx_bloom ON " + fqn() + " REBUILD");
 
             awaitReadyGeneration("idx_bloom", 1);
-            try (var connection = stateStoreDataSource().getConnection();
-                    var statement = connection.prepareStatement("""
-                            SELECT old.index_file_path, rebuilt.index_file_path
-                            FROM index_descriptors AS descriptor
-                            JOIN index_file_mappings AS old
-                              ON old.index_id = descriptor.index_id AND old.generation = 0
-                            JOIN index_file_mappings AS rebuilt
-                              ON rebuilt.index_id = descriptor.index_id AND rebuilt.generation = 1
-                              AND rebuilt.data_file_path = old.data_file_path
-                            WHERE descriptor.table_name = ? AND descriptor.index_name = ?
-                            """)) {
-                statement.setString(1, tableName);
-                statement.setString(2, "idx_bloom");
-                int sharedSources = 0;
-                try (var rows = statement.executeQuery()) {
-                    while (rows.next()) {
-                        String oldPath = rows.getString(1);
-                        String rebuiltPath = rows.getString(2);
-                        assertThat(rebuiltPath).isNotEqualTo(oldPath).contains("/g1/");
-                        var oldFile = new org.apache.hadoop.fs.Path(oldPath);
-                        var rebuiltFile = new org.apache.hadoop.fs.Path(rebuiltPath);
-                        var configuration = new Configuration();
-                        assertThat(oldFile.getFileSystem(configuration).exists(oldFile)).isTrue();
-                        assertThat(rebuiltFile.getFileSystem(configuration).exists(rebuiltFile)).isTrue();
-                        sharedSources++;
-                    }
-                }
-                assertThat(sharedSources).isPositive();
+            var descriptor = requireActiveIndex("idx_bloom");
+            assertThat(descriptor.generation()).isEqualTo(1);
+            var oldMappings = new java.util.HashMap<String, IndexPublication.Mapping>();
+            mappings(descriptor.id(), 0).forEach(mapping -> oldMappings.put(mapping.data(), mapping));
+            int sharedSources = 0;
+            for (var rebuilt : mappings(descriptor.id(), 1)) {
+                var old = oldMappings.get(rebuilt.data());
+                if (old == null) continue;
+                assertThat(rebuilt.artifact()).isNotEqualTo(old.artifact()).contains("/g1/");
+                verifyPhysicalArtifact(descriptor.id(), 0, old);
+                verifyPhysicalArtifact(descriptor.id(), 1, rebuilt);
+                sharedSources++;
             }
+            assertThat(sharedSources).isPositive();
             try (var catalog = new HadoopCatalog(new Configuration(), icebergWarehouse().toString())) {
                 var table = catalog.loadTable(TableIdentifier.of(SCHEMA, tableName));
                 long rebuiltSnapshot = table.currentSnapshot().snapshotId();
@@ -281,7 +318,11 @@ class IndexDdlLifecycleE2ETest extends SqlE2ETestBase {
             sqlRunner.executeDdl("CREATE INDEX idx_reused ON " + fqn()
                     + "(user_id) USING BLOOM_FILTER");
             awaitReadyIndex("idx_reused");
+            var original = requireActiveIndex("idx_reused");
+            var originalId = original.id();
+            var originalGeneration = original.generation();
             sqlRunner.executeDdl("DROP INDEX idx_reused ON " + fqn());
+            assertThat(history().retained(originalId, originalGeneration).dropped()).isTrue();
 
             sqlRunner.executeDdl("CREATE INDEX idx_reused ON " + fqn()
                     + "(user_id) USING BLOOM_FILTER");
@@ -293,21 +334,12 @@ class IndexDdlLifecycleE2ETest extends SqlE2ETestBase {
                         .filter(name -> name.startsWith("pangrova_index_")))
                         .hasSize(2);
             }
-            try (var connection = stateStoreDataSource().getConnection();
-                    var statement = connection.prepareStatement(
-                            "SELECT state FROM index_descriptors WHERE table_name=? AND index_name=?")) {
-                statement.setString(1, tableName);
-                statement.setString(2, "idx_reused");
-                try (var rows = statement.executeQuery()) {
-                    var states = new java.util.ArrayList<String>();
-                    while (rows.next()) {
-                        states.add(rows.getString(1));
-                    }
-                    assertThat(states).containsExactlyInAnyOrder("DROPPED", "READY");
-                }
-            } catch (java.sql.SQLException failure) {
-                throw new IllegalStateException("Cannot inspect retained index identities", failure);
-            }
+            var replacement = requireActiveIndex("idx_reused");
+            assertThat(replacement.id()).isNotEqualTo(originalId);
+            assertThat(replacement.activeRevision()).isPresent();
+            var retired = history().retained(originalId, originalGeneration);
+            assertThat(retired.dropped()).isTrue();
+            assertThat(retired.original().active()).isFalse();
         }
     }
 
@@ -355,29 +387,15 @@ class IndexDdlLifecycleE2ETest extends SqlE2ETestBase {
             awaitReadyIndex("idx_mc_btree");
             var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(ServiceLoader.load(IndexStrategyProvider.class)), true);
             var keys = new java.util.ArrayList<Comparable<?>>();
-            try (var connection = stateStoreDataSource().getConnection();
-                    var statement = connection.prepareStatement("""
-                            SELECT mapping.index_file_path
-                            FROM index_file_mappings AS mapping
-                            JOIN index_descriptors AS descriptor
-                              ON mapping.index_id = descriptor.index_id AND mapping.generation = descriptor.generation
-                            WHERE descriptor.table_name = ? AND descriptor.index_name = ? AND descriptor.state = 'READY'
-                            """)) {
-                statement.setString(1, tableName);
-                statement.setString(2, "idx_mc_btree");
-                int artifacts = 0;
-                try (var rows = statement.executeQuery()) {
-                    while (rows.next()) {
-                        var file = new org.apache.hadoop.fs.Path(rows.getString(1));
-                        try (var input = file.getFileSystem(new Configuration()).open(file)) {
-                            var data = (BTreeIndexData) serializer.deserialize(input.readAllBytes()).orElseThrow();
-                            data.leafPages().forEach(page -> keys.addAll(page.keys()));
-                        }
-                        artifacts++;
-                    }
-                }
-                assertThat(artifacts).isPositive();
+            var ready = requireActiveIndex("idx_mc_btree");
+            int artifacts = 0;
+            for (var mapping : mappings(ready.id(), ready.generation())) {
+                var data = (BTreeIndexData) serializer.deserialize(
+                        artifactBytes(ready.id(), ready.generation(), mapping)).orElseThrow();
+                data.leafPages().forEach(page -> keys.addAll(page.keys()));
+                artifacts++;
             }
+            assertThat(artifacts).isPositive();
             assertThat(keys).containsExactlyInAnyOrder(new CompositeIndexKey(List.of(1L, "ACTIVE")),
                     new CompositeIndexKey(List.of(2L, "INACTIVE")));
             // Native currently prunes this envelope only for Bloom. These checks

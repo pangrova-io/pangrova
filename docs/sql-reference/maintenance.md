@@ -131,9 +131,11 @@ The Coordinator visits pending groups in turn. One visit shares a Worker
 action budget across all pages it reaches. When the budget runs out, the
 next visit starts with the next unchecked group. If no eligible Worker
 is available for a group, the Coordinator finishes the sweep before
-retrying that group. A retry of an unacknowledged dispatch uses the same
-Worker and the same sealed request. The Coordinator settles each page in
-plan order once all original results and physical drains are confirmed.
+retrying that group. Before sending a task, the Coordinator records the exact
+request, Worker and execution owner. Only the first claimant may send it.
+If the acknowledgement is lost, the Coordinator checks the original operation
+without sending the task again. The Coordinator settles each page in plan
+order once all original results and physical drains are confirmed.
 
 ```sql
 COMPACT prod.analytics.events;
@@ -170,27 +172,37 @@ an authenticated tenant, and reopens only its current controlled table
 identity. It does not acquire a maintenance lease, restart physical work,
 or claim that an unresolved run's resources have drained.
 
-PostgreSQL checks the original execution owner, process incarnation, fencing
-token, table lease holder and epoch when a Worker plan page is prepared,
-issued or settled and when a Worker task is enrolled. It locks both grants
-before comparing their expiry and the original deadline with database time.
-Replacing either grant prevents further writes by the old Coordinator.
-An execution heartbeat cannot extend the admitted deadline.
+MetaServer checks the registered table, maintenance run, tenant, execution
+owner, process incarnation and fencing token when recording a Worker page.
+It checks the live table lease again at dispatch and settlement. A new page
+must follow the previous settled page's exact cursor. A page reserves its
+input inventories and attempt IDs before dispatch, so a later page cannot
+reuse the same inventory in that run.
 
-For a receipt-backed Iceberg compaction, a replacement Coordinator can
-close an abandoned plan before any physical Worker dispatch. It must hold
-a live recovery claim for the original run with a higher fencing token.
-The original table lease must have ended. PostgreSQL checks that there is
-no task issuance, settled page, staged output, publication or other work
-requiring retention. A prepared plan or an issued page with no dispatched
-Worker can pass this check. The original run remains visible as `FAILED`
-with its original source version and no published version. Inspect
-`recovery_disposition` in `compaction_status` to distinguish the two cases.
+The original page and Worker stage reports are retained by exact object
+version and digest. A stage report records output. A separate drain receipt
+must confirm the release of Worker resources before the page can settle.
+Missing evidence leaves the page pending. Inspect the original task ID
+instead of resubmitting its physical work.
 
-| Recovery disposition | Retained evidence |
-|---|---|
-| `RETIRED_BEFORE_FIRST_PAGE` | No page was issued. Any metadata preparation remains recorded. |
-| `RETIRED_BEFORE_FIRST_WORKER` | Issued page and group records remain available for inspection. |
+For a qualified managed Iceberg deployment, MetaServer records the exact
+SDK parent, table UUID, authorization revision and object scope before
+planning. Each dispatched group reserves its full output inventory once.
+A started upload without a confirmed provider version stays unresolved.
+Only a verified version can enter the final snapshot. The reservation
+limit is 60 objects per group and 60 final metadata objects per run.
+Each inventory must also fit 60 KiB after budgeting the largest possible
+version IDs. A request beyond either limit is refused before upload.
+
+A replacement Coordinator can close an unissued run only with a higher
+recovery fence after the original table lease ends. MetaServer checks the
+original execution, task windows and publication objects at commit. It
+records `RETIRED_BEFORE_FIRST_PAGE` when no plan exists or
+`RETIRED_BEFORE_FIRST_WORKER` for a first, unsettled plan with no window
+or object. A Lance planning window also blocks this operation. The plan
+and source version remain available for inspection. A later successor
+must prove its own fence before retiring the execution. A settled plan,
+including an empty rewrite, still requires a format publication decision.
 
 After a Worker has been dispatched, inspect the run by its original task ID.
 If the Iceberg run is still pending, the same principal can submit
@@ -215,6 +227,15 @@ pointer. The original task ID records the published snapshot. Check that
 ID with `compaction_status` after a lost acknowledgement before submitting
 another command. A new command after successful publication can start a
 separate run.
+
+The publication transaction updates the managed catalog head, retained
+object versions and original maintenance receipt together. MetaServer
+checks the SDK manifest list and the selected object digest against
+the previous snapshot, verified metadata and settled stage outputs.
+A publication does not grant access to another principal. Readback
+requires the original authorization revision, roles, table identity and
+unchanged column restrictions. A changed grant or a different catalog
+head cannot reuse this publication as a read permission.
 
 After publication, reads verify each compacted data file against its
 original publication membership, settled Worker output and successful

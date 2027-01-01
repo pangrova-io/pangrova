@@ -71,8 +71,18 @@ public interface RealtimeEventPublicationAuthority {
     /** No new claim is acquired by this observation. The original current publisher already owns its journal. */
     List<VerifiedStage> requireVerifiedStages(Claim original);
 
+    /** Bind a live publisher to the original retained proposal once, before the first Native effect. */
+    void begin(Claim original);
+
+    /** Join every terminal receipt and atomically accept the stream offset and journal result. */
+    void commit(Claim original);
+
+    /** Consumes an independently enrolled Worker request once, before external publication. */
+    void enterPublication(Claim original, org.pangrova.protocol.v2.LanceRealtimeEventPublishRequest request);
+
     /** Retains the actual independently joined Native result on the same original VERIFIED physical slot. */
-    void recordTerminal(Claim original, TerminalReceipt terminal);
+    void recordTerminal(Claim original, org.pangrova.protocol.v2.LanceRealtimeEventPublishRequest request,
+            TerminalReceipt terminal);
 
     record Claim(ExecutionAnchor owner, RealtimeCdcEventAllocation allocation,
             DistributedWriteCommitContext context) {

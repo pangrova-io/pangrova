@@ -8,6 +8,7 @@ import org.pangrova.protocol.rest.file.StageExactPublicationHttp;
 import org.pangrova.protocol.rest.file.StageImportSourceHttp;
 
 import java.util.Objects;
+import java.util.Optional;
 
 /** Normal active publication over the existing bounded, authenticated private source-read channel. */
 @Internal
@@ -24,15 +25,19 @@ public final class RemoteStageExactSinglePublication implements StageExactPublic
     }
 
     @Override
-    public StageExactPublication.Reservation reserve(StageExactPublication.ReservationCandidate candidate) {
-        var expected = candidate.requireRoute(destination);
+    public StageExactPublication.SingleState reserve(StageExactPublication.ReservationCandidate candidate) {
+        candidate.requireRoute(destination);
         var payload = StageExactPublicationWire.write(candidate);
-        var admitted = client.stage("exact/single/reserve", new StageExactPublicationHttp.Reserve(task, payload),
-                StageExactPublicationHttp.Candidate.class);
-        if (!payload.equals(admitted)) {
+        var state = client.stage("exact/single/reserve", new StageExactPublicationHttp.Reserve(task, payload),
+                StageExactPublicationHttp.SingleState.class);
+        var admitted = state.candidate();
+        if (!payload.content().equals(admitted.content()) || state.completed() == null && !payload.equals(admitted)) {
             throw new IllegalStateException("Stage exact single channel returned a different reservation");
         }
-        return expected;
+        var selected = new StageExactPublication.ReservationCandidate(admitted.publicationId(),
+                candidate.content(), admitted.target());
+        return new StageExactPublication.SingleState(selected.requireRoute(destination),
+                Optional.ofNullable(state.completed()));
     }
 
     @Override

@@ -5,6 +5,7 @@ import java.util.Map;
 import org.pangrova.connector.api.materialization.PinnedSource;
 import java.util.Optional;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
+import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.domain.MaterializationWriteCapability;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
 import org.pangrova.materialization.api.domain.RefreshAttempt;
@@ -19,6 +20,7 @@ import org.pangrova.materialization.api.domain.RefreshPlan;
  * canonical v2 task plan executed by workers and native operators.</p>
  *
  * @param attempt reserved refresh attempt
+ * @param generation the actual candidate persisted with this attempt, never reconstructed from the write capability
  * @param definition definition revision being executed
  * @param capability internal write capability bound to the attempt
  * @param options connector and strategy options
@@ -28,6 +30,7 @@ import org.pangrova.materialization.api.domain.RefreshPlan;
  */
 public record ExecutionRequest(
         RefreshAttempt attempt,
+        Generation generation,
         DefinitionRevision definition,
         MaterializationWriteCapability capability,
         Map<String, String> options,
@@ -35,8 +38,14 @@ public record ExecutionRequest(
         Optional<MaterializationRetainedReadHolds> retainedRead) {
 
     public ExecutionRequest {
-        if (attempt == null || definition == null || capability == null) {
-            throw new IllegalArgumentException("attempt, definition, and capability must not be null");
+        if (attempt == null || generation == null || definition == null || capability == null) {
+            throw new IllegalArgumentException("attempt, generation, definition, and capability must not be null");
+        }
+        PublicationVerification.requireOriginalAllocation(generation, attempt);
+        if (!generation.id().equals(capability.generation())
+                || generation.state() != org.pangrova.materialization.api.enums.GenerationState.CANDIDATE
+                || generation.evidence().isPresent()) {
+            throw new IllegalArgumentException("write capability does not belong to the original candidate generation");
         }
         if (!attempt.object().equals(definition.object())) {
             throw new IllegalArgumentException("attempt and definition belong to different objects");

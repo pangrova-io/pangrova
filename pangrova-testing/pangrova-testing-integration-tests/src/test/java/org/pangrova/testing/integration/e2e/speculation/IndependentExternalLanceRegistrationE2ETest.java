@@ -11,13 +11,10 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
-import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.persistence.catalog.postgresql.source.ExternalLanceObservation;
+import org.pangrova.server.coordinator.bootstrap.ExternalLanceObservation;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.ExternalLanceReadQualification;
@@ -86,6 +83,8 @@ class IndependentExternalLanceRegistrationE2ETest extends ContainerTestBase {
                             && ("versionId=" + entry.getValue().versionId()).equals(request.query()));
                 }
                 var registered = active(processes).orElseThrow();
+                reject(processes, "DROP SCHEMA " + CATALOG + ".db");
+                assertThat(active(processes).orElseThrow()).containsExactly(registered);
                 processes.command(REGISTER, ResultProtocol.GRPC_TLS);
                 assertThat(active(processes).orElseThrow()).isEqualTo(registered);
                 wire.clearRequests();
@@ -93,10 +92,12 @@ class IndependentExternalLanceRegistrationE2ETest extends ContainerTestBase {
                 assertThat(wire.requests()).isEmpty();
                 var inventory = inventory(processes, seed, registered);
                 processes.restartForExternalLanceRead(inventory, ca.root());
+                publishSuccessor(location, accessor, seed);
                 readOriginal(processes, wire, location, accessor, seed);
                 wire.clearRequests();
                 processes.command("UNREGISTER TABLE " + TABLE, ResultProtocol.GRPC_TLS);
                 assertThat(active(processes)).isEmpty();
+                processes.command("DROP SCHEMA " + CATALOG + ".db", ResultProtocol.GRPC_TLS);
                 reject(processes, SELECT);
                 assertThat(wire.requests()).isEmpty();
                 for (var member : seed.original().entrySet()) {
@@ -129,9 +130,9 @@ class IndependentExternalLanceRegistrationE2ETest extends ContainerTestBase {
                 + "'external.storage.oss.secret-key' = '${ENV:PANGROVA_TEST_V161_OSS_SECRET}')",
                 ResultProtocol.GRPC_TLS);
         processes.command("CREATE SCHEMA " + CATALOG + ".db", ResultProtocol.GRPC_TLS);
-        var descriptor = new PostgresCatalogDeploymentRepository(processes.metadataDataSource())
-                .getCatalogDescriptor(CATALOG).orElseThrow();
-        var route = CatalogStorageRoutingContract.externalOssMetadataRoute(descriptor.properties());
+        var route = CatalogStorageRoutingContract.externalOssMetadataRoute(Map.of(
+                "external.storage.oss.endpoint", wire.endpoint(), "external.storage.oss.region", "cn-hangzhou",
+                "external.storage.oss.path-style-access", "true", "external.storage.oss.tls-enabled", "true"));
         return ObjectLocation.forRoot(ExternalLanceObservation.PROFILE, StorageType.OSS, DATASET,
                 route.endpoint(), route.region(), Map.of("access-key-id", ACCESS, "secret-access-key", SECRET),
                 route.options());
@@ -147,13 +148,21 @@ class IndependentExternalLanceRegistrationE2ETest extends ContainerTestBase {
         var log = directory.resolve("external-sdk.log");
         var python = System.getProperty("pangrova.e2e.lance.python", "python3");
         var producer = new ProcessBuilder(python, "-I", "-c", """
-                import lance, pyarrow as pa, sys
-                assert lance.__version__ == "15.0.0"
-                lance.write_dataset(pa.table({"id": pa.array([7], type=pa.int64())}), sys.argv[1],
-                                    enable_v2_manifest_paths=True)
+                import lance, pyarrow as pa, shutil, sys
+                assert lance.__version__ == "15.0.0" and pa.__version__ == "20.0.0"
+                def row(value):
+                    return pa.table({"id": pa.array([value], type=pa.int64())})
+                lance.write_dataset(row(7), sys.argv[1], enable_v2_manifest_paths=True)
                 ds = lance.dataset(sys.argv[1], version=1)
                 assert ds.version == 1 and ds.to_table().to_pylist() == [{"id": 7}]
-                """, root.toString()).redirectErrorStream(true).redirectOutput(log.toFile()).start();
+                # Keep the original view intact for registration. OVERWRITE the copied history with different DATA.
+                shutil.copytree(sys.argv[1], sys.argv[2])
+                lance.write_dataset(row(99), sys.argv[2], mode="overwrite")
+                current = lance.dataset(sys.argv[2], version=2)
+                assert current.version == 2 and current.to_table().to_pylist() == [{"id": 99}]
+                assert lance.dataset(sys.argv[2], version=1).to_table().to_pylist() == [{"id": 7}]
+                """, root.toString(), directory.resolve("external-successor.lance").toString())
+                .redirectErrorStream(true).redirectOutput(log.toFile()).start();
         try {
             assertThat(producer.waitFor(60, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
             assertThat(producer.exitValue()).as("Independent Lance writer: %s", Files.readString(log)).isZero();
@@ -184,12 +193,9 @@ class IndependentExternalLanceRegistrationE2ETest extends ContainerTestBase {
 
     private static ExternalLanceReadQualification.Inventory inventory(IndependentLocalProcesses processes,
             Seed seed, byte[] evidence) throws Exception {
-        var descriptor = new PostgresCatalogDeploymentRepository(processes.metadataDataSource())
-                .getCatalogDescriptor(CATALOG).orElseThrow();
-        var deployment = new SourceCatalogDeployment(CATALOG, descriptor.incarnationId(), descriptor.revision());
-        var catalog = new SourceCatalogDeclaration(deployment, descriptor.provider(), descriptor.properties(),
-                descriptor.allowedTenants(), descriptor.storageContract());
-        var binding = CatalogExecutionBinding.newBuilder().setConnectorProvider(descriptor.provider())
+        var catalog = processes.sourceDeclaration(CATALOG);
+        var deployment = catalog.deployment();
+        var binding = CatalogExecutionBinding.newBuilder().setConnectorProvider(catalog.provider())
                 .setCatalogName(CATALOG).setCatalogRevision(deployment.revision())
                 .setCatalogIncarnationId(deployment.incarnation())
                 .setConfigurationFingerprint(CatalogDeploymentFingerprint.checksum(catalog)).build();
@@ -215,6 +221,28 @@ class IndependentExternalLanceRegistrationE2ETest extends ContainerTestBase {
                 ROOT, row, Sha256Digests.sha256Hex(evidence), recorded.objects());
     }
 
+    private void publishSuccessor(ObjectLocation location, ObjectStoreAccessor accessor, Seed seed) throws Exception {
+        var successor = directory.resolve("external-successor.lance");
+        var added = new java.util.ArrayList<String>();
+        try (var paths = Files.walk(successor)) {
+            for (var file : paths.filter(Files::isRegularFile).sorted().toList()) {
+                var relative = successor.relativize(file).toString().replace(java.io.File.separatorChar, '/');
+                byte[] bytes = Files.readAllBytes(file);
+                if (seed.original().containsKey(relative)) {
+                    assertThat(Sha256Digests.sha256Hex(bytes)).isEqualTo(seed.digests().get(relative));
+                    continue;
+                }
+                var revision = accessor.putReservedRevision(location, relative, new ByteArrayInputStream(bytes),
+                        bytes.length, "application/octet-stream");
+                assertThat(read(accessor, location, revision)).isEqualTo(bytes);
+                added.add(relative);
+            }
+        }
+        assertThat(added).contains("_versions/18446744073709551613.manifest");
+        assertThat(added).filteredOn(path -> path.startsWith("data/")).hasSize(1);
+        assertThat(added).filteredOn(path -> path.startsWith("_transactions/")).hasSize(1);
+    }
+
     private static void readOriginal(IndependentLocalProcesses processes, OssVersionedObjectFixture wire,
             ObjectLocation location, ObjectStoreAccessor accessor, Seed seed) throws Exception {
         var originals = new LinkedHashMap<String, String>();
@@ -238,9 +266,7 @@ class IndependentExternalLanceRegistrationE2ETest extends ContainerTestBase {
                 .containsExactly(List.of(Long.toString(seed.expected())));
         try (var connection = processes.openJdbc(); var statement = connection.createStatement();
                 var rows = statement.executeQuery(SELECT)) {
-            assertThat(rows.next()).isTrue();
-            assertThat(rows.getLong(1)).isEqualTo(seed.expected());
-            assertThat(rows.next()).isFalse();
+            org.pangrova.connector.lance.LanceScalarHistoryRows.requireJdbc(rows, seed.expected());
         }
         assertThat(wire.requests()).isNotEmpty().allSatisfy(request -> {
             assertThat(originals).containsKey(request.path());
@@ -262,23 +288,9 @@ class IndependentExternalLanceRegistrationE2ETest extends ContainerTestBase {
         }
     }
 
-    private static Optional<byte[]> active(IndependentLocalProcesses processes) throws SQLException {
-        try (var connection = processes.metadataDataSource().getConnection();
-                var query = connection.prepareStatement("""
-                        SELECT e.evidence FROM external_source_registrations r
-                        JOIN external_lance_registration_evidence e
-                          USING (catalog_name, catalog_incarnation, tenant_id, registration_id)
-                        WHERE catalog_name=? AND tenant_id=? AND schema_name='db' AND table_name='events'
-                        """)) {
-            query.setString(1, CATALOG);
-            query.setString(2, ProcessSecurityAuthority.TENANT);
-            try (var rows = query.executeQuery()) {
-                if (!rows.next()) return Optional.empty();
-                var evidence = rows.getBytes(1);
-                assertThat(rows.next()).isFalse();
-                return Optional.of(evidence);
-            }
-        }
+    private static Optional<byte[]> active(IndependentLocalProcesses processes) throws java.io.IOException {
+        var owner = processes.stageAuthority();
+        return owner.meta().externalRegistration(owner.coordinator(), CATALOG, "db", "events");
     }
 
     private static void reject(IndependentLocalProcesses processes, String sql) throws Exception {

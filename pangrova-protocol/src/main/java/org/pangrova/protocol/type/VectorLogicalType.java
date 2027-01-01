@@ -64,10 +64,12 @@ public final class VectorLogicalType {
         String element = child.hasFp32() ? FLOAT32 : child.hasFp64() ? FLOAT64 : "";
         var childNullability = child.hasFp32() ? child.getFp32().getNullability()
                 : child.hasFp64() ? child.getFp64().getNullability() : Type.Nullability.NULLABILITY_UNSPECIFIED;
-        int dimension = Math.toIntExact(type.getConstraintsList().stream()
+        long declaredDimension = type.getConstraintsList().stream()
                 .filter(constraint -> DIMENSION_CONSTRAINT.equals(constraint.getName()))
                 .findFirst().orElseThrow(() -> new IllegalArgumentException("VECTOR dimension is missing"))
-                .getIntegerValue());
+                .getIntegerValue();
+        requireDimension(declaredDimension);
+        int dimension = (int) declaredDimension;
         requireDeclaredNullability(list.getNullability());
         requireDeclaredNullability(childNullability);
         if (!type.equals(create(dimension, element,
@@ -112,7 +114,7 @@ public final class VectorLogicalType {
         return dimension;
     }
 
-    private static void requireDimension(int dimension) {
+    private static void requireDimension(long dimension) {
         if (dimension < 1 || dimension > MAX_DIMENSION) {
             throw new IllegalArgumentException(
                     "VECTOR dimension must be in [1, " + MAX_DIMENSION + "]: " + dimension);

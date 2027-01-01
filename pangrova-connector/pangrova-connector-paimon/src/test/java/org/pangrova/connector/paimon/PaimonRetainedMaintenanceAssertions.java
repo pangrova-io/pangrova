@@ -133,6 +133,10 @@ final class PaimonRetainedMaintenanceAssertions {
         var name = new SchemaTableName(root.schema(), root.table());
         var host = PaimonServingCatalog.class.cast(Proxy.newProxyInstance(PaimonServingCatalog.class.getClassLoader(),
                 new Class<?>[] {PaimonServingCatalog.class}, (proxy, method, args) -> {
+                    if (args != null && args.length > 0
+                            && args[0] instanceof org.pangrova.connector.api.session.ConnectorSession) {
+                        args = java.util.Arrays.copyOfRange(args, 1, args.length);
+                    }
                     if (method.getName().equals("supportsLookupMorRead")) return false;
                     if (!method.getName().equals("select")) throw new AssertionError(method);
                     assertThat(args[0]).isEqualTo(new SourceTableKey(root.tenant(), name));

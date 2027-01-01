@@ -80,3 +80,23 @@ class IntegrationContractTest(unittest.TestCase):
             self.select(projection=("id", "id"))
         with self.assertRaises(ValueError):
             self.select(start=0, stop=11)
+
+    def test_public_export_surface_is_clean_and_framework_free(self):
+        import os
+        import subprocess
+        import sys
+        from pangrova import integrations
+        self.assertEqual(len(integrations.__all__), len(set(integrations.__all__)))
+        self.assertTrue(all(name.isidentifier() and not name.startswith("_") for name in integrations.__all__))
+        self.assertTrue(all(hasattr(integrations, name) for name in integrations.__all__))
+        script = (
+            "import sys\n"
+            "import pangrova\n"
+            "import pangrova.integrations\n"
+            "import pangrova.integrations.cache\n"
+            "forbidden = {'torch', 'ray', 'daft', 'pyarrow', 'numpy'}\n"
+            "assert not forbidden.intersection(sys.modules), sorted(forbidden.intersection(sys.modules))\n"
+        )
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True,
+                                text=True, check=False, env=os.environ.copy())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

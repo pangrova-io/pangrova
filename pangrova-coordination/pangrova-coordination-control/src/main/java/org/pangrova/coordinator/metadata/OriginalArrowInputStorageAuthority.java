@@ -8,7 +8,6 @@ import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.CatalogReadAccess;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
-import org.pangrova.protocol.catalog.LanceBlobExtentProfile;
 import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
@@ -119,9 +118,7 @@ public final class OriginalArrowInputStorageAuthority {
                 || output.getExpectedReadVersion() < 1) {
             throw new IllegalArgumentException("Original typed Blob input requires its exact supported APPEND");
         }
-        var accepted = SourceSnapshotCodec.decodeExtent(output.getBaseSnapshot(), output.getCatalog());
-        // Revalidate the original stable source and actual accepted provider route, not just the marker.
-        LanceBlobExtentProfile.sourceScope(accepted);
+        var accepted = SourceSnapshotCodec.decodeCurrentExtent(output.getBaseSnapshot(), output.getCatalog());
         var source = ObjectLocation.forRoot(
                 org.pangrova.connector.api.metadata.AcceptedSourceSnapshot.REVISION_PROFILE,
                 oss ? StorageType.OSS : StorageType.S3, output.getDatasetUri(), properties.get(prefix + "endpoint"),
@@ -129,7 +126,6 @@ public final class OriginalArrowInputStorageAuthority {
         if (!accepted.tenant().equals(tenant) || !accepted.datasetUri().equals(output.getDatasetUri())
                 || accepted.version() != output.getExpectedReadVersion()
                 || !output.getBaseSnapshot().getPhysicalSchemaSha256().equals(output.getSchemaFenceSha256())
-                || !SourceSnapshotCodec.encodeExtent(accepted, output.getCatalog()).equals(output.getBaseSnapshot())
                 || !org.pangrova.common.crypto.Sha256Digests.equalSha256(
                         accepted.exactRevisionScopeSha256(), source.revisionScopeSha256())) {
             throw new IllegalArgumentException("Original typed Blob input differs from its accepted parent route");

@@ -2,7 +2,6 @@ package org.pangrova.testing.integration.control.file;
 
 import org.pangrova.common.client.stage.StageImportRequest;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.file.api.importing.StageImportAccess.FrozenReadIdentity;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
@@ -13,9 +12,7 @@ import org.pangrova.security.api.authentication.AuthenticationRequest;
 import org.pangrova.server.coordinator.bootstrap.TrustedExactStageRelease;
 import org.pangrova.server.coordinator.embedding.EmbeddedCoordinator;
 
-import javax.sql.DataSource;
 import java.io.IOException;
-import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -23,7 +20,7 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Observes the terminal database evidence left by the real qualified Native Stage deployment. */
+/** Observes the terminal publication evidence left by the real qualified Native Stage deployment. */
 public final class FrozenStagePublicationAssertions {
     private FrozenStagePublicationAssertions() {}
 
@@ -31,7 +28,7 @@ public final class FrozenStagePublicationAssertions {
             String contentSha256, long bytes, String locatorSha256) {}
 
     public record Published(String childId, String fingerprint, long version, String manifestSha256,
-            StageImportStore.FrozenNativeClaim nativeClaim, List<RetainedSource> sources) {}
+            String sourceManifestSha256, StageImportStore.FrozenNativeClaim nativeClaim, List<RetainedSource> sources) {}
 
     /** The real embedded Coordinator authenticates the original request; assertions cannot submit SQL themselves. */
     static void submitAndAwait(EmbeddedCoordinator coordinator, TrustedExactStageRelease role,
@@ -54,189 +51,110 @@ public final class FrozenStagePublicationAssertions {
         }
     }
 
-    /** A restarted original owner must replay the same publication, not launch a new child or snapshot. */
+    /** Replay must retain the complete original child, version and referenced FILE roster. */
     static void requireReplay(EmbeddedCoordinator recovered, TrustedExactStageRelease role,
             AuthenticationRequest authentication, StageImportRequest request, StageImportJobStore jobs,
-            DataSource db, StageImportManifest frozen, StageImportStore.StageWriteIntent intent,
-            Published first, Duration timeout) throws InterruptedException, SQLException {
+            Reader reader, StageImportManifest frozen, Published first, Duration timeout)
+            throws InterruptedException, IOException {
         assertThat(request.importId()).isEqualTo(frozen.importId());
         submitAndAwait(recovered, role, authentication, request, jobs, frozen.tenantId(), frozen.principal(), timeout);
-        assertThat(observe(db, frozen, intent, first.sources())).isEqualTo(first);
+        assertThat(observePublished(reader, frozen.importId(), frozen.tenantId(), frozen.principal())).isEqualTo(first);
     }
 
-    /** The independent process test observes one production result without issuing or changing any durable row. */
-    public static Published observePublished(DataSource db, UUID importId, String tenant, String principal)
-            throws IOException, SQLException {
-        try (var connection = db.getConnection()) {
-            connection.setReadOnly(true);
-            connection.setTransactionIsolation(java.sql.Connection.TRANSACTION_REPEATABLE_READ);
-            connection.setAutoCommit(false);
-            try (var rows = connection.prepareStatement("""
-                    SELECT m.manifest_json::text,b.binding_json::text
-                    FROM stage_import_manifests m JOIN stage_import_write_bindings b USING(import_id)
-                    JOIN stage_import_jobs j USING(import_id)
-                    WHERE m.import_id=? AND j.tenant_id=? AND j.principal=? AND j.terminal='PUBLISHED'
-                        AND b.publication_mode='EXACT_VERSIONED' AND m.manifest_sha256=j.manifest_sha256
-                    """)) {
-                rows.setObject(1, importId);
-                rows.setString(2, tenant);
-                rows.setString(3, principal);
-                StageImportManifest manifest;
-                StageImportStore.StageWriteIntent intent;
-                try (var record = rows.executeQuery()) {
-                    assertThat(record.next()).as("original terminal FILE deployment").isTrue();
-                    var mapper = JsonMapperFactory.shared();
-                    manifest = mapper.readValue(record.getString(1), StageImportManifest.class);
-                    intent = mapper.readValue(record.getString(2), StageImportStore.StageWriteIntent.class);
-                    assertThat(record.next()).isFalse();
-                }
-                var published = acceptance(connection, manifest, intent);
-                requireOriginalWorkerRead(connection, manifest, published.nativeClaim());
-                var roots = roots(connection, manifest, published);
-                assertThat(roots).hasSize(manifest.sources().size()).hasSize(intent.expectedRows());
-                assertThat(roots.stream().map(RetainedSource::sourceSha256)).containsExactlyInAnyOrderElementsOf(
-                        manifest.sources().stream().map(StageImportManifest.Source::sha256).toList());
-                return new Published(published.childId(), published.fingerprint(), published.version(),
-                        published.manifestSha256(), published.nativeClaim(), List.copyOf(roots));
-            } finally {
-                connection.rollback();
-            }
+    public record ReadRecord(UUID event, String execution, String task, String worker, String coordinator,
+            String incarnation, long fence, String state) {}
+
+    /** A single authorized observation of the immutable published claim and original receipts. */
+    public record Observation(StageImportJobStore.Job job, StageImportStore.State state,
+            StageImportStore.FrozenExactIntent intent, StageImportStore.FrozenNativeClaim claim,
+            StageImportStore.FrozenReadObservation.Joined read, String observedProjectionSha256,
+            ReadRecord scheduled, ReadRecord finished,
+            List<StageImportStore.SnapshotPublication> accepted, StageImportStore.SnapshotPublication committed,
+            List<org.pangrova.query.api.journal.QueryStateEvent> admissions,
+            List<org.pangrova.file.api.importing.FrozenStageFile> roster) {
+        public Observation {
+            accepted = List.copyOf(accepted);
+            admissions = List.copyOf(admissions);
+            roster = List.copyOf(roster);
         }
     }
 
-    /** Run before and after restarting the same qualified deployment; require exactly the same observation. */
-    static Published observe(DataSource db, StageImportManifest original, StageImportStore.StageWriteIntent intent,
-            List<RetainedSource> expected) throws SQLException {
-        try (var connection = db.getConnection()) {
-            connection.setReadOnly(true);
-            connection.setTransactionIsolation(java.sql.Connection.TRANSACTION_REPEATABLE_READ);
-            connection.setAutoCommit(false);
-            try {
-                String child = intent.childExecutionId();
-                assertThat(child).isEqualTo(StageImportRows.childExecutionId(original.importId()));
-                var published = acceptance(connection, original, intent);
-                var roots = roots(connection, original, published);
-                assertThat(roots).containsExactlyInAnyOrderElementsOf(expected);
-                assertThat(roots).hasSize(intent.expectedRows());
-                return new Published(child, published.fingerprint(), published.version(),
-                        published.manifestSha256(), published.nativeClaim(), List.copyOf(roots));
-            } finally {
-                connection.rollback();
-            }
-        }
+    @FunctionalInterface
+    public interface Reader {
+        Observation original(UUID importId, String tenant, String principal) throws IOException;
     }
 
-    private static Published acceptance(java.sql.Connection connection, StageImportManifest original,
-            StageImportStore.StageWriteIntent intent) throws SQLException {
-        try (var statement = connection.prepareStatement("""
-                SELECT v.fingerprint,v.published_version,encode(v.manifest_sha256,'hex'),
-                    encode(v.frozen_stage_observed_sha256,'hex'),
-                    b.projection_sha256, b.worker_id, b.worker_domain, b.worker_incarnation,
-                    b.worker_inventory_sha256, (j.frozen_native_write_claim->>'readIssuanceId')::uuid,
-                    j.frozen_native_write_claim->>'qualificationSha256',
-                    j.frozen_native_write_claim->>'rowManifestSha256'
-                FROM stage_import_jobs j JOIN stage_import_manifests m USING(import_id)
-                JOIN stage_frozen_joined_source_v v ON v.execution_id=j.frozen_native_write_claim->>'childExecutionId'
-                    AND v.fingerprint=m.commit_identity AND v.state='ACCEPTED'
-                JOIN stage_frozen_native_preparation_v b ON b.child_execution_id=v.execution_id
-                    AND b.tenant_id=j.tenant_id
-                JOIN write_commit_receipts r ON r.query_id=v.execution_id AND r.state='COMMITTED'
-                    AND r.tenant_id=j.tenant_id AND r.commit_fingerprint=v.fingerprint
-                    AND r.published_version=v.published_version AND r.manifest_sha256=v.manifest_sha256
-                WHERE j.import_id=? AND j.tenant_id=? AND j.manifest_sha256=? AND j.terminal='PUBLISHED'
-                    AND m.snapshot_version=v.published_version
-                    AND m.snapshot_manifest_sha256=encode(v.manifest_sha256,'hex')
-                    AND v.execution_id=? AND v.expected_rows=?
-                    AND (SELECT count(*) FROM managed_source_publications p WHERE p.execution_id=v.execution_id
-                        AND p.state='ACCEPTED')=1
-                    AND (SELECT count(*) FROM query_state_journal q WHERE q.query_id=v.execution_id
-                        AND q.state='QUEUED')=1
-                    AND EXISTS (SELECT 1 FROM query_state_journal q WHERE q.query_id=v.execution_id
-                        AND q.state='QUEUED' AND q.acceptance_receipt_json IS NOT NULL
-                        AND encode(sha256(convert_to(q.sql_text,'UTF8')),'hex')=?)
-                """)) {
-            statement.setObject(1, original.importId());
-            statement.setString(2, original.tenantId());
-            statement.setString(3, original.sha256());
-            statement.setString(4, intent.childExecutionId());
-            statement.setInt(5, intent.expectedRows());
-            statement.setString(6, intent.sqlSha256());
-            try (var row = statement.executeQuery()) {
-                assertThat(row.next()).as("expected one terminal write backed by the original Native receipt").isTrue();
-                var claim = new StageImportStore.FrozenNativeClaim(intent.childExecutionId(),
-                        row.getObject(10, UUID.class), row.getString(12), row.getString(5), row.getString(11),
-                        row.getString(6), UUID.fromString(row.getString(7)), UUID.fromString(row.getString(8)),
-                        row.getString(9));
-                var published = new Published(intent.childExecutionId(), row.getString(1), row.getLong(2),
-                        row.getString(3), claim, List.of());
-                assertThat(published.version()).isEqualTo(Math.addExact(intent.baseVersion(), 1));
-                assertThat(claim.rowManifestSha256()).isEqualTo(intent.rowManifestSha256());
-                assertThat(row.getString(4)).isNotBlank().isEqualTo(claim.physicalProjectionSha256());
-                assertThat(row.next()).isFalse();
-                return published;
-            }
-        }
-    }
-
-    private static void requireOriginalWorkerRead(java.sql.Connection connection, StageImportManifest manifest,
-            StageImportStore.FrozenNativeClaim claim) throws SQLException {
-        var issuance = FrozenReadIdentity.issue(manifest.importId(), manifest.sha256(), claim.rowManifestSha256());
-        assertThat(claim.readIssuanceId()).isEqualTo(issuance);
-        long bytes = manifest.sources().stream().mapToLong(StageImportManifest.Source::sizeBytes)
-                .reduce(0L, Math::addExact);
-        try (var statement = connection.prepareStatement("""
-                SELECT issued.worker_id, terminal.frozen_stage_read_bytes
-                FROM task_state_journal issued JOIN task_state_journal terminal
-                    ON terminal.query_id=issued.query_id AND terminal.task_id=issued.task_id
-                    AND terminal.worker_id=issued.worker_id AND terminal.coordinator_id=issued.coordinator_id
-                    AND terminal.owner_incarnation=issued.owner_incarnation
-                    AND terminal.owner_fencing_token=issued.owner_fencing_token
-                WHERE issued.event_id=? AND issued.query_id=? AND issued.task_id=? AND issued.state='SCHEDULED'
-                    AND terminal.event_id=? AND terminal.state='FINISHED'
-                """)) {
-            statement.setObject(1, issuance);
-            statement.setString(2, manifest.executionId());
-            statement.setString(3, FrozenReadIdentity.task(issuance));
-            statement.setObject(4, FrozenReadIdentity.result(issuance));
-            try (var row = statement.executeQuery()) {
-                assertThat(row.next()).as("durable completion of the original frozen FILE read").isTrue();
-                assertThat(row.getString(1)).isEqualTo(claim.workerId());
-                assertThat(row.getObject(2, Long.class)).isEqualTo(bytes);
-                assertThat(row.next()).isFalse();
-            }
-        }
-    }
-
-    private static List<RetainedSource> roots(java.sql.Connection connection, StageImportManifest original,
-            Published published) throws SQLException {
+    public static Published observePublished(Reader reader, UUID importId, String tenant, String principal)
+            throws IOException {
+        var row = reader.original(importId, tenant, principal);
+        var job = row.job();
+        var original = job.manifest().orElseThrow();
+        var claim = row.claim();
+        var intent = row.intent().write();
+        var child = StageImportRows.childExecutionId(importId);
+        assertThat(original.importId()).isEqualTo(importId);
+        assertThat(original.tenantId()).isEqualTo(tenant);
+        assertThat(original.principal()).isEqualTo(principal);
+        assertThat(original.publicationMode()).isEqualTo(org.pangrova.common.enums.StagePublicationMode.EXACT_VERSIONED);
+        assertThat(job.terminal()).contains(StageImportTerminal.PUBLISHED);
+        assertThat(row.state().manifest()).isEqualTo(original);
+        assertThat(row.state().writeBinding()).contains(intent);
+        assertThat(row.state().published()).contains(row.committed());
+        assertThat(row.accepted()).containsExactly(row.committed());
+        assertThat(row.committed().tableId()).isEqualTo(intent.destinationTableId());
+        assertThat(row.committed().manifestSha256()).isEqualTo(original.sha256());
+        assertThat(row.committed().snapshotVersion()).isEqualTo(Math.addExact(intent.baseVersion(), 1));
+        assertThat(intent.childExecutionId()).isEqualTo(child);
+        assertThat(claim.childExecutionId()).isEqualTo(child);
+        assertThat(claim.rowManifestSha256()).isEqualTo(intent.rowManifestSha256());
+        assertThat(claim.physicalProjectionSha256()).isEqualTo(row.observedProjectionSha256());
+        assertThat(claim.readIssuanceId())
+                .isEqualTo(FrozenReadIdentity.issue(importId, original.sha256(), claim.rowManifestSha256()));
+        var scheduled = row.scheduled();
+        assertThat(scheduled.event()).isEqualTo(claim.readIssuanceId());
+        assertThat(scheduled.execution()).isEqualTo(original.executionId());
+        assertThat(scheduled.task()).isEqualTo(FrozenReadIdentity.task(claim.readIssuanceId()));
+        assertThat(scheduled.worker()).isEqualTo(claim.workerId());
+        assertThat(scheduled.state()).isEqualTo("SCHEDULED");
+        assertThat(row.finished()).isEqualTo(new ReadRecord(FrozenReadIdentity.result(claim.readIssuanceId()),
+                scheduled.execution(), scheduled.task(), scheduled.worker(), scheduled.coordinator(),
+                scheduled.incarnation(), scheduled.fence(), "FINISHED"));
+        assertThat(row.read().issued()).isEqualTo(claim.readIssuanceId());
+        assertThat(row.read().rowManifestSha256()).isEqualTo(claim.rowManifestSha256());
+        assertThat(row.read().workerId()).isEqualTo(claim.workerId());
+        assertThat(row.read().bytes()).isEqualTo(original.sources().stream()
+                .mapToLong(StageImportManifest.Source::sizeBytes).reduce(0L, Math::addExact));
+        assertThat(row.admissions()).singleElement().satisfies(event -> {
+            assertThat(event.queryId()).isEqualTo(child);
+            assertThat(event.state()).isEqualTo("QUEUED");
+            assertThat(event.acceptance().principal()).isEqualTo(principal);
+            assertThat(event.acceptance().idempotencyKeyDigest()).isEqualTo(StageImportRows.idempotencyKeyDigest(importId));
+            assertThat(Sha256Digests.sha256Hex(event.sql())).isEqualTo(intent.sqlSha256());
+        });
         var roots = new ArrayList<RetainedSource>();
-        try (var statement = connection.prepareStatement("""
-                SELECT r.source_sha256,r.provider,r.scope_sha256,r.object_key,r.version_id,
-                    r.content_sha256,r.content_bytes, encode(sha256(convert_to((
-                        SELECT locator->>'uri' FROM jsonb_array_elements(b.exact_row_locators) AS locators(locator)
-                        WHERE locator->>'sourceSha256'=r.source_sha256
-                    ),'UTF8')),'hex')
-                FROM stage_published_exact_file_references r JOIN stage_import_write_bindings b USING(import_id)
-                WHERE r.import_id=? AND r.tenant_id=? AND r.snapshot_version=?
-                    AND r.fingerprint=? AND r.snapshot_manifest_sha256=? AND b.publication_mode='EXACT_VERSIONED'
-                ORDER BY r.source_sha256
-                """)) {
-            statement.setObject(1, original.importId());
-            statement.setString(2, original.tenantId());
-            statement.setLong(3, published.version());
-            statement.setString(4, published.fingerprint());
-            statement.setString(5, published.manifestSha256());
-            try (var row = statement.executeQuery()) {
-                while (row.next()) {
-                    // Keep the opaque capability URI out of all diagnostic output.
-                    String locatorSha256 = row.getString(8);
-                    assertThat(Sha256Digests.isSha256Hex(locatorSha256))
-                            .as("original frozen locator exists for this retained source").isTrue();
-                    roots.add(new RetainedSource(row.getString(1), row.getString(2), row.getString(3),
-                            row.getString(4), row.getString(5), row.getString(6), row.getLong(7), locatorSha256));
-                }
-            }
+        var locators = row.intent().rows().locators();
+        assertThat(locators).hasSize(intent.expectedRows());
+        assertThat(row.roster()).hasSize(original.sources().size()).hasSize(intent.expectedRows());
+        for (int i = 0; i < row.roster().size(); i++) {
+            var file = row.roster().get(i);
+            var selected = file.revision();
+            var reference = selected.revision();
+            var source = original.sources().get(i);
+            assertThat(file.importId()).isEqualTo(importId);
+            assertThat(file.childExecutionId()).isEqualTo(child);
+            assertThat(file.rowManifestSha256()).isEqualTo(intent.rowManifestSha256());
+            assertThat(file.manifestSha256()).isEqualTo(original.sha256());
+            assertThat(file.sourceSha256()).isEqualTo(source.sha256()).isEqualTo(locators.get(i).sourceSha256());
+            assertThat(reference.scopeSha256()).isEqualTo(original.backendSha256());
+            assertThat(reference.sizeBytes()).isEqualTo(source.sizeBytes());
+            String locator = Sha256Digests.sha256Hex(locators.get(i).uri());
+            assertThat(Sha256Digests.sha256Hex(file.locator().uri())).isEqualTo(locator);
+            roots.add(new RetainedSource(source.sha256(), reference.provider().name(), reference.scopeSha256(),
+                    reference.objectKey(), reference.versionId(), selected.object().checksum(),
+                    reference.sizeBytes(), locator));
         }
-        return roots;
+        roots.sort(java.util.Comparator.comparing(RetainedSource::sourceSha256));
+        return new Published(child, row.committed().commitFingerprint(), row.committed().snapshotVersion(),
+                row.committed().snapshotManifestSha256(), original.sha256(), claim, List.copyOf(roots));
     }
 }

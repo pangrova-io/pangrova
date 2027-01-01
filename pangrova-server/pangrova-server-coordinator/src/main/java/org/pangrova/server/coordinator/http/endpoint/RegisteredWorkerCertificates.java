@@ -2,6 +2,7 @@ package org.pangrova.server.coordinator.http.endpoint;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordination.api.membership.WorkerRegistrationIdentity;
+import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.persistence.coordination.api.membership.WorkerRegistry;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 
@@ -33,24 +34,42 @@ final class RegisteredWorkerCertificates implements Function<X509Certificate, Op
     }
 
     @Override public Optional<WorkerExecutionIdentity> apply(X509Certificate peer) {
-        return registration(peer).map(identity ->
+        return registration(peer, true).map(identity ->
                 new WorkerExecutionIdentity(identity.admissionDomainId(), identity.incarnationId()));
     }
 
     /** The same enrolled leaf and live heartbeat identify the complete registered process. */
     Optional<WorkerRegistrationIdentity> registration(X509Certificate peer) {
-        final String pin;
+        return registration(peer, false);
+    }
+
+    private Optional<WorkerRegistrationIdentity> registration(X509Certificate peer, boolean fileCustody) {
+        final byte[] leaf;
         try {
-            pin = Sha256Digests.sha256Hex(peer.getEncoded());
+            leaf = Sha256Digests.sha256().digest(peer.getEncoded());
         } catch (CertificateEncodingException invalid) {
             throw new IllegalArgumentException("Could not identify the authenticated Worker certificate", invalid);
         }
-        var expected = enrollment.get(pin);
+        var expected = enrollment.get(java.util.HexFormat.of().formatHex(leaf));
         if (expected == null) return Optional.empty();
+        var observed = workers.getWorker(expected.workerId());
         long now = System.currentTimeMillis();
-        return workers.getWorker(expected.workerId())
+        var current = observed
                 .filter(worker -> expected.equals(worker.registrationIdentity()))
                 .filter(worker -> worker.lastHeartbeatMs() > now - maxAgeMs && worker.lastHeartbeatMs() <= now)
                 .map(worker -> worker.registrationIdentity());
+        if (current.isEmpty() || !fileCustody || !(workers instanceof WorkerManager.ExternalWorkerRegistry)) {
+            return current;
+        }
+        if (!(workers instanceof FileCustodyPeerAuthority authority)) {
+            throw new jakarta.ws.rs.ServiceUnavailableException();
+        }
+        try {
+            return authority.verifyFileCustodyPeer(leaf, expected) ? current : Optional.empty();
+        } catch (IllegalStateException | io.grpc.StatusRuntimeException unavailable) {
+            throw new jakarta.ws.rs.ServiceUnavailableException(
+                    jakarta.ws.rs.core.Response.status(jakarta.ws.rs.core.Response.Status.SERVICE_UNAVAILABLE).build(),
+                    unavailable);
+        }
     }
 }

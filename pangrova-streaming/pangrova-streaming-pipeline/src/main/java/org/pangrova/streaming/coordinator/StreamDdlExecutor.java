@@ -213,16 +213,10 @@ public final class StreamDdlExecutor {
         StreamState state = loaded.get();
         verifyTenant(state, tenantId, "drop");
 
-        // Transition to DROPPING
-        StreamState dropping = state.withLifecycleState(StreamLifecycleState.DROPPING)
-                .toBuilder().epoch(Math.incrementExact(state.epoch())).build();
-        stateStore().saveStateIfEpoch(dropping, state.epoch());
-        LOG.info("event=stream_dropping stream={}", streamName);
-
-        // The guarded delete cascades to cached offsets in the same transaction.
-        // A separate name-only delete could erase a concurrently recreated stream's offsets.
-        if (!stateStore().delete(dropping)) {
-            throw new org.pangrova.common.exception.StaleEpochException(streamName, dropping.epoch());
+        // Compare and retire the observed incarnation in one operation. Publishing DROPPING
+        // separately would leave a visible half-transition if the SQL statement lost its owner.
+        if (!stateStore().delete(state)) {
+            throw new org.pangrova.common.exception.StaleEpochException(streamName, state.epoch());
         }
 
         LOG.info("event=stream_dropped stream={} tenant={}", streamName, tenantId);

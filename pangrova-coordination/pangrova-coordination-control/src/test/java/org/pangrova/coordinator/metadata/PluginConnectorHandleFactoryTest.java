@@ -138,10 +138,32 @@ class PluginConnectorHandleFactoryTest {
         MetadataBootstrapTest.InMemoryCatalogDeployments store = new MetadataBootstrapTest.InMemoryCatalogDeployments();
         store.saveCatalogDescriptor(connectorDescriptor("test_iceberg", "iceberg"));
 
-        MetadataBootstrap bootstrap = MetadataBootstrap.initialize(memoryTableStores(), store, new org.pangrova.coordinator.metadata.UnsupportedTableProjectionRepository(), new org.pangrova.coordinator.metadata.UnsupportedMetadataProjectionTransactions(), new org.pangrova.coordinator.metadata.UnsupportedMetadataSyncRepository(), factory);
+        MetadataBootstrap bootstrap = TestMetadataBootstrap.connector(memoryTableStores(), store, factory);
 
         assertThat(bootstrap.catalogRegistry().listCatalogNames()).contains("test_iceberg");
         bootstrap.shutdown();
+    }
+
+    @Test
+    void metaPublicationSealsInstalledConnectorBeforePublishingWithoutCreatingASecondCatalog() {
+        var store = new MetadataBootstrapTest.InMemoryCatalogDeployments();
+        var registry = new org.pangrova.metadata.catalog.registry.CatalogRegistry(memoryTableStores(), store,
+                factory, null, null);
+        try {
+            for (String provider : Set.of("iceberg", "paimon")) {
+                var original = connectorDescriptor("candidate_" + provider, provider);
+                var sealed = registry.sealInstalledConnectorForPublication(original);
+                assertThat(sealed.storageContract()).isNotNull();
+                assertThat(sealed).isEqualTo(original.withStorageContract(sealed.storageContract()));
+                assertThat(sealed.storageContract().provider()).isEqualTo(provider);
+                assertThat(store.getCatalogDescriptor(original.name())).isEmpty();
+            }
+            assertThatThrownBy(() -> registry.sealInstalledConnectorForPublication(
+                    connectorDescriptor("unknown", "nonexistent")))
+                    .isInstanceOf(CatalogProviderNotFoundException.class);
+        } finally {
+            registry.shutdown();
+        }
     }
 
     @Test

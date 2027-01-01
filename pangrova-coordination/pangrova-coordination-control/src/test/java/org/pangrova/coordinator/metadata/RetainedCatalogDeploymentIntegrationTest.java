@@ -7,7 +7,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.connector.api.metadata.Constraint;
@@ -25,27 +24,25 @@ import org.pangrova.planner.metadata.catalog.PlanningReadBindingResolver;
 import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.persistence.catalog.api.catalog.CatalogDeploymentRepository;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.testing.testkit.ContainerTestBase;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Real catalog repository plus cached plugin handle and SDK splits. No Dataset format qualification is implied. */
+/** Revisioned catalog plus cached plugin handle and SDK splits. No Dataset format qualification is implied. */
 class RetainedCatalogDeploymentIntegrationTest extends ContainerTestBase {
     @TempDir Path warehouse;
 
     @Test
     void exactSplitReadDoesNotTrustAStaleLocalDeployment() throws Exception {
-        verify(MigratedPostgres.create(), warehouse);
+        verify(warehouse);
     }
 
-    static void verify(DataSource db, Path warehouse) throws Exception {
-        var remote = new PostgresCatalogDeploymentRepository(db);
+    static void verify(Path warehouse) throws Exception {
+        var remote = new org.pangrova.coordinator.testinfra.TestCatalogDeployments();
         var gate = new ReadGate(remote);
-        try (var fixture = new ReadBindingSdkFixture(warehouse, db, gate)) {
+        try (var fixture = new ReadBindingSdkFixture(warehouse, gate)) {
             ReadBindingSdkFixture.write(fixture.create("retained"), 3);
             var registry = fixture.bootstrap.catalogRegistry();
             var captured = RetainedCatalogDeployment.open(registry, "bound", "tenant");
@@ -104,7 +101,7 @@ class RetainedCatalogDeploymentIntegrationTest extends ContainerTestBase {
         var keys = Map.of(a.qualifiedName(), firstGuard.snapshot(), b.qualifiedName(), otherGuard.snapshot());
         var guards = Map.of(a.qualifiedName(), firstGuard, b.qualifiedName(), otherGuard);
         var plannerSession = PlanningSnapshotSelectors.bind(fixture.session, keys);
-        var root = new MetadataSchemaBuilder(fixture.bootstrap.metadataService(), fixture.bootstrap.catalogRegistry())
+        var root = new MetadataSchemaBuilder(TestMetadataBootstrap.metadataService(fixture.bootstrap), fixture.bootstrap.catalogRegistry())
                 .buildRootSchema(plannerSession);
         var compiler = new SqlCompiler(new PangrovaPlanner(root, List.of("bound", "db")), new SubstraitConverter(),
                 new SubstraitPlanSerializer());
@@ -136,7 +133,7 @@ class RetainedCatalogDeploymentIntegrationTest extends ContainerTestBase {
         return new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName("bound", "db", table)), Constraint.EMPTY, selected.declaration().metadata().columns(), Optional.of(selected));
     }
 
-    /** All operations hit the real PG repository; only the instant of the peer's CAS is controlled. */
+    /** All readers share the same revision history. The fixture controls the peer’s publication time. */
     private static final class ReadGate implements CatalogDeploymentRepository {
         private final CatalogDeploymentRepository delegate;
         private Runnable rotation;

@@ -304,6 +304,19 @@ pub unsafe extern "C" fn lance_ffi_scan_partitions(
     out_page: *mut crate::ffi::storage::LanceCBuffer,
 ) -> i32 {
     crate::ffi::reader::ffi(-1, || {
+        // A null handle is a distinct, storage-free command, not a fallback provider.
+        // Ordinary scans retain the original 64 KiB bound even in official builds.
+        #[cfg(feature = "official-candidate")]
+        if storage.is_null() {
+            if request.is_null() || out_page.is_null() || request_len == 0
+                || request_len > crate::read::protected_manifest::MAX_WIRE {
+                return Err("Invalid protected manifest metadata envelope".into());
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(request, request_len) };
+            let page = crate::ffi::reader::runtime()?.block_on(crate::read::protected_manifest::enumerate(bytes))?;
+            unsafe { std::ptr::write(out_page, crate::ffi::storage::into_c_buffer(page)); }
+            return Ok(0);
+        }
         let storage = unsafe { storage.as_ref() }.ok_or("Dataset enumeration requires storage authority")?;
         if request.is_null() || request_len == 0 || request_len > 64 * 1024 || out_page.is_null() {
             return Err("Dataset partition enumeration requires bounded request and output".into());

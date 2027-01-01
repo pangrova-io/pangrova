@@ -106,6 +106,43 @@ class IndexBuildCancellationTest {
         }
     }
 
+    @Test
+    void interruptedDispatcherCannotAbandonAnotherQueuedBuild() throws Exception {
+        try (var harness = new Harness()) {
+            harness.builder.pauseBuilds();
+            var queued = harness.builder.submitBuildTask(descriptor(""), List.of(), null, null);
+            var dispatcher = new Thread(() -> {
+                Thread.currentThread().interrupt();
+                harness.builder.resumePendingBuilds();
+            });
+            dispatcher.start();
+            dispatcher.join(5000);
+            assertThat(dispatcher.isAlive()).isFalse();
+            assertThat(queued.get(5, TimeUnit.SECONDS).isFullySuccessful()).isTrue();
+        }
+    }
+
+    @RepeatedTest(20)
+    void resumeRacingQueuedCancellationSettlesTheFutureAndReturnsCapacity() throws Exception {
+        try (var harness = new Harness()) {
+            harness.builder.pauseBuilds();
+            var queued = harness.builder.submitBuildTask(descriptor(""), List.of(), null, null);
+            var barrier = new CyclicBarrier(2);
+            var resumed = harness.executor.submit(() -> {
+                barrier.await(5, TimeUnit.SECONDS);
+                harness.builder.resumePendingBuilds();
+                return null;
+            });
+            barrier.await(5, TimeUnit.SECONDS);
+            harness.builder.cancelBuild("index-1");
+            resumed.get(5, TimeUnit.SECONDS);
+            assertThat(queued.get(5, TimeUnit.SECONDS).outcome())
+                    .isIn(IndexBuildOutcome.COMPLETED, IndexBuildOutcome.CANCELLED);
+            assertThat(harness.builder.submitBuildTask(descriptor(""), List.of(), null, null)
+                    .get(5, TimeUnit.SECONDS).isFullySuccessful()).isTrue();
+        }
+    }
+
     @RepeatedTest(20)
     void closeRacingSubmissionLeavesNoUnfinishedPausedFuture() throws Exception {
         try (var harness = new Harness()) {

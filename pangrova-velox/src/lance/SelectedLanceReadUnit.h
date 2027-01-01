@@ -1,4 +1,5 @@
 #pragma once
+#include "lance/LanceSqlReadPurpose.h"
 
 #include <memory>
 #include <stdexcept>
@@ -6,8 +7,10 @@
 #include <utility>
 #include <type_traits>
 #include <variant>
+#include <unordered_set>
 
 #include "engine/resource/FileContentIdentity.h"
+#include "engine/resource/s3/S3ExactObjectSession.h"
 #include "engine/resource/ScopedSourceReaderFactory.h"
 #include "lance/LanceRetainedS3Reader.h"
 #include "lance/LanceSelectedReadOwners.h"
@@ -66,6 +69,7 @@ struct SelectedLanceReadUnit final {
     const auto& id = observed() ? observed()->registration_id() : accepted().table_id();
     const auto prefix = id + ":" + std::to_string(version()) + ":";
     if (const auto* partition = std::get_if<Partition>(&selection)) {
+      if (hasSqlRead(*partition)) return visitSqlRead(*partition,[](const auto& p){return p.physical_id();});
       return prefix + std::to_string(partition->partition_id());
     }
     resource::FileContentDigest digest;
@@ -104,6 +108,38 @@ struct SelectedLanceReadUnit final {
       Partition partition, std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage,
       std::shared_ptr<const LanceStorageContext> authority) {
     return fromRetainedS3(std::move(partition), std::move(storage), std::move(authority));
+  }
+
+  // Original read-only provider capability, limited to the immutable receipts
+  // authenticated by this task's enrolled Worker. Never hands the connector
+  // a general S3 reader or a current-key callback.
+  static std::shared_ptr<const SelectedLanceReadUnit> fromProtectedS3(Partition partition,
+      std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage) {
+    return visitSqlRead(partition,[&](const auto& proof){
+    const auto& head = partition.accepted_snapshot();
+    if (!storage || !storage->has_s3() || storage->has_oss() || sqlReadPin(partition).size() != 125 || !partition.has_accepted_snapshot() ||
+        partition.has_external_lance() || partition.has_exact_read_receipts() || proof.original_data_size() < 1 ||
+        proof.original_data_size() > 256 || proof.dataset_uri() != head.dataset_uri() ||
+        proof.exact_revision_scope_sha256() != head.exact_revision_scope_sha256() ||
+        storage->tenant_id() != head.tenant_id() || storage->catalog().SerializeAsString() != head.catalog().SerializeAsString()) {
+      throw std::invalid_argument("Protected read lacks its original immutable provider and selection");
+    }
+    const std::string root = head.dataset_uri();
+    auto session = std::make_shared<const resource::S3ExactObjectSession>(*storage, head.catalog(), root,
+        head.exact_revision_scope_sha256(), head.tenant_id(), root + "/" + proof.original_manifest().relative_path());
+    auto roster = std::make_shared<std::unordered_set<std::string>>();
+    roster->insert(proof.original_manifest().SerializeAsString());
+    for (const auto& r : proof.original_data()) {
+      if (!r.relative_path().starts_with("data/") || !r.relative_path().ends_with(".lance") ||
+          !roster->insert(r.SerializeAsString()).second) throw std::invalid_argument("Different original scalar DATA member");
+    }
+    auto factory = [root, session, roster](const protocol::v2::LanceReadObjectReceipt& r) {
+      if (!roster->contains(r.SerializeAsString())) throw std::invalid_argument("Unselected original DATA member");
+      return session->openVersion(root + "/" + r.relative_path(), r.revision());
+    };
+    return std::make_shared<const SelectedLanceReadUnit>(
+        SelectedLanceReadUnit{std::move(partition), std::move(storage), std::move(factory)});
+    });
   }
 
   static std::shared_ptr<const SelectedLanceReadUnit> fromOriginalOss(
@@ -161,6 +197,9 @@ struct SelectedLanceReadUnit final {
         return value.has_stage() && value.stage().has_accepted_base()
             && value.stage().has_staged_fragment() && value.has_manifest()
             && value.has_physical_cohort_sha256() && value.members_size() > 0;
+      } else if constexpr (std::is_same_v<std::decay_t<decltype(value)>, Partition>) {
+        return value.has_accepted_snapshot() && (value.has_exact_read_receipts() ||
+            (hasSqlRead(value) && sqlReadPin(value).size() == 125));
       } else {
         return value.has_accepted_snapshot() && value.has_exact_read_receipts();
       }
@@ -180,7 +219,8 @@ struct SelectedLanceReadUnit final {
   static std::shared_ptr<const SelectedLanceReadUnit> fromRetainedS3(
       Selection selection, std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage,
       std::shared_ptr<const LanceStorageContext> authority) {
-    if (!storage || !authority || !storage->has_s3() || !originalReceipts(selection)) {
+    if (!storage || !authority || !storage->has_s3() || !originalReceipts(selection) ||
+        (std::holds_alternative<Partition>(selection) && hasSqlRead(std::get<Partition>(selection)))) {
       throw std::invalid_argument("Selected source requires its original resolved Worker-local S3 authority");
     }
     auto accepted = originalSnapshot(selection);

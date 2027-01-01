@@ -58,6 +58,17 @@ public final class SourceSnapshotCodec {
         return decodeOriginal(reference, catalog);
     }
 
+    /** Decode an extent append parent bound to the current deployment and its exact storage scope. */
+    public static AcceptedSourceSnapshot decodeCurrentExtent(AcceptedSourceSnapshotRef reference,
+            CatalogExecutionBinding catalog) {
+        var parent = decodeExtent(reference, catalog);
+        LanceBlobExtentProfile.sourceScope(parent);
+        if (!encodeExtent(parent, catalog).equals(reference)) {
+            throw new IllegalArgumentException("Noncanonical accepted extent parent");
+        }
+        return parent;
+    }
+
     private static AcceptedSourceSnapshot decodeOriginal(AcceptedSourceSnapshotRef reference,
             CatalogExecutionBinding catalog) {
         requireCatalog(catalog);

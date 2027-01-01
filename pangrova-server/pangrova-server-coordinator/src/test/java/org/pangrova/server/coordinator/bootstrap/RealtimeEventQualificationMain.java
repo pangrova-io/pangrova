@@ -22,7 +22,7 @@ public final class RealtimeEventQualificationMain {
     private RealtimeEventQualificationMain() {}
 
     public record Preflight(String coordinator, String worker, String nativeLibrary, String roles,
-            String inventory) {}
+            String inventory, String conditionalEndpoint) {}
 
     public static void main(String[] args) throws Exception {
         var properties = ServerConfigurationLoader.load(args, "coordinator.yml");
@@ -47,7 +47,10 @@ public final class RealtimeEventQualificationMain {
         var roles = new TrustedRealtimeEventRelease.Roles(Optional.of(coordinator),
                 Optional.of(new WorkerRealtimeEventInitializer.Qualification(
                         coordinator, Map.of(StorageType.S3, evidence), inventory)),
-                Optional.of(new WorkerRealtimeEventPublisher.Qualification(coordinator, evidence, inventory)));
+                Optional.of(new WorkerRealtimeEventPublisher.Qualification(coordinator, evidence, inventory)),
+                Optional.of(() -> new org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider(
+                        software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider.create(),
+                        java.util.Set.of(), java.util.Set.of(probe.conditionalEndpoint()))));
         var bootstrap = new CoordinatorBootstrap(config,
                 Path.of(properties.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)), null, null, null,
                 new CoordinatorQueryReleasePolicies(Optional.empty(), Optional.empty(), Optional.empty(), roles));

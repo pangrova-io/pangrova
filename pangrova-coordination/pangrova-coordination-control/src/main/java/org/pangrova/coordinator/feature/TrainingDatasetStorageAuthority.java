@@ -4,9 +4,6 @@ import org.pangrova.ai.control.feature.DatasetTypedMaterializedQualification.Ind
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
-import org.pangrova.connector.api.metadata.table.QualifiedTableName;
-import org.pangrova.connector.api.session.ConnectorSession;
-import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.CatalogArtifactProfileReference;
 import org.pangrova.common.enums.StorageType;
@@ -35,23 +32,18 @@ import java.util.Optional;
 final class TrainingDatasetStorageAuthority {
     private TrainingDatasetStorageAuthority() {}
 
-    static ArtifactStorageAuthority bind(CatalogRegistry catalogs, QualifiedTableName source,
-            ConnectorSession actor, String generationRoot) {
-        return bind(catalogs, source, actor, generationRoot, false);
-    }
-
-    /** OSS is a distinct explicit qualification of the private retained materialization vector. */
-    static ArtifactStorageAuthority bind(CatalogRegistry catalogs, QualifiedTableName source,
-            ConnectorSession actor, String generationRoot, boolean privateMaterialized) {
-        var handle = catalogs.getCatalog(source.catalog());
-        var descriptor = handle.getDescriptor();
+    /** Validate the original serving deployment selected for this retained source. */
+    static void validateSource(TrainingDatasetSourceRetention.SourceContext source, String generationRoot) {
+        var deployment = source.deployment();
+        var descriptor = deployment.serving().getDescriptor();
+        var actor = source.connector();
         String tenant = actor.getProperties().get("tenant_id");
-        if (handle.getState() != CatalogState.ACTIVE || !actor.getCatalog().orElse("").equals(descriptor.name())
-                || tenant == null || tenant.isBlank()
+        if (!source.selector().name().catalog().equals(descriptor.name())
+                || !actor.getCatalog().orElse("").equals(descriptor.name()) || tenant == null || tenant.isBlank()
                 || (!descriptor.allowedTenants().isEmpty() && !descriptor.allowedTenants().contains(tenant))) {
             throw new AccessDeniedException("Training Dataset storage requires an active tenant-authorized catalog");
         }
-        return bindDescriptor(descriptor, generationRoot, privateMaterialized);
+        bindDeployment(deployment, generationRoot, false);
     }
 
     /** Artifact destination has its own current tenant-authorized serving deployment, not a source scan lease. */

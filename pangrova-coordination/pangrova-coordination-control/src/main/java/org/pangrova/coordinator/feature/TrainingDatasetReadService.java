@@ -61,6 +61,8 @@ import org.pangrova.query.lifecycle.QueryDispatchOutcome;
 import org.pangrova.query.lifecycle.QueryExecutionPort;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.query.runtime.QueryManager;
+import org.pangrova.query.runtime.QueryManager.RetainedHistoryAction;
+import org.pangrova.security.api.authentication.ForegroundAuthenticationProof;
 import org.pangrova.scheduler.placement.WorkerCapabilityMatcher;
 import org.pangrova.scheduler.api.exception.NoAvailableWorkerException;
 
@@ -89,11 +91,20 @@ import java.util.function.Predicate;
 public final class TrainingDatasetReadService {
     private final TrainingDatasetStatementService statements;
     private final ReadSubmitter submitRead;
+    private final AuthenticatedFlightSubmitter authenticatedFlight;
+    private final AuthenticatedFlightSubmitter authenticatedSnapshot;
+    @FunctionalInterface private interface AuthenticatedFlightSubmitter {
+        CompletionStage<QuerySubmissionResult> submit(String read,QuerySession session,QueryAcceptanceRequest request,
+                org.pangrova.security.api.authentication.ForegroundAuthenticationProof proof,QueryExecutionPort.AdmittedRead callback);
+    }
+    public record FlightAcceptance(QueryAcceptanceRequest request,org.pangrova.security.api.authentication.ForegroundAuthenticationProof proof) {}
+    public boolean requiresOriginalFlightAcceptance(){return originalDatasetBlob!=null;}
     private final MetadataSubmitter submitMetadataWrite;
-    private final AcceptedWriteSubmitter submitAcceptedWrite;
+    private final HistorySubmitter submitHistory;
     private final Consumer<String> cancelRead;
     private final SnapshotDispatcher dispatchSnapshot;
     private final Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> nativeReadReceipts;
+    private final Function<CatalogDescriptor, Optional<RealtimeEventHistoryAuthority.ReadPlanner>> retainedHistory;
     private final java.util.function.Predicate<String> queryRetired;
     private final Function<String, QueryOperation> enterReadOperation;
     private final BiFunction<String, String, CoordinatorTaskTracker.IssuedTask> enteredHistoryReadTarget;
@@ -111,8 +122,27 @@ public final class TrainingDatasetReadService {
     private final Optional<BlobFlightRole> blobFlightRole;
     private final Optional<BlobFlightRole> ossBlobFlightRole;
     private final Optional<OssBlobRestRole> ossBlobRestRole;
-    private final Function<String, Optional<org.pangrova.persistence.query.api.commit.WriteCommitReceipt>>
-            originalHistoryReceipts;
+    private final HistoryReceipts originalHistoryReceipts;
+    /** Typed concrete Dataset ownership, distinct from a primary SQL read or writer. */
+    public interface OriginalDatasetBlob {
+        void bindFlight(QueryStateMachine state,org.pangrova.connector.api.session.ConnectorSession session,
+                org.pangrova.metadata.api.catalog.CatalogDescriptor descriptor,org.pangrova.connector.api.metadata.table.QualifiedTableName table,
+                org.pangrova.connector.api.metadata.AcceptedSourceSnapshot original,ReadRequest lease,
+                org.pangrova.protocol.v2.RetainedBlobReadDetail detail,
+                org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker worker,String releaseSha256);
+        org.pangrova.coordinator.metadata.WorkerNativeDatasetControl.OriginalExtentReader open(
+                QueryStateMachine state,org.pangrova.connector.api.session.ConnectorSession session,
+                org.pangrova.metadata.api.catalog.CatalogDescriptor descriptor,
+                org.pangrova.connector.api.metadata.table.QualifiedTableName table,
+                org.pangrova.connector.api.metadata.AcceptedSourceSnapshot original,ReadRequest lease,
+                String field,java.util.OptionalInt fieldId,org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker worker,boolean preparing);
+    }
+    private volatile OriginalDatasetBlob originalDatasetBlob;
+    public synchronized void bindOriginalDatasetBlob(OriginalDatasetBlob authority){
+        if(originalDatasetBlob!=null)throw new IllegalStateException("Dataset Blob reader already installed");
+        originalDatasetBlob=Objects.requireNonNull(authority);
+    }
+
     private final ConcurrentSkipListMap<String, PendingRead> localReads = new ConcurrentSkipListMap<>();
     private final TrainingDatasetReadReconciler readReconciler = new TrainingDatasetReadReconciler();
 
@@ -124,9 +154,10 @@ public final class TrainingDatasetReadService {
     }
 
     @FunctionalInterface
-    private interface AcceptedWriteSubmitter {
-        CompletionStage<QuerySubmissionResult> submit(String queryId, String label, QuerySession session,
-                QueryAcceptanceRequest acceptance, QueryExecutionPort.AdmittedWrite operation);
+    private interface HistorySubmitter {
+        CompletionStage<QuerySubmissionResult> submit(RetainedHistoryAction action, QuerySession session,
+                QueryAcceptanceRequest acceptance, ForegroundAuthenticationProof proof,
+                QueryExecutionPort.AdmittedOperation operation);
     }
 
     @FunctionalInterface
@@ -218,7 +249,7 @@ public final class TrainingDatasetReadService {
             QueryDispatcher execution, CoordinatorTaskTracker tracker,
             Consumer<List<TaskStateEvent>> journal, Duration timeout, Clock clock) {
         this(statements, queries, execution, tracker, journal, timeout, clock, Optional.empty(),
-                ignored -> Optional.empty());
+                (session, table, id) -> Optional.empty());
     }
 
     /** The original deployment supplies independently verified history acceptance and its journal owner. */
@@ -226,8 +257,7 @@ public final class TrainingDatasetReadService {
             QueryDispatcher execution, CoordinatorTaskTracker tracker,
             Consumer<List<TaskStateEvent>> journal, Duration timeout, Clock clock,
             Optional<HistoryReadRole> historyRole,
-            Function<String, Optional<org.pangrova.persistence.query.api.commit.WriteCommitReceipt>>
-                    originalHistoryReceipts) {
+            HistoryReceipts originalHistoryReceipts) {
         this(statements, queries, execution, tracker, journal, timeout, clock, historyRole, originalHistoryReceipts,
                 Optional.empty());
     }
@@ -237,8 +267,7 @@ public final class TrainingDatasetReadService {
             QueryDispatcher execution, CoordinatorTaskTracker tracker,
             Consumer<List<TaskStateEvent>> journal, Duration timeout, Clock clock,
             Optional<HistoryReadRole> historyRole,
-            Function<String, Optional<org.pangrova.persistence.query.api.commit.WriteCommitReceipt>>
-                    originalHistoryReceipts, Optional<BlobFlightRole> blobFlightRole) {
+            HistoryReceipts originalHistoryReceipts, Optional<BlobFlightRole> blobFlightRole) {
         this(statements, queries, execution, tracker, journal, timeout, clock, historyRole,
                 originalHistoryReceipts, blobFlightRole, Optional.empty(), Optional.empty());
     }
@@ -248,8 +277,7 @@ public final class TrainingDatasetReadService {
             QueryDispatcher execution, CoordinatorTaskTracker tracker,
             Consumer<List<TaskStateEvent>> journal, Duration timeout, Clock clock,
             Optional<HistoryReadRole> historyRole,
-            Function<String, Optional<org.pangrova.persistence.query.api.commit.WriteCommitReceipt>>
-                    originalHistoryReceipts, Optional<BlobFlightRole> blobFlightRole,
+            HistoryReceipts originalHistoryReceipts, Optional<BlobFlightRole> blobFlightRole,
             Optional<OssBlobRestRole> ossBlobRestRole, Optional<BlobFlightRole> ossBlobFlightRole) {
         this.blobFlightRole = Objects.requireNonNull(blobFlightRole);
         this.ossBlobRestRole = Objects.requireNonNull(ossBlobRestRole);
@@ -272,12 +300,15 @@ public final class TrainingDatasetReadService {
         // mutable query, execution or task managers. Method handles capture the
         // exact owner instances; cancellation is intent, never drain proof.
         submitRead = queryOwner::submitAdmittedRead;
-        submitAcceptedWrite = queryOwner::submitAcceptedWrite;
+        authenticatedFlight=queryOwner::submitAuthenticatedDatasetFlight;
+        authenticatedSnapshot = queryOwner::submitAuthenticatedDatasetSnapshot;
+        submitHistory = queryOwner::submitAuthenticatedHistory;
         submitMetadataWrite = (id, label, session, operation) ->
                 queryOwner.submitAdmittedWrite(id, label, session, operation::dispatch);
         cancelRead = queryOwner::cancelQuery;
         dispatchSnapshot = executionOwner::dispatchAsync;
         nativeReadReceipts = executionOwner::nativeReadReceipts;
+        retainedHistory = executionOwner::realtimeHistory;
         queryRetired = executionOwner::isQueryRetired;
         enterReadOperation = taskOwner::enterQueryOperation;
         enteredHistoryReadTarget = taskOwner::enteredHistoryReadTarget;
@@ -332,6 +363,17 @@ public final class TrainingDatasetReadService {
         return historyRole.map(ignored -> new RetainedHistoryAccess());
     }
 
+    /** Only a committed REALTIME publication can provide this projection. */
+    public record HistoryReceipt(String tenantId, org.pangrova.connector.api.metadata.table.QualifiedTableName table,
+            long baseSnapshotId, org.pangrova.persistence.query.api.commit.CdcWriteCheckpoint checkpoint) {}
+
+    /** The caller has authorized this exact source before asking for the original execution. */
+    @FunctionalInterface
+    public interface HistoryReceipts {
+        Optional<HistoryReceipt> original(QuerySession caller,
+                org.pangrova.connector.api.metadata.table.QualifiedTableName table, String executionId);
+    }
+
     /** Minimal authorized selector for an original event batch, without broker or storage internals. */
     public record CommittedBatch(String executionId, long baseSnapshotId) {}
 
@@ -339,60 +381,126 @@ public final class TrainingDatasetReadService {
     public record CommittedProgress(CommittedBatch batch, long committedRows, long committedStages,
             long committedBytes, long baseVersion, long baseRowCount) {}
 
+    /** The transport supplies its original authentication and a signer for the actual execution ID. */
+    public record HistoryRequest(ForegroundAuthenticationProof proof,
+            BiFunction<String, String, QueryAcceptanceRequest> issue) {
+        public HistoryRequest {
+            Objects.requireNonNull(proof, "proof");
+            Objects.requireNonNull(issue, "issue");
+        }
+
+        private QueryAcceptanceRequest bind(QuerySession session, String fingerprint, boolean explicit) {
+            String principal = session.userIdentity().principal();
+            var request = issue.apply(session.queryId(), fingerprint);
+            if (!proof.identity().equals(session.userIdentity()) || !principal.equals(request.principal())
+                    || request.explicitKey() != explicit || !fingerprint.equals(request.requestFingerprint())) {
+                throw new SecurityException("Changed authenticated Dataset history request");
+            }
+            proof.bindRequest(new ForegroundAuthenticationProof.ForegroundQueryRequest(
+                    session.queryId(), principal, Optional.empty(), fingerprint));
+            return request;
+        }
+    }
+
+    static String historyFingerprint(RetainedHistoryAction action, Key key, String manifest) {
+        if (!Sha256Digests.isSha256Hex(manifest)
+                || (action == RetainedHistoryAction.ENROLL) != manifest.equals("0".repeat(64))) {
+            throw new IllegalArgumentException("Expected exactly one retained history selector");
+        }
+        var id = key.id();
+        var digest = Sha256Digests.sha256();
+        digest.update((byte) 0xfe);
+        String domain = switch (action) {
+            case ENROLL -> "retained-enroll-v1";
+            case MERGE -> "retained-merge-v1";
+            case STAGE -> "retained-stage-v1";
+            case SUCCESSOR -> "retained-successor-v1";
+        };
+        for (String field : List.of(domain, id.tenantId(), id.catalogName(), id.schemaName(), id.datasetName(),
+                Long.toString(key.version()), manifest)) {
+            Sha256Digests.updateUtf8Frame(digest, field);
+        }
+        return java.util.HexFormat.of().formatHex(digest.digest());
+    }
+
+    public static String mergeRequestFingerprint(Key key, String manifest) {
+        return historyFingerprint(RetainedHistoryAction.MERGE, key, manifest);
+    }
+
+    private MetadataSubmitter metadataHistory(RetainedHistoryAction action, Key key, String manifest,
+            HistoryRequest request, boolean explicit) {
+        String fingerprint = historyFingerprint(action, key, manifest);
+        return (id, label, session, operation) -> {
+            requireSnapshotIdentity(key, manifest, session);
+            if (!session.queryId().equals(id) || !action.label().equals(label)) {
+                throw new IllegalArgumentException("Changed history admission");
+            }
+            QueryExecutionPort.AdmittedOperation typed = switch (action) {
+                case ENROLL, MERGE -> (QueryExecutionPort.AdmittedWrite) operation::dispatch;
+                case SUCCESSOR -> (QueryExecutionPort.AdmittedRead) operation::dispatch;
+                case STAGE -> throw new IllegalArgumentException("Stage requires a stream");
+            };
+            return submitHistory.submit(action, session, request.bind(session, fingerprint, explicit),
+                    request.proof(), typed);
+        };
+    }
+
     public final class RetainedHistoryAccess {
-        private static final String MERGE_LABEL = "REALTIME MERGE RETAINED BASE";
 
         private RetainedHistoryAccess() {}
 
         /** Authorize before the journal query and verify every receipt before returning any selector. */
         public List<CommittedBatch> committedBatches(QuerySession caller,
                 org.pangrova.connector.api.metadata.table.QualifiedTableName table, String stream, String epoch,
+                HistoryReceipts selected,
                 Supplier<List<org.pangrova.persistence.query.api.commit.CdcWriteCheckpoint>> lookup) {
             return CommittedEventHistory.authorizedMetadata(() -> statements.authorizeHistorySource(caller, table),
-                    () -> CommittedEventHistory.verify(caller, table, stream, epoch, lookup.get(),
-                            originalHistoryReceipts));
+                    () -> CommittedEventHistory.verify(caller, table, stream, epoch, lookup.get(), selected));
         }
 
         /** Exact journal evidence stays inside the same authorization boundary as ordinary head discovery. */
         public Optional<CommittedProgress> committedProgress(QuerySession caller,
                 org.pangrova.connector.api.metadata.table.QualifiedTableName table, String stream, String epoch,
-                Supplier<Optional<CdcEventProgress>> lookup) {
+                HistoryReceipts selected, Supplier<Optional<CdcEventProgress>> lookup) {
             return CommittedEventHistory.authorizedMetadata(() -> statements.authorizeHistorySource(caller, table),
                     () -> lookup.get().flatMap(progress -> CommittedEventHistory.progress(
-                            caller, table, stream, epoch, progress, originalHistoryReceipts)));
+                            caller, table, stream, epoch, progress, selected)));
         }
 
         public CompletionStage<TrainingDatasetLifecycleStore.Version> enroll(
                 org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement statement, QuerySession caller,
-                String originalCommitExecutionId) {
-            return enrollRetainedRealtimeHistory(statement, caller, originalCommitExecutionId);
+                String originalCommitExecutionId, HistoryRequest request) {
+            return enrollRetainedRealtimeHistory(statement, caller, originalCommitExecutionId, request);
         }
 
         /** Explicit mutation. A normal history read never changes the live source. */
-        public CompletionStage<HistoryBaseMerge> mergeBase(Key key, String manifestSha256, QuerySession caller) {
+        public CompletionStage<HistoryBaseMerge> mergeBase(Key key, String manifestSha256, QuerySession caller,
+                HistoryRequest request) {
             var role = requireHistoryRole();
-            return runAdmittedDatasetOperation(caller, MERGE_LABEL, submitMetadataWrite,
+            return runAdmittedDatasetOperation(caller, RetainedHistoryAction.MERGE.label(),
+                    metadataHistory(RetainedHistoryAction.MERGE, key, manifestSha256, request, false),
                     (session, state) -> mergeOriginalHistory(key, manifestSha256, session, state, role));
         }
 
         /** Explicit one-shot submission. Only the original authenticated query may execute the mutation. */
         public CompletionStage<QuerySubmissionResult> submitMergeBase(Key key, String manifestSha256,
-                QuerySession caller, QueryAcceptanceRequest request) {
+                QuerySession caller, HistoryRequest request) {
             var role = requireHistoryRole();
             statements.preflightHistoryMerge(key, caller, manifestSha256);
-            return submitAcceptedWrite.submit(caller.queryId(), MERGE_LABEL, caller, request,
-                    (state, session) -> dispatchMetadataOperation(state, session,
-                            () -> mergeOriginalHistory(key, manifestSha256, session, state, role)));
+            return metadataHistory(RetainedHistoryAction.MERGE, key, manifestSha256, request, true)
+                    .submit(caller.queryId(), RetainedHistoryAction.MERGE.label(), caller,
+                            (state, session) -> dispatchMetadataOperation(state, session,
+                                    () -> mergeOriginalHistory(key, manifestSha256, session, state, role)));
         }
 
         public CompletionStage<OpenedRealtimeHistoryStage> openStage(Key key, String manifestSha256,
-                Optional<DatasetPhysicalSplitPlan.Checkpoint> from, QuerySession caller) {
-            return openRetainedRealtimeHistoryStage(key, manifestSha256, from, caller);
+                Optional<DatasetPhysicalSplitPlan.Checkpoint> from, QuerySession caller, HistoryRequest request) {
+            return openRetainedRealtimeHistoryStage(key, manifestSha256, from, caller, request);
         }
 
         public CompletionStage<PhysicalMember> nextStage(Key key, String manifestSha256,
-                DatasetPhysicalSplitPlan.Checkpoint completed, QuerySession caller) {
-            return discoverRetainedRealtimeHistoryNext(key, manifestSha256, completed, caller);
+                DatasetPhysicalSplitPlan.Checkpoint completed, QuerySession caller, HistoryRequest request) {
+            return discoverRetainedRealtimeHistoryNext(key, manifestSha256, completed, caller, request);
         }
 
         public void close(String readId, QuerySession caller) {
@@ -597,12 +705,29 @@ public final class TrainingDatasetReadService {
                                  long admissionDeadlineEpochMs) { }
 
     /** Opens an admitted ordinary SQL query against the exact retained source. */
-    public CompletionStage<OpenedSnapshot> openSnapshot(Key key, String manifestSha256, QuerySession caller) {
+    public CompletionStage<OpenedSnapshot> openSnapshot(Key key, String manifestSha256, QuerySession caller,
+            Function<String, FlightAcceptance> authenticatedRequest) {
+        Objects.requireNonNull(authenticatedRequest, "authenticatedRequest");
+        String original = snapshotRequestFingerprint(key, manifestSha256);
         return openRetainedSnapshot(key, manifestSha256, caller, "DATASET SNAPSHOT READ",
+                session -> statements.snapshotRead(key, session, manifestSha256),
                 (state, read, request) -> TrainingDatasetStatementService.ossTensorSnapshot(read)
                         ? dispatchOssTensorSnapshot(state, read, request)
                         : dispatchSnapshot.dispatch(state, read.sql(), read.session()),
-                (result, request) -> result);
+                (result, request) -> result, Optional.empty(), (id, label, session, callback) -> {
+                    var issued = authenticatedRequest.apply(id);
+                    if (!original.equals(issued.request().requestFingerprint())) {
+                        throw new SecurityException("Changed authenticated Dataset snapshot");
+                    }
+                    return authenticatedSnapshot.submit(id, session, issued.request(), issued.proof(), callback);
+                }, true);
+    }
+
+    /** Identity of this endpoint, not of Blob, an ordinary SQL statement or an arbitrary manifest. */
+    public static String snapshotRequestFingerprint(Key key, String manifestSha256) {
+        var id = key.id();
+        return org.pangrova.protocol.catalog.DatasetSnapshotRequest.fingerprint(id.tenantId(),
+                id.catalogName(), id.schemaName(), id.datasetName(), key.version(), manifestSha256);
     }
 
     /** Exact immutable page identity. This is an execution receipt, not an application checkpoint. */
@@ -849,6 +974,12 @@ public final class TrainingDatasetReadService {
     /** Uses the exact original Dataset read lifetime; REST readiness does not advertise this result path. */
     public CompletionStage<OpenedSnapshot> openPublicBlobFlight(Key key, String manifestSha256,
             NativeDatasetReadReceiptPort.BlobWindow window, QuerySession caller) {
+        return openPublicBlobFlight(key,manifestSha256,window,caller,null);
+    }
+
+    public CompletionStage<OpenedSnapshot> openPublicBlobFlight(Key key,String manifestSha256,NativeDatasetReadReceiptPort.BlobWindow window,
+            QuerySession caller,java.util.function.Function<String,FlightAcceptance> endpoint) {
+        if (requiresOriginalFlightAcceptance() && endpoint==null)throw new SecurityException("Missing authenticated Dataset Flight request");
         if (!publicBlobFlightEnabled()) {
             throw new IllegalStateException("Public Dataset Blob Flight is not independently qualified");
         }
@@ -857,7 +988,13 @@ public final class TrainingDatasetReadService {
                         ? statements.publicOssBlobSnapshotRead(key, session, manifestSha256)
                         : statements.snapshotRead(key, session, manifestSha256),
                 (state, read, lease) -> dispatchRetainedBlobFlight(state, read, lease, window),
-                (opened, request) -> opened);
+                (opened, request) -> opened, Optional.of(window.column()),endpoint==null?submitRead:(id,label,session,callback)->{
+                    var a=endpoint.apply(id);var identity=key.id();
+                    var fingerprint=org.pangrova.protocol.catalog.DatasetBlobFlightTask.request(identity.tenantId(),identity.catalogName(),identity.schemaName(),
+                            identity.datasetName(),key.version(),com.google.protobuf.ByteString.fromHex(manifestSha256),window.column(),window.rowId(),window.offset(),window.length());
+                    if(!java.util.HexFormat.of().formatHex(fingerprint.toByteArray()).equals(a.request().requestFingerprint()))throw new SecurityException("Changed Flight request");
+                    return authenticatedFlight.submit(id,session,a.request(),a.proof(),callback);
+                });
     }
 
     private CompletionStage<QueryDispatchOutcome> dispatchRetainedBlobFlight(QueryStateMachine state,
@@ -896,20 +1033,31 @@ public final class TrainingDatasetReadService {
         var target = new org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker(
                 worker.workerId(), incarnation.admissionDomainId(), incarnation.incarnationId(),
                 release.nativeInventorySha256());
-        var port = nativeReadReceipts.apply(context.deployment().descriptor()).orElseThrow();
-        var metadata = context.deployment().queryCatalog(context.connector()).metadata();
         state.bindOriginalInputDefinition(new OriginalInputDefinitionScope(session.queryId(),
                 session.tenantId(), source));
         var key = new SourceTableKey(session.tenantId(), new SchemaTableName(source.schema(), source.table()));
         var digest = com.google.protobuf.ByteString.copyFrom(java.util.HexFormat.of().parseHex(lease.manifestSha256()));
-        var planned = org.pangrova.coordinator.metadata.RetainedBlobReads.planHeldDataset(port, metadata,
-                context.connector(), source, key, selected.publication(), window, identity, target, digest,
-                org.pangrova.connector.api.index.SnapshotPinOwner.fromId(held.owner()).requireTrainingDataset());
+        var original=originalDatasetBlob;
+        org.pangrova.protocol.v2.RetainedBlobReadDetail planned;
+        if(original!=null){
+            planned=original.open(state,context.connector(),context.deployment().descriptor(),source,selected.publication(),lease,
+                    window.column(),originalField(binding,window.column()),target,true).datasetFlightPlan(window,digest);
+        }else{
+            var port=nativeReadReceipts.apply(context.deployment().descriptor()).orElseThrow();
+            var metadata=context.deployment().queryCatalog(context.connector()).metadata();
+            planned=org.pangrova.coordinator.metadata.RetainedBlobReads.planHeldDataset(port,metadata,
+                    context.connector(),source,key,selected.publication(),window,identity,target,digest,
+                    org.pangrova.connector.api.index.SnapshotPinOwner.fromId(held.owner()).requireTrainingDataset());
+        }
         selected.requireReadableAt(clock.instant());
         var task = DatasetReadPageTasks.retainedBlob(session, planned, placement.grant(), lease, clock.instant());
         var pending = Objects.requireNonNull(localReads.get(lease.readId()));
         if (!pending.request.equals(lease) || pending.retainedBlobFlight != null) {
             throw new IllegalStateException("Original retained Blob read was already prepared");
+        }
+        if(original!=null){
+            original.bindFlight(state,context.connector(),context.deployment().descriptor(),source,selected.publication(),lease,
+                    planned,target,release.acceptanceEvidenceSha256());
         }
         pending.retainedBlobFlight = new RetainedBlobFlightRead(selected, planned, release, incarnation);
         return issuePhysicalPage(state, lease, worker, task,
@@ -967,14 +1115,16 @@ public final class TrainingDatasetReadService {
                     }
                     var identity = binding.schemaIdentity().map(field -> field.tableIdentity())
                             .or(binding.handle()::tableIdentity).orElseThrow();
-                    var port = nativeReadReceipts.apply(context.deployment().descriptor()).orElseThrow();
                     state.bindOriginalInputDefinition(new OriginalInputDefinitionScope(session.queryId(),
                             session.tenantId(), source));
-                    var page = admission.isPresent()
-                            ? readPublicBlobPage(port, selected, target, window, identity,
-                                    admission.orElseThrow().heldOwner())
-                            : port.readOriginalBlobWindow(context.connector(), target, selected.publication(),
-                                    window, identity);
+                    Optional<NativeDatasetReadReceiptPort.BlobPage> page;
+                    if (admission.isPresent() && originalDatasetBlob!=null) {
+                        page=readActiveOriginalDataset(state,session,key,manifestSha256,window,admission.orElseThrow());
+                    }else{
+                        var port=nativeReadReceipts.apply(context.deployment().descriptor()).orElseThrow();
+                        page=admission.isPresent()?readPublicBlobPage(port,selected,target,window,identity,admission.orElseThrow().heldOwner()):
+                                port.readOriginalBlobWindow(context.connector(),target,selected.publication(),window,identity);
+                    }
                     selected.requireReadableAt(clock.instant());
                     var joined = window.response(
                             java.util.HexFormat.of().formatHex(selected.publication().manifestSha256()), page);
@@ -982,8 +1132,58 @@ public final class TrainingDatasetReadService {
                 });
     }
 
+    private static java.util.OptionalInt originalField(org.pangrova.connector.api.metadata.table.ConnectorReadSelection binding,String column){
+        var declared=binding.declaration().metadata().typedColumns().stream().filter(c->c.name().equals(column)).toList();
+        if(declared.size()!=1 || !binding.handle().supportsBlobWindow(column,0))throw new SecurityException("Missing original physical Blob field ID");
+        return declared.get(0).fieldId();
+    }
+
     private record BlobWindowAdmission(TrainingDatasetSourceRetention.RetainedBlobSource selected,
-            org.pangrova.connector.api.index.SnapshotPinOwner heldOwner) {}
+            org.pangrova.connector.api.index.SnapshotPinOwner heldOwner,TrainingDatasetStatementService.SnapshotRead read) {}
+
+    private Optional<NativeDatasetReadReceiptPort.BlobPage> readActiveOriginalDataset(QueryStateMachine state,
+            QuerySession session,Key key,String manifest,NativeDatasetReadReceiptPort.BlobWindow window,BlobWindowAdmission admission) {
+        var read=admission.read();var selected=admission.selected();var context=selected.context();
+        var source=context.selector().name();var anchor=state.journalGrant();var now=clock.instant();
+        if(!state.hasJournalOwnership() || !anchor.executionId().equals(session.queryId())||state.isTerminal()
+                || !read.version().definition().columns().contains(window.column())||read.derivedAuthority().isPresent())
+            throw new SecurityException("Missing public original Dataset field and execution");
+        var end=Instant.ofEpochMilli(Math.min(now.plus(timeout).toEpochMilli(),Math.min(anchor.expiresAt().toEpochMilli(),
+                read.version().definition().retentionUntil().toEpochMilli())));
+        var request=ReadRequest.snapshot(key,manifest,session.userIdentity().principal(),session.queryId(),List.of(window.column()),
+                anchor.ownerId(),anchor.ownerIncarnation(),anchor.fencingToken(),end);
+        if(localReads.putIfAbsent(request.readId(),new PendingRead(request))!=null)throw new IllegalStateException("Duplicate Dataset Blob read");
+        var prepared=statements.prepareReadLease(request,read.intent(),now);
+        if(!prepared.request().equals(request) || prepared.state()!=TrainingDatasetReadState.PREPARING
+                || !statements.activateReadLease(request,clock.instant()))throw new SecurityException("Dataset Blob activation was not confirmed");
+        var oss=DatasetBlobStorage.OSS.matches(selected.publication().datasetUri());
+        WorkerInfo actual;
+        String expected;
+        if(oss){
+            var role=ossBlobRestRole.orElseThrow();
+            actual=workerPlacement.get().selectMatching(session.tenantId(),role::supports);expected=role.nativeInventorySha256();
+        }else{
+            var policy=statements.servingPolicy();
+            actual=workerPlacement.get().selectMatching(session.tenantId(),w->w.workerExecutionIdentity()!=null
+                    &&policy.supportsPublicS3BlobRead(w.capabilityInventory()));
+            expected=Sha256Digests.sha256Hex(actual.capabilityInventory().toByteArray());
+        }
+        var id=actual.workerExecutionIdentity();
+        var target=new org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker(actual.workerId(),
+                id.admissionDomainId(),id.incarnationId(),expected);
+        var reader=originalDatasetBlob.open(state,context.connector(),context.deployment().descriptor(),source,selected.publication(),
+                request,window.column(),originalField(selected.selection(),window.column()),target,false);
+        // An uncertain physical result leaves the lease intact; only a returned joined result can enter closing below.
+        var page=reader.window(window);
+        selected.requireReadableAt(clock.instant());
+        var confirmed=statements.readLeaseByExecution(request.readId()).orElseThrow();
+        if(!confirmed.request().equals(request) || confirmed.state()!=TrainingDatasetReadState.ACTIVE)
+            throw new SecurityException("Dataset read was revoked before publishing the result");
+        // No normal-DAG cancellation here: closing is durable; the exact original physical and query drains are independent.
+        var closing=statements.closeReadLease(session.tenantId(),request.readId(),request.principal(),clock.instant()).orElseThrow();
+        if(!closing.request().equals(request) || closing.state()!=TrainingDatasetReadState.CLOSING)throw new SecurityException("Dataset close changed");
+        return page;
+    }
 
     private BlobWindowAdmission authorizePublicBlobWindow(Key key,
             String manifestSha256, NativeDatasetReadReceiptPort.BlobWindow window, QuerySession session) {
@@ -997,11 +1197,11 @@ public final class TrainingDatasetReadService {
                     key, session, manifestSha256, window.column(),
                     DatasetBlobStorage.OSS,
                     authorized -> workerPlacement.get().selectMatching(authorized.session().tenantId(),
-                            role::supports)), heldOwner);
+                            role::supports)), heldOwner,read);
         }
         return new BlobWindowAdmission(statements.publicRetainedBlobSource(
                     key, session, manifestSha256, window.column(),
-                DatasetBlobStorage.S3, this::requirePublicPhysical), heldOwner);
+                DatasetBlobStorage.S3, this::requirePublicPhysical), heldOwner,read);
     }
 
     private Optional<NativeDatasetReadReceiptPort.BlobPage> readPublicBlobPage(
@@ -1247,13 +1447,15 @@ public final class TrainingDatasetReadService {
     /** Internal original history enrollment and publication through the existing admitted query owner. */
     private CompletionStage<TrainingDatasetLifecycleStore.Version> enrollRetainedRealtimeHistory(
             org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement statement, QuerySession caller,
-            String originalCommitExecutionId) {
+            String originalCommitExecutionId, HistoryRequest request) {
         requireHistoryRole();
         if (originalCommitExecutionId == null || originalCommitExecutionId.isBlank()
                 || originalCommitExecutionId.length() > 256) {
             throw new IllegalArgumentException("Expected original event commit execution identity");
         }
-        return runDatasetMetadataQuery(caller, "DATASET RETAINED HISTORY ENROLL", submitMetadataWrite,
+        var selected = TrainingDatasetStatementService.key(statement.datasetName(), statement.version(), caller);
+        return runDatasetMetadataQuery(caller, RetainedHistoryAction.ENROLL.label(),
+                metadataHistory(RetainedHistoryAction.ENROLL, selected, "0".repeat(64), request, false),
                 (session, expiry) -> {
                     var defined = statements.createRealtimeHistoryCandidate(statement, session,
                             originalCommitExecutionId, originalHistoryReceipts);
@@ -1272,8 +1474,7 @@ public final class TrainingDatasetReadService {
     private HistoryBaseMerge mergeOriginalHistory(Key key, String manifestSha256, QuerySession session,
             QueryStateMachine state, HistoryReadRole role) {
         var expiry = state.journalGrant().expiresAt();
-        var maintenance = statements.authorizeHistoryMerge(key, session, manifestSha256);
-        var history = maintenance.history();
+        var history = statements.authorizeHistoryMerge(key, session, manifestSha256);
         var planner = historyPlanner(history.descriptor());
         if (!(planner instanceof org.pangrova.protocol.catalog.RealtimeMergeAuthority.Publisher publisher)) {
             throw new IllegalStateException("Realtime publication is unavailable on the retained deployment");
@@ -1299,8 +1500,8 @@ public final class TrainingDatasetReadService {
         if (!frozen.nextStageSha256().isEmpty()) {
             throw new IllegalStateException("Realtime base maintenance requires exactly one retained stage");
         }
-        var successor = maintenance.metadata().realtimeMergeTarget(history.connector(), selection.key(),
-                selection.base(), frozen.original().rows());
+        requireLiveMerge(state, deadline);
+        var successor = publisher.realtimeMergeTarget(history.connector(), selection, frozen, limits);
         var admitted = recheckPageWorker(placement, worker, grant.physicalReadBytes()).grant();
         if (admitted.getNativeMemoryBytes() < grant.nativeMemoryBytes()) {
             throw new IllegalStateException("Realtime merge exceeds the current Worker memory grant");
@@ -1319,8 +1520,7 @@ public final class TrainingDatasetReadService {
     }
 
     private RealtimeEventHistoryAuthority.ReadPlanner historyPlanner(CatalogDescriptor descriptor) {
-        return nativeReadReceipts.apply(descriptor).filter(RealtimeEventHistoryAuthority.ReadPlanner.class::isInstance)
-                .map(RealtimeEventHistoryAuthority.ReadPlanner.class::cast).orElseThrow(
+        return retainedHistory.apply(descriptor).orElseThrow(
                         () -> new IllegalStateException("Original retained event read planner is unavailable"));
     }
 
@@ -1337,36 +1537,42 @@ public final class TrainingDatasetReadService {
 
     /** Reopens a sealed immutable stage allocation without opening another provider read or manufacturing EOF. */
     private CompletionStage<PhysicalMember> discoverRetainedRealtimeHistoryNext(Key key, String manifestSha256,
-            DatasetPhysicalSplitPlan.Checkpoint confirmedStage, QuerySession caller) {
+            DatasetPhysicalSplitPlan.Checkpoint confirmedStage, QuerySession caller, HistoryRequest request) {
         requireHistoryRole();
         if (!confirmedStage.exhausted() || confirmedStage.confirmedPosition() != -1) {
             throw new IllegalArgumentException("History checkpoint confirms a complete stage, not a row position");
         }
-        return discoverRetainedMetadata(key, manifestSha256, caller, "DATASET RETAINED HISTORY SUCCESSOR", session -> {
-            var history = statements.retainedHistoryRead(key, session, manifestSha256);
-            var plan = statements.reopenHistoryManifest(history, clock, confirmedStage.planSha256());
-            plan.manifest().requireCheckpoint(confirmedStage);
-            var next = plan.manifest().resume(confirmedStage);
-            next.ifPresent(plan.manifest()::requireCheckpoint);
-            return new PhysicalMember(manifestSha256, plan.manifest().sha256(),
-                    next.map(DatasetPhysicalSplitPlan.Checkpoint::token).orElse(null), next.isEmpty());
-        });
+        return runDatasetMetadataQuery(caller, RetainedHistoryAction.SUCCESSOR.label(),
+                metadataHistory(RetainedHistoryAction.SUCCESSOR, key, manifestSha256, request, false),
+                (session, expiry) -> {
+                    var history = statements.retainedHistoryRead(key, session, manifestSha256);
+                    var plan = statements.reopenHistoryManifest(history, clock, confirmedStage.planSha256());
+                    plan.manifest().requireCheckpoint(confirmedStage);
+                    var next = plan.manifest().resume(confirmedStage);
+                    next.ifPresent(plan.manifest()::requireCheckpoint);
+                    return new PhysicalMember(manifestSha256, plan.manifest().sha256(),
+                            next.map(DatasetPhysicalSplitPlan.Checkpoint::token).orElse(null), next.isEmpty());
+                });
     }
 
     /** Internal whole-stage read through the original immutable manifest, query, Flight and drain owners. */
     private CompletionStage<OpenedRealtimeHistoryStage> openRetainedRealtimeHistoryStage(Key key, String manifestSha256,
-            Optional<DatasetPhysicalSplitPlan.Checkpoint> from, QuerySession caller) {
+            Optional<DatasetPhysicalSplitPlan.Checkpoint> from, QuerySession caller, HistoryRequest original) {
         requireHistoryRole();
         var history = new AtomicReference<TrainingDatasetStatementService.RetainedHistoryRead>();
         var stage = new AtomicReference<HistoryAdmission>();
-        return openRetainedSnapshot(key, manifestSha256, caller, "DATASET RETAINED HISTORY STAGE", session -> {
+        var action = RetainedHistoryAction.STAGE;
+        String fingerprint = historyFingerprint(action, key, manifestSha256);
+        return openRetainedSnapshot(key, manifestSha256, caller, action.label(), session -> {
             var selected = statements.retainedHistoryRead(key, session, manifestSha256);
             if (!history.compareAndSet(null, selected)) {
                 throw new IllegalStateException("Repeated history read binding");
             }
             return selected.read();
         }, (state, read, lease) -> dispatchHistoryStage(state, history.get(), lease, from, stage),
-                (opened, request) -> Objects.requireNonNull(stage.get(), "Missing retained event stage").open(opened));
+                (opened, request) -> Objects.requireNonNull(stage.get(), "Missing retained event stage").open(opened),
+                Optional.empty(), (id, label, session, callback) -> submitHistory.submit(action, session,
+                        original.bind(session, fingerprint, false), original.proof(), callback));
     }
 
     /** The authenticated original mTLS task channel supplies the actual retained request, not a caller's task. */
@@ -1552,10 +1758,26 @@ public final class TrainingDatasetReadService {
             Function<QuerySession, TrainingDatasetStatementService.SnapshotRead> bind,
             RetainedReadDispatch dispatch,
             BiFunction<OpenedSnapshot, ReadRequest, T> receipt) {
+        return openRetainedSnapshot(key,manifestSha256,caller,label,bind,dispatch,receipt,Optional.empty());
+    }
+
+    private <T> CompletionStage<T> openRetainedSnapshot(Key key,String manifestSha256,QuerySession caller,String label,
+            Function<QuerySession, TrainingDatasetStatementService.SnapshotRead> bind,RetainedReadDispatch dispatch,
+            BiFunction<OpenedSnapshot,ReadRequest,T> receipt,Optional<String> selectedField) {
+        return openRetainedSnapshot(key,manifestSha256,caller,label,bind,dispatch,receipt,selectedField,submitRead,false);
+    }
+    private <T> CompletionStage<T> openRetainedSnapshot(Key key,String manifestSha256,QuerySession caller,String label,
+            Function<QuerySession, TrainingDatasetStatementService.SnapshotRead> bind,RetainedReadDispatch dispatch,
+            BiFunction<OpenedSnapshot,ReadRequest,T> receipt,Optional<String> selectedField,ReadSubmitter original) {
+        return openRetainedSnapshot(key,manifestSha256,caller,label,bind,dispatch,receipt,selectedField,original,false);
+    }
+    private <T> CompletionStage<T> openRetainedSnapshot(Key key,String manifestSha256,QuerySession caller,String label,
+            Function<QuerySession, TrainingDatasetStatementService.SnapshotRead> bind,RetainedReadDispatch dispatch,
+            BiFunction<OpenedSnapshot,ReadRequest,T> receipt,Optional<String> selectedField,ReadSubmitter original, boolean ordinarySnapshot) {
         requireSnapshotIdentity(key, manifestSha256, caller);
         String readId = UUID.randomUUID().toString();
-        return submitRead.submit(readId, label, caller.withQueryId(readId),
-                (state, session) -> dispatchRetainedSnapshot(key, manifestSha256, state, session, bind, dispatch))
+        return original.submit(readId, label, caller.withQueryId(readId),
+                (state, session) -> dispatchRetainedSnapshot(key, manifestSha256, state, session, bind, dispatch,selectedField, ordinarySnapshot))
                 .thenApply(result -> {
                     if (!readId.equals(result.queryId()) || result.resultDisposition() != ResultDisposition.STREAM
                             || result.resultEndpoint() == null || result.state() == QueryState.FAILED
@@ -1592,26 +1814,37 @@ public final class TrainingDatasetReadService {
 
     private CompletionStage<QueryDispatchOutcome> dispatchRetainedSnapshot(Key key, String manifestSha256,
             QueryStateMachine state, QuerySession session,
-            Function<QuerySession, TrainingDatasetStatementService.SnapshotRead> bind, RetainedReadDispatch dispatch) {
+            Function<QuerySession, TrainingDatasetStatementService.SnapshotRead> bind, RetainedReadDispatch dispatch, Optional<String> selectedField, boolean ordinarySnapshot) {
         var operation = enterReadOperation.apply(session.queryId());
         try {
             var anchor = state.journalGrant();
             if (anchor == null || !state.hasJournalOwnership() || !anchor.executionId().equals(session.queryId())) {
                 throw new IllegalStateException("Dataset snapshot read requires an admitted query owner");
             }
-            var read = bind.apply(session);
-            var ancestry = statements.currentDerivedReadAuthority(read, session, () -> {
+            Runnable owner = () -> {
                 if (!state.hasJournalOwnership() || state.isTerminal()
-                        || session.queryAuthority().map(owner -> owner.isClosed()).orElse(true)) {
+                        || session.queryAuthority().map(lifetime -> lifetime.isClosed()).orElse(true)) {
                     throw new IllegalStateException("Derived snapshot read lost its original query owner");
                 }
-            });
+            };
+            owner.run();
+            var enrollment = ordinarySnapshot ? statements.ordinarySnapshotEnrollment(key, session, manifestSha256)
+                    : Optional.<TrainingDatasetStatementService.SnapshotEnrollment>empty();
+            var before = enrollment.isPresent() ? null : bind.apply(session);
+            var version = enrollment.isPresent() ? enrollment.orElseThrow().version() : before.version();
+            var intent = enrollment.isPresent() ? version.intent().orElseThrow() : before.intent();
+            var ancestry = enrollment.isPresent() ? enrollment.orElseThrow().ancestry()
+                    : statements.currentDerivedReadAuthority(before, session, owner);
             Instant now = clock.instant();
             Instant expires = Instant.ofEpochMilli(Math.min(now.plus(timeout).toEpochMilli(),
-                    Math.min(anchor.expiresAt().toEpochMilli(),
-                            read.version().definition().retentionUntil().toEpochMilli())));
+                    Math.min(anchor.expiresAt().toEpochMilli(), version.definition().retentionUntil().toEpochMilli())));
+            var columns=version.definition().columns();
+            if(selectedField.isPresent()){
+                if(!columns.contains(selectedField.orElseThrow()))throw new SecurityException("Field is outside the original Dataset projection");
+                columns=List.of(selectedField.orElseThrow());
+            }
             var originalRequest = ReadRequest.snapshot(key, manifestSha256, session.userIdentity().principal(),
-                    session.queryId(), read.version().definition().columns(), anchor.ownerId(),
+                    session.queryId(), columns, anchor.ownerId(),
                     anchor.ownerIncarnation(), anchor.fencingToken(), expires);
             var request = ancestry.map(originalRequest::withDerivedReadBinding).orElse(originalRequest);
             var pending = new PendingRead(request);
@@ -1620,12 +1853,19 @@ public final class TrainingDatasetReadService {
             }
             if (state.isTerminal()) throw new IllegalStateException("Dataset snapshot read was cancelled");
             var lease = ancestry.isPresent()
-                    ? statements.prepareDerivedReadLease(request, read.intent(), session.userIdentity(),
+                    ? statements.prepareDerivedReadLease(request, intent, session.userIdentity(),
                             ancestry.orElseThrow(), now)
-                    : statements.prepareReadLease(request, read.intent(), now);
+                    : statements.prepareReadLease(request, intent, now);
             if (lease.state() != TrainingDatasetReadState.PREPARING || !lease.request().equals(request)) {
                 throw new IllegalStateException("Dataset snapshot read preparation differs from exact query owner");
             }
+            owner.run();
+            var read = before != null ? before : bind.apply(session);
+            if (enrollment.isPresent() && (!version.equals(read.version()) || !intent.equals(read.intent())
+                    || !ancestry.equals(statements.currentDerivedReadAuthority(read, session, owner)))) {
+                throw new SecurityException("The original Dataset publication changed after read enrollment");
+            }
+            owner.run();
             // Both SQL and the private one-member Native page share the exact retained read lease.
             return dispatch.dispatch(state, read, request)
                     .whenComplete((result, failure) -> ResourceCloser.closeAll(failure, operation::close));
@@ -2047,11 +2287,8 @@ public final class TrainingDatasetReadService {
         synchronized (pending) {
             var request = pending.request;
             verifyDrain(request, report);
-            // Use the store's version-row lock (the same lock as preparation),
-            // not an unlocked existence check. A lost commit response cannot
-            // hide a concurrently committing prepared lease from this proof.
-            // A false response means that no lease exists after serialization.
-            statements.acknowledgeReadDrain(request, clock.instant());
+            // The store serializes the original physical release against lease admission.
+            statements.acknowledgeReadDrain(request, report, clock.instant());
             pending.drained = true;
             localReads.remove(request.readId(), pending);
         }
@@ -2066,7 +2303,7 @@ public final class TrainingDatasetReadService {
 
     private void recordDrained(ReadRequest request, TaskReport report) {
         verifyDrain(request, report);
-        if (!statements.acknowledgeReadDrain(request, clock.instant())) {
+        if (!statements.acknowledgeReadDrain(request, report, clock.instant())) {
             throw new IllegalStateException("Exact training read drain was not persisted");
         }
     }

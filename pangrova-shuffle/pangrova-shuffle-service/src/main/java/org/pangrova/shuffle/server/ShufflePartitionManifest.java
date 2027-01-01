@@ -7,6 +7,7 @@ import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 import org.pangrova.common.concurrency.NotThreadSafe;
 import org.pangrova.protocol.shuffle.codec.ShufflePartitionManifestChecksum;
@@ -70,6 +71,8 @@ final class ShufflePartitionManifest {
     @NotThreadSafe
     static final class Writer {
         private final NodeWriter objects;
+        private final Supplier<UUID> nextNodeId;
+        private final List<UUID> nodeIds = new ArrayList<>();
         private final List<ByteBuffer> directories = new ArrayList<>();
         private final ShufflePartitionManifestChecksum.Accumulator checksum =
                 ShufflePartitionManifestChecksum.accumulator();
@@ -85,7 +88,12 @@ final class ShufflePartitionManifest {
         }
 
         Writer(NodeWriter objects, long rangeTargetBytes) {
+            this(objects, rangeTargetBytes, UUID::randomUUID);
+        }
+
+        Writer(NodeWriter objects, long rangeTargetBytes, Supplier<UUID> nextNodeId) {
             this.objects = objects;
+            this.nextNodeId = nextNodeId;
             if (rangeTargetBytes <= 0) throw new IllegalArgumentException("shuffle range target must be positive");
             this.rangeTargetBytes = rangeTargetBytes;
         }
@@ -115,7 +123,7 @@ final class ShufflePartitionManifest {
             var partition = new FinalizedPartition(
                     partitionId, bytes, rows, batches - 1, checksum.finish(),
                     ranges == null ? List.of() : ranges.finish(batches));
-            return new PartitionPublication(partition, finishRoot());
+            return new PartitionPublication(partition, finishRoot(), nodeIds, rangeTargetBytes);
         }
 
         private void addRangeEntry(StoredBatch batch, byte[] digest) {
@@ -173,7 +181,8 @@ final class ShufflePartitionManifest {
 
         private byte[] store(ByteBuffer node) {
             // A fresh ID makes each physical PUT independently observable during cleanup.
-            UUID nodeId = UUID.randomUUID();
+            UUID nodeId = nextNodeId.get();
+            nodeIds.add(nodeId);
             byte[] encoded = ByteBuffer.allocate(NODE_ID_BYTES + node.position())
                     .putLong(nodeId.getMostSignificantBits()).putLong(nodeId.getLeastSignificantBits())
                     .put(node.array(), 0, node.position()).array();

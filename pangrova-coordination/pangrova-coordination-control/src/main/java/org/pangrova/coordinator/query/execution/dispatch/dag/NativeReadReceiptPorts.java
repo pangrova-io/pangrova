@@ -271,10 +271,23 @@ public final class NativeReadReceiptPorts {
         return installed != null && installed.test(source, worker);
     }
 
+    /** Bound to the same admitted query, Worker and source as the selection. */
+    @FunctionalInterface
+    public interface ScalarPlanner {
+        Optional<org.pangrova.protocol.v2.DataSplit> plan(org.pangrova.connector.api.session.ConnectorSession session,
+                NativeDatasetReadReceiptPort.ScalarReadRequest request);
+    }
+
     /** Actual private host proof, not a credential or a new retained snapshot lease. */
     public record ScalarQualification(ConnectorQueryAuthority owner, SourceRetentionIdentity publication,
             SnapshotPinOwner originalPin, int fieldId, NativeDatasetReadReceiptPort.ScalarReadTarget worker,
-            String residualSha256Hex) {
+            String residualSha256Hex, Optional<ScalarPlanner> planner) {
+        public ScalarQualification(ConnectorQueryAuthority owner, SourceRetentionIdentity publication,
+                SnapshotPinOwner originalPin, int fieldId, NativeDatasetReadReceiptPort.ScalarReadTarget worker,
+                String residualSha256Hex) {
+            this(owner, publication, originalPin, fieldId, worker, residualSha256Hex, Optional.empty());
+        }
+
         public ScalarQualification(ConnectorQueryAuthority owner, SourceRetentionIdentity publication,
                 SnapshotPinOwner originalPin, int fieldId, NativeDatasetReadReceiptPort.ScalarReadTarget worker) {
             this(owner, publication, originalPin, fieldId, worker, "");
@@ -293,6 +306,9 @@ public final class NativeReadReceiptPorts {
             Objects.requireNonNull(originalPin);
             Objects.requireNonNull(worker);
             Objects.requireNonNull(residualSha256Hex);
+            if (planner.isPresent() && worker.profile() != org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile.OSS_SINGLE) {
+                throw new IllegalArgumentException("Query-bound planning requires the original OSS B-tree role");
+            }
             int coverageBytes = worker.profile() == org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile
                     .EXACT_TWO_RESIDUAL ? 32 : 0;
             if (fieldId < 0 || residualSha256Hex.length() != 2 * coverageBytes
@@ -373,10 +389,18 @@ public final class NativeReadReceiptPorts {
                         && proof.publication().equals(SourceRetentionIdentity.from(snapshot)));
     }
 
-    /** Private metadata capability only; no public Native read qualification follows from its existence. */
-    Optional<RealtimeEventHistoryAuthority.ReadPlanner> realtimeHistoryForCatalog(CatalogDescriptor catalog) {
-        return forCatalog(catalog).filter(RealtimeEventHistoryAuthority.ReadPlanner.class::isInstance)
-                .map(RealtimeEventHistoryAuthority.ReadPlanner.class::cast);
+    private volatile Function<CatalogDescriptor, Optional<RealtimeEventHistoryAuthority.ReadPlanner>> history;
+
+    /** Only the enrolled retained-history release may install this private reader. */
+    public synchronized void bindRealtimeHistory(
+            Function<CatalogDescriptor, Optional<RealtimeEventHistoryAuthority.ReadPlanner>> authority) {
+        if (history != null) throw new IllegalStateException("Retained event history owner already installed");
+        history = Objects.requireNonNull(authority);
+    }
+
+    public Optional<RealtimeEventHistoryAuthority.ReadPlanner> realtimeHistoryForCatalog(CatalogDescriptor catalog) {
+        var installed = history;
+        return installed == null ? Optional.empty() : installed.apply(catalog);
     }
 
     public void bind(Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> authority) {

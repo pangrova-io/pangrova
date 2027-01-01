@@ -26,4 +26,14 @@ public interface ConnectorContext {
     default Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog> managedSourceCatalog() {
         return Optional.empty();
     }
+
+    /**
+     * Managed native table-catalog authority bound to this exact catalog
+     * deployment, present only when the verified Meta descriptor selects
+     * internal Meta managed ownership. External SDK catalogs stay external.
+     */
+    default Optional<org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority>
+            managedTableCatalogAuthority() {
+        return Optional.empty();
+    }
 }

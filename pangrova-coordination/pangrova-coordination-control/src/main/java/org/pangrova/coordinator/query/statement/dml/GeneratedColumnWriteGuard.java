@@ -36,6 +36,22 @@ public final class GeneratedColumnWriteGuard {
             QualifiedTableName tableName, String operation,
             org.pangrova.coordinator.generation.port.GeneratedValueOperations materializationCoordinator,
             UserIdentity user, boolean ordinaryInsert) {
+        requirePlan(table, session, operation, user, (definitions, principal) -> {
+            if (materializationCoordinator == null) {
+                throw new PangrovaException(
+                        PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
+                        operation + " targets generated columns, but the durable Native "
+                                + "materialization control plane is not installed");
+            }
+            materializationCoordinator.requireWritePreflight(
+                    tableName, definitions, principal, session, operation, ordinaryInsert);
+        });
+    }
+
+    /** Run exactly one authority's preflight with the authenticated connector tenant. */
+    public static void requirePlan(ConnectorTableMetadata table, ConnectorSession session,
+            String operation, UserIdentity user,
+            java.util.function.BiConsumer<org.pangrova.protocol.v2.GeneratedColumnSet, UserIdentity> preflight) {
         var definitions = GeneratedColumnMetadataCodec.decode(table.properties());
         if (definitions.getDefinitionsCount() == 0) {
             return;
@@ -47,18 +63,10 @@ public final class GeneratedColumnWriteGuard {
                     operation + " requires an authenticated user and resolved tenant "
                             + "for generated-column materialization");
         }
-        if (materializationCoordinator == null) {
-            throw new PangrovaException(
-                    PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
-                    operation + " targets generated columns, but the durable Native "
-                            + "materialization control plane is not installed");
-        }
         var attributes = new HashMap<>(user.attributes());
         attributes.remove("tenantId");
         attributes.put("tenant_id", tenantId);
-        materializationCoordinator.requireWritePreflight(
-                tableName, definitions,
-                new UserIdentity(user.principal(), user.groups(), attributes,
-                        user.authenticatedAt()), session, operation, ordinaryInsert);
+        preflight.accept(definitions, new UserIdentity(
+                user.principal(), user.groups(), attributes, user.authenticatedAt()));
     }
 }

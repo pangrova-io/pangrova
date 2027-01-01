@@ -1,10 +1,24 @@
 package org.pangrova.worker.task;
 
 import org.pangrova.worker.task.admission.LanceMaintenanceTaskPort;
+import org.pangrova.worker.task.admission.TaskAdmissionAuthority;
+import org.pangrova.worker.task.admission.TaskAdmissionProof;
 import org.pangrova.worker.task.admission.WorkerAdmissionFences;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.IcebergReadTaskContract;
+import org.pangrova.protocol.catalog.IcebergWriteTaskContract;
+import org.pangrova.protocol.catalog.PaimonReadTaskContract;
+import org.pangrova.protocol.catalog.PaimonWriteTaskContract;
+import org.pangrova.protocol.catalog.TableFreeReadTaskContract;
 import org.pangrova.protocol.enums.ReportedTaskState;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.worker.enums.ControlEpochFenceReason;
+import org.pangrova.worker.enums.TaskAdmissionAuthorityReason;
 import org.pangrova.worker.enums.TaskAdmissionOwnerKind;
 import org.pangrova.worker.enums.TaskAdmissionReason;
+import org.pangrova.worker.exception.ControlEpochFenceException;
+import org.pangrova.worker.exception.TaskAdmissionAuthorityException;
 import org.pangrova.worker.exception.TaskAdmissionException;
 
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
@@ -112,6 +126,20 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
 
     volatile TaskStatusReporter autoFinishReporter;
 
+    private volatile org.pangrova.worker.task.admission.MaterializationReadVerifier materializationReadVerifier;
+    private volatile org.pangrova.worker.task.admission.MaterializationEmptyVerifier materializationEmptyVerifier;
+    public synchronized void installMaterializationEmptyVerifier(
+            org.pangrova.worker.task.admission.MaterializationEmptyVerifier verifier) {
+        if (materializationEmptyVerifier!=null) throw new IllegalStateException("Materialization empty verifier installed twice");
+        materializationEmptyVerifier=java.util.Objects.requireNonNull(verifier);
+    }
+
+    public synchronized void installMaterializationReadVerifier(
+            org.pangrova.worker.task.admission.MaterializationReadVerifier verifier) {
+        if (materializationReadVerifier != null) throw new IllegalStateException("Materialization reader role already installed");
+        materializationReadVerifier = java.util.Objects.requireNonNull(verifier);
+    }
+
     volatile org.pangrova.worker.cache.RecentFileAccessTracker recentFileAccessTracker;
 
     final TaskDrainExecutor drainExecutor;
@@ -130,6 +158,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
     private final TaskAdmissionControl admissionControl = new TaskAdmissionControl(this);
     private volatile SourcePreparationControl sourcePreparationControl;
     private final WorkerAdmissionFences admissionFences;
+    private volatile TaskAdmissionAuthority metaTaskAdmissionAuthority;
 
     /**
      * Full wiring constructor — accepts all dependencies via parameter object.
@@ -277,6 +306,10 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
 
     /** Direct canonical submission for in-process Worker execution. */
     public String submitTask(SubmitTaskRequest request) {
+        requireDirectSubmission(request);
+        if (metaTaskAdmissionAuthority != null) {
+            verifyTaskAdmission(request.taskRequest());
+        }
         return submissionHandler.submitTask(request);
     }
 
@@ -330,9 +363,413 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
         }
     }
 
+    /** Submits a validated network task after requiring the configured Meta selection proof. */
     public TaskAdmission submitValidatedTask(
             ValidatedTaskSubmission request, TaskBodyAdmission body) {
+        requireDirectSubmission(request.submission());
+        if (metaTaskAdmissionAuthority != null) {
+            verifyTaskAdmission(request.submission().taskRequest());
+        }
         return submissionHandler.submitValidatedTask(request, body);
+    }
+
+    private static void requireDirectSubmission(SubmitTaskRequest request) {
+        if (!request.taskApproval().isEmpty()) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Detached task approval requires the selected Meta network admission");
+        }
+    }
+
+    /** Checks the actual network envelope through this manager's own selected Meta channel. */
+    public NetworkAdmission verifyNetworkAdmission(SubmitTaskRequest request, TaskAdmissionAuthority selected) {
+        var authority = metaTaskAdmissionAuthority;
+        if (authority == null || selected != authority) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Network admission requires the selected Meta task authority");
+        }
+        var task = request.taskRequest();
+        var approval = request.taskApproval();
+        if (org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(request.taskRequest())
+                != approval.startsWith(SubmitTaskRequest.REMOTE_SHUFFLE_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Remote Shuffle requires its own partition approval");
+        }
+        TaskAdmissionProof proof;
+        if(org.pangrova.protocol.catalog.LanceQualityTaskContract.candidate(task)
+                !=approval.startsWith(org.pangrova.protocol.catalog.LanceQualityTaskContract.MARKER))
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Lance quality requires its original borrowed child approval");
+        boolean ordinaryScalar=org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.candidate(task);
+        if(ordinaryScalar!=approval.startsWith(SubmitTaskRequest.ORDINARY_LANCE_SCALAR_PREFIX))
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Different ordinary Lance scalar read approval");
+        boolean datasetFlight=org.pangrova.protocol.catalog.DatasetBlobFlightTask.candidate(task);
+        if(datasetFlight!=approval.startsWith(SubmitTaskRequest.DATASET_BLOB_FLIGHT_PREFIX))
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Dataset Flight requires the original retained dispatch");
+        boolean protectedLance=org.pangrova.protocol.catalog.ProtectedLanceTaskContract.candidate(task);
+        if(protectedLance!=approval.startsWith(SubmitTaskRequest.PROTECTED_LANCE_READ_PREFIX))
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Protected Lance requires its original signed query window");
+        if (PaimonReadTaskContract.isCandidate(task) != SubmitTaskRequest.isPaimonRead(approval)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Paimon reads need their exclusive Meta approval");
+        }
+        if (task.getSplitsList().stream().anyMatch(
+                org.pangrova.protocol.catalog.ExternalLanceReadQualification::isCandidate)
+                != approval.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "External Lance needs its exclusive Meta approval");
+        }
+        if (org.pangrova.protocol.catalog.MaterializationReaderTaskContract.isCandidate(task)
+                != approval.startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Private published generation requires its original reader pin");
+        }
+        if (org.pangrova.protocol.catalog.MaterializationTaskContract.isPrivateOutput(task)
+                != org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(approval)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Private generation requires its original materialization approval");
+        }
+        if (org.pangrova.protocol.catalog.LanceOrdinaryAdmission.isOrdinary(task)
+                != approval.startsWith(SubmitTaskRequest.LANCE_ORDINARY_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Ordinary Lance files require their own Meta approval");
+        }
+        if ((task.hasCdcIngest() && !task.getCdcIngest().hasRealtimeOutput())
+                != approval.startsWith(SubmitTaskRequest.ICEBERG_CDC_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Iceberg CDC requires its own original approval");
+        }
+        if (task.getCdcIngest().hasRealtimeOutput()
+                != approval.startsWith(SubmitTaskRequest.REALTIME_EVENT_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Events require their exclusive Meta approval");
+        }
+        if (org.pangrova.protocol.catalog.GenerationTaskContract.candidate(task)
+                != approval.startsWith(SubmitTaskRequest.GENERATION_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED, "Generation approval required");
+        }
+        if (approval.startsWith(SubmitTaskRequest.GENERATION_PREFIX)) {
+            if (!(authority instanceof TaskAdmissionAuthority.Generation scoped) || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED, "No generation authority");
+            }
+            org.pangrova.protocol.catalog.GenerationTaskContract.output(task);
+            var seal = CanonicalTaskAdmissionSeals.create(task);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = scoped.verifyGeneration(seal, approval);
+            if (proof == null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED, "Unselected generation page");
+            }
+        } else if (approval.isEmpty()) {
+            requireUnsignedAllowed(task);
+            var seal = CanonicalTaskAdmissionSeals.create(task);
+            CanonicalTaskAdmissionSeals.validate(seal, seal.getAttempt().getTaskId());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = authority.verify(seal);
+        } else if(approval.startsWith(org.pangrova.protocol.catalog.LanceQualityTaskContract.MARKER)){
+            if(!(authority instanceof TaskAdmissionAuthority.LanceQuality scoped) || request.copySourceRead()!=null)
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Missing original Lance quality authority");
+            org.pangrova.protocol.catalog.LanceQualityTaskContract.require(task,approval);
+            var seal=CanonicalTaskAdmissionSeals.create(task);
+            verifyWorkerExecutionIdentity(task.getAttempt());verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof=scoped.verifyLanceQuality(seal,approval);
+            if(proof==null || proof.lanceQuality().isEmpty())throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"No original Lance quality worker input");
+        } else if(ordinaryScalar){
+            if(!(authority instanceof TaskAdmissionAuthority.OrdinaryLance scoped) || request.copySourceRead()!=null)
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Missing ordinary scalar Lance authority");
+            org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.require(task,approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = scoped.verifyOrdinaryLance(request);
+            if(proof==null || proof.ordinaryScalar().isEmpty())throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"No original ordinary scalar worker input");
+        } else if(approval.startsWith(SubmitTaskRequest.DATASET_SNAPSHOT_SCAN_PREFIX)){
+            if(!(authority instanceof TaskAdmissionAuthority.DatasetSnapshotScan scoped) || request.copySourceRead()!=null)
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Missing original Dataset SDK authority");
+            var original=org.pangrova.protocol.catalog.DatasetSnapshotScanTask.require(task,approval);
+            var seal=CanonicalTaskAdmissionSeals.create(task);
+            verifyWorkerExecutionIdentity(task.getAttempt());verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof=scoped.verifyDatasetSnapshotScan(seal,approval);
+            if(proof==null)throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Dataset SDK scan was not selected");
+        } else if(datasetFlight){
+            if(!(authority instanceof TaskAdmissionAuthority.DatasetBlobFlight scoped) || request.copySourceRead()!=null)
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Missing original Dataset Flight authority");
+            org.pangrova.protocol.catalog.DatasetBlobFlightTask.require(task,approval);
+            var seal=CanonicalTaskAdmissionSeals.create(task);
+            verifyWorkerExecutionIdentity(task.getAttempt());verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof=scoped.verifyDatasetBlobFlight(seal,approval);
+        } else if(protectedLance){
+            if(!(authority instanceof TaskAdmissionAuthority.ProtectedLance scoped) || request.copySourceRead()!=null)
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Missing protected Lance authority");
+            org.pangrova.protocol.catalog.ProtectedLanceTaskContract.require(task,approval);
+            var seal=CanonicalTaskAdmissionSeals.create(task);
+            verifyWorkerExecutionIdentity(task.getAttempt());verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof=scoped.verifyProtectedLance(seal,approval);
+            if(proof==null || proof.protectedLance().isEmpty())throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"No original protected worker input");
+        } else if (approval.startsWith(SubmitTaskRequest.REMOTE_SHUFFLE_PREFIX)) {
+            if (!(authority instanceof TaskAdmissionAuthority.RemoteShuffle exchange)
+                    || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Missing remote Shuffle authority");
+            }
+            var seal = org.pangrova.protocol.catalog.RemoteShuffleAdmission.require(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = exchange.verifyRemoteShuffle(seal, approval);
+            if (org.pangrova.protocol.catalog.RemoteShuffleAdmission.nativeInput(approval)) {
+                verifyShufflePartition(task, approval, seal, exchange, proof);
+            }
+        } else if (approval.startsWith(SubmitTaskRequest.ICEBERG_CDC_PREFIX)) {
+            if (!(authority instanceof TaskAdmissionAuthority.IcebergCdc events)
+                    || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Missing Iceberg CDC authority");
+            }
+            var seal = org.pangrova.protocol.catalog.IcebergCdcAdmission.require(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = events.verifyIcebergCdc(seal, approval);
+        } else if (approval.startsWith(SubmitTaskRequest.REALTIME_EVENT_PREFIX)) {
+            if (!(authority instanceof TaskAdmissionAuthority.RealtimeEvent events)
+                    || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Missing realtime event authority");
+            }
+            var seal = org.pangrova.protocol.catalog.RealtimeEventAdmission.require(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = events.verifyRealtimeEvent(seal, approval);
+        } else if (approval.startsWith(SubmitTaskRequest.LANCE_ORDINARY_PREFIX)) {
+            if (!(authority instanceof TaskAdmissionAuthority.LanceOrdinary files)
+                    || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Missing ordinary Lance authority");
+            }
+            var seal = org.pangrova.protocol.catalog.LanceOrdinaryAdmission.require(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = files.verifyLanceOrdinary(seal, approval);
+        } else if (SubmitTaskRequest.isPaimonWrite(approval)) {
+            if (!(authority instanceof TaskAdmissionAuthority.PaimonWrite writes)
+                    || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Paimon writes require their own Meta task authority");
+            }
+            var seal = PaimonWriteTaskContract.require(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = writes.verifyPaimonWrite(seal, approval);
+        } else if (org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(approval)) {
+            if (!(authority instanceof TaskAdmissionAuthority.Materialization writes)
+                    || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Materialization writes require their own Meta task authority");
+            }
+            var seal = org.pangrova.protocol.catalog.MaterializationTaskContract.require(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = writes.verifyMaterialization(seal, approval);
+            if (approval.startsWith(org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.MARKER)) {
+                verifyMaterializationEmptyOriginal(task,approval,seal,writes,proof);
+            } else if(org.pangrova.protocol.catalog.MaterializationTaskContract.isNativeApproval(approval)){
+                verifyMaterializationNativeOriginal(task,approval,seal,writes,proof);
+            }
+        } else if (approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)) {
+            if (!(authority instanceof TaskAdmissionAuthority.IcebergWrite writes)
+                    || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Iceberg writes require their own Meta task authority");
+            }
+            var seal = IcebergWriteTaskContract.require(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = writes.verifyIcebergWrite(seal, approval);
+        } else if (approval.startsWith(SubmitTaskRequest.EMBEDDING_PREFIX)) {
+            if (!(authority instanceof TaskAdmissionAuthority.Embedding reads) || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Embedding calls require their own Meta task authority");
+            }
+            var seal = org.pangrova.protocol.catalog.EmbeddingTaskContract.require(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = reads.verifyEmbedding(seal, approval);
+        } else if (approval.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)) {
+            if (!(authority instanceof TaskAdmissionAuthority.Quality reads) || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Manual quality requires its own Meta task authority");
+            }
+            var seal = IcebergReadTaskContract.requireQuality(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = reads.verifyQuality(seal, approval);
+        } else if (SubmitTaskRequest.isPaimonRead(approval)) {
+            if (!(authority instanceof TaskAdmissionAuthority.PaimonRead reads) || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Paimon reads require the independent Meta read authority");
+            }
+            var seal = approval.startsWith(org.pangrova.protocol.catalog.PaimonQualityTaskContract.MARKER)
+                    ? org.pangrova.protocol.catalog.PaimonQualityTaskContract.require(task, approval)
+                    : approval.startsWith(org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.MARKER)
+                        ? org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.require(task,approval)
+                        : PaimonReadTaskContract.require(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = reads.verifyPaimonRead(seal, approval);
+        } else if (approval.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX)) {
+            if (!(authority instanceof TaskAdmissionAuthority.ExternalLance reads)
+                    || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "External Lance requires the independent registration authority");
+            }
+            var seal = org.pangrova.protocol.catalog.ExternalLanceReadQualification.requireApproval(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = reads.verifyExternalLance(seal, approval);
+        } else if (approval.startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)) {
+            if (!(authority instanceof TaskAdmissionAuthority.MaterializationReader readers)
+                    || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Materialization readers require their independent Meta authority");
+            }
+            var seal = org.pangrova.protocol.catalog.MaterializationReaderTaskContract.require(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = readers.verifyMaterializationReader(seal, approval);
+            verifyMaterializationOriginal(task, approval, seal, readers, proof);
+        } else if (SubmitTaskRequest.isIcebergRead(approval)) {
+            if (!(authority instanceof TaskAdmissionAuthority.Iceberg reads) || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Iceberg approvals require an independent Meta authority");
+            }
+            var seal = approval.startsWith(SubmitTaskRequest.NATIVE_TEXT_PREFIX)
+                    ? org.pangrova.protocol.catalog.NativeTextTaskEvidence.require(task,approval)
+                    : approval.startsWith(SubmitTaskRequest.NATIVE_ANN_PREFIX)
+                    ? org.pangrova.protocol.catalog.NativeAnnTaskEvidence.require(task, approval)
+                    : IcebergReadTaskContract.require(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = reads.verifyIceberg(seal, approval);
+        } else {
+            if (!(authority instanceof TaskAdmissionAuthority.TableFree reads)
+                    || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Table-free approval requires a dedicated Meta authority");
+            }
+            var seal = TableFreeReadTaskContract.require(task);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = reads.verifyTableFree(seal, approval);
+        }
+        if(proof!=null && proof.ordinaryScalar().isPresent()!=ordinaryScalar)
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Ordinary scalar proof mixed with another task");
+        if(proof!=null && proof.protectedLance().isPresent()!=protectedLance)
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Protected Lance proof mixed with another task");
+        if (proof != null && proof.materializationReader().isPresent()
+                != approval.startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Materialization original membership is private to its selected reader");
+        }
+        if (proof != null && proof.shuffleIcebergNativeInput().isPresent()
+                != org.pangrova.protocol.catalog.RemoteShuffleAdmission.nativeInput(approval)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Changed native Shuffle source purpose");
+        }
+        if(proof!=null&&proof.materializationNativeInput().isPresent()
+                !=org.pangrova.protocol.catalog.MaterializationTaskContract.isNativeApproval(approval)){
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Changed original Native source purpose");
+        }
+        if (proof!=null && proof.materializationEmptyDeclaration().isPresent()
+                != approval.startsWith(org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.MARKER)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Unexpected original empty materialization evidence");
+        }
+        if (proof != null && proof.writeHead().isPresent()
+                != (approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)
+                    || approval.startsWith(SubmitTaskRequest.ICEBERG_CDC_PREFIX)
+                    || org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(approval))) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Worker metadata evidence differs from the selected task purpose");
+        }
+        bindVerifiedTaskAdmission(task.getAttempt().getControlEpoch(), proof);
+        return new NetworkAdmission(request, proof);
+    }
+
+    private void verifyShufflePartition(TaskRequest task, com.google.protobuf.ByteString approval,
+            org.pangrova.protocol.v2.TaskAdmissionSealRequest seal, TaskAdmissionAuthority.RemoteShuffle exchange,
+            TaskAdmissionProof proof) {
+        if (proof == null || proof.shuffleIcebergNativeInput().isEmpty()) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED, "Missing native Shuffle proof");
+        }
+        proof.requireFresh();
+        // Meta has verified the complete signed input set, including the membership of every upstream source.
+        // Empty producers and exchange-only consumers have no local source files to reopen through the SDK.
+        if (task.getSplitsCount() == 0) return;
+        if (!(materializationReadVerifier instanceof org.pangrova.worker.task.admission.ShuffleNativeReadVerifier verifier)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED, "Missing native proof reader");
+        }
+        var evidence = proof.shuffleIcebergNativeInput().orElseThrow();
+        Runnable current = () -> {
+            proof.requireFresh();
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            var live = exchange.verifyRemoteShuffle(seal, approval);
+            live.requireFresh();
+            if (live.originalControlEpoch() != proof.originalControlEpoch()
+                    || live.shuffleIcebergNativeInput().filter(evidence::equals).isEmpty()) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED, "Native Shuffle input changed");
+            }
+        };
+        try {
+            verifier.verifyShufflePartition(task, evidence, current);
+            current.run();
+        } catch (java.io.IOException failure) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED, "Unverified Shuffle input", failure);
+        }
+    }
+
+    private static void requireUnsignedAllowed(TaskRequest task) {
+        if (org.pangrova.protocol.catalog.GenerationTaskContract.candidate(task)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED, "No unsigned generation page");
+        }
+        if(org.pangrova.protocol.catalog.ProtectedLanceTaskContract.candidate(task) || org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.candidate(task))
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"No unsigned protected Lance task");
+        if (org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(task)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Remote Shuffle needs an original, signed partition approval");
+        }
+        if (org.pangrova.protocol.catalog.LanceOrdinaryAdmission.isOrdinary(task)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Ordinary Lance files require the original signed Meta approval");
+        }
+        if (org.pangrova.protocol.catalog.MaterializationReaderTaskContract.isCandidate(task)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Private materialization reads require their original signed Meta approval");
+        }
+        if (PaimonReadTaskContract.isCandidate(task)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Paimon managed reads require the original signed Meta approval");
+        }
+        if (PaimonWriteTaskContract.isPaimonWrite(task)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Paimon INSERT requires the original signed Meta write approval");
+        }
+    }
+
+    /** A verified proof cannot be reused on another manager, task or detached approval. */
+    public final class NetworkAdmission {
+        private final SubmitTaskRequest original;
+        private final TaskAdmissionProof proof;
+
+        private NetworkAdmission(SubmitTaskRequest original, TaskAdmissionProof proof) {
+            this.original = original;
+            this.proof = proof;
+        }
+
+        /** Recheck proof freshness after result-ticket preparation and before reserving resources. */
+        public TaskAdmission submit(ValidatedTaskSubmission request, TaskBodyAdmission body) {
+            if (original != request.submission()) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Meta admission does not match the verified network submission");
+            }
+            bindVerifiedTaskAdmission(original.taskRequest().getAttempt().getControlEpoch(), proof);
+            return submissionHandler.submitValidatedTask(request, body, proof);
+        }
     }
 
     void scheduleTaskSetup(TaskBodyAdmission body, Runnable setup) {
@@ -389,6 +826,95 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
         admissionFences.verifyEpoch(epoch);
     }
 
+    /**
+     * Enables Meta task-selection proof and keeps the local control-epoch fence armed. Only the
+     * exact original control epoch returned by the verified selection can satisfy the fence.
+     */
+    public synchronized void configureMetaTaskAdmission(TaskAdmissionAuthority authority) {
+        checkNotNull(authority, "authority");
+        if (metaTaskAdmissionAuthority != null) {
+            throw new IllegalStateException("Meta task admission authority already configured");
+        }
+        if (statusCollector != null && authority instanceof OriginalSourceTerminal original) {
+            statusCollector.installOriginalSourceTerminal(original);
+        }
+        metaTaskAdmissionAuthority = authority;
+        admissionFences.requireHandshake();
+    }
+
+    /** Called only after this process's Native SDK returned a canonical GENESIS producer/observer result. */
+    public void recordNativeStageResult(org.pangrova.protocol.v2.LanceBlobStageControlRequest stage, String invocation,
+            int action, Integer ordinal, com.google.protobuf.ByteString bytes) {
+        var authority = metaTaskAdmissionAuthority;
+        if (authority == null) return; // Independent non-Meta qualification tool has no Meta mutation.
+        if (!(authority instanceof OriginalSourceTerminal original)) throw new IllegalStateException("Original stage result authority unavailable");
+        original.nativeStageResult(stage, invocation, action, ordinal, bytes);
+    }
+
+    /** Reports whether this Worker admits tasks through the Meta selection proof. */
+    public boolean metaTaskAdmissionConfigured() {
+        return metaTaskAdmissionAuthority != null;
+    }
+
+    /** Verifies the exact original network task through Meta and binds its committed control epoch. */
+    public TaskAdmissionProof verifyTaskAdmission(TaskRequest request) {
+        var authority = metaTaskAdmissionAuthority;
+        if (authority == null) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.UNAVAILABLE,
+                    "Meta task admission authority is not configured");
+        }
+        requireUnsignedAllowed(request);
+        var seal = CanonicalTaskAdmissionSeals.create(request);
+        return verifyMetaSeal(authority, seal);
+    }
+
+    /** Binds an exact Meta selection proof before any admission side effect or owner change. */
+    public void bindVerifiedTaskAdmission(long expectedControlEpoch, TaskAdmissionProof proof) {
+        if (metaTaskAdmissionAuthority == null) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.UNAVAILABLE,
+                    "Meta task admission authority is not configured");
+        }
+        if (proof == null) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.UNAVAILABLE,
+                    "Meta task selection proof is absent");
+        }
+        if (proof.originalControlEpoch() != expectedControlEpoch) {
+            throw new ControlEpochFenceException(ControlEpochFenceReason.EPOCH_MISMATCH,
+                    "Meta task selection returned a foreign original control epoch "
+                            + proof.originalControlEpoch() + " for task epoch "
+                            + expectedControlEpoch);
+        }
+        proof.requireFresh();
+        admissionFences.observeEpoch(expectedControlEpoch);
+        admissionFences.verifyEpoch(expectedControlEpoch);
+    }
+
+    /** Verifies an exact original seal through Meta or the legacy control-epoch fence. */
+    public void verifySealAdmission(TaskAdmissionSealRequest seal) {
+        var authority = metaTaskAdmissionAuthority;
+        if (authority == null) {
+            verifyControlEpochForAdmission(seal.getAttempt().getControlEpoch());
+            return;
+        }
+        verifyMetaSeal(authority, seal);
+    }
+
+    private TaskAdmissionProof verifyMetaSeal(
+            TaskAdmissionAuthority authority, TaskAdmissionSealRequest seal) {
+        CanonicalTaskAdmissionSeals.validate(seal, seal.getAttempt().getTaskId());
+        var proof = authority.verify(seal);
+        bindVerifiedTaskAdmission(seal.getAttempt().getControlEpoch(), proof);
+        return proof;
+    }
+
+    void requireCompactionSeal(TaskAdmissionSealRequest seal) {
+        if (!(metaTaskAdmissionAuthority instanceof TaskAdmissionAuthority.CompactionExit exit)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "No compaction exit authority");
+        }
+        exit.requireCompactionSeal(seal);
+    }
+
     void verifyExistingCleanupControlEpoch(long epoch) {
         admissionFences.verifyExistingCleanup(epoch);
     }
@@ -419,7 +945,20 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
         try {
             org.pangrova.protocol.catalog.CanonicalTaskRequests.validateForAdmission(request);
             verifyWorkerExecutionIdentity(request.getAttempt());
-            verifyControlEpochForAdmission(request.getAttempt().getControlEpoch());
+            var authority = metaTaskAdmissionAuthority;
+            long epoch = request.getAttempt().getControlEpoch();
+            if (epoch <= 0) return false;
+            // Placement precedes the first durable issuance. An enrolled, Ready Worker may report
+            // capabilities before its first selection, but only a verified selection can arm the fence.
+            if (authority instanceof TaskAdmissionAuthority.Placement placement) {
+                if (!placement.admissionOpen()) return false;
+                if (admissionFences.hasObservedControlEpoch()) verifyControlEpochForAdmission(epoch);
+                if (!compactionStageSupported(request)) return false;
+                if (admissionFences.hasObservedControlEpoch()) verifyControlEpochForAdmission(epoch);
+                return placement.admissionOpen() && taskAdmissions.acceptingAdmissions()
+                        && request.getDeadlineEpochMs() > System.currentTimeMillis();
+            }
+            verifyControlEpochForAdmission(epoch);
             return compactionStageSupported(request);
         } catch (RuntimeException unavailable) {
             return false;
@@ -439,6 +978,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
         if (drainExecutor.isDraining()) throw new IllegalStateException("Worker admission is draining");
         verifyWorkerExecutionIdentity(attempt);
         verifyControlEpochForAdmission(attempt.getControlEpoch());
+        // In Meta mode the active entry can only exist after its original Meta selection proof.
         verifyAdmissionDeadline(seal.getDeadlineEpochMs());
         verifyExecutionOwnerForControl(attempt.getQueryOrJobId(), attempt.getExecutionOwner());
         taskAdmissions.requireActiveRetainedFileCopy(seal);
@@ -452,7 +992,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
         var attempt = seal.getAttempt();
         if (drainExecutor.isDraining()) throw new IllegalStateException("Worker admission is draining");
         verifyWorkerExecutionIdentity(attempt);
-        verifyControlEpochForAdmission(attempt.getControlEpoch());
+        verifySealAdmission(seal);
         verifyAdmissionDeadline(seal.getDeadlineEpochMs());
         verifyExecutionOwnerForControl(attempt.getQueryOrJobId(), attempt.getExecutionOwner());
         var reservation = taskAdmissions.reserveRetainedStageFileRead(seal);
@@ -489,7 +1029,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
                 authority, authority.getAttempt().getTaskId());
         var attempt = authority.getAttempt();
         verifyWorkerExecutionIdentity(attempt);
-        verifyControlEpochForAdmission(attempt.getControlEpoch());
+        verifySealAdmission(authority);
         verifyAdmissionDeadline(authority.getDeadlineEpochMs());
         verifyExecutionOwnerForControl(attempt.getQueryOrJobId(), attempt.getExecutionOwner());
         var reservation = taskAdmissions.reserveLanceMaintenance(authority, kind);
@@ -566,6 +1106,158 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
      * coordinator. Set during worker bootstrap; null in tests that do not
      * exercise the heartbeat path.
      */
+    /** Re-select and independently verify the original MRD again at the actual Native dispatch boundary. */
+    /** Repeat the actual original source proof at the Native boundary as well as admission. */
+    public void requireOriginalMaterializationEmpty(SubmitTaskRequest request) {
+        var task=request.taskRequest();
+        var approval=request.taskApproval();
+        if (!(metaTaskAdmissionAuthority instanceof TaskAdmissionAuthority.Materialization writes)
+                || !approval.startsWith(org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.MARKER)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Missing original empty authority");
+        }
+        var seal=org.pangrova.protocol.catalog.MaterializationTaskContract.require(task,approval);
+        verifyWorkerExecutionIdentity(task.getAttempt());
+        verifyAdmissionDeadline(task.getDeadlineEpochMs());
+        var proof=writes.verifyMaterialization(seal,approval);
+        verifyMaterializationEmptyOriginal(task,approval,seal,writes,proof);
+    }
+
+    private void verifyMaterializationEmptyOriginal(TaskRequest task,com.google.protobuf.ByteString approval,
+            org.pangrova.protocol.v2.TaskAdmissionSealRequest seal,
+            TaskAdmissionAuthority.Materialization writes,TaskAdmissionProof proof) {
+        var verifier=materializationEmptyVerifier;
+        if (verifier==null || proof==null || proof.materializationEmptyDeclaration().isEmpty()) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"No original empty materialization verifier");
+        }
+        var evidence=proof.materializationEmptyDeclaration().orElseThrow();
+        Runnable guard=()-> {
+            proof.requireFresh();
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            var live=writes.verifyMaterialization(seal,approval);
+            live.requireFresh();
+            if (!live.materializationEmptyDeclaration().filter(evidence::equals).isPresent()
+                    || live.originalControlEpoch()!=proof.originalControlEpoch()
+                    || !live.writeHead().equals(proof.writeHead())) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Empty source or output authority changed");
+            }
+        };
+        try{
+            guard.run();
+            verifier.verify(task,approval,evidence,guard);
+            guard.run();
+        }catch(java.io.IOException failure){
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Cannot verify original empty Iceberg provider data",failure);
+        }
+    }
+
+    private void requireOriginalMaterializationNative(SubmitTaskRequest request){
+        var task=request.taskRequest();var approval=request.taskApproval();
+        if(!(metaTaskAdmissionAuthority instanceof TaskAdmissionAuthority.Materialization writes)){
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Missing original Native input authority");
+        }
+        var seal=org.pangrova.protocol.catalog.MaterializationTaskContract.require(task,approval);
+        verifyWorkerExecutionIdentity(task.getAttempt());verifyAdmissionDeadline(task.getDeadlineEpochMs());
+        var proof=writes.verifyMaterialization(seal,approval);
+        verifyMaterializationNativeOriginal(task,approval,seal,writes,proof);
+    }
+
+    private void verifyMaterializationNativeOriginal(TaskRequest task,com.google.protobuf.ByteString approval,
+            org.pangrova.protocol.v2.TaskAdmissionSealRequest seal,TaskAdmissionAuthority.Materialization writes,
+            TaskAdmissionProof proof){
+        var verifier=materializationReadVerifier;
+        if(verifier==null||proof==null||proof.materializationNativeInput().isEmpty()){
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Missing independent Native proof reader");
+        }
+        var evidence=proof.materializationNativeInput().orElseThrow();
+        Runnable guard=()->{
+            proof.requireFresh();verifyWorkerExecutionIdentity(task.getAttempt());
+            var live=writes.verifyMaterialization(seal,approval);live.requireFresh();
+            if(!live.materializationNativeInput().filter(evidence::equals).isPresent()
+                    ||!live.writeHead().equals(proof.writeHead())||live.originalControlEpoch()!=proof.originalControlEpoch()){
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Native source or sink proof changed");
+            }
+        };
+        try{
+            guard.run();verifier.verifyNativeInput(task,approval,evidence,guard);guard.run();
+        }catch(java.io.IOException failure){
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Cannot prove original Native input member",failure);
+        }
+    }
+
+    /** Re-select the real source at JNI handoff; an earlier network admission is not a physical permit. */
+    public org.pangrova.worker.task.admission.LanceQualityOriginal requireOriginalLanceQuality(SubmitTaskRequest request){
+        if(!(metaTaskAdmissionAuthority instanceof TaskAdmissionAuthority.LanceQuality selected))
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Missing original Lance quality source authority");
+        var task=request.taskRequest();org.pangrova.protocol.catalog.LanceQualityTaskContract.require(task,request.taskApproval());
+        verifyWorkerExecutionIdentity(task.getAttempt());verifyAdmissionDeadline(task.getDeadlineEpochMs());
+        var original=selected.originalLanceQuality(request);original.requireCurrent().run();return original;
+    }
+
+    public org.pangrova.worker.task.admission.OrdinaryLanceOriginal requireOriginalOrdinaryLance(SubmitTaskRequest request){
+        if(!(metaTaskAdmissionAuthority instanceof TaskAdmissionAuthority.OrdinaryLance selected))
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Missing protected Lance source authority");
+        var task=request.taskRequest();org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.require(task,request.taskApproval());
+        verifyWorkerExecutionIdentity(task.getAttempt());verifyAdmissionDeadline(task.getDeadlineEpochMs());
+        var original=selected.originalOrdinaryLance(request);original.requireCurrent().run();return original;
+    }
+
+    public org.pangrova.worker.task.admission.ProtectedLanceOriginal requireOriginalProtectedLance(SubmitTaskRequest request){
+        if(!(metaTaskAdmissionAuthority instanceof TaskAdmissionAuthority.ProtectedLance selected))
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Missing protected Lance source authority");
+        var task=request.taskRequest();org.pangrova.protocol.catalog.ProtectedLanceTaskContract.require(task,request.taskApproval());
+        verifyWorkerExecutionIdentity(task.getAttempt());verifyAdmissionDeadline(task.getDeadlineEpochMs());
+        var original=selected.originalProtectedLance(request);original.requireCurrent().run();return original;
+    }
+
+    public void requireOriginalMaterializationRead(SubmitTaskRequest request) {
+        if(org.pangrova.protocol.catalog.MaterializationTaskContract.isNativeApproval(request.taskApproval())){
+            requireOriginalMaterializationNative(request);return;
+        }
+
+        var task = request.taskRequest();
+        var approval = request.taskApproval();
+        if (!(metaTaskAdmissionAuthority instanceof TaskAdmissionAuthority.MaterializationReader readers)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Missing original materialization read authority");
+        }
+        var seal = org.pangrova.protocol.catalog.MaterializationReaderTaskContract.require(task, approval);
+        verifyWorkerExecutionIdentity(task.getAttempt());
+        verifyAdmissionDeadline(task.getDeadlineEpochMs());
+        var proof = readers.verifyMaterializationReader(seal, approval);
+        verifyMaterializationOriginal(task, approval, seal, readers, proof);
+    }
+
+    private void verifyMaterializationOriginal(TaskRequest task, com.google.protobuf.ByteString approval,
+            org.pangrova.protocol.v2.TaskAdmissionSealRequest seal,
+            TaskAdmissionAuthority.MaterializationReader readers, TaskAdmissionProof proof) {
+        var verifier = materializationReadVerifier;
+        if (verifier == null || proof == null || proof.materializationReader().isEmpty()) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Original provider materialization reader is not qualified");
+        }
+        var evidence = proof.materializationReader().orElseThrow();
+        Runnable current = () -> {
+            proof.requireFresh();
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            var live = readers.verifyMaterializationReader(seal, approval);
+            live.requireFresh();
+            if (!live.materializationReader().filter(evidence::equals).isPresent()
+                    || live.originalControlEpoch() != proof.originalControlEpoch()) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Original materialization membership changed during provider verification");
+            }
+        };
+        try {
+            current.run();
+            verifier.verify(task, approval, evidence, current);
+            current.run();
+        } catch (java.io.IOException failure) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Cannot verify the original materialization provider membership", failure);
+        }
+    }
+
     public void setRecentFileAccessTracker(org.pangrova.worker.cache.RecentFileAccessTracker tracker) {
         this.recentFileAccessTracker = tracker;
     }

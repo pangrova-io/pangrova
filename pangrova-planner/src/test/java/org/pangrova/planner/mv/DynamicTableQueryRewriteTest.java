@@ -22,7 +22,7 @@ class DynamicTableQueryRewriteTest {
     @Test
     void selfJoinPinsOnePublishedGenerationBeforeSecondReference() {
         var logical = new QualifiedTableName("lake", "analytics", "rollup");
-        var physical = new QualifiedTableName("lake", "analytics", "__pg_mat_first");
+        var physical = new QualifiedTableName("lake", "analytics", "__pangrova_mat_first");
         var reads = new AtomicInteger();
         DynamicTableRewriter.PublishedTargetResolver resolver =
                 new DynamicTableRewriter.PublishedTargetResolver() {
@@ -46,15 +46,15 @@ class DynamicTableQueryRewriteTest {
                 + "JOIN lake.analytics.rollup b ON a.id = b.id");
 
         assertThat(reads).hasValue(1);
-        assertThat(rewritten.sql()).contains("FROM lake.analytics.__pg_mat_first a",
-                "JOIN lake.analytics.__pg_mat_first b");
+        assertThat(rewritten.sql()).contains("FROM lake.analytics.__pangrova_mat_first a",
+                "JOIN lake.analytics.__pangrova_mat_first b");
         assertThat(rewritten.physicalToLogical()).containsEntry(physical, logical);
     }
 
     @Test
     void parsedSelfJoinPinsOnePublishedGenerationAndKeepsItsAliases() {
         var logical = new QualifiedTableName("lake", "analytics", "rollup");
-        var physical = new QualifiedTableName("lake", "analytics", "__pg_mat_first");
+        var physical = new QualifiedTableName("lake", "analytics", "__pangrova_mat_first");
         var reads = new AtomicInteger();
         var resolver = new DynamicTableRewriter.PublishedTargetResolver() {
             @Override
@@ -76,11 +76,11 @@ class DynamicTableQueryRewriteTest {
         assertThat(reads).hasValue(1);
         var query = (Query) result.statement();
         assertThat(query.from()).singleElement().satisfies(ref -> {
-            assertThat(ref.name().parts()).containsExactly("lake", "analytics", "__pg_mat_first");
+            assertThat(ref.name().parts()).containsExactly("lake", "analytics", "__pangrova_mat_first");
             assertThat(ref.alias()).contains("a");
         });
         assertThat(query.joins()).singleElement().satisfies(join -> {
-            assertThat(join.right().name().parts()).containsExactly("lake", "analytics", "__pg_mat_first");
+            assertThat(join.right().name().parts()).containsExactly("lake", "analytics", "__pangrova_mat_first");
             assertThat(join.right().alias()).contains("b");
         });
         assertThat(result.physicalToLogical()).containsEntry(physical, logical);
@@ -89,7 +89,7 @@ class DynamicTableQueryRewriteTest {
     @Test
     void parsedSetPinsTheQuotedBaseOnceAcrossAllBranches() {
         var logical = new QualifiedTableName("lake", "analytics", "rollup");
-        var physical = new QualifiedTableName("lake", "__pangrova_materializations", "__pg_mat_first");
+        var physical = new QualifiedTableName("lake", "__pangrova_materializations", "__pangrova_mat_first");
         var reads = new AtomicInteger();
         var resolver = new DynamicTableRewriter.PublishedTargetResolver() {
             @Override
@@ -118,7 +118,7 @@ class DynamicTableQueryRewriteTest {
         assertThat(after.queries().get(2).from().get(0).alias()).contains("b");
         for (int index : List.of(0, 2)) {
             assertThat(after.queries().get(index).from().get(0).name().parts())
-                    .containsExactly("lake", "__pangrova_materializations", "__pg_mat_first");
+                    .containsExactly("lake", "__pangrova_materializations", "__pangrova_mat_first");
         }
         assertThat(after.operators()).isEqualTo(before.operators());
         assertThat(after.orderBy()).isEqualTo(before.orderBy());
@@ -141,15 +141,15 @@ class DynamicTableQueryRewriteTest {
     @Test
     void explicitPhysicalGenerationInSameSqlCannotInheritLogicalAuthority() {
         var logical = new QualifiedTableName("lake", "analytics", "rollup");
-        var physical = new QualifiedTableName("lake", "analytics", "__pg_mat_first");
+        var physical = new QualifiedTableName("lake", "analytics", "__pangrova_mat_first");
         var sqlRewriter = new DynamicTableSqlRewriter(new PangrovaParserFactory(),
                 new DynamicTableRewriter(parts -> Optional.of(
                         new DynamicTableRewriter.PublishedTarget(logical, physical))));
 
         for (String sql : List.of(
-                "SELECT a.id FROM lake.analytics.rollup a JOIN lake.analytics.__pg_mat_first b ON a.id=b.id",
-                "SELECT a.id FROM lake.analytics.rollup a, lake.analytics.__pg_mat_first b",
-                "WITH c AS (SELECT id FROM lake.analytics.__pg_mat_first) "
+                "SELECT a.id FROM lake.analytics.rollup a JOIN lake.analytics.__pangrova_mat_first b ON a.id=b.id",
+                "SELECT a.id FROM lake.analytics.rollup a, lake.analytics.__pangrova_mat_first b",
+                "WITH c AS (SELECT id FROM lake.analytics.__pangrova_mat_first) "
                         + "SELECT id FROM lake.analytics.rollup")) {
             assertThatThrownBy(() -> sqlRewriter.rewriteWithAuthority(sql))
                     .isInstanceOf(AccessDeniedException.class)
@@ -159,7 +159,7 @@ class DynamicTableQueryRewriteTest {
                     .hasMessageContaining("Direct access");
         }
         assertThat(sqlRewriter.rewriteWithAuthority(
-                "SELECT id AS __pg_mat_alias FROM lake.analytics.rollup").sql())
-                .contains("lake.analytics.__pg_mat_first");
+                "SELECT id AS __pangrova_mat_alias FROM lake.analytics.rollup").sql())
+                .contains("lake.analytics.__pangrova_mat_first");
     }
 }

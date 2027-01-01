@@ -93,12 +93,12 @@ class InternalAuthFilterPropertyTest {
 
     @Provide
     Arbitrary<String> requestPaths() {
-        return Arbitraries.of("v1/workers/register", "v1/worker/heartbeat", "v1/query");
+        return Arbitraries.of("v1/task/status-report", "v1/internal/catalog-deployments/lake", "v1/query");
     }
 
     @Provide
     Arbitrary<String> internalPaths() {
-        return Arbitraries.of("v1/workers/register", "v1/worker/heartbeat", "v1/task/status");
+        return Arbitraries.of("v1/task/status-report", "v1/internal/catalog-deployments/lake", "v1/task/status");
     }
 
     @Provide

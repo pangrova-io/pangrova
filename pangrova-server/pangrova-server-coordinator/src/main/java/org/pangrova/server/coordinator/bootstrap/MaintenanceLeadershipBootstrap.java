@@ -61,7 +61,7 @@ final class MaintenanceLeadershipBootstrap implements AutoCloseable {
         this.scheduler = Objects.requireNonNull(scheduler, "scheduler must not be null");
     }
 
-    void start() {
+    void start(java.util.Optional<MetaScheduledExecutionRecovery> recovery) {
         synchronized (lifecycleLock) {
             if (closed.get()) {
                 throw new IllegalStateException("maintenance leadership is closed");
@@ -70,7 +70,7 @@ final class MaintenanceLeadershipBootstrap implements AutoCloseable {
                 return;
             }
             scheduler.scheduleWithFixedDelay(
-                    this::pollSafely, 0, pollInterval.toMillis(), TimeUnit.MILLISECONDS);
+                    () -> pollSafely(recovery), 0, pollInterval.toMillis(), TimeUnit.MILLISECONDS);
         }
         LOG.info("event=maintenance_leadership_started pollIntervalMs={}",
                 pollInterval.toMillis());
@@ -124,9 +124,13 @@ final class MaintenanceLeadershipBootstrap implements AutoCloseable {
         return term > 0 && election.holdsEpoch(term) ? term : 0;
     }
 
-    private void pollSafely() {
+    private void pollSafely(java.util.Optional<MetaScheduledExecutionRecovery> recovery) {
         try {
             poll();
+            long epoch = activeEpoch();
+            if (!closed.get() && epoch > 0 && recovery.isPresent()) {
+                recovery.orElseThrow().advance(epoch);
+            }
         } catch (RuntimeException failure) {
             LOG.error("event=maintenance_leadership_poll_failed error={}",
                     failure.getMessage(), failure);

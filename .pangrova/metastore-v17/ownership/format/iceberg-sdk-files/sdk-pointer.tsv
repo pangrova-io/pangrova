@@ -1,0 +1,2 @@
+catalog_name	table_namespace	table_name	current_pointer	previous_pointer	iceberg_type
+actual_sdk_fixture	exact_namespace	native_table	true	false	TABLE

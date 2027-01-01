@@ -9,13 +9,8 @@ import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
-import org.pangrova.connector.api.metadata.SourceTableKey;
-import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
-import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.testing.integration.catalog.LanceOssTensorSdkObservation;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
@@ -27,7 +22,6 @@ import org.pangrova.worker.function.NativeFunctionConfig;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -73,30 +67,43 @@ class IndependentOssLanceTensorDatasetE2ETest extends ContainerTestBase {
                 processes.startCoordinatorAndFirstWorker();
                 processes.startSecondWorker();
                 processes.enrollOrdinaryWorkers();
-                processes.createSourceCatalog();
+                // The Dataset schema is business-owned; its logical catalog must not provision an external
+                // JDBC catalog or a PostgreSQL container just to persist a Dataset declaration.
+                processes.command("CREATE CATALOG spec_catalog WITH ('connector'='iceberg','type'='meta',"
+                        + "'warehouse'='oss://fixture-bucket/tensor-dataset-catalog',"
+                        + "'native.storage.oss.endpoint'='" + wire.endpoint() + "','native.storage.oss.region'='cn-hangzhou',"
+                        + "'native.storage.oss.path-style-access'='true','native.storage.oss.tls-enabled'='true',"
+                        + "'native.storage.oss.sse-type'='AES256','native.storage.oss.access-key'='${ENV:PANGROVA_TEST_ORDINARY_OSS_ACCESS}',"
+                        + "'native.storage.oss.secret-key'='${ENV:PANGROVA_TEST_ORDINARY_OSS_SECRET}')", FLIGHT);
+                processes.command("CREATE SCHEMA IF NOT EXISTS spec_catalog.default", FLIGHT);
                 processes.command("CREATE CATALOG dataset_lance WITH ('connector'='lance',"
                         + "'warehouse'='oss://fixture-bucket/lance-tensor','native.storage.oss.endpoint'='"
                         + wire.endpoint() + "','native.storage.oss.region'='cn-hangzhou',"
                         + "'native.storage.oss.path-style-access'='true','native.storage.oss.tls-enabled'='true',"
-                        + "'native.storage.oss.access-key'='fixture','native.storage.oss.secret-key'='fixture',"
+                        + "'native.storage.oss.access-key'='${ENV:PANGROVA_TEST_ORDINARY_OSS_ACCESS}','native.storage.oss.secret-key'='${ENV:PANGROVA_TEST_ORDINARY_OSS_SECRET}',"
                         + "'native.storage.oss.sse-type'='AES256')", FLIGHT);
                 processes.command("CREATE SCHEMA IF NOT EXISTS dataset_lance.default", FLIGHT);
                 processes.command("CREATE TABLE " + SOURCE
                         + " (id BIGINT, tensor VARBINARY, empty_tensor VARBINARY, tensor_shape ARRAY(INTEGER))",
                         FLIGHT);
-                var db = processes.metadataDataSource();
-                var deployment = new PostgresCatalogDeploymentRepository(db)
-                        .getCatalogDescriptor("dataset_lance").orElseThrow().sourceDeclaration().deployment();
-                var authority = new JdbcManagedSourceCatalog(db, deployment, ignored -> { throw new AssertionError(); },
-                        new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence(),
-                        new org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority(),
-                        new org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority(
-                                new org.pangrova.metadata.security.MetadataTableControlPolicyProjections()));
-                var key = new SourceTableKey(ProcessSecurityAuthority.TENANT,
-                        new SchemaTableName("default", "reference_source"));
-                var emptyPublication = empty ? authority.snapshot(authority.load(key).orElseThrow()) : null;
+                // CREATE declares the source; it has no immutable Native manifest of its own.
+                // F26 exercises an actual zero-row OSS target publication, not a second OSS scan.
+                // The two table-free VALUES rows are genuine SQL input. A skipped/no-op writer must fail
+                // below: its final journal and immutable version 1 manifest would not exist.
                 if (empty) {
-                    assertThat(emptyPublication.table().rows()).isZero();
+                    var original = processes.query("INSERT INTO " + SOURCE
+                            + " SELECT CAST(id AS BIGINT), X'', X'', ARRAY[1] "
+                            + "FROM (VALUES (1), (3)) AS input_rows(id) WHERE MOD(id, 2) = 0", FLIGHT);
+                    org.awaitility.Awaitility.await("original empty OSS INSERT terminal audit")
+                            .atMost(Duration.ofSeconds(30)).until(() -> processes.hasAttributedQueryAudit(original.queryId()));
+                }
+                var emptyPublication = empty ? source(processes) : null;
+                if (empty) {
+                    assertThat(emptyPublication.reference().version()).isEqualTo(1);
+                    assertThat(emptyPublication.manifest().revision().provider())
+                            .isEqualTo(StorageType.OSS);
+                    assertThat(emptyPublication.rows()).isZero();
+                    assertThat(emptyPublication.members()).isEmpty();
                 }
                 processes.command("INSERT INTO " + SOURCE
                         + " VALUES (1, X'000000003f800000c020000040500000', X'', ARRAY[1,4]),"
@@ -104,11 +111,10 @@ class IndependentOssLanceTensorDatasetE2ETest extends ContainerTestBase {
                         FLIGHT);
                 processes.command("INSERT INTO " + SOURCE
                         + " VALUES (3, X'41100000000000004100000040e00000', X'', ARRAY[4,1])", FLIGHT);
-                var old = authority.snapshot(authority.load(key).orElseThrow());
-                assertThat(old.table().rows()).isEqualTo(3);
+                var old = source(processes);
+                assertThat(old.rows()).isEqualTo(3);
                 var accepted = old.reference();
-                var members = new ArrayList<ExactReceipt>();
-                authority.visitAcceptedExactMembers(accepted, members::add);
+                var members = old.members();
                 var location = ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, StorageType.OSS,
                         accepted.datasetUri(), wire.endpoint(), "cn-hangzhou",
                         Map.of("access-key-id", "fixture", "secret-access-key", "fixture"),
@@ -118,14 +124,19 @@ class IndependentOssLanceTensorDatasetE2ETest extends ContainerTestBase {
                 LanceOssTensorSdkObservation.Reports reports;
                 try (var provider = new OssObjectStoreAccessorProvider(credentials, TestHttpsEndpoint.trustContext(
                         ca.root()))) {
-                    reports = LanceOssTensorSdkObservation.observe(authority, accepted, members, location,
+                    if (emptyPublication != null) {
+                        LanceOssTensorSdkObservation.requireEmpty(emptyPublication.reference(), emptyPublication.manifest(),
+                                emptyPublication.members(), location, provider.accessor(location.profile()), root);
+                    }
+                    reports = LanceOssTensorSdkObservation.observe(accepted, old.manifest(), members, location,
                             provider.accessor(location.profile()), root);
                 }
                 processes.command("INSERT INTO " + SOURCE
                         + " VALUES (4, X'3f8000003f8000003f8000003f800000', X'', ARRAY[2,2])", FLIGHT);
-                var current = authority.snapshot(authority.load(key).orElseThrow());
+                var current = source(processes);
+                assertThat(current.table()).isEqualTo(old.table());
                 assertThat(current.reference().version()).isGreaterThan(accepted.version());
-                assertThat(current.table().rows()).isEqualTo(4);
+                assertThat(current.rows()).isEqualTo(4);
                 var sql = create(empty ? emptyPublication.reference().version() : accepted.version());
                 var refused = processes.executeSql(sql, FLIGHT);
                 assertThat(refused.exitCode()).isNotZero();
@@ -139,6 +150,7 @@ class IndependentOssLanceTensorDatasetE2ETest extends ContainerTestBase {
                 var metadata = api.get(API);
                 assertThat(metadata.path("state").asText()).isEqualTo("PUBLISHED");
                 String manifest = metadata.path("manifestSha256").asText();
+                processes.requireHeldLanceOriginal(DATASET, 1, SOURCE, empty ? emptyPublication : old);
                 assertThat(manifest).matches("[0-9a-f]{64}");
                 var wrong = JsonMapperFactory.shared().valueToTree(Map.of(
                         "manifestSha256", (manifest.startsWith("0") ? "1" : "0").repeat(64)));
@@ -152,11 +164,12 @@ class IndependentOssLanceTensorDatasetE2ETest extends ContainerTestBase {
                         assertThat(request.method()).isEqualTo("GET");
                         assertThat(request.path()).endsWith(".lance");
                     });
-                    verifyEmpty(processes, api, wire, db, manifest);
+                    verifyEmpty(processes, api, wire, manifest);
                     return;
                 }
                 processes.verifyInstalledFixedTensorClient(manifest, SOURCE, Long.toString(accepted.version()));
-                verifySelectedRoster(db, manifest);
+                assertThat(processes.datasetPhysicalHeader(DATASET, 1, SOURCE, manifest).memberCount())
+                        .isBetween(2, 128);
                 // Explicit cancellation after opening the original result must drain only its own lease.
                 var opened = api.json("POST", API + "/open-snapshot",
                         JsonMapperFactory.shared().valueToTree(Map.of("manifestSha256", manifest)));
@@ -171,7 +184,7 @@ class IndependentOssLanceTensorDatasetE2ETest extends ContainerTestBase {
                 assertThat(api.request("DELETE", "/v1/training-datasets/reads/" + readId, null).statusCode())
                         .isEqualTo(204);
                 org.awaitility.Awaitility.await("original tensor read drains").atMost(Duration.ofSeconds(60))
-                        .untilAsserted(() -> verifyReadDrained(db, readId));
+                        .untilAsserted(() -> verifyReadDrained(processes, readId));
                 var nativeReads = wire.requests().stream()
                         .filter(request -> "NATIVE_OSS_PRESIGNED".equals(request.authorization())
                                 && "GET".equals(request.method()) && request.path().endsWith(".lance")).toList();
@@ -197,7 +210,7 @@ class IndependentOssLanceTensorDatasetE2ETest extends ContainerTestBase {
     }
 
     private static void verifyEmpty(IndependentLocalProcesses processes,
-            IndependentDatasetSnapshotE2ETest.Api api, OssVersionedObjectFixture wire, javax.sql.DataSource db,
+            IndependentDatasetSnapshotE2ETest.Api api, OssVersionedObjectFixture wire,
             String manifest) throws Exception {
         var original = JsonMapperFactory.shared().valueToTree(Map.of("manifestSha256", manifest));
         wire.clearRequests();
@@ -225,61 +238,24 @@ class IndependentOssLanceTensorDatasetE2ETest extends ContainerTestBase {
         org.awaitility.Awaitility.await("empty tensor Flight FINISHED").atMost(Duration.ofSeconds(30))
                 .untilAsserted(() -> assertThat(processes.status(readId).state()).isEqualTo("FINISHED"));
         assertThat(wire.requests()).isEmpty();
-        try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
-                SELECT member_count FROM dataset_physical_split_manifests
-                WHERE catalog_name='spec_catalog' AND schema_name='default'
-                  AND dataset_name='reference_dataset' AND version=1 AND logical_manifest_sha256=?
-                """)) {
-            statement.setString(1, manifest);
-            try (var rows = statement.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getInt(1)).isZero();
-                assertThat(rows.next()).isFalse();
-            }
-        }
+        assertThat(processes.datasetPhysicalHeader(DATASET, 1, SOURCE, manifest).memberCount()).isZero();
         assertThat(api.request("DELETE", "/v1/training-datasets/reads/" + readId, null).statusCode())
                 .isEqualTo(204);
         org.awaitility.Awaitility.await("empty tensor read drains").atMost(Duration.ofSeconds(60))
-                .untilAsserted(() -> {
-                    try (var connection = db.getConnection(); var statement = connection.prepareStatement(
-                            "SELECT state FROM training_dataset_read_leases WHERE read_id=?")) {
-                        statement.setString(1, readId);
-                        try (var rows = statement.executeQuery()) {
-                            assertThat(rows.next()).isTrue();
-                            assertThat(rows.getString(1)).isEqualTo("DRAINED");
-                        }
-                    }
-                });
+                .untilAsserted(() -> verifyReadDrained(processes, readId));
         processes.query("ALTER TRAINING DATASET " + DATASET + " RETIRE VERSION 1", FLIGHT);
         wire.clearRequests();
         assertThat(api.request("POST", API + "/open-snapshot", original).statusCode()).isEqualTo(409);
         assertThat(wire.requests()).isEmpty();
     }
 
-    private static void verifySelectedRoster(javax.sql.DataSource db, String manifest) throws Exception {
-        try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
-                SELECT member_count FROM dataset_physical_split_manifests
-                WHERE catalog_name='spec_catalog' AND schema_name='default'
-                  AND dataset_name='reference_dataset' AND version=1 AND logical_manifest_sha256=?
-                """)) {
-            statement.setString(1, manifest);
-            try (var rows = statement.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getInt(1)).isGreaterThanOrEqualTo(2).isLessThanOrEqualTo(128);
-                assertThat(rows.next()).isFalse();
-            }
-        }
+    private static ProcessMetaAuthority.OriginalLance source(IndependentLocalProcesses processes)
+            throws java.io.IOException {
+        return processes.lance("dataset_lance", "default", "reference_source");
     }
 
-    private static void verifyReadDrained(javax.sql.DataSource db, String readId) throws Exception {
-        try (var connection = db.getConnection(); var statement = connection.prepareStatement(
-                "SELECT state FROM training_dataset_read_leases WHERE read_id=?")) {
-            statement.setString(1, readId);
-            try (var rows = statement.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getString(1)).isEqualTo("DRAINED");
-            }
-        }
+    private static void verifyReadDrained(IndependentLocalProcesses processes, String readId) throws Exception {
+        assertThat(processes.datasetEvidence(DATASET, 1, SOURCE, readId).drained()).isTrue();
     }
 
     private static String create(long version) throws Exception {

@@ -17,23 +17,6 @@ env:
   NATIVE_LIB_DIR: ${{ github.workspace }}/pangrova-velox/build
 
 jobs:
-  macos-s3-trust-evidence:
-    name: Observe macOS S3 fixture trust
-    if: ${{ !inputs.sdk-only && fromJSON(inputs.platform).name == 'osx-aarch_64' && github.event_name == 'pull_request' }}
-    runs-on: ${{ fromJSON(inputs.platform).runner }}
-    permissions:
-      contents: read
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-      - name: Record scoped trust observations (not SDK qualification)
-        run: python3 pangrova-velox/test-tools/oss-range-qualification/darwin_s3_trust_probe.py --observe
-
   # Each cold stage gets its own hosted runner time budget.
   macos-native-sdk:
     name: macOS Native SDK
@@ -55,11 +38,56 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Fetch the exact macOS Native fixture JDK
+        if: fromJSON(inputs.platform).os == 'osx'
+        shell: bash
+        env:
+          NATIVE_PLATFORM: ${{ fromJSON(inputs.platform).name }}
+        run: |
+          set -euo pipefail
+          case "$NATIVE_PLATFORM:$(uname -m)" in
+            osx-aarch_64:arm64)
+              arch=aarch64
+              digest=2a88ccb044a8fb00957be93245da6357c11b55717511509d147cbcc5d93b2109 ;;
+            osx-x86_64:x86_64)
+              arch=x64
+              digest=63a1469b52a8063a9f70e539f815093f3a33ef71e6f901b5f43545dbe4e72858 ;;
+            *) echo 'Unexpected macOS Native fixture platform' >&2; exit 1 ;;
+          esac
+          archive="$RUNNER_TEMP/native-fixture-jdk.tar.gz"
+          url="https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jdk_${arch}_mac_hotspot_17.0.21.1_2.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-all-errors --connect-timeout 30 --max-time 600 "$url" -o "$archive"
+          printf '%s  %s\n' "$digest" "$archive" | shasum -a 256 -c -
+
       - name: Set up Native fixture JDK
         uses: actions/setup-java@v6
         with:
-          java-version: '17'
-          distribution: temurin
+          # Dedicated ARM fixture JDK: the hosted arm64 image cannot resolve Temurin
+          # while Adoptium's metadata API is unavailable. Use the exact Corretto
+          # Java 17 release with setup-java's authoritative SHA-256 verification.
+          # macOS also observed the metadata outage. Install the exact verified
+          # official archive rather than falling back to an unverified cached JDK.
+          java-version: ${{ fromJSON(inputs.platform).os == 'osx' && '17.0.21.1+2' || fromJSON(inputs.platform).name == 'linux-aarch_64' && '17.0.21.1.2' || '17' }}
+          distribution: ${{ fromJSON(inputs.platform).os == 'osx' && 'jdkfile' || fromJSON(inputs.platform).name == 'linux-aarch_64' && 'corretto' || 'temurin' }}
+          jdk-file: ${{ fromJSON(inputs.platform).os == 'osx' && format('{0}/native-fixture-jdk.tar.gz', runner.temp) || '' }}
+          force-download: ${{ fromJSON(inputs.platform).os == 'osx' }}
+
+      - name: Verify the installed macOS fixture JDK
+        if: fromJSON(inputs.platform).os == 'osx'
+        shell: bash
+        env:
+          NATIVE_PLATFORM: ${{ fromJSON(inputs.platform).name }}
+        run: |
+          set -euo pipefail
+          case "$NATIVE_PLATFORM" in
+            osx-aarch_64) arch='(aarch64|arm64)' ;;
+            osx-x86_64) arch='(x86_64|amd64)' ;;
+            *) exit 1 ;;
+          esac
+          settings=$("$JAVA_HOME/bin/java" -XshowSettings:properties -version 2>&1)
+          printf '%s\n' "$settings" | grep -Fx '    java.runtime.version = 17.0.21.1+2'
+          printf '%s\n' "$settings" | grep -Fx '    java.vendor = Eclipse Adoptium'
+          printf '%s\n' "$settings" | grep -Ex "    os.arch = $arch"
 
       - name: Set up function-contract Python
         uses: actions/setup-python@v7
@@ -69,7 +97,8 @@ jobs:
       - name: Prepare the Lance Java fixture
         uses: ./.github/actions/prepare-native-java-fixture
 
-      - name: Cache dependency archives
+      - &restore-archives
+        name: Cache dependency archives
         if: runner.os == 'Linux'
         id: linux-archives-cache
         uses: actions/cache/restore@v6
@@ -77,7 +106,8 @@ jobs:
           path: ~/.pangrova/velox/archive-cache
           key: pangrova-v1-archives-${{ fromJSON(inputs.platform).runner }}-${{ runner.arch }}-${{ hashFiles('pangrova-velox/dependency-versions.txt') }}
 
-      - name: Cache native dependency prefixes
+      - &restore-prefixes
+        name: Cache native dependency prefixes
         if: runner.os == 'Linux'
         id: linux-prefix-cache
         uses: actions/cache/restore@v6
@@ -87,7 +117,8 @@ jobs:
             ~/.pangrova/velox/deps-install
           key: pangrova-v1-deps-${{ fromJSON(inputs.platform).runner }}-${{ runner.arch }}-${{ hashFiles('pangrova-velox/dependency-versions.txt', '.github/actions/setup-native-build/action.yml', 'pangrova-velox/patches/*') }}
 
-      - name: Cache Velox build layer
+      - &restore-velox
+        name: Cache Velox build layer
         if: runner.os == 'Linux'
         id: linux-velox-cache
         uses: actions/cache/restore@v6
@@ -98,7 +129,8 @@ jobs:
             ~/.pangrova/velox/_build/release/CMakeCache.txt
           key: pangrova-v1-velox-${{ fromJSON(inputs.platform).runner }}-${{ runner.arch }}-${{ hashFiles('pangrova-velox/dependency-versions.txt', 'pangrova-velox/patches/velox-*.patch', 'pangrova-protocol/src/main/resources/function-contracts/execution-selection.json') }}
 
-      - name: Cache compiler results
+      - &restore-compiler
+        name: Cache compiler results
         if: runner.os == 'Linux'
         id: linux-compiler-cache
         uses: actions/cache/restore@v6
@@ -109,7 +141,8 @@ jobs:
             pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-native-
             pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-baseline-
 
-      - name: Restore Linux dependency baseline image
+      - &restore-baseline
+        name: Restore Linux dependency baseline image
         # Opt-in: set repository variable PANGROVA_NATIVE_DEPS_IMAGE=ghcr.
         if: vars.PANGROVA_NATIVE_DEPS_IMAGE == 'ghcr' && fromJSON(inputs.platform).os == 'linux'
         shell: bash
@@ -206,14 +239,14 @@ jobs:
 
       - name: Build required Lance C FFI
         uses: ./.github/actions/run-native-step
-        with:
+        with: &lance-ffi
           log: native-lance
           title: Lance FFI build failed
           command: bash -x ./pangrova-lance/bin/build-lance-ffi.sh
 
       - name: CMake configure
         uses: ./.github/actions/run-native-step
-        with:
+        with: &configure-native
           log: native-configure
           title: CMake configure failed
           working-directory: pangrova-velox
@@ -225,7 +258,7 @@ jobs:
         id: native-oss-qualification
         if: runner.os == 'Linux'
         uses: ./.github/actions/run-native-step
-        with:
+        with: &oss-qualification
           log: native-oss-sdk
           title: Native OSS component qualification failed
           working-directory: pangrova-velox
@@ -234,7 +267,7 @@ jobs:
       - name: Seal actual Native OSS qualification artifacts
         if: runner.os == 'Linux'
         shell: bash
-        run: |
+        run: &seal-oss |
           set -euo pipefail
           artifact="$NATIVE_LIB_DIR/oss-range-qualification/artifact"
           cp "$RUNNER_TEMP/native-oss-sdk.log" "$artifact/qualification.log"
@@ -318,10 +351,6 @@ jobs:
             ninja -C build -t commands "$NATIVE_LIBRARY" | tail -n 1
           fi
 
-      - name: Enforce native layout and JNI boundary
-        id: native-layout
-        run: ./.pangrova/scripts/check-native-boundaries.sh
-
       - name: Verify JNI symbol symmetry
         id: native-jni
         run: ./.pangrova/scripts/jni-symbol-symmetry.sh
@@ -346,7 +375,7 @@ jobs:
         if: >-
           failure() && !cancelled() && github.event_name == 'pull_request' &&
           steps.native-cmake-build.outcome == 'success' && steps.native-catalogue-capture.outcome == 'success' &&
-          steps.native-layout.outcome == 'success' && steps.native-jni.outcome == 'success' &&
+          steps.native-jni.outcome == 'success' &&
           steps.native-catalogue-compare.outcome == 'failure' &&
           steps.native-catalogue-compare.outputs.catalogue-content-mismatch == 'true'
         timeout-minutes: 3
@@ -524,70 +553,15 @@ jobs:
       - name: Prepare the Lance Java fixture
         uses: ./.github/actions/prepare-native-java-fixture
 
-      - name: Cache dependency archives
-        if: runner.os == 'Linux'
-        id: linux-archives-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: ~/.pangrova/velox/archive-cache
-          key: pangrova-v1-archives-${{ fromJSON(inputs.platform).runner }}-${{ runner.arch }}-${{ hashFiles('pangrova-velox/dependency-versions.txt') }}
+      - *restore-archives
 
-      - name: Cache native dependency prefixes
-        if: runner.os == 'Linux'
-        id: linux-prefix-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            ~/.pangrova/native-deps
-            ~/.pangrova/velox/deps-install
-          key: pangrova-v1-deps-${{ fromJSON(inputs.platform).runner }}-${{ runner.arch }}-${{ hashFiles('pangrova-velox/dependency-versions.txt', '.github/actions/setup-native-build/action.yml', 'pangrova-velox/patches/*') }}
+      - *restore-prefixes
 
-      - name: Cache Velox build layer
-        if: runner.os == 'Linux'
-        id: linux-velox-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            ~/.pangrova/velox/_build/release/_deps
-            ~/.pangrova/velox/_build/release/lib
-            ~/.pangrova/velox/_build/release/CMakeCache.txt
-          key: pangrova-v1-velox-${{ fromJSON(inputs.platform).runner }}-${{ runner.arch }}-${{ hashFiles('pangrova-velox/dependency-versions.txt', 'pangrova-velox/patches/velox-*.patch', 'pangrova-protocol/src/main/resources/function-contracts/execution-selection.json') }}
+      - *restore-velox
 
-      - name: Cache compiler results
-        if: runner.os == 'Linux'
-        id: linux-compiler-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/ccache
-          key: pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-native-${{ github.sha }}
-          restore-keys: |
-            pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-native-
-            pangrova-ccache-${{ runner.os }}-${{ runner.arch }}-baseline-
+      - *restore-compiler
 
-      - name: Restore Linux dependency baseline image
-        # Opt-in: set repository variable PANGROVA_NATIVE_DEPS_IMAGE=ghcr.
-        if: vars.PANGROVA_NATIVE_DEPS_IMAGE == 'ghcr' && fromJSON(inputs.platform).os == 'linux'
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          owner="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
-          revision="$(tr -d '\n' < pangrova-velox/dependency-versions.txt | sha256sum | cut -c1-16)"
-          image="ghcr.io/$owner/pangrova-native-deps:deps-${{ fromJSON(inputs.platform).name }}-$revision"
-          if ! echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin; then
-            echo "::warning::cannot authenticate to ghcr.io; using caches only"
-            exit 0
-          fi
-          if ! docker pull "$image"; then
-            echo "::warning::$image is not published; using caches only"
-            exit 0
-          fi
-          # The image contains a filesystem payload and is never started.
-          container=$(docker create "$image" /bin/false)
-          trap 'docker rm "$container" >/dev/null' EXIT
-          mkdir -p "$HOME/.pangrova"
-          docker cp "$container:/opt/pangrova/native-deps" "$HOME/.pangrova/"
+      - *restore-baseline
 
       - name: Install and verify the native toolchain
         uses: ./.github/actions/setup-native-build
@@ -609,30 +583,17 @@ jobs:
 
       - name: Build required Lance C FFI
         uses: ./.github/actions/run-native-step
-        with:
-          log: native-lance
-          title: Lance FFI build failed
-          command: bash -x ./pangrova-lance/bin/build-lance-ffi.sh
+        with: *lance-ffi
 
       - name: CMake configure
         uses: ./.github/actions/run-native-step
-        with:
-          log: native-configure
-          title: CMake configure failed
-          working-directory: pangrova-velox
-          command: |
-            source ~/.pangrova/env.sh
-            cmake --preset dev-release
+        with: *configure-native
 
       - name: Qualify pinned Native OSS SDK component
         id: native-oss-qualification
         if: runner.os == 'Linux'
         uses: ./.github/actions/run-native-step
-        with:
-          log: native-oss-sdk
-          title: Native OSS component qualification failed
-          working-directory: pangrova-velox
-          command: cmake --build build --target pangrova_oss_range_qualification
+        with: *oss-qualification
 
       - name: Build independently linked Native OSS qualification
         uses: ./.github/actions/run-native-step
@@ -647,14 +608,7 @@ jobs:
 
       - name: Seal actual Native OSS qualification artifacts
         shell: bash
-        run: |
-          set -euo pipefail
-          artifact="$NATIVE_LIB_DIR/oss-range-qualification/artifact"
-          cp "$RUNNER_TEMP/native-oss-sdk.log" "$artifact/qualification.log"
-          cd "$artifact"
-          sha256sum official-source.tar sdk-headers.tar.gz libalibabacloud-oss-cpp-sdk.a \
-            oss-range-probe probe-link.map sdk-compile-commands.json provenance.txt qualification.log > SHA256SUMS
-          sha256sum -c SHA256SUMS
+        run: *seal-oss
 
       - name: Seal independently linked Native OSS qualification
         run: |

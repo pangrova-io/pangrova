@@ -21,6 +21,15 @@ public interface ConnectorTableHandle {
         return false;
     }
 
+    /**
+     * Physical snapshot used by a generated-value producer when the selected source identity
+     * also covers a managed metadata receipt. The connector must verify this exact selection
+     * before exposing the producer identity. Ordinary handles already use the physical identity.
+     */
+    default java.util.Optional<String> generatedSnapshotIdentity(ConnectorReadSelection selected) {
+        return java.util.Optional.empty();
+    }
+
     /** A protected INSERT requires a bounded original Arrow producer for this exact table definition. */
     default java.util.Optional<NativeOriginalInputLimits> sqlOriginalInputLimits() {
         return java.util.Optional.empty();

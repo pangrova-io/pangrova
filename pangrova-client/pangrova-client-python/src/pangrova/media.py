@@ -25,20 +25,35 @@ def _coordinate(value: int, name: str) -> int:
 
 
 def _window(client: Client, catalog: str, selection: tuple, offset: int, length: int):
+    import pyarrow as pa
+    import pyarrow.compute as pc
     from .client import _identifier
 
+    column_types = (pa.bool_(), pa.int64(), pa.string(), pa.string())
+    encoded_length = 4 * ((length + 2) // 3)
     sql = f"CALL {_identifier(catalog)}.read_blob(?, ?, ?, ?, ?, ?)"
     row = None
     with client.submit(sql, (*selection, offset, length)) as query, query.batches() as batches:
         for batch in batches:
             if (batch.num_columns != 4 or batch.num_rows > 1 or (row is not None and batch.num_rows)
+                    or tuple(batch.schema.types) != column_types
                     or [key.lower() for key in batch.schema.names] != [
                         "is_null", "size_bytes", "data_base64", "manifest_sha256"]):
                 raise ProtocolError("Unexpected Blob window result shape")
             if batch.num_rows:
+                # Selecting a StringScalar itself copies its bytes in PyArrow 20.
+                # binary_length inspects the logical offsets (also for sliced/null arrays)
+                # before either untrusted variable-width value can be materialized.
+                data_bytes = pc.binary_length(batch.column(2))[0].as_py()
+                manifest_bytes = pc.binary_length(batch.column(3))[0].as_py()
+                if manifest_bytes != 64 or (data_bytes is not None and data_bytes != encoded_length):
+                    raise ProtocolError("Invalid bounded Blob window encoding")
                 row = tuple(batch.column(i)[0].as_py() for i in range(4))
-    if row is None:
-        raise ProtocolError("Missing Blob window result")
+        if row is None:
+            raise ProtocolError("Missing Blob window result")
+        # FINISHED is not physical drain. Reusing a single SQL slot for the next range
+        # must wait on this execution's terminal receipt, never submit the read again.
+        batches._require_drained()
     absent, size, encoded, digest = row
     if type(digest) is not str or not re.fullmatch("[0-9a-f]{64}", digest):
         raise ProtocolError("Missing exact Blob manifest identity")

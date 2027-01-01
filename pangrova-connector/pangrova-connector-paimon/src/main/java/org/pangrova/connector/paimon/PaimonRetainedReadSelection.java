@@ -37,6 +37,13 @@ final class PaimonRetainedReadSelection {
         return fromSchema(publication, schema, TableStatistics.UNKNOWN);
     }
 
+    static ConnectorReadSelection forMutation(PaimonRetainedPublication publication, TableSchema schema) {
+        var read = fromMetadata(publication,schema);
+        var original = (Handle) read.handle();
+        return read.withHandle(new Handle(original.identity(),original.readIdentity(),original.snapshot(),
+                original.partitionKeys(),schema.primaryKeys()));
+    }
+
     private static ConnectorReadSelection fromSchema(PaimonRetainedPublication publication, TableSchema schema,
             TableStatistics statistics) {
         return fromDeclaration(publication.root(), schema, statistics, ReadSnapshotState.SNAPSHOT,
@@ -54,14 +61,27 @@ final class PaimonRetainedReadSelection {
     static ConnectorReadSelection fromInitial(org.pangrova.protocol.catalog.PaimonServingCatalog.Initial initial,
             TableSchema schema) {
         var root = initial.root();
-        String identity = "paimon-empty-v1:" + root.tableUuid() + ":" + initial.revision()
-                + ":" + root.schemaFingerprint();
+        String identity = org.pangrova.connector.api.metadata.EmptyPaimonReadProof.sourceIdentity(
+                root.tableUuid(), initial.revision(), root.schemaFingerprint());
         return fromDeclaration(root, schema, new TableStatistics(0, 0, 0, Map.of()),
                 ReadSnapshotState.EMPTY, OptionalLong.empty(), identity);
     }
 
     private static ConnectorReadSelection fromDeclaration(PaimonRetainedPublication.Root root, TableSchema schema,
             TableStatistics statistics, ReadSnapshotState state, OptionalLong snapshot, String selectedIdentity) {
+        var columns = declaration(root, schema);
+        var fields = columns.typedColumns();
+        var declaration = new ConnectorTableReadMetadata(columns, TableDeclarationEvidence.EXACT);
+        var identity = tableIdentity(root);
+        var handle = new Handle(identity, selectedIdentity, snapshot, schema.partitionKeys(),List.of());
+        var schemaIdentity = new ConnectorReadSchemaIdentity(identity, "paimon.branch-fields.v1:" + root.branch(),
+                fields, FieldIdStability.SELECTED_SOURCE);
+        return new ConnectorReadSelection(handle, declaration, statistics, state, snapshot, handle.readIdentity(),
+                Optional.of(schemaIdentity), Optional.empty(),
+                snapshot.isPresent() ? Optional.of(PaimonRetainedPhysicalOwners.owner(root)) : Optional.empty());
+    }
+
+    static ConnectorTableMetadata declaration(PaimonRetainedPublication.Root root, TableSchema schema) {
         if (root.schemaId() != schema.id()
                 || !root.schemaFingerprint().equals(PaimonTableIdentity.schemaFingerprint(schema))) {
             throw new IllegalStateException("Retained Paimon selected schema differs from the accepted publication");
@@ -76,17 +96,8 @@ final class PaimonRetainedReadSelection {
             throw new IllegalStateException("Retained Paimon SDK options changed the accepted physical root");
         }
         var fields = PaimonTypeMapper.toPangrovaColumns(schema.logicalRowType(), options);
-        var declaration = new ConnectorTableReadMetadata(new ConnectorTableMetadata(
-                new SchemaTableName(root.schema(), root.table()),
-                fields.stream().map(ConnectorTableMetadata.Column::name).toList(), fields, options),
-                TableDeclarationEvidence.EXACT);
-        var identity = tableIdentity(root);
-        var handle = new Handle(identity, selectedIdentity, snapshot.orElse(-1), schema.partitionKeys());
-        var schemaIdentity = new ConnectorReadSchemaIdentity(identity, "paimon.branch-fields.v1:" + root.branch(),
-                fields, FieldIdStability.SELECTED_SOURCE);
-        return new ConnectorReadSelection(handle, declaration, statistics, state, snapshot, handle.readIdentity(),
-                Optional.of(schemaIdentity), Optional.empty(),
-                snapshot.isPresent() ? Optional.of(PaimonRetainedPhysicalOwners.owner(root)) : Optional.empty());
+        return new ConnectorTableMetadata(new SchemaTableName(root.schema(), root.table()),
+                fields.stream().map(ConnectorTableMetadata.Column::name).toList(), fields, options);
     }
 
     static TableIdentity tableIdentity(PaimonRetainedPublication.Root root) {
@@ -95,22 +106,36 @@ final class PaimonRetainedReadSelection {
     }
 
     /** No mutable catalog operation or ordinary SDK dispatch capability is attached to this handle. */
-    private record Handle(TableIdentity identity, String readIdentity, long snapshot,
-            List<String> partitionKeys) implements ConnectorTableHandle {
+    private record Handle(TableIdentity identity, String readIdentity, OptionalLong snapshot,
+            List<String> partitionKeys, List<String> mutationKeyColumns) implements ConnectorTableHandle {
         private Handle {
             partitionKeys = List.copyOf(partitionKeys);
+            mutationKeyColumns = List.copyOf(mutationKeyColumns);
+        }
+
+        @Override public org.pangrova.connector.api.enums.DeleteMutationMode plannedDeleteMode() {
+            return mutationKeyColumns.isEmpty() ? org.pangrova.connector.api.enums.DeleteMutationMode.COPY_ON_WRITE
+                    : org.pangrova.connector.api.enums.DeleteMutationMode.MATCHED_ROWS;
+        }
+
+        @Override public org.pangrova.connector.api.enums.MergeMutationMode mergeMutationMode() {
+            return mutationKeyColumns.isEmpty() ? org.pangrova.connector.api.enums.MergeMutationMode.COPY_ON_WRITE
+                    : org.pangrova.connector.api.enums.MergeMutationMode.ORDERED_ACTIONS;
         }
 
         @Override public Optional<TableIdentity> tableIdentity() { return Optional.of(identity); }
 
         @Override
         public ConnectorTableHandle withTimeTravelSnapshot(String snapshotToken) {
-            if (!Long.toString(snapshot).equals(snapshotToken)) {
+            if (!mutationKeyColumns.isEmpty() || snapshot.isEmpty() || !Long.toString(snapshot.getAsLong()).equals(snapshotToken)) {
                 throw new IllegalArgumentException("Retained Paimon read selector is immutable");
             }
             return this;
         }
 
-        @Override public String toString() { return "PaimonRetainedSelection[snapshot=" + snapshot + "]"; }
+        @Override public String toString() {
+            return snapshot.isPresent() ? "PaimonRetainedSelection[snapshot=" + snapshot.getAsLong() + "]"
+                    : "PaimonRetainedSelection[empty]";
+        }
     }
 }

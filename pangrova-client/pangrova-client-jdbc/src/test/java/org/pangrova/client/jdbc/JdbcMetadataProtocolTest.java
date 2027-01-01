@@ -25,6 +25,108 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Actual HTTP/JDBC metadata protocol behavior, not a deployed catalog authorization test. */
 class JdbcMetadataProtocolTest {
     @Test
+    void detachedMetadataReportsTheClassesOfItsActualJdbcValues() throws Exception {
+        try (var peer = new NativeMetadataProtocolPeer(); var connection = peer.connect()) {
+            var metadata = connection.getMetaData();
+            try (var types = metadata.getTypeInfo()) {
+                var schema = types.getMetaData();
+                assertThat(types.next()).isTrue();
+                do {
+                    for (int column = 1; column <= schema.getColumnCount(); column++) {
+                        Object value = types.getObject(column);
+                        if (value != null) {
+                            assertThat(schema.getColumnClassName(column)).as(schema.getColumnLabel(column))
+                                    .isEqualTo(value.getClass().getName());
+                        }
+                    }
+                } while (types.next());
+            }
+            try (var columns = metadata.getColumns("lakehouse", "public", "orders", null)) {
+                var schema = columns.getMetaData();
+                assertThat(columns.next()).isTrue();
+                assertThat(schema.getColumnClassName(columns.findColumn("COLUMN_NAME")))
+                        .isEqualTo(String.class.getName());
+                assertThat(schema.getColumnClassName(columns.findColumn("ORDINAL_POSITION")))
+                        .isEqualTo(Integer.class.getName());
+                assertThat(columns.getObject("SOURCE_DATA_TYPE")).isNull();
+                assertThat(schema.getColumnClassName(columns.findColumn("SOURCE_DATA_TYPE")))
+                        .isEqualTo(Integer.class.getName());
+            }
+            peer.assertSequentialDrain();
+        }
+    }
+
+    @Test
+    void detachedMetadataReportsSignedJdbcMetadataTypes() throws Exception {
+        try (var peer = new NativeMetadataProtocolPeer(); var connection = peer.connect();
+             var types = connection.getMetaData().getTypeInfo()) {
+            var schema = types.getMetaData();
+            assertThat(schema.isSigned(types.findColumn("DATA_TYPE"))).isTrue();
+            assertThat(schema.isSigned(types.findColumn("NULLABLE"))).isTrue();
+            assertThat(schema.isSigned(types.findColumn("CASE_SENSITIVE"))).isFalse();
+        }
+    }
+
+    @Test
+    void detachedSmallintArrayRowsKeepTheirDeclaredClassesEvenWhenEmptyOrNull() throws Exception {
+        try (var peer = new NativeMetadataProtocolPeer(); var connection = peer.connect()) {
+            var array = connection.createArrayOf("SMALLINT", new Object[]{1, null, -9});
+            try {
+                try (var empty = array.getResultSet(1, 0)) {
+                    var schema = empty.getMetaData();
+                    assertThat(schema.getColumnClassName(1)).isEqualTo(Long.class.getName());
+                    assertThat(schema.getColumnClassName(2)).isEqualTo(Short.class.getName());
+                    assertThat(empty.next()).isFalse();
+                }
+                try (var rows = array.getResultSet()) {
+                    var schema = rows.getMetaData();
+                    assertThat(schema.getColumnClassName(1)).isEqualTo(Long.class.getName());
+                    assertThat(schema.getColumnClassName(2)).isEqualTo(Short.class.getName());
+                    assertThat(schema.isSigned(1)).isTrue();
+                    assertThat(schema.isSigned(2)).isTrue();
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getObject("INDEX")).isEqualTo(1L);
+                    assertThat(rows.getObject("VALUE")).isEqualTo((short) 1);
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getObject("VALUE")).isNull();
+                    assertThat(rows.wasNull()).isTrue();
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getObject("VALUE")).isEqualTo((short) -9);
+                    assertThat(rows.next()).isFalse();
+                }
+            } finally {
+                array.free();
+            }
+        }
+    }
+
+    @Test
+    void nestedArrayValueColumnsDescribeTheDetachedJavaArrayRepresentation() throws Exception {
+        try (var peer = new NativeMetadataProtocolPeer(); var connection = peer.connect()) {
+            var array = connection.createArrayOf("ARRAY(BIGINT)",
+                    new Object[]{new Object[]{7L, null}, null, new Object[0]});
+            try {
+                try (var empty = array.getResultSet(1, 0)) {
+                    assertThat(empty.getMetaData().getColumnClassName(2)).isEqualTo(Object[].class.getName());
+                    assertThat(empty.next()).isFalse();
+                }
+                try (var rows = array.getResultSet()) {
+                    assertThat(rows.getMetaData().getColumnClassName(2)).isEqualTo(Object[].class.getName());
+                    assertThat(rows.next()).isTrue();
+                    assertThat((Object[]) rows.getObject(2)).containsExactly(7L, null);
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getObject(2)).isNull();
+                    assertThat(rows.next()).isTrue();
+                    assertThat((Object[]) rows.getObject(2)).isEmpty();
+                    assertThat(rows.next()).isFalse();
+                }
+            } finally {
+                array.free();
+            }
+        }
+    }
+
+    @Test
     void schemasIncludeEmptyNamespaceOnceAndHonorPattern() throws Exception {
         try (var peer = new NativeMetadataProtocolPeer(); var connection = peer.connect()) {
             var metadata = connection.getMetaData();

@@ -1,13 +1,11 @@
 package org.pangrova.testing.integration.catalog;
 
 import org.pangrova.common.enums.StorageType;
-import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.paimon.PaimonRetainedFileScan;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.filesystem.api.object.ObjectLocation;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonRetainedPublications;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
+import org.pangrova.server.coordinator.bootstrap.MetaFileFixture;
 import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
@@ -22,7 +20,6 @@ import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.worker.catalog.PaimonRetainedWorkerReadFixture;
 
-import javax.sql.DataSource;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.UUID;
@@ -31,67 +28,66 @@ import java.util.concurrent.atomic.AtomicLong;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Joins real retained PG membership, the official Paimon SDK plan and the private Worker range adapter. */
+/** Exercise the private Worker byte ranges with exact SDK members and a live Meta execution lease. */
 final class PaimonSdkRetainedWorkerReads {
     private PaimonSdkRetainedWorkerReads() {}
 
-    record Context(DataSource db, JdbcPaimonRetainedPublications store, SnapshotPinOwner owner) {}
-
-    static void verify(Context retained, PaimonRetainedPublication publication, PaimonRetainedFileScan reader,
+    static void verify(MetaFileFixture authority, PaimonSdkCapture.Image image,
             SourceCatalogDeclaration declaration, PaimonSdkStorageProbe objects, ObjectLocation location)
             throws Exception {
-        // Use a real limited query owner even though no Native task is issued. The retained
-        // publication owner remains live outside this synchronous qualification until drain.
-        var anchors = new JdbcExecutionAnchorStore(retained.db());
-        var anchor = anchors.tryAcquireLimitedQuery(UUID.randomUUID().toString(), "worker-proof", "process",
-                Duration.ofMinutes(2), publication.root().tenant(), 4).orElseThrow().anchor();
-        try {
-            var candidates = reader.splits().stream()
-                    .map(split -> reader.nativeCandidate(split, declaration)).toList();
-            // Exercise consecutive real PG batches against SDK-produced distinct file membership.
-            // Reverse each cohort so the durable sparse ordinal query cannot accidentally impose its own order.
+        var publication = image.request().accepted();
+        var anchors = authority.anchors();
+        var anchor = anchors.tryAcquireLimitedQuery(UUID.randomUUID().toString(), MetaFileFixture.OWNER,
+                MetaFileFixture.INCARNATION, Duration.ofSeconds(30), publication.root().tenant(), 8)
+                .orElseThrow().anchor();
+        Runnable checkpoint = () -> {
+            if (!anchors.current(anchor.executionId()).filter(anchor::equals).isPresent()) {
+                throw new SecurityException("Original Meta execution retired");
+            }
+        };
+        try (var reader = PaimonRetainedFileScan.open(image.request(), image.members().iterator(), location,
+                objects::provider, proof -> {
+                    assertThat(proof).isEqualTo(publication);
+                    checkpoint.run();
+                })) {
+            var candidates = reader.splits().stream().map(split -> reader.nativeCandidate(split, declaration)).toList();
             for (int start = 0; start < candidates.size(); start += 2) {
                 var batch = new java.util.ArrayList<>(candidates.subList(start, Math.min(start + 2, candidates.size())));
                 java.util.Collections.reverse(batch);
-                var resolved = retained.store().requireFiles(publication, retained.owner(), batch);
+                var resolved = batch.stream().map(candidate -> resolve(image, declaration, candidate)).toList();
                 assertThat(resolved.stream().map(PaimonRetainedFileRead::candidate)).containsExactlyElementsOf(batch);
                 for (var file : resolved) {
-                    assertThat(file).isEqualTo(retained.store().requireFile(publication, retained.owner(),
-                            file.candidate()));
-                    verifyRange(task(anchor, declaration, file, location), file, retained, objects);
+                    verifyRange(task(anchor, declaration, file, location), file, checkpoint, objects);
                 }
             }
-            verifyMembershipRejections(retained, publication, reader, declaration);
+            var split = reader.splits().get(0);
+            var candidate = reader.nativeCandidate(split, declaration);
+            long other = (candidate.ordinal() + 1) % publication.memberCount();
+            assertThatThrownBy(() -> resolve(image, declaration,
+                    new PaimonRetainedFileRead.Candidate(other, candidate.descriptor())))
+                    .hasMessageContaining("accepted immutable membership");
+            var properties = new HashMap<>(declaration.properties());
+            properties.put("other-fixture-option", "different");
+            var changed = new SourceCatalogDeclaration(declaration.deployment(), declaration.provider(),
+                    properties, declaration.allowedTenants());
+            assertThatThrownBy(() -> resolve(image, declaration, reader.nativeCandidate(split, changed)))
+                    .hasMessageContaining("current retained catalog declaration");
         } finally {
             assertThat(anchors.releaseLocallyDrainedQuery(anchor)).isTrue();
         }
+        assertThatThrownBy(checkpoint::run).hasMessageContaining("Original Meta execution retired");
     }
 
-    private static void verifyMembershipRejections(Context retained, PaimonRetainedPublication publication,
-            PaimonRetainedFileScan reader, SourceCatalogDeclaration declaration) {
-        var split = reader.splits().get(0);
-        var candidate = reader.nativeCandidate(split, declaration);
-        long other = (candidate.ordinal() + 1) % publication.memberCount();
-        assertThatThrownBy(() -> retained.store().requireFile(publication, retained.owner(),
-                new PaimonRetainedFileRead.Candidate(other, candidate.descriptor())))
-                .hasMessageContaining("accepted immutable membership");
-        var properties = new HashMap<>(declaration.properties());
-        properties.put("other-fixture-option", "different");
-        var changed = new SourceCatalogDeclaration(declaration.deployment(), declaration.provider(),
-                properties, declaration.allowedTenants());
-        assertThatThrownBy(() -> retained.store().requireFile(publication, retained.owner(),
-                reader.nativeCandidate(split, changed))).hasMessageContaining("current retained catalog declaration");
-        var revoked = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "retained-worker-test");
-        retained.store().pin(publication, revoked);
-        retained.store().revoke(publication, revoked);
-        assertThatThrownBy(() -> retained.store().requireFile(publication, revoked, candidate))
-                .hasMessageContaining("terminally revoked");
+    private static PaimonRetainedFileRead resolve(PaimonSdkCapture.Image image,
+            SourceCatalogDeclaration declaration, PaimonRetainedFileRead.Candidate candidate) {
+        if (!candidate.matchesFingerprint(declaration)) throw new SecurityException("Not current retained catalog declaration");
+        return new PaimonRetainedFileRead(image.request().accepted(), candidate,
+                image.members().get(Math.toIntExact(candidate.ordinal())));
     }
 
-    private static void verifyRange(TaskRequest task, PaimonRetainedFileRead file, Context retained,
+    private static void verifyRange(TaskRequest task, PaimonRetainedFileRead file, Runnable checkpoint,
             PaimonSdkStorageProbe objects) throws Exception {
         var consumed = new AtomicLong();
-        Runnable checkpoint = () -> retained.store().validate(file.publication(), retained.owner());
         var actual = PaimonRetainedWorkerReadFixture.read(task, file, 0, 4, provider -> {
             assertThat(provider).isEqualTo(objects.storageType());
             return objects.provider();

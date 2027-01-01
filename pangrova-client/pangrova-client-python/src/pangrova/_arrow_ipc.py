@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from io import RawIOBase
 from typing import TYPE_CHECKING, BinaryIO
 
-from .errors import PangrovaError, ProtocolError
+from .errors import PangrovaError, ProtocolError, _close_preserving
 
 if TYPE_CHECKING:
     from pyarrow import RecordBatch
@@ -74,7 +74,9 @@ def write_ipc_batches(output: BinaryIO, batches: Iterator[RecordBatch], schema=N
     from pyarrow import NativeFile
 
     sink = output if isinstance(output, NativeFile) else CompleteIpcOutput(output)
-    with ipc.new_stream(sink, schema) as writer:
+    writer = ipc.new_stream(sink, schema)
+    primary = None
+    try:
         if first is not None:
             writer.write_batch(first)
             rows += first.num_rows
@@ -85,4 +87,11 @@ def write_ipc_batches(output: BinaryIO, batches: Iterator[RecordBatch], schema=N
             writer.write_batch(batch)
             rows += batch.num_rows
             del batch
+    except BaseException as failure:
+        primary = failure
+        raise
+    finally:
+        # An EOS/close write may fail too. Preserve the original source or
+        # data-write error while exposing any cleanup error as its cause.
+        _close_preserving(writer.close, primary)
     return rows

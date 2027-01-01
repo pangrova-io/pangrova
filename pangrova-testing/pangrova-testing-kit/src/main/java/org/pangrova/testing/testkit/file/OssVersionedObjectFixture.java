@@ -15,6 +15,7 @@ import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -48,8 +49,17 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
     private final Map<String, CurrentObject> current = new ConcurrentHashMap<>();
     private final ConcurrentLinkedQueue<Request> requests = new ConcurrentLinkedQueue<>();
     private static final Duration MAX_RESPONSE_HOLD = Duration.ofSeconds(30);
+    private final Map<Version, Instant> complianceRetention = new ConcurrentHashMap<>();
     private final AtomicReference<RangedGetHold> responseHold = new AtomicReference<>();
+    private volatile String sdkPrefix;
     private volatile boolean omitPutVersion;
+    private volatile boolean loseRetentionAcknowledgement;
+    private volatile String defaultRetentionXml;
+    private volatile boolean loseRetainedPutAcknowledgement;
+
+    public void defaultRetentionXml(String value) { defaultRetentionXml = value; }
+    public void loseRetainedPutAcknowledgement(boolean value) { loseRetainedPutAcknowledgement = value; }
+
 
     public OssVersionedObjectFixture(SSLContext tls, ToLongFunction<byte[]> checksum) throws IOException {
         this(tls, checksum, false, false, Optional.empty());
@@ -104,11 +114,30 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
         server.start();
     }
 
+    /** Opt in to signed ordinary Iceberg SDK metadata IO only in an isolated warehouse directory. */
+    public void allowOrdinarySdkIo(String prefix) {
+        if (discovery || retirement || nativeContentMd5.isPresent() || requireExplicitSse || sdkPrefix != null
+                || !current.isEmpty() || prefix == null || !prefix.matches("/[a-z0-9-]+/([a-zA-Z0-9_-]+/)+")) {
+            throw new IllegalArgumentException("Ordinary SDK IO requires a fresh fixture and scoped bucket path");
+        }
+        sdkPrefix = prefix;
+    }
+
     public String endpoint() { return "https://localhost:" + server.getAddress().getPort(); }
     public List<Request> requests() { return List.copyOf(requests); }
     public void clearRequests() { requests.clear(); }
     public void omitPutVersion(boolean value) { omitPutVersion = value; }
     public List<CurrentObject> currentObjects() { return List.copyOf(current.values()); }
+
+    public void loseRetentionAcknowledgement(boolean value) { loseRetentionAcknowledgement = value; }
+
+    /** Explicit fixture-only fixed retention of an existing exact immutable version. */
+    public void protectComplianceVersion(String path, String version, Instant until) {
+        var identity = new Version(path, version);
+        if (!historical.containsKey(identity) || complianceRetention.putIfAbsent(identity, until) != null) {
+            throw new IllegalArgumentException("Compliance fixture requires an existing unsealed version");
+        }
+    }
 
     /** Independently observes fixture-stored historical bytes without opening a provider route. */
     public Optional<StoredObject> historicalObject(String path, String version) {
@@ -136,25 +165,78 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
             var scope = requestScope(exchange);
             String query = scope.operationQuery();
             String range = exchange.getRequestHeaders().getFirst("Range");
-            int[] bounds = range == null ? null : parseRange(range);
+            boolean sdk = sdkPrefix != null && path.startsWith(sdkPrefix)
+                    && (query == null || "HEAD".equals(method) && "objectMeta".equals(query))
+                    && !scope.nativeSigned() && scope.authorization() != null
+                    && scope.authorization().startsWith("OSS4-HMAC-SHA256 ");
+            var object = sdk ? current.get(path) : null;
+            int[] bounds = range == null ? null : object == null ? parseRange(range)
+                    : sdkRange(range, object.bytes());
             int count = bounds == null ? 0 : bounds[1] - bounds[0] + 1;
             requests.add(new Request(method, path, scope.observedQuery(), scope.authorization(), scope.token(), count));
             if ("GET".equals(method) && query != null && query.startsWith("versioning")) {
                 sendXml(exchange, 200, "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>");
+            } else if ("GET".equals(method) && query != null && query.startsWith("objectWorm")) {
+                if (defaultRetentionXml == null || scope.authorization() == null) {
+                    sendXml(exchange, 403, "<Error><Code>AccessDenied</Code></Error>");
+                } else {
+                    sendXml(exchange, 200, defaultRetentionXml);
+                }
+            } else if ("GET".equals(method) && query != null
+                    && Arrays.stream(query.split("&"))
+                            .anyMatch(q -> q.equals("retention") || q.startsWith("retention="))) {
+                serveRetention(exchange, path, parameters(query).get("versionId"));
+            } else if ("PUT".equals(method) && query != null
+                    && Arrays.stream(query.split("&"))
+                            .anyMatch(q -> q.equals("retention") || q.startsWith("retention="))) {
+                extendRetention(exchange, path, parameters(query).get("versionId"));
             } else if ("PUT".equals(method)) {
-                put(exchange, path, scope.nativeSigned());
+                put(exchange, path, scope.nativeSigned(), sdk);
             } else if (retirement && "DELETE".equals(method)) {
                 deleteOriginal(exchange, path, query);
             } else if (discovery && "GET".equals(method) && query != null
                     && "2".equals(parameters(query).get("list-type"))) {
                 listCurrent(exchange, path, parameters(query));
+            } else if (sdk && ("HEAD".equals(method) || "GET".equals(method))) {
+                if (object == null) sendXml(exchange, 404, "<Error><Code>NoSuchKey</Code></Error>");
+                else read(exchange, method, path, "versionId=" + object.version(), bounds, true);
             } else if (discovery && "HEAD".equals(method) && query == null) {
                 var selected = current.get(path);
                 if (selected == null) sendXml(exchange, 404, "<Error><Code>NoSuchKey</Code></Error>");
-                else read(exchange, method, path, "versionId=" + selected.version(), null);
+                else read(exchange, method, path, "versionId=" + selected.version(), null, false);
             } else {
-                read(exchange, method, path, query, bounds);
+                read(exchange, method, path, query, bounds, false);
             }
+        }
+    }
+
+    private synchronized void extendRetention(HttpExchange exchange, String path, String version) throws IOException {
+        var identity = new Version(path, version);
+        var prior = complianceRetention.get(identity);
+        var required = ExactVersionRetentionFixtureBody.read(exchange);
+        if (prior == null || !prior.isAfter(Instant.now()) || !required.isAfter(prior)) {
+            sendXml(exchange, 403, "<Error><Code>AccessDenied</Code></Error>");
+            return;
+        }
+        complianceRetention.put(identity, required);
+        if (!loseRetentionAcknowledgement) {
+            exchange.getResponseHeaders().set("x-oss-version-id", version);
+            exchange.sendResponseHeaders(200, -1);
+        }
+    }
+
+    private void serveRetention(HttpExchange exchange, String path, String version) throws IOException {
+        var identity = new Version(path, version);
+        if (!historical.containsKey(identity)) {
+            sendXml(exchange, 404, "<Error><Code>NoSuchVersion</Code></Error>");
+            return;
+        }
+        var until = complianceRetention.get(identity);
+        if (until == null) {
+            sendXml(exchange, 200, "<Retention><Mode/><RetainUntilDate/></Retention>");
+        } else {
+            sendXml(exchange, 200, "<Retention><Mode>COMPLIANCE</Mode><RetainUntilDate>"
+                    + until + "</RetainUntilDate></Retention>");
         }
     }
 
@@ -238,17 +320,27 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
         writer.writeEndElement();
     }
 
-    private void put(HttpExchange exchange, String path, boolean signedNative) throws IOException {
+    private void put(HttpExchange exchange, String path, boolean signedNative, boolean sdk) throws IOException {
         byte[] bytes = exchange.getRequestBody().readNBytes(MAX_FIXTURE_OBJECT_BYTES + 1);
         var request = exchange.getRequestHeaders();
         boolean ordinaryEncrypted = "AES256".equals(request.getFirst("x-oss-server-side-encryption"));
         if (bytes.length > MAX_FIXTURE_OBJECT_BYTES || (requireExplicitSse && !ordinaryEncrypted)
-                || (signedNative ? !validNativePayload(exchange, bytes) : !ordinaryEncrypted)) {
+                || (signedNative ? !validNativePayload(exchange, bytes) : !ordinaryEncrypted && !sdk)) {
             throw new IOException("Unexpected fixture upload");
+        }
+        var mode = request.getFirst("x-oss-object-worm-mode");
+        var until = request.getFirst("x-oss-object-worm-retain-until-date");
+        if ((mode != null || until != null) && (!"COMPLIANCE".equals(mode) || until == null
+                || request.getFirst("Authorization") == null)) {
+            throw new IOException("Invalid signed fixed-retention PUT");
         }
         String version = "v" + sequence.incrementAndGet();
         historical.put(new Version(path, version), bytes);
         current.put(path, new CurrentObject(path, version, bytes.length));
+        if (until != null) {
+            complianceRetention.put(new Version(path, version), Instant.parse(until));
+            if (loseRetainedPutAcknowledgement) return;
+        }
         var response = exchange.getResponseHeaders();
         if (!omitPutVersion) response.set("x-oss-version-id", version);
         response.set("x-oss-server-side-encryption", "AES256");
@@ -270,6 +362,11 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
             return;
         }
         String version = parameters(query).get("versionId");
+        var protectedUntil = complianceRetention.get(new Version(path, version));
+        if (protectedUntil != null && Instant.now().isBefore(protectedUntil)) {
+            sendXml(exchange, 403, "<Error><Code>AccessDenied</Code></Error>");
+            return;
+        }
         if (historical.remove(new Version(path, version)) == null) {
             sendXml(exchange, 404, "<Error><Code>NoSuchVersion</Code></Error>");
             return;
@@ -280,7 +377,7 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
         exchange.sendResponseHeaders(204, -1);
     }
 
-    private void read(HttpExchange exchange, String method, String path, String query, int[] bounds)
+    private void read(HttpExchange exchange, String method, String path, String query, int[] bounds, boolean sdk)
             throws IOException {
         if (query == null || !query.startsWith("versionId=")) {
             sendXml(exchange, 400, "<Error><Code>InvalidArgument</Code></Error>");
@@ -301,13 +398,13 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
         if ("HEAD".equals(method)) {
             response.set("Content-Length", Integer.toString(bytes.length));
             exchange.sendResponseHeaders(200, -1);
-        } else if (retirement && "GET".equals(method) && bounds == null) {
+        } else if ((retirement || sdk) && "GET".equals(method) && bounds == null) {
             response.set("x-oss-hash-crc64ecma", Long.toUnsignedString(checksum.applyAsLong(bytes)));
             exchange.sendResponseHeaders(200, bytes.length);
             exchange.getResponseBody().write(bytes);
         } else {
             if (!"GET".equals(method) || bounds == null
-                    || !"standard".equals(exchange.getRequestHeaders().getFirst("x-oss-range-behavior"))) {
+                    || !sdk && !"standard".equals(exchange.getRequestHeaders().getFirst("x-oss-range-behavior"))) {
                 throw new IOException("Expected exact bounded SDK read");
             }
             int start = bounds[0];
@@ -320,6 +417,12 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
             exchange.sendResponseHeaders(206, count);
             exchange.getResponseBody().write(bytes, start, count);
         }
+    }
+
+    private static int[] sdkRange(String range, int bytes) {
+        var selected = parseRange(range.endsWith("-") ? range + (bytes - 1) : range);
+        selected[1] = Math.min(selected[1], bytes - 1);
+        return selected;
     }
 
     private static int[] parseRange(String range) {

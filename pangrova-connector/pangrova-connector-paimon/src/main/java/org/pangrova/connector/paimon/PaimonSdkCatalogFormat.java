@@ -11,6 +11,7 @@ import org.apache.paimon.schema.SchemaValidation;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
@@ -32,6 +33,9 @@ import org.pangrova.protocol.catalog.PaimonCatalogCommit;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
+import org.pangrova.protocol.catalog.CompactionPlanningRequest;
+import org.pangrova.protocol.catalog.PaimonServingCatalog;
+import org.pangrova.protocol.catalog.RecordedCompactionPlanningFactory;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources;
 import org.pangrova.protocol.catalog.PaimonOssLogicalReadSource;
 import org.pangrova.protocol.v2.TaskRequest;
@@ -75,6 +79,61 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
 
     private PaimonSdkCatalogFormat(PaimonRetainedCompactionCohort compactionCohort) {
         this.compactionCohort = compactionCohort;
+    }
+
+    @Override public RecordedCompactionPlanningFactory.Lease open(CompactionPlanningRequest request,
+            PaimonCompactionAuthority.Provider provider, Map<String, String> resolved, Runnable checkpoint) {
+        return qualified(request, provider, resolved, checkpoint);
+    }
+
+    @Override public CompactionMaintenance.Publication recoverCompaction(CompactionPlanningRequest request,
+            PaimonCompactionAuthority.Provider provider, Map<String, String> resolved, CompactionPlan plan,
+            CompactionMaintenance.SettlementSource settlements, Runnable checkpoint) {
+        if (!request.budget().equals(plan.budget()) || !request.table().equals(plan.table())
+                || !request.run().equals(plan.run())) {
+            throw new SecurityException("Paimon recovery differs from the accepted plan");
+        }
+        try (var maintenance = qualified(request, provider, resolved, checkpoint)) {
+            return maintenance.publishRecovered(plan, settlements, checkpoint);
+        }
+    }
+
+    private PaimonRetainedCompactionMaintenance qualified(CompactionPlanningRequest request,
+            PaimonCompactionAuthority.Provider provider, Map<String, String> resolved, Runnable checkpoint) {
+        checkpoint.run();
+        var authority = provider.paimonCompactionAuthority();
+        var source = authority.inspect(request.key(), request.principal(), request.run());
+        if (!request.matchesDeployment(source.declaration())) {
+            throw new SecurityException("Paimon maintenance belongs to another deployment");
+        }
+        var table = org.apache.paimon.schema.TableSchema.fromJson(source.seed().json());
+        var selected = new PaimonServingCatalog.Selected(source.publication(), source.seed(), source.declaration());
+        var cohort = PaimonRetainedCompactionCohort.ORIGINAL;
+        if (PaimonManifestClosure.supportsLookupMor(table)) {
+            if (!provider.paimonLookupMorCompactionQualification()
+                    .qualifies(source.declaration(), source.publication())) {
+                throw new SecurityException("Unqualified Paimon LOOKUP maintenance");
+            }
+            cohort = PaimonRetainedCompactionCohort.LOOKUP_MOR;
+        } else if (PaimonManifestClosure.supportsDynamicHash(table)) {
+            if (!provider.paimonDynamicHashQualification()
+                    .qualifies(source.declaration(), source.publication())) {
+                throw new SecurityException("Unqualified Paimon dynamic maintenance");
+            }
+            cohort = PaimonRetainedCompactionCohort.DYNAMIC_HASH;
+        } else if (PaimonRetainedMowScan.supports(table)) {
+            if (!provider.paimonMowCompactionQualification().qualifies(source.declaration(), request.tenant())) {
+                throw new SecurityException("Unqualified Paimon MOW maintenance");
+            }
+            cohort = PaimonRetainedCompactionCohort.FIXED_MOW;
+        }
+        var target = new PaimonRetainedCompactionMaintenance.Target(request.key(), request.principal(),
+                request.run(), selected);
+        var drafts = Path.of(resolved.getOrDefault("temp-dir", PaimonConnectorFactory.defaultTempDir()))
+                .toAbsolutePath().normalize();
+        checkpoint.run();
+        return new PaimonRetainedCompactionMaintenance(target, authority, resolved, drafts,
+                org.pangrova.filesystem.api.object.ObjectStoreProviders::openExplicit, cohort);
     }
 
     @Override public org.pangrova.protocol.maintenance.CompactionCatalogFormat<PaimonCompactionAuthority.WorkerAccess>
@@ -200,6 +259,11 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         }
         requireIssuedSchema(schema, tableRoot);
         return declaration(schema, tableRoot);
+    }
+
+    @Override
+    public ConnectorTableMetadata describeUnpublished(PaimonRetainedPublication.Root root, PaimonInitialSchema seed) {
+        return PaimonRetainedReadSelection.declaration(root, metadataSchema(root, seed, false));
     }
 
     @Override public PaimonInitialSchema addUnpublishedBigint(PaimonRetainedPublication.Root root,
@@ -497,6 +561,33 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
                 drafts, LIMITS, () -> new EmbeddedCommit(plan, publisher));
     }
 
+    @Override public void verifyIssuedAppend(org.pangrova.protocol.catalog.OriginalSdkWriteIssuance winner,
+            byte[] receipt, Map<String, String> resolvedCatalog, Runnable checkpoint) throws java.io.IOException {
+        PaimonAppendReadback.verify(winner, receipt, resolvedCatalog, checkpoint);
+    }
+
+    @Override public void reclaimRejectedIssuedAppend(org.pangrova.protocol.catalog.OriginalSdkWriteIssuance winner,
+            byte[] wire, Map<String,String> resolvedCatalog, Runnable checkpoint) throws java.io.IOException {
+        var bound=PaimonAppendReadback.inventory(winner,wire);
+        if(bound.isEmpty())return;
+        var scope=winner.scope();
+        var location=PaimonObjectStoreCatalog.retainedRoute(resolvedCatalog,scope.tableRoot());
+        PaimonCatalogAppendSession.requireRetainedRoute(scope,location);
+        try(var providers=ObjectStoreProviders.openExplicit(location.profile())) {
+            var accessor=providers.accessor(location.profile());
+            for(var receipt:bound) {
+                checkpoint.run();
+                if(!winner.uris().contains(receipt.uri()))
+                    throw new SecurityException("Rejected object not in original writer allocation");
+                location.requireRevisionPath(winner.provider(), receipt.revision());
+                var verified=accessor.reclaimRevisionWithEvidence(location,receipt.revision(),receipt.sha256(),checkpoint);
+                if(!verified.revision().equals(receipt.revision()) || !verified.checksumSha256().equals(receipt.sha256()))
+                    throw new java.io.IOException("Rejected Paimon exact object retirement changed");
+            }
+        }
+        checkpoint.run();
+    }
+
     @Override public void appendIssued(PaimonStagedObject.Plan plan, PaimonInitialSchema seed,
             PaimonAppendAuthority authority, Map<String, String> resolvedCatalog, Path drafts, Publisher publisher)
             throws Exception {
@@ -609,7 +700,15 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
                 metadataSchema(publication.root(), seed, true));
     }
 
-    ConnectorReadSelection metadataInitial(org.pangrova.protocol.catalog.PaimonServingCatalog.Initial initial) {
+    @Override public ConnectorReadSelection mutationMetadata(PaimonRetainedPublication publication, PaimonInitialSchema seed) {
+        var schema = metadataSchema(publication.root(), seed, true);
+        if (publication.snapshot() <= 0 || !PaimonFixedPrimaryKeyWriteEffect.supportsInsert(schema)) {
+            throw new IllegalArgumentException("The original current Paimon declaration is not a fixed primary-key table");
+        }
+        return PaimonRetainedReadSelection.forMutation(publication,schema);
+    }
+
+    @Override public ConnectorReadSelection emptySelection(org.pangrova.protocol.catalog.PaimonServingCatalog.Initial initial) {
         return PaimonRetainedReadSelection.fromInitial(initial,
                 metadataSchema(initial.root(), initial.seed(), false));
     }
@@ -680,6 +779,20 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         }
     }
 
+    @Override public ConnectorReadSelection inspectForeground(PaimonAcceptedRequest accepted,
+            Iterator<CatalogObjectMembership.Receipt> members,
+            java.util.function.Function<String,Optional<CatalogObjectMembership.Receipt>> member,
+            Map<String,String> properties, SourceCatalogDeclaration declaration, PaimonInitialSchema seed,
+            java.util.function.Predicate<PaimonOssLogicalReadSource> qualifiedOss,
+            Consumer<PaimonRetainedPublication> owner, Runnable checkpoint,
+            Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws Exception {
+        if (!PaimonFixedPrimaryKeyCompaction.supports(TableSchema.fromJson(seed.json()))) {
+            return inspectPaged(accepted,members,member,properties,declaration,owner,checkpoint,visitor);
+        }
+        return inspectServing(accepted,members,properties,declaration,seed,ObjectStoreProviders::openExplicit,
+                qualifiedOss,owner,checkpoint,visitor);
+    }
+
     /** Ordinary query serving only; protected physical-locator/export inspection remains unchanged. */
     ConnectorReadSelection inspectServing(PaimonAcceptedRequest accepted,
             Iterator<CatalogObjectMembership.Receipt> members, Map<String, String> resolvedCatalog,
@@ -730,7 +843,8 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             var root = plan.root();
             var request = new CommitTableRequest(root.tableUuid().toString(), baseSnapshotUuid, snapshot, statistics);
             return publisher.publish(new PaimonCatalogCommit(root.schema(), root.table(), branch, root.tableUuid(),
-                    snapshot.commitUser(), PaimonSnapshotCommitPolicy.requestDigest(request)));
+                    snapshot.commitUser(), PaimonSnapshotCommitPolicy.requestDigest(request),
+                    snapshot.totalRecordCount(), snapshot.deltaRecordCount()));
         }
 
         @Override public void close() {

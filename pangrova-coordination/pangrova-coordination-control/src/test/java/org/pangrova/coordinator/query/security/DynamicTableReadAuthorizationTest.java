@@ -16,7 +16,7 @@ import java.util.Set;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Real PostgreSQL grants and policy binding over a published Iceberg generation. */
+/** Mutable role grants and policy binding over a published Iceberg generation. */
 class DynamicTableReadAuthorizationTest extends ContainerTestBase {
 
     private static final QualifiedTableName LOGICAL =

@@ -17,7 +17,7 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.IcebergGenerics;
-import org.apache.iceberg.jdbc.JdbcCatalog;
+import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.types.Types;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
@@ -38,10 +38,7 @@ import org.pangrova.connector.iceberg.write.IcebergPageSinkProvider;
 import org.pangrova.connector.paimon.handle.PaimonTableHandleFactory;
 import org.pangrova.connector.paimon.write.PaimonPageSinkProvider;
 import org.pangrova.connector.paimon.write.PaimonSdkWriteFragment;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
-import org.postgresql.ds.PGSimpleDataSource;
 
-import javax.sql.DataSource;
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
@@ -84,16 +81,16 @@ class ColumnarWideMappingIntegrationTest {
     @Test
     @Timeout(180)
     void icebergWritesWideReorderedArrowWithOriginalMissingAndFirstDuplicateSemantics() throws Exception {
-        verifyIceberg(MigratedPostgres.create(), directory);
+        verifyIceberg(directory);
     }
 
     @Test
     @Timeout(180)
     void paimonWritesWideReorderedArrowWithOriginalMissingAndFirstDuplicateSemantics() throws Exception {
-        verifyPaimon(MigratedPostgres.create(), directory);
+        verifyPaimon(directory);
     }
 
-    static void verifyIceberg(DataSource db, Path directory) throws Exception {
+    static void verifyIceberg(Path directory) throws Exception {
         var fields = new ArrayList<Types.NestedField>();
         fields.add(Types.NestedField.required(1, "id", Types.LongType.get()));
         for (int index = 0; index < WIDTH; index++) {
@@ -101,7 +98,7 @@ class ColumnarWideMappingIntegrationTest {
         }
         var schema = new org.apache.iceberg.Schema(fields);
         long snapshot;
-        try (var catalog = iceberg(db, directory.resolve("iceberg"))) {
+        try (var catalog = iceberg(directory.resolve("iceberg"))) {
             catalog.createNamespace(Namespace.of("db"));
             var table = catalog.createTable(ICEBERG, schema, PartitionSpec.unpartitioned());
             var output = IcebergTableHandleFactory.outputFromTable("db", "items", table, schema);
@@ -120,7 +117,7 @@ class ColumnarWideMappingIntegrationTest {
             append.commit();
             snapshot = table.currentSnapshot().snapshotId();
         }
-        try (var catalog = iceberg(db, directory.resolve("iceberg"))) {
+        try (var catalog = iceberg(directory.resolve("iceberg"))) {
             var table = catalog.loadTable(ICEBERG);
             assertThat(table.currentSnapshot().snapshotId()).isEqualTo(snapshot);
             try (var rows = IcebergGenerics.read(table).useSnapshot(snapshot).build()) {
@@ -137,13 +134,13 @@ class ColumnarWideMappingIntegrationTest {
         }
     }
 
-    static void verifyPaimon(DataSource db, Path directory) throws Exception {
+    static void verifyPaimon(Path directory) throws Exception {
         var schema = org.apache.paimon.schema.Schema.newBuilder().column("id", DataTypes.BIGINT().notNull());
         for (int index = 0; index < WIDTH; index++) {
             schema.column(name(index), DataTypes.BIGINT());
         }
         long snapshot;
-        try (var catalog = paimon(db, directory.resolve("paimon"))) {
+        try (var catalog = paimon(directory.resolve("paimon"))) {
             catalog.createDatabase("db", false);
             catalog.createTable(PAIMON, schema.option("bucket", "-1").option("file.format", "parquet").build(), false);
             var table = (FileStoreTable) catalog.getTable(PAIMON);
@@ -161,7 +158,7 @@ class ColumnarWideMappingIntegrationTest {
             }
             snapshot = table.snapshotManager().latestSnapshot().id();
         }
-        try (var catalog = paimon(db, directory.resolve("paimon"))) {
+        try (var catalog = paimon(directory.resolve("paimon"))) {
             var table = (FileStoreTable) catalog.getTable(PAIMON);
             assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(snapshot);
             var read = table.copy(Map.of("scan.snapshot-id", Long.toString(snapshot))).newReadBuilder();
@@ -244,31 +241,18 @@ class ColumnarWideMappingIntegrationTest {
         return new Field(name, FieldType.nullable(new ArrowType.Int(64, true)), List.of());
     }
 
-    private static JdbcCatalog iceberg(DataSource db, Path warehouse) throws Exception {
+    private static HadoopCatalog iceberg(Path warehouse) throws Exception {
         var conf = new Configuration();
         conf.set("fs.file.impl", "org.apache.hadoop.fs.RawLocalFileSystem");
         conf.setBoolean("fs.file.impl.disable.cache", true);
-        try (var c = db.getConnection()) {
-            return (JdbcCatalog) CatalogUtil.buildIcebergCatalog("wide", Map.of("type", "jdbc",
-                    "uri", c.getMetaData().getURL(), "warehouse", warehouse.toUri().toString(),
-                    "jdbc.user", c.getMetaData().getUserName(), "jdbc.password", password(db),
-                    "jdbc.schema-version", "V1"), conf);
-        }
+        return (HadoopCatalog) CatalogUtil.buildIcebergCatalog("wide", Map.of(
+                "type", "hadoop", "warehouse", warehouse.toUri().toString()), conf);
     }
 
-    private static Catalog paimon(DataSource db, Path warehouse) throws Exception {
+    private static Catalog paimon(Path warehouse) throws Exception {
         var options = new Options();
         options.setString("warehouse", warehouse.toUri().toString());
-        options.setString("metastore", "jdbc");
-        try (var c = db.getConnection()) {
-            options.setString("uri", c.getMetaData().getURL());
-            options.setString("jdbc.user", c.getMetaData().getUserName());
-        }
-        options.setString("jdbc.password", password(db));
+        options.setString("metastore", "filesystem");
         return CatalogFactory.createCatalog(CatalogContext.create(options));
-    }
-
-    private static String password(DataSource db) {
-        return db instanceof PGSimpleDataSource pg && pg.getPassword() != null ? pg.getPassword() : "";
     }
 }

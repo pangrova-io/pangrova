@@ -1,5 +1,7 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.connector.api.plugin.ConnectorContext;
+import org.pangrova.connector.api.session.ConnectorSession;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
@@ -16,12 +18,17 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 
 /** Catalog-scoped port for query reads of exclusively enrolled Paimon main-branch publications. */
 public interface PaimonServingCatalog {
+    /** One authenticated statement with a pinned parent and no publication capability. */
+    interface InsertContext extends PaimonServingCatalog, ConnectorContext {
+        void requireSession(ConnectorSession session);
+    }
+
     interface Provider {
         PaimonServingCatalog paimonServingCatalog();
     }
 
     /** Managed scalar construction attempts retain the original publication independently of SDK tags. */
-    default Optional<SnapshotPinProvider> scalarIndexPins(String tenant) {
+    default Optional<SnapshotPinProvider> scalarIndexPins(ConnectorSession session, String tenant) {
         return Optional.empty();
     }
 
@@ -81,13 +88,14 @@ public interface PaimonServingCatalog {
         }
     }
 
-    Optional<Selected> select(SourceTableKey key, OptionalLong snapshot);
+    /** Selection requires the current session and its original query authority. */
+    Optional<Selected> select(ConnectorSession session, SourceTableKey key, OptionalLong snapshot);
 
     int MAX_HISTORY_PAGE = 64;
 
     /** A forward page bounded by one already selected committed publication, without granting a read hold. */
-    default List<PaimonRetainedPublication> historyPage(SourceTableKey key, PaimonRetainedPublication boundary,
-            long after, int limit) {
+    default List<PaimonRetainedPublication> historyPage(ConnectorSession session, SourceTableKey key,
+            PaimonRetainedPublication boundary, long after, int limit) {
         throw new UnsupportedOperationException("Paimon retained snapshot history is unsupported");
     }
 
@@ -103,16 +111,19 @@ public interface PaimonServingCatalog {
     /** Independent registered Native role; original publication permissions continue to be checked separately. */
     default boolean supportsOssLogicalRead(PaimonOssLogicalReadSource source) { return false; }
 
-    /** Metadata-only empty observation; the same host must revalidate it before planning the first write. */
-    default Optional<Initial> initial(SourceTableKey key) { return Optional.empty(); }
+    /** Metadata-only empty observation. The host must revalidate it before planning the first write. */
+    default Optional<Initial> initial(ConnectorSession session, SourceTableKey key) {
+        return Optional.empty();
+    }
 
     /** Reopen only the already observed original empty declaration, never a first-write permission. */
-    default Optional<Initial> initialForRead(SourceTableKey key, Initial observed) {
-        return initial(key).filter(observed::equals);
+    default Optional<Initial> initialForRead(ConnectorSession session, SourceTableKey key, Initial observed) {
+        return initial(session, key).filter(observed::equals);
     }
+
     /** Look up only an existing active generation hold, never acquire a new owner or use the current head. */
-    default Optional<PaimonRetainedPublication> retainedGenerationOutput(SourceTableKey key,
-            RetainedGenerationOutput.Receipt receipt) {
+    default Optional<PaimonRetainedPublication> retainedGenerationOutput(ConnectorSession session,
+            SourceTableKey key, RetainedGenerationOutput.Receipt receipt) {
         throw new UnsupportedOperationException("Paimon generation retention is unsupported");
     }
 
@@ -120,8 +131,9 @@ public interface PaimonServingCatalog {
      * Existing immutable publication of this independently retained generated owner, including its
      * terminal tombstone for idempotent release. This is never permission to acquire another root.
      */
-    default Optional<PaimonRetainedPublication> retainedGeneratedValuePublication(SourceTableKey key, long snapshot,
-            SnapshotPinOwner owner, org.pangrova.connector.api.metadata.table.TableIdentity identity) {
+    default Optional<PaimonRetainedPublication> retainedGeneratedValuePublication(ConnectorSession session,
+            SourceTableKey key, long snapshot, SnapshotPinOwner owner,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity) {
         throw new UnsupportedOperationException("Paimon generated snapshot retention is unsupported");
     }
 
@@ -139,14 +151,23 @@ public interface PaimonServingCatalog {
         return publication;
     }
 
-    List<SchemaTableName> tables(String tenant);
-    void pin(PaimonRetainedPublication publication, SnapshotPinOwner owner);
-    void validate(PaimonRetainedPublication publication, SnapshotPinOwner owner);
-    void revoke(PaimonRetainedPublication publication, SnapshotPinOwner owner);
-    PaimonAcceptedRequest acceptedRequest(PaimonRetainedPublication publication, SnapshotPinOwner owner);
-    List<CatalogObjectMembership.Receipt> members(PaimonRetainedPublication publication, SnapshotPinOwner owner,
-            long start, int limit);
+    List<SchemaTableName> tables(ConnectorSession session, String tenant);
+
+    void pin(ConnectorSession session, PaimonRetainedPublication publication, SnapshotPinOwner owner);
+
+    void validate(ConnectorSession session, PaimonRetainedPublication publication, SnapshotPinOwner owner);
+
+    /** Release an existing hold under the original identity, including cleanup after query closure. */
+    void revoke(ConnectorSession session, PaimonRetainedPublication publication, SnapshotPinOwner owner);
+
+    PaimonAcceptedRequest acceptedRequest(ConnectorSession session,
+            PaimonRetainedPublication publication, SnapshotPinOwner owner);
+
+    List<CatalogObjectMembership.Receipt> members(ConnectorSession session,
+            PaimonRetainedPublication publication, SnapshotPinOwner owner, long start, int limit);
+
     /** Resolve one bounded original SDK candidate cohort in its original order. */
-    List<PaimonRetainedFileRead> requireFiles(PaimonRetainedPublication publication, SnapshotPinOwner owner,
+    List<PaimonRetainedFileRead> requireFiles(ConnectorSession session,
+            PaimonRetainedPublication publication, SnapshotPinOwner owner,
             List<PaimonRetainedFileRead.Candidate> candidates);
 }

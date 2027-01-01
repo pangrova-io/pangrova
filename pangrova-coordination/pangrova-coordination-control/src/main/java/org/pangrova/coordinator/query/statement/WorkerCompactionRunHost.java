@@ -100,7 +100,21 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
 
     /** Existing deployment-owned persistence and process authority; no second coordination backend. */
     public record Authorities(LocalExecutionOwnership coordination, DistributedLease leases,
-            TableControlMaintenanceService history, String coordinatorId) {}
+            TableControlMaintenanceService history, String coordinatorId,
+            Function<TableMaintenanceRun, PublicationClaim> publication) {
+        /** For a host invoked with an existing, caller-owned local claim. */
+        public Authorities(LocalExecutionOwnership coordination, DistributedLease leases,
+                TableControlMaintenanceService history, String coordinatorId) {
+            this(coordination, leases, history, coordinatorId, admission -> new PublicationClaim(
+                    coordination.requireExecutionAnchor(admission.runId().toString()), () -> {}));
+        }
+    }
+
+    /** A fresh publication request must exclude concurrent background yield of this exact grant. */
+    public record PublicationClaim(ExecutionAnchor anchor, Runnable release) implements AutoCloseable {
+        @Override
+        public void close() { release.run(); }
+    }
 
     /** Exact target and connector binding supplied by the existing governed maintenance path. */
     public static final class Target {

@@ -8,6 +8,7 @@ import org.pangrova.connector.api.metadata.OriginalInputDefinitionScope;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.protocol.catalog.LanceServingSnapshots;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 
 import java.security.MessageDigest;
@@ -34,12 +35,21 @@ final class LanceSnapshotResolver {
 
     record Selection(LanceTableHandle table,
             Optional<org.pangrova.connector.api.metadata.AcceptedSourceSnapshot> publication,
-            Optional<NativeDatasetScanPage> firstPage, boolean extent) {
+            Optional<NativeDatasetScanPage> firstPage, boolean extent, boolean servingOrdinary) {
+        Selection(LanceTableHandle table,
+                Optional<org.pangrova.connector.api.metadata.AcceptedSourceSnapshot> publication,
+                Optional<NativeDatasetScanPage> firstPage, boolean extent) {
+            this(table, publication, firstPage, extent, false);
+        }
+
         Selection {
             Objects.requireNonNull(table, "table");
             Objects.requireNonNull(publication, "publication");
             Objects.requireNonNull(firstPage, "firstPage");
-            if (publication.isEmpty() && (firstPage.isPresent() || extent)) {
+            if (servingOrdinary && (extent || !table.publishedOrdinaryS3())) {
+                throw new IllegalArgumentException("Different Lance serving read mode");
+            }
+            if (publication.isEmpty() && (firstPage.isPresent() || extent || servingOrdinary)) {
                 throw new IllegalArgumentException("A first manifest page requires an accepted publication");
             }
         }
@@ -145,7 +155,9 @@ final class LanceSnapshotResolver {
         var page = selection.extent()
                 ? nativeControl.scanOriginalExtentPartitions(session, key(historical), evidence,
                         OptionalLong.empty(), 1, budget)
-                : nativeControl.scanPartitions(session, evidence, OptionalLong.empty(), 1, budget);
+                : selection.servingOrdinary()
+                    ? nativeControl.scanOrdinaryPartitions(session, key(historical), evidence, OptionalLong.empty(), 1, budget)
+                    : nativeControl.scanPartitions(session, evidence, OptionalLong.empty(), 1, budget);
         if (page.version() != historical.version()
                 || !MessageDigest.isEqual(page.schemaFingerprint(), historical.schemaFence())
                 || !MessageDigest.isEqual(page.manifestSha256(), evidence.manifestSha256())) {
@@ -155,7 +167,8 @@ final class LanceSnapshotResolver {
         budget.check(0);
         // The first exact immutable page is useful to split enumeration too.
         // Keep the validated probe instead of requesting it again from the start.
-        return new Selection(historical, selection.publication(), Optional.of(page), selection.extent());
+        return new Selection(historical, selection.publication(), Optional.of(page), selection.extent(),
+                selection.servingOrdinary());
     }
 
     record DeclaredSelection(Selection selection, NativeDatasetControlPlane.RetainedReadWorker worker) {}
@@ -325,7 +338,42 @@ final class LanceSnapshotResolver {
         });
     }
 
+    /** Only absence of this provider permits another catalog implementation to resolve a name. */
+    Optional<Selection> servingOrdinary(ConnectorSession session, SourceTableKey key, long version) {
+        if (!warehouse.startsWith("s3://")
+                || !(store.get().retentionAuthority() instanceof LanceServingSnapshots serving)) {
+            return Optional.empty();
+        }
+        LanceSessionIdentity.requireTenant(session, key.tenant());
+        if (session.getQueryAuthority().isEmpty() || !session.getCatalog().equals(Optional.of(catalog))) {
+            throw new SecurityException("S3 Lance snapshots require the owning SQL session");
+        }
+        var snapshot = serving.ordinarySnapshot(session, key, version);
+        var table = LanceCatalogStore.decode(snapshot.table());
+        var reference = snapshot.reference();
+        requireSelectorScope(session, table);
+        if (!key.equals(snapshot.table().key()) || !table.publishedOrdinaryS3()
+                || version != 0 && table.version() != version
+                || !catalog.equals(reference.deployment().catalog()) || !key.tenant().equals(reference.tenant())
+                || !table.datasetUri().equals(reference.datasetUri()) || !table.tableId().equals(reference.tableId())
+                || reference.generation() != snapshot.table().generation() || reference.version() != table.version()
+                || reference.exactRevisionScopeSha256().isEmpty()
+                || !MessageDigest.isEqual(reference.schemaSha256(), table.schemaFence())) {
+            throw new SecurityException("Lance serving read differs from the selected publication");
+        }
+        return Optional.of(new Selection(table, Optional.of(reference), Optional.empty(), false, true));
+    }
+
     private Selection exactCatalogSelection(ConnectorSession session, LanceTableHandle selector) {
+        if (selector.publishedOrdinaryS3()) {
+            requireSelectorScope(session, selector);
+            var serving = servingOrdinary(session, key(selector), selector.version());
+            if (serving.isPresent()) {
+                var exact = serving.orElseThrow();
+                requireHistoricalIdentity(exact.table(), selector);
+                return exact;
+            }
+        }
         return typedExtentSelection(session, selector).orElseGet(() -> exactLegacyCatalogSelection(session, selector));
     }
 

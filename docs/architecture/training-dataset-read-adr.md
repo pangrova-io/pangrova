@@ -13,6 +13,44 @@ A read-only Dataset source query can combine authorized scans with a top-level
 `UNION ALL`. Publication compiles every branch under the query owner and checks
 the resulting scans against the declared source snapshots.
 
+### Pinned managed Iceberg reads
+
+For an ordinary Dataset read the Coordinator requests the retained table UUID
+and exact positive snapshot under the original Dataset version, source hold,
+read lease, manifest, execution and acceptance. MetaServer verifies the
+current subject and grants before returning the historical object inventory.
+The client checks the complete echoed selection, native membership digest,
+original provider versions, complete readable columns and absence of filters
+or masks. Missing evidence or a changed lease prevents dispatch. The Worker
+must validate the same original task. A fresh table lookup or an ordinary
+append grant cannot replace the retained inventory.
+
+### MetaServer version ownership
+
+The deployed catalog uses one Dataset owner for SQL, read admission and maintenance.
+The primary key contains the authenticated tenant, catalog, schema, Dataset name and
+positive version. Its value binds the original definition and normalized plan, ordered
+source holds, publication intent and execution records. MetaServer also indexes a
+generation job by tenant and a data read by its global execution ID. A mutation checks
+the previous revision and installs all affected records in one Raft apply. A snapshot
+must contain the corresponding version for each index and all indexes for each version.
+
+An external pin starts only after MetaServer admits its original intent. If its outcome
+is unknown, a repeated request cannot issue another pin. The catalog can publish a
+snapshot only after every source acknowledges the retained identity. A materialized
+export binds its Generation job, dispatch specification and initial pages in the same
+commit. A report must belong to the winning page before it contributes to the ordered
+manifest or to an empty-result Arrow schema. Workers and object stores retain the data.
+
+Snapshot operations can run independently of materialized export scheduling. Generated
+inputs require the original generated-value publication owner. The current bounded
+version record allows up to 16 sources and 64 read identities, with a combined 56 KiB
+encoded limit. A request exceeding these limits cannot change a partial record. Larger
+media rosters, retained managed-copy ancestry and derived media releases still require
+independent qualification. A Stage object alone cannot prove a managed copy.
+
+### Source ownership
+
 Paimon protected file inspection seals the canonical receipt pages from the
 catalog during the same pass that builds the bounded SDK lookup. It reuses the
 COMPACT membership verification, without re-sorting the inventory. Inspection
@@ -56,6 +94,12 @@ confirmed retention owner, the protected dispatch, and the exact output schema.
 Range reads resume within the immutable output objects. The Coordinator
 rechecks every retained input and its current authorization before binding
 the protected export, at scheduler restart and during publication recovery.
+A single-source export binds its destination through the deployment retained
+with that source. Physical manifest discovery and split planning check each
+source against the tenant-visible MetaServer catalog projection, the active
+connector handle and the original deployment fingerprint. A stale handle
+cannot keep a replaced catalog eligible for a read. Authority failures
+propagate to the caller.
 
 For a materialized vector of two to sixteen sources, the connector must
 authorize the selected snapshot for `MATERIALIZATION_INPUT`. An ordinary
@@ -88,14 +132,13 @@ The completed candidate's ordered output can now enter the same Native
 materialized range reader through an internal, process-selected admission
 mode. Page planning reopens the exact generation manifest, validates the
 complete retained input vector, current storage authority and bounded object
-ranges, then builds the normal TrainingReadDetail leaf. V290 introduces an explicit private materialized-data lease purpose. It reuses
+ranges, then builds the normal TrainingReadDetail leaf. The private qualification role identifies materialized reads separately. It reuses
 the ordinary data-reader state transitions, Worker resource grant, result
 acknowledgement and physical drain lifecycle; public multi-source leases and
 metadata-only qualification leases remain distinct and unchanged. SQL/REST/Python public routes cannot select that internal mode.
-A real PostgreSQL and Arrow IPC component fixture exercises generic output
-publication, immutable page planning and ordinary read-lease transitions;
-the fixture's Worker report is not evidence of independently executed Native
-relational operators or Flight delivery.
+The Coordinator qualification launcher inspects retained holds and terminal read
+receipts through the original statement service. Independent Native execution and
+Flight delivery require separate evidence.
 
 The independent Native CI qualification now selects
 `IndependentMaterializedDatasetE2ETest`. It uses the verified packaged role
@@ -108,22 +151,31 @@ ordinary public route remains unavailable for the private vector. This is an
 acceptance scenario, not a claim of a successful run on every provider or a
 public materialized-vector capability.
 
-V292 adds an independent, bounded data-reader expiry sweep. A new
+An independent reconciliation sweep handles expired data readers. A new
 Coordinator does not require the original process's in-memory reader map:
 it discovers due PREPARING/ACTIVE data leases by immutable deadline and
-read identity, repeats the exact version-and-read lock order, and persists
+read identity, checks the exact version and read owner, and persists
 CLOSING before requesting ordinary cancellation where no local registration
 is available. Public and private materialized data readers share this normal
 lifecycle; metadata-only qualification remains separate. Expiry is not a
 physical drain receipt and cannot release a retained source or generation.
 
-The same bounded local reconciliation sweep rechecks current tenant,
-privilege, row-filter and column-mask authority for active public reads.
-It uses the original durable publication scope and PostgreSQL authorization
-gate. A definitive denial records CLOSING before issuing cancellation.
+The reconciliation sweep reopens a lease by its execution ID and checks tenant,
+source privileges, Worker identity where applicable, expiry and the execution anchor
+under one MetaServer read view. The original deferred scope records the column and
+row policies used to compile the publication. A definitive denial records CLOSING before issuing cancellation.
 A policy denial is not a physical drain receipt, and a process restart can
 replay the recorded close. This is periodic revocation observation, not
 retroactive revocation of bytes delivered before cancellation.
+
+The export planner reads the current
+storage profile from the same registry as SQL and the Files API. Each
+external Stage media check uses the selected FILE authority for tenant
+membership and permissions, the original Stage identifier and revision,
+and the original profile incarnation and revision. A recreated name does
+not restore the old identity. Missing access or an unavailable authority
+stops the check before it can issue a new Worker grant. Generation publication
+requires the separate fenced Generation service.
 
 For external Stage media, the internal FILE retention proof binds the
 authenticated original Stage and profile revisions, exact S3 object version,
@@ -304,7 +356,7 @@ drive, or reviewed near-duplicate), an `evidenceSha256` covering the external
 review, and the exact original `members`. Supply the reviewed candidate groups
 from your independent workflow; this does not run a similarity model or replace
 its quality evaluation. Every member of each cohort must belong to the same
-split. The Coordinator and the original PostgreSQL proof-root transaction
+split. The Coordinator and the proof-root authority
 reject cross-split or foreign membership even when byte digests differ. Missing
 cohorts leave previous canonical policy bytes unchanged.
 
@@ -627,12 +679,27 @@ uses a durable member-owned release claim for both singleton and multi-source
 retirement. After exact public/qualification query drain, materialized read
 drain, terminal export and immutable manifest retirement, each member receives
 a stable claim for confirmed unpin or terminal revocation of uncertain acquire.
-Connector operations are outside the PostgreSQL lifecycle lock; retries reuse
-the action and identity. All positive completed member ACKs are required before
-parent release and artifact reclaim. A never-attempted definition retires
+Connector operations run outside the MetaServer state transition. Recovery
+matches each claim to the original Dataset key, member, owner and pin phase.
+It rejects an acknowledgement for another member, a reused claim ID or a
+change from uncertain revocation to confirmed unpin. Release and artifact
+reclaim require acknowledgements from every original owner. A never-attempted definition retires
 without inventing a physical receipt; missing ACK evidence remains held.
 Iceberg uncertain acquisition needs terminal revocation proof; Lance uses
 its exact owner tombstone, including late acquire.
+
+An ordinary managed S3 Lance member requires the selected connector's stable
+row identity, direct read and scoped materialization capabilities. MetaServer
+checks the authorized original version, schema, membership and manifest and
+installs its reverse hold in the same commit as the member pin. Only that
+confirmed member skips the external unpin. Its reverse hold remains until the
+final retirement transaction after all members and any export have drained.
+For an S3 Lance intent that never entered, the committed RELEASING phase
+fences future permits. That original INTENDED state alone proves that no
+external pin could have started. An ENTERED member without an ACK still
+requires terminal revocation from its original owner.
+An earlier external pin attempt, managed Blob, event history and OSS each
+keep their own admission and release rules.
 
 Multi-member preparation validates the persisted catalog/source map, each
 member's current SELECT policy, exact owner, compiled selection and coverage
@@ -989,13 +1056,16 @@ verified immutable tabular objects, but does not redefine a v1 checkpoint.
   source pins and accepted execution roots remain binding until their own
   conditions converge. Snapshot mode has no output objects to reclaim.
 
-Materialized publication validates the complete manifest, up to 65,536 output
-descriptors. After verification, the same PostgreSQL transaction seals every
-original output in the reclaim index, including zero-row schema-bearing objects.
-Each entry binds its job, work page, object, checksum, size and backend revision.
-Foreign keys preserve the original rows and the sealed membership is immutable.
+The Coordinator verifies each accepted Native report against its issued
+attempt and the original output projection. A published export must match
+the complete ordered manifest, including zero-row schema-bearing objects.
+The MetaServer record binds the job, source version, output schema and
+release state. Each version permits at most 16 source holds and 64 reads.
+The declaration and control payloads each have a 48 KiB limit. The entire
+encoded row must fit in 56 KiB, so the count limits alone do not guarantee
+admission. An oversized update fails without truncation.
 
-The Coordinator selects at most 32 due versions in due-time order and four
+The Coordinator selects at most 32 due versions in key order and four
 outstanding export receipts per version. After a full page with remaining work, the
 next pass runs one second later. An idle queue is checked once a minute.
 A blocked version has a durable 15-minute backoff. Restart preserves these
@@ -1014,25 +1084,21 @@ A completed pass requires durable provider absence evidence. Prior absence
 is acknowledged with zero deletions. Only absence observed after a delete
 request counts as reclaimed. Replaying the same receipt is idempotent.
 A different observation or absence reason cannot replace the first receipt.
-PostgreSQL rejects new acknowledgments without both provider fields,
-changes to a confirmed revision and premature retirement while a reader
-or source hold remains active. For a published export, the database also
-matches the job manifest to the sealed header and the original row digest
-to its sealed membership when recording absence. For an unpublished export,
-the database requires a successful page with intact report bytes, while
-the Coordinator verifies the exact object within that Worker report.
-A lost response
-leaves the same original version eligible on restart. At the first reclaim of
-a historical published job, the Coordinator verifies the full original manifest
-once, including previously acknowledged rows, before creating its index. This
-upgrade uses the original 65,536-descriptor publication limit. PostgreSQL
-returns rows in windows of 256. The Coordinator holds the descriptors for one
-canonical sort and digest, reading at most one additional descriptor to detect
-an over-limit cohort. An interrupted upgrade rolls back and retries from the
-original manifest. A committed index survives restart and subsequent batches
-verify only the selected receipts.
-For failed or cancelled exports, each selected object must match the original
-successful Worker page report. An uncertain attempt continues to hold retirement.
+MetaServer binds a deletion reservation to the exact provider, scope,
+object key and version. A retained media reference blocks that reservation.
+A reservation also prevents a new Dataset from acquiring that object version.
+The recorded completion includes the provider observation and absence reason.
+A lost response leaves the same original eligible for reconciliation.
+
+Cancellation seals the work against new dispatch. Before releasing the source,
+MetaServer checks the immutable submission, leases, issued attempts and their
+completed Native reports in the same view. A confirmed count of zero means
+nothing was issued. An unresolved attempt has no confirmed count and keeps
+the source pinned. For a cancelled export, the Coordinator checks the confirmed
+count and exact receipt set before reclaiming any output. No synthetic
+manifest is created. The four-object limit bounds the provider work per pass.
+The current implementation can still read the full original report cohort
+while validating a page.
 
 ### Recovery of public snapshot read receipts
 
@@ -1335,19 +1401,29 @@ The original owner retains declared/proved/discarded counts and the discard audi
 This is metadata-only reclamation; it does not authorize storage object deletion.
 
 
-The final paged publication witness also covers current original Stage authorization,
-not just the immutable media proof. The existing PostgreSQL authorization revision and
-shared/exclusive publication gate already order all local Stage/profile/ACL mutations.
-The original owner captures that actual revision and canonical authenticated
-principal/group/attribute claims. Every verified page advances independent current
-Stage metadata coverage. On a changed revision or subject, only authority coverage
-resets; previously verified physical bytes and their Merkle commitments remain
-untouched. A resumed PUBLISH checks at most one previously verified page's Stage
-and managed custody without retransferring media, until full current coverage is
-restored. The terminal original transaction verifies both the proof and current
-authorization coverage under the same shared gate and records the admission receipt.
-Published historical roots without this newer receipt are not retroactively qualified;
-their exact media reads still independently authorize the selected Stage.
+Inline publication captures the MetaServer authorization revision before
+the first member check. The Coordinator releases its read view before
+Worker and object store calls. A revoke and regrant advances the revision
+and invalidates the earlier proof of access. For a paged release, a change
+to the revision or authenticated principal, groups or attributes starts a
+new authorization generation. Previously verified bytes and their Merkle
+commitments remain intact.
+
+Each source release binds the exact Dataset manifest and media root.
+An approved annotation binds its annotation ID, event ID and content
+digest. A withdrawal permanently invalidates that specific approval.
+Corrections may reference an earlier release as audit history. Only the
+original input supplies source bytes and must remain retained throughout
+the new release's lifetime.
+
+MetaServer checks the source chain on the same Raft state view used to
+admit the publication or read lease. It checks the tenant, version,
+source permissions, Stage and storage profile revisions, approval history
+and retention for each input, up to 16 links. A withdrawal can therefore
+reject an outstanding admission even when the derived version has not
+changed. Existing readers lose authority to deliver data and may still
+close their leases. The Coordinator separately authorizes each exact
+Stage read. Persisting a declaration alone grants no access.
 
 The progress DTO exposes bounded verified pages, authorization generation and checked
 pages. A newer authority generation may legitimately restart metadata coverage while

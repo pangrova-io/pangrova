@@ -336,6 +336,27 @@ class ClientTest(unittest.TestCase):
             self.assertEqual(fixture.requests[-1][2]["X-Pangrova-Query-Route"], "test-route")
         self.assertEqual(sum(path.endswith("/cancel") for _, path, _, _ in fixture.requests), 2)
 
+    def test_empty_query_profile_svg_is_protocol_error(self):
+        fixture = CoordinatorFixture()
+        fixture.override = lambda *_: (200, b"")
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            with self.assertRaisesRegex(ProtocolError, "empty"):
+                client.query_profile_svg(fixture.query_id)
+
+    def test_query_profile_svg_preserves_raw_bytes_and_service_error(self):
+        fixture = CoordinatorFixture()
+        svg = '<svg xmlns="http://www.w3.org/2000/svg"><title>执行</title></svg>'.encode("utf-8")
+        fixture.override = lambda *_: (200, svg)
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            self.assertEqual(client.query_profile_svg(fixture.query_id), svg)
+            fixture.override = lambda *_: (503, {
+                "error_code": "SERVICE_UNAVAILABLE", "message": "profile service unavailable"
+            })
+            with self.assertRaisesRegex(RequestError, "profile service unavailable") as ctx:
+                client.query_profile_svg(fixture.query_id)
+            self.assertEqual(ctx.exception.status, 503)
+            self.assertEqual(ctx.exception.code, "SERVICE_UNAVAILABLE")
+
     def test_session_defaults_and_server_confirmed_branch_routing(self):
         fixture = CoordinatorFixture()
         fixture.state = "FINISHED"

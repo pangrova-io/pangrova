@@ -17,6 +17,7 @@
  */
 package org.pangrova.semantic.api.version;
 
+import org.pangrova.metastore.api.MetadataReadSchema;
 import org.pangrova.semantic.api.enums.SemanticViewValidationState;
 import org.pangrova.semantic.api.identity.SemanticViewId;
 
@@ -35,6 +36,8 @@ public record SemanticViewVersionStatus(
         Instant createdAt,
         OptionalLong activeVersion,
         long publicationEpoch) {
+
+    public static final MetadataReadSchema READ_SCHEMA = new MetadataReadSchema("semantic", "view-version-status", 1);
 
     public SemanticViewVersionStatus {
         Objects.requireNonNull(id, "id must not be null");

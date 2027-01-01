@@ -1,92 +1,73 @@
 package org.pangrova.shuffle.server;
 
-import java.nio.file.Files;
+import java.net.URI;
 import java.nio.file.Path;
-import java.sql.DriverManager;
+import java.time.Duration;
+import java.util.List;
 
-import org.flywaydb.core.Flyway;
-import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.shuffle.config.ShuffleServiceConfig;
-import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.utility.DockerImageName;
+import org.pangrova.testing.testkit.MetaShuffleAuthority;
+import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/**
- * Startup contract between the independently owned shuffle chain and the metadata control plane:
- * the shuffle migrations and lifecycle statements address {@code public.execution_anchor} and
- * {@code public.execution_read_window} under those fixed production names.
- */
+/** Only the enrolled service can bind custody and only a live execution can create a scope. */
 class ShuffleControlPlaneTopologyIntegrationTest {
-    private static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>(
-            DockerImageName.parse("postgres:16-alpine"));
-    private static Path passwordFile;
-
-    @BeforeAll
-    static void startBackend() throws Exception {
-        POSTGRES.start();
-        passwordFile = Files.createTempFile("shuffle-topology", ".password");
-        Files.writeString(passwordFile, POSTGRES.getPassword());
-    }
-
-    @AfterAll
-    static void stopBackend() throws Exception {
-        POSTGRES.stop();
-        Files.deleteIfExists(passwordFile);
-    }
-
     @Test
-    void refusesToStartWhileTheControlPlaneIsAbsentFromPublic() throws Exception {
-        String jdbcUrl = isolatedDatabase("absent");
-
-        assertThatThrownBy(() -> PostgresShuffleStore.create(database(jdbcUrl)))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("public schema")
-                .hasMessageContaining("execution_anchor")
-                .hasMessageContaining("execution_read_window");
-
-        // The diagnosis must precede the chain, so a rejected deployment leaves no partial schema.
-        assertThat(qualifiedRelation(jdbcUrl, "shuffle.shuffle_query_scope")).isNull();
-    }
-
-    @Test
-    void startsOnceTheMetadataChainHasLandedInPublic() throws Exception {
-        String jdbcUrl = isolatedDatabase("present");
-        Flyway.configure().dataSource(jdbcUrl, POSTGRES.getUsername(), POSTGRES.getPassword())
-                .locations("classpath:db/migration").load().migrate();
-
-        try (PostgresShuffleStore ignored = PostgresShuffleStore.create(database(jdbcUrl))) {
-            assertThat(qualifiedRelation(jdbcUrl, "shuffle.shuffle_query_scope")).isNotNull();
-        }
-    }
-
-    private static ShuffleServiceConfig.Database database(String jdbcUrl) {
-        return new ShuffleServiceConfig.Database(jdbcUrl, POSTGRES.getUsername(), passwordFile, 2);
-    }
-
-    /** Each case needs its own {@code public} schema because that exact name is the contract. */
-    private static String isolatedDatabase(String label) throws Exception {
-        String name = "topology_" + label + "_" + System.nanoTime();
-        try (var connection = DriverManager.getConnection(POSTGRES.getJdbcUrl(),
-                POSTGRES.getUsername(), POSTGRES.getPassword());
-                var statement = connection.createStatement()) {
-            statement.execute("CREATE DATABASE " + name + " TEMPLATE template0");
-        }
-        String base = POSTGRES.getJdbcUrl();
-        return base.substring(0, base.lastIndexOf('/')) + "/" + name;
-    }
-
-    private static Object qualifiedRelation(String jdbcUrl, String relation) throws Exception {
-        try (var connection = DriverManager.getConnection(jdbcUrl, POSTGRES.getUsername(), POSTGRES.getPassword());
-                var statement = connection.prepareStatement("SELECT to_regclass(?)")) {
-            statement.setString(1, relation);
-            try (var results = statement.executeQuery()) {
-                assertThat(results.next()).isTrue();
-                return results.getObject(1);
+    void failsClosedOutsideTheSignedControlPlaneAndRetainsTheAcceptedBinding(@TempDir Path directory)
+            throws Exception {
+        try (var ca = new TestTlsAuthority(directory)) {
+            var service = ca.issue("service", "localhost", false);
+            var foreign = ca.issue("unregistered", "localhost", false);
+            try (var meta = MetaShuffleAuthority.start(directory, service.certificateChain(), ca.root())) {
+                var config = config(meta, service);
+                try (var other = MetaShuffleStore.create(config(meta, foreign))) {
+                    assertThatThrownBy(() -> other.requireObjectNamespace(config.objectStorage()))
+                            .isInstanceOf(SecurityException.class);
+                }
+                String query = "shuffle-topology";
+                String shuffle = "shuffle-test";
+                var selected = meta.acquire(query, Duration.ofSeconds(60));
+                var owner = ExecutionOwnerIdentity.newBuilder().setOwnerId(selected.ownerId())
+                        .setOwnerIncarnation(selected.ownerIncarnation()).setFencingToken(selected.fencingToken()).build();
+                var shape = new ShuffleServiceModel.AllocationShape(1, 1,
+                        org.pangrova.protocol.shuffle.codec.ShuffleProducerSetChecksum
+                                .forContiguousPartitions(query, 1, 2, 1));
+                var expiry = System.currentTimeMillis() + 60_000;
+                try (var store = MetaShuffleStore.create(config)) {
+                    store.requireObjectNamespace(config.objectStorage());
+                    assertThatThrownBy(() -> store.register(new ShuffleServiceModel.RegisterCommand(
+                            shuffle, "missing-execution", 1, 2, owner, new ShuffleServiceModel.AllocationShape(1, 1,
+                                    org.pangrova.protocol.shuffle.codec.ShuffleProducerSetChecksum
+                                            .forContiguousPartitions("missing-execution", 1, 2, 1)), expiry)))
+                            .isInstanceOf(SecurityException.class);
+                    assertThat(store.findAllocation(shuffle)).isEmpty();
+                    var allocation = store.register(new ShuffleServiceModel.RegisterCommand(
+                            shuffle, query, 1, 2, owner, shape, expiry));
+                    assertThat(allocation.owner()).isEqualTo(owner);
+                }
+                try (var restarted = MetaShuffleStore.create(config)) {
+                    restarted.requireObjectNamespace(config.objectStorage());
+                    assertThat(restarted.findAllocation(shuffle).orElseThrow().identity().queryId()).isEqualTo(query);
+                    assertThat(meta.seal(query, owner.getFencingToken())).isTrue();
+                    assertThatThrownBy(() -> restarted.read(shuffle)).isInstanceOf(SecurityException.class);
+                }
             }
         }
+    }
+
+    private static ShuffleServiceConfig config(MetaShuffleAuthority meta, TestTlsAuthority.Identity service) {
+        return new ShuffleServiceConfig(new ShuffleServiceConfig.Server(7443, "localhost", "localhost",
+                List.of(new ShuffleServiceConfig.Endpoint("localhost", 7443, "localhost", 0, -1))),
+                ShuffleMetaDeployment.config(meta.deployment()),
+                new ShuffleServiceConfig.ObjectStorage("test", "shuffle", "us-east-1",
+                        URI.create("http://127.0.0.1:1"), true, false),
+                new ShuffleServiceConfig.Security(service.certificateChain(), service.privateKey(), meta.trust(),
+                        Path.of("secret"), List.of("coordinator"), Duration.ofHours(1)),
+                new ShuffleServiceConfig.Limits(1024, 1024 * 1024, 3 * 1024 * 1024, 4, 4, 16));
     }
 }

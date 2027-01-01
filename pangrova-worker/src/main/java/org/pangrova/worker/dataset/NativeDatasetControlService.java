@@ -10,6 +10,7 @@ import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
+import org.pangrova.protocol.catalog.NativeRealtimeGenesisCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
 import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
 import org.pangrova.protocol.catalog.NativeLanceBlobCodec;
@@ -87,6 +88,28 @@ public final class NativeDatasetControlService implements AutoCloseable {
     private final NativeScalarIndexReadControl scalarRead;
     private final NativeRealtimeEventControl realtimeEvents;
     private final NativeRealtimeHistoryControl realtimeHistory;
+    private volatile java.util.function.Function<org.pangrova.protocol.v2.DatasetScanPartitionsRequest,java.util.Map<String,Integer>> protectedManifestVerifier;
+    /** This is an original mTLS Meta verifier installed at Worker startup. It grants no catalog storage binding. */
+    public synchronized void installProtectedManifestVerifier(java.util.function.Function<org.pangrova.protocol.v2.DatasetScanPartitionsRequest,java.util.Map<String,Integer>> verifier) {
+        if(protectedManifestVerifier!=null)throw new IllegalStateException("Protected manifest verifier already installed");
+        protectedManifestVerifier=Objects.requireNonNull(verifier);
+    }
+    private volatile java.util.function.Function<org.pangrova.protocol.v2.DatasetScanPartitionsRequest,com.google.protobuf.ByteString> scalarVerifier;
+    public synchronized void installOrdinaryScalarManifestVerifier(java.util.function.Function<org.pangrova.protocol.v2.DatasetScanPartitionsRequest,com.google.protobuf.ByteString> value){
+        if(scalarVerifier!=null)throw new IllegalStateException("Ordinary scalar manifest verifier already installed");scalarVerifier=Objects.requireNonNull(value);
+    }
+    private volatile java.util.function.Function<org.pangrova.protocol.v2.DatasetScanPartitionsRequest,com.google.protobuf.ByteString> qualityVerifier;
+    public synchronized void installQualityManifestVerifier(java.util.function.Function<org.pangrova.protocol.v2.DatasetScanPartitionsRequest,com.google.protobuf.ByteString> value){
+        if(qualityVerifier!=null)throw new IllegalStateException("Quality manifest verifier already installed");
+        qualityVerifier=Objects.requireNonNull(value);
+    }
+    @FunctionalInterface public interface BlobReadWitness{
+        void advance(org.pangrova.protocol.catalog.OriginalBlobReadControlCommand actual,com.google.protobuf.ByteString ticket,com.google.protobuf.ByteString joined);
+    }
+    private volatile BlobReadWitness originalBlobReadWitness;
+    public synchronized void installBlobReadWitness(BlobReadWitness value){
+        if(originalBlobReadWitness!=null)throw new IllegalStateException("Original read enrollment cannot be replaced");originalBlobReadWitness=Objects.requireNonNull(value);
+    }
     private volatile Optional<ExtentEnrollment> localExtentRole = Optional.empty();
 
     /** Creates the synchronous control service with the production catalog authority. */
@@ -320,6 +343,18 @@ public final class NativeDatasetControlService implements AutoCloseable {
                         "Native dataset control body exceeds metadata limits");
             }
             RuntimeCommand command = parse(bytes);
+            if(command.hasOriginalBlobReadControlSha256()){
+                requireMetadataEnvelope(command);
+                if(originalBlobReadWitness==null || command.getOriginalBlobReadControlSha256().size()!=32 || !isTypedBlobRead(command))throw new SecurityException("Not original typed Blob read");
+                org.pangrova.protocol.catalog.OriginalBlobReadControlCommand.from(command);
+            }
+            if (command.getCommandType()==RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS) {
+                var scan=command.getPayload().unpack(org.pangrova.protocol.v2.DatasetScanPartitionsRequest.class);
+                if(scan.hasProtectedManifestInput() || scan.hasOrdinaryScalarManifest() || scan.hasQualityManifest()){
+                    requireMetadataEnvelope(command);
+                    return protectedManifest(command,scan);
+                }
+            }
             // Both ordinary and dedicated OSS paths must prove the local signed exact source before provider access.
             requireLocalExtentRole(command, localExtentRole);
             if (NativeLanceOssSelectedPlanningControl.isOriginal(command)) {
@@ -424,6 +459,17 @@ public final class NativeDatasetControlService implements AutoCloseable {
         requireDeadline(intent.deadline());
         if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_EXTERNAL_MANIFEST_OBSERVE) {
             return executeExternalObservation(command, intent.deadline());
+        }
+        if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT) {
+            var schema = command.getPayload().unpack(DatasetSchemaFingerprintRequest.class);
+            if (schema.hasEventGenesis()) {
+                if (realtimeEvents == null) throw new IllegalStateException("No qualified original event control");
+                realtimeEvents.confirmGenesis(command, schema);
+                var response = executeJoined(command, catalog, schema.getEventGenesis().getMetadataBudgetBytes(),
+                        intent.deadline());
+                realtimeEvents.requireGenesis(command, schema);
+                return response;
+            }
         }
         if (intent.output().isPresent()) {
             catalog.requireDatasetLocation(
@@ -600,18 +646,67 @@ public final class NativeDatasetControlService implements AutoCloseable {
         try {
             if (granted != requested) throw new org.pangrova.worker.exception.ControlAdmissionRejectedException();
             requireDeadline(deadline);
-            release = false;
-            byte[] result = NativeRuntime.nativeCommand(0, command.toBuilder()
+            var actual=command.hasOriginalBlobReadControlSha256()?org.pangrova.protocol.catalog.OriginalBlobReadControlCommand.from(command):null;
+            if(actual!=null)originalBlobReadWitness.advance(actual,command.getOriginalBlobReadControlSha256(),com.google.protobuf.ByteString.EMPTY);
+            release=false;
+            byte[] result = NativeRuntime.nativeCommand(0, command.toBuilder().clearOriginalBlobReadControlSha256()
                     .addWorkerLocalStorageBindings(catalog.storageBinding()).build().toByteArray());
             requireNativeResponse(result, command);
             // Success and the documented pre-open rejection outcomes joined their owners.
             // Any other failure keeps the reservation because drain is unproved.
             var response = RuntimeCommandResponse.parseFrom(result);
             release = response.getSuccess() || rejectedBeforeEntry(response);
+            if(actual!=null){
+                var joined=actual.joined(command,result);
+                originalBlobReadWitness.advance(actual,command.getOriginalBlobReadControlSha256(),joined);
+            }
             return result;
         } finally {
             if (granted > 0 && release) nativeAllocationListener.unreserve(granted);
             if (!release) nativeDrainUnconfirmed.set(true);
+        }
+    }
+
+    private byte[] protectedManifest(RuntimeCommand command,org.pangrova.protocol.v2.DatasetScanPartitionsRequest q)
+            throws InvalidProtocolBufferException {
+        var verifier=protectedManifestVerifier;
+        boolean scalar=q.hasOrdinaryScalarManifest();
+        boolean quality=q.hasQualityManifest();
+        if(quality)org.pangrova.protocol.catalog.LanceQualityManifestContract.require(q,true);
+        else if(scalar)org.pangrova.protocol.catalog.LanceScalarManifestContract.require(q,true);
+        else org.pangrova.protocol.catalog.ProtectedLanceManifestContract.require(q,true);
+        if((quality?qualityVerifier==null:scalar?scalarVerifier==null:verifier==null) || nativeAllocationListener==null || nativeDrainUnconfirmed.get())
+            throw new SecurityException("Protected metadata requires the enrolled Worker and original Native memory owner");
+        var fields=(quality||scalar)?null:verifier.apply(q);
+        var scalarPin=scalar?scalarVerifier.apply(q):null;
+        var qualityPin=quality?qualityVerifier.apply(q):null;
+        if(quality && !q.getQualityManifest().getOriginalQualityPin().equals(qualityPin))throw new SecurityException("Foreign original quality metadata authority");
+        if(scalar && !q.getOrdinaryScalarManifest().getOriginalScalarPin().equals(scalarPin))throw new SecurityException("Foreign scalar SQL metadata authority");
+        long requested=Math.addExact(Math.multiplyExact(4L,q.getMetadataBudgetBytes()),1024L*1024L);
+        long granted=nativeAllocationListener.reserve(requested);boolean release=true;
+        try{
+            if(granted!=requested)throw new org.pangrova.worker.exception.ControlAdmissionRejectedException();
+            requireDeadline(q.getDeadlineEpochMs());release=false;
+            byte[] raw=NativeRuntime.nativeCommand(0,command.toByteArray());
+            var response=RuntimeCommandResponse.parseFrom(raw);
+            release=response.getSuccess() || rejectedBeforeEntry(response);
+            if(!response.getSuccess() || !response.getPayload().is(org.pangrova.protocol.v2.DatasetScanPartitionsResult.class))
+                throw new IllegalStateException("Original protected metadata parser refused this source");
+            var page=response.getPayload().unpack(org.pangrova.protocol.v2.DatasetScanPartitionsResult.class);
+            if(quality){
+                org.pangrova.protocol.catalog.LanceQualityManifestContract.fields(q,page);
+                if(!qualityPin.equals(qualityVerifier.apply(q)))throw new SecurityException("Original quality source changed before settlement");
+            }else if(scalar){
+                org.pangrova.protocol.catalog.LanceScalarManifestContract.fields(q,page);
+                if(!scalarPin.equals(scalarVerifier.apply(q)))throw new SecurityException("Scalar source changed before Worker settlement");
+            }else{
+                org.pangrova.protocol.catalog.ProtectedLanceManifestContract.page(q,page,fields);
+                if(!fields.equals(verifier.apply(q)))throw new SecurityException("Protected source changed before Worker settlement");
+            }
+            return raw;
+        }finally{
+            if(release && granted>0)nativeAllocationListener.unreserve(granted);
+            if(!release)nativeDrainUnconfirmed.set(true);
         }
     }
 
@@ -728,6 +823,12 @@ public final class NativeDatasetControlService implements AutoCloseable {
                     } else if (request.hasBlobFieldId()) {
                         NativeDatasetReadPlanCodec.decodeBlobField(request, result);
                     } else NativeDatasetReadPlanCodec.decode(request, result);
+                }
+                case RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT -> {
+                    var schema = command.getPayload().unpack(DatasetSchemaFingerprintRequest.class);
+                    var actual = result.getPayload().unpack(org.pangrova.protocol.v2.DatasetSchemaFingerprintResult.class);
+                    if (schema.hasEventGenesis()) NativeRealtimeGenesisCodec.requireCandidate(schema, actual);
+                    else if (actual.hasEventGenesis()) throw new IllegalStateException("Unrequested event metadata");
                 }
                 case RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE -> NativeDatasetMutationCodec.requireCandidate(
                         command.getPayload().unpack(org.pangrova.protocol.v2.PrepareRowDeleteRequest.class),

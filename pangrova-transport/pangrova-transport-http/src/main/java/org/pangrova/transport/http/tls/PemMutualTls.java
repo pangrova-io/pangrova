@@ -31,23 +31,30 @@ public final class PemMutualTls {
         Objects.requireNonNull(privateKey, "privateKey");
         Objects.requireNonNull(rootCa, "rootCa");
         try {
-            Certificate[] chain = PemTlsTrust.certificates(certificateChain);
-            PrivateKey key = privateKey(privateKey);
-            KeyStore identity = KeyStore.getInstance("PKCS12");
-            identity.load(null, IN_MEMORY_PASSWORD);
-            identity.setKeyEntry("task-control", key, IN_MEMORY_PASSWORD, chain);
-            KeyManagerFactory keys = KeyManagerFactory.getInstance(
-                    KeyManagerFactory.getDefaultAlgorithm());
-            keys.init(identity, IN_MEMORY_PASSWORD);
+            var identity = identity(certificateChain, privateKey);
             SSLContext context = SSLContext.getInstance("TLS");
-            context.init(keys.getKeyManagers(), PemTlsTrust.managers(rootCa), null);
+            context.init(identity, PemTlsTrust.managers(rootCa), null);
             return context;
         } catch (Exception failure) {
             throw new IllegalArgumentException("Invalid internal mutual-TLS PEM material", failure);
         }
     }
 
-    private static PrivateKey privateKey(Path path) throws Exception {
+    /** Load only our own key managers; does not select a trust authority, pin, hostname or remote service. */
+    public static javax.net.ssl.KeyManager[] identity(Path certificateChain, Path privateKey) throws Exception {
+        Certificate[] chain = PemTlsTrust.certificates(certificateChain);
+        PrivateKey key = privateKey(privateKey);
+        KeyStore identity = KeyStore.getInstance("PKCS12");
+        identity.load(null, IN_MEMORY_PASSWORD);
+        identity.setKeyEntry("task-control", key, IN_MEMORY_PASSWORD, chain);
+        KeyManagerFactory keys = KeyManagerFactory.getInstance(
+                KeyManagerFactory.getDefaultAlgorithm());
+        keys.init(identity, IN_MEMORY_PASSWORD);
+        return keys.getKeyManagers();
+    }
+
+    /** Load the explicitly selected PKCS#8 key for the same enrolled transport identity. */
+    public static PrivateKey privateKey(Path path) throws IOException, java.security.GeneralSecurityException {
         requireReadable(path);
         String pem = Files.readString(path, StandardCharsets.US_ASCII);
         Matcher matcher = PRIVATE_KEY.matcher(pem);

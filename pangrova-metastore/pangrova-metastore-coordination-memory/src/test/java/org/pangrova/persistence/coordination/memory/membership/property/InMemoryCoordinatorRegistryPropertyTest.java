@@ -63,7 +63,7 @@ class InMemoryCoordinatorRegistryPropertyTest {
         var registry = new InMemoryCoordinatorRegistry();
         registry.register(coordinator);
 
-        registry.updateRole(coordinator.coordinatorId(), newRole);
+        registry.updateRole(coordinator.coordinatorId(), coordinator.incarnation(), newRole, coordinator.epoch());
 
         var updated = registry.getCoordinator(coordinator.coordinatorId()).orElseThrow();
         assertThat(updated.role()).isEqualTo(newRole.name());
@@ -82,8 +82,7 @@ class InMemoryCoordinatorRegistryPropertyTest {
     }
 
     /**
-     * Register multiple coordinators with various roles. getLeader() either
-     * returns empty or returns a coordinator with role="LEADER".
+     * A lookup can never return a different coordinator or a different term.
      */
     @Property(tries = 10)
     void getLeaderOnlyReturnsLeaderRole(
@@ -93,9 +92,12 @@ class InMemoryCoordinatorRegistryPropertyTest {
             registry.register(c);
         }
 
-        var leader = registry.getLeader();
-        if (leader.isPresent()) {
-            assertThat(leader.get().role()).isEqualTo("LEADER");
+        for (var candidate : coordinators) {
+            registry.liveLeaderRegistration(candidate.coordinatorId(), candidate.epoch()).ifPresent(leader -> {
+                assertThat(leader.coordinatorId()).isEqualTo(candidate.coordinatorId());
+                assertThat(leader.epoch()).isEqualTo(candidate.epoch());
+                assertThat(leader.role()).isEqualTo("LEADER");
+            });
         }
     }
 

@@ -47,12 +47,19 @@ public final class ExchangeSourceBuilder {
 
     /** Immutable cohort of inputs prepared once for the consuming stage. */
     public static final class StageInputs {
-        private static final StageInputs EMPTY = new StageInputs(List.of());
+        private static final StageInputs EMPTY = new StageInputs(List.of(), false);
 
         private final List<PartitionInput> inputs;
+        private final boolean external;
 
-        private StageInputs(List<PartitionInput> inputs) {
+        private StageInputs(List<PartitionInput> inputs, boolean external) {
             this.inputs = List.copyOf(inputs);
+            this.external = external;
+        }
+
+        /** Placement must account for the same external handles frozen for these consumers. */
+        public boolean hasExternal() {
+            return external;
         }
 
         public List<ExchangeInputBinding> bind(int partitionId, WorkerInfo localConsumer) {
@@ -76,6 +83,7 @@ public final class ExchangeSourceBuilder {
             return StageInputs.EMPTY;
         }
         List<PartitionInput> inputs = new ArrayList<>();
+        boolean external = false;
         Set<Integer> upstreamIds = Set.copyOf(upstreamIdList);
         Stage consumer = dag.findStage(stage.stageId());
         List<Consumer> layout = consumer == null ? List.of() : consumer.shuffleInputs().consumers();
@@ -86,6 +94,7 @@ public final class ExchangeSourceBuilder {
             Stage upstream = dag.findStage(edge.upstreamStageId());
             if (upstream != null && upstream.shuffleHandle() != null) {
                 inputs.add(externalInput(upstream.publishedShuffle(), edge, layout));
+                external = true;
             } else {
                 if (!layout.isEmpty()) {
                     throw new IllegalStateException("Adaptive consumer requires its published Shuffle inputs");
@@ -103,7 +112,7 @@ public final class ExchangeSourceBuilder {
                 inputs.add((partition, worker) -> directInput(producers, edge, partition, worker));
             }
         }
-        return new StageInputs(inputs);
+        return new StageInputs(inputs, external);
     }
 
     private static ExchangeInputBinding directInput(

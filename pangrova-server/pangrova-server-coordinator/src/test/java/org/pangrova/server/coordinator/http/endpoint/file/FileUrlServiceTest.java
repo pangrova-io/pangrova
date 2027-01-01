@@ -32,7 +32,7 @@ import org.pangrova.file.api.enums.FileSpaceType;
 import org.pangrova.file.api.access.FileUrlClient;
 import org.pangrova.file.access.FileSpaceAccessService;
 import org.pangrova.file.access.FileUrlService;
-import org.pangrova.coordinator.file.FileAuthorityTestFixture;
+import org.pangrova.coordinator.file.FileIssuerSubject;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -45,8 +45,6 @@ class FileUrlServiceTest {
             new UserIdentity("alice", Set.of("analysts"), Map.of("tenant_id", "tenant-a"), Instant.EPOCH);
 
     private final FakeSpaces spaces = new FakeSpaces();
-    private final org.pangrova.testing.testkit.file.InMemoryStorageProfileRegistry profiles =
-            new org.pangrova.testing.testkit.file.InMemoryStorageProfileRegistry();
     private final RecordingAccessControl access = new RecordingAccessControl();
     private final RecordingUrlClient client = new RecordingUrlClient();
     private final List<AuditEvent> events = new CopyOnWriteArrayList<>();
@@ -179,13 +177,14 @@ class FileUrlServiceTest {
         spaces.put(new FileSpace(UUID.randomUUID(), FileSpaceType.STAGE, "media", "raw", "landing", true,
                 "media", "s3://acme/warehouse/stage/landing", "", false, "", "alice", Instant.EPOCH,
                 Instant.EPOCH));
-        profiles.register(profile());
+        var profiles = new org.pangrova.testing.testkit.file.InMemoryStorageProfileRegistry();
+        assertThat(profiles.createIfAbsent(profile())).isTrue();
         var emitter = new AuditEventEmitter(events::add);
         emitters.add(emitter);
         var context = new FileSpaceAccessService.FileSpaceAccessContext("media",
                 Duration.ofMinutes(5), () -> NOW, () -> List.of("http://w1:8080"),
                 new FileGrantAudit(emitter::emit), SECRET,
-                FileAuthorityTestFixture.authority());
+                new FileIssuerSubject());
         return new FileSpaceAccessService(spaces, profiles, access, context);
     }
 

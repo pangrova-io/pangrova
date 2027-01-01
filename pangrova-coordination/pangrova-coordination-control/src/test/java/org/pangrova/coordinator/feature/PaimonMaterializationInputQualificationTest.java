@@ -190,7 +190,7 @@ class PaimonMaterializationInputQualificationTest {
 
     private static CatalogDescriptor catalog() {
         return new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
-                Map.of("warehouse", "s3://qualification/warehouse", "metastore", "pangrova"), "", Set.of(TENANT),
+                Map.of("warehouse", "s3://qualification/warehouse", "type", "meta"), "", Set.of(TENANT),
                 UUID.randomUUID().toString(), 1, CatalogDeploymentUse.PRIVATE_RETAINED_METADATA);
     }
 

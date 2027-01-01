@@ -1,5 +1,6 @@
 package org.pangrova.query.api.session;
 
+import org.pangrova.common.client.query.SqlSessionProperties;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.crypto.Sha256Digests;
 

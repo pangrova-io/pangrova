@@ -41,7 +41,8 @@ public final class PaimonCatalogCommitHandler {
         }
         var snapshot = Objects.requireNonNull(request.getSnapshot(), "Missing Paimon snapshot");
         var received = new PaimonCatalogCommit(database, id.getTableName(), id.getBranchNameOrDefault(), table,
-                snapshot.commitUser(), PaimonSnapshotCommitPolicy.requestDigest(request));
+                snapshot.commitUser(), PaimonSnapshotCommitPolicy.requestDigest(request),
+                snapshot.totalRecordCount(), snapshot.deltaRecordCount());
         return new CommitTableResponse(publisher.publish(received));
     }
 

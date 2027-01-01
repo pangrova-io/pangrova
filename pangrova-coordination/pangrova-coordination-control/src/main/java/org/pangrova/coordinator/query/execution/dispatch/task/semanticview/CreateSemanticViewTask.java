@@ -27,6 +27,7 @@ import org.pangrova.types.value.TypedRow;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Function;
 
 /** Executes metadata-only CREATE SEMANTIC VIEW. */
 public final class CreateSemanticViewTask implements MetadataTask<CreateSemanticViewStatement> {
@@ -34,18 +35,20 @@ public final class CreateSemanticViewTask implements MetadataTask<CreateSemantic
     private static final List<String> COLUMNS = List.of(
             "catalog_name", "schema_name", "view_name", "version", "validation_state");
 
-    private final SemanticViewOperations service;
+    private final Function<StatementExecutionContext, SemanticViewOperations> serviceForStatement;
 
-    public CreateSemanticViewTask(SemanticViewOperations service) {
-        this.service = Objects.requireNonNull(service, "service must not be null");
+    public CreateSemanticViewTask(Function<StatementExecutionContext, SemanticViewOperations> serviceForStatement) {
+        this.serviceForStatement = Objects.requireNonNull(serviceForStatement, "serviceForStatement");
     }
 
     @Override
     public StatementResult execute(
             CreateSemanticViewStatement statement,
             StatementExecutionContext context) {
-        var scope = SemanticViewSqlScope.from(context.session());
-        var version = service.create(scope.user(), scope.resolveView(statement.viewName()), statement.version(),
+        var scope = SemanticViewSqlScope.from(context);
+        var view = scope.resolveView(statement.viewName());
+        var service = serviceForStatement.apply(context);
+        var version = service.create(scope.user(), view, statement.version(),
                 statement.definitionJson(), statement.ifNotExists());
         TypedRow row = TypedRow.builder()
                 .putString("catalog_name", version.id().catalogName())

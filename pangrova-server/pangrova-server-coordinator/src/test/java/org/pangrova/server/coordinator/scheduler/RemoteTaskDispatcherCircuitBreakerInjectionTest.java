@@ -33,11 +33,10 @@ class RemoteTaskDispatcherCircuitBreakerInjectionTest {
         CoordinatorBootstrapConfig config = new CoordinatorBootstrapConfig(
                 new CoordinatorBootstrapConfig.CoreConfig("coord-cb-test", 0, 30_000, org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole.COMBINED, "0.0.0.0"),
                 new CoordinatorBootstrapConfig.FeatureFlags(
-                        false, false, false, false, false, true, false, false),
+                        false, false, false, false, true, false, false),
                 CoordinatorBootstrapConfig.QueryConfig.defaults(),
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                null, null, null);
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null);
 
         bootstrap = new CoordinatorBootstrap(withAuthority(config));
         bootstrap.start();
@@ -65,11 +64,10 @@ class RemoteTaskDispatcherCircuitBreakerInjectionTest {
         CoordinatorBootstrapConfig config = new CoordinatorBootstrapConfig(
                 new CoordinatorBootstrapConfig.CoreConfig("coord-cb-shared", 0, 30_000, org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole.COMBINED, "0.0.0.0"),
                 new CoordinatorBootstrapConfig.FeatureFlags(
-                        false, false, false, false, false, true, false, false),
+                        false, false, false, false, true, false, false),
                 CoordinatorBootstrapConfig.QueryConfig.defaults(),
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                null, null, null);
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null);
 
         bootstrap = new CoordinatorBootstrap(withAuthority(config));
         bootstrap.start();

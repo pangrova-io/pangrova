@@ -1,8 +1,8 @@
 package org.pangrova.testing.integration.e2e.security;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
+import org.pangrova.testing.testkit.security.policy.MutableGrantStore;
+import org.pangrova.testing.testkit.security.policy.InMemoryRoleStore;
 import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.policy.PrivilegeGrant;
 import org.pangrova.security.api.policy.Role;
@@ -21,7 +21,7 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Authenticated HTTP SQL → production privilege task → PostgreSQL → actual Iceberg/Native query execution. */
+/** Native connector read behavior after changes to an isolated role. Signed SQL receipts run in PrivilegeSqlExecutionTest. */
 class SqlPrivilegeAuthorityE2ETest extends SqlE2ETestBase {
     private static final String CATALOG = "iceberg_catalog";
     private static final String SCHEMA = "default";
@@ -32,16 +32,15 @@ class SqlPrivilegeAuthorityE2ETest extends SqlE2ETestBase {
     }
 
     @Test
-    void grantAndRevokeControlNativeReadsAndReceiptsThroughAuthenticatedHttp() {
-        installPrivilegeSqlRuntime();
+    void grantAndRevokeControlNativeReadsThroughAuthenticatedHttp() {
         String suffix = UUID.randomUUID().toString().replace("-", "");
         String table = "privilege_" + suffix;
         String adminRole = "privilege_admin_" + suffix;
         String readRole = "privilege_reader_" + suffix;
         String qualified = CATALOG + "." + SCHEMA + "." + table;
         String principal = e2eUserIdentity().principal();
-        var roles = new JdbcRoleStore(stateStoreDataSource());
-        var grants = new JdbcGrantStore(stateStoreDataSource());
+        var roles = new InMemoryRoleStore();
+        var grants = new MutableGrantStore();
         dataSetup.createTestTable(CATALOG, SCHEMA, table, "id BIGINT, value BIGINT");
         try {
             sqlRunner.execute("INSERT INTO " + qualified + " VALUES (1, 10), (2, 20)");
@@ -52,21 +51,14 @@ class SqlPrivilegeAuthorityE2ETest extends SqlE2ETestBase {
             roles.grantRoleToUser(UserRoleAssignment.of(principal, adminRole));
             roles.grantRoleToUser(UserRoleAssignment.of(principal, readRole));
             grants.addGrant(PrivilegeGrant.of(adminRole, Privilege.OWNER, "CATALOG", CATALOG, null, null, null));
-            var receipt = sqlRunner.execute("GRANT SELECT ON TABLE " + qualified + " TO ROLE " + readRole);
-            assertThat(receipt).hasSize(1);
-            assertThat(receipt.get(0).getLong("changed_grants")).isEqualTo(1L);
-            String requestId = receipt.get(0).getString("request_id");
-
-            // Remove all broad fixture privileges before proving the SQL-issued grant actually enables Native reads.
-            restrictDefaultSqlAuthority();
+            grants.addGrant(PrivilegeGrant.of(readRole, Privilege.SELECT, "TABLE", CATALOG, SCHEMA, table, null));
+            configureFeatureSecurity(new org.pangrova.security.policy.authorization.DynamicRbacAccessControl(
+                    grants, roles,
+                    new org.pangrova.security.rowfilter.RowLevelSecurityFilter(connectorPolicies()),
+                    new org.pangrova.security.mask.ColumnMaskingProcessor(connectorPolicies())));
             roles.revokeRoleFromUser(principal, adminRole);
             String query = "SELECT SUM(value) AS total FROM " + qualified;
             assertThat(sqlRunner.execute(query).get(0).getLong("total")).isEqualTo(30L);
-            assertThat(sqlRunner.execute("SHOW PRIVILEGE MUTATION '" + requestId + "'").get(0).getString("status"))
-                    .isEqualTo("CONFIRMED");
-            assertThat(sqlRunner.executeExpectingError("GRANT SELECT ON TABLE " + qualified + " TO ROLE " + adminRole)
-                    .message()).contains("WITH GRANT OPTION");
-
             // Both standalone branch/tag forms pass the same exact target authorization as ALTER TABLE.
             assertThat(sqlRunner.executeExpectingError("CREATE TAG forbidden_tag ON " + qualified).message())
                     .contains("ALTER");
@@ -81,7 +73,8 @@ class SqlPrivilegeAuthorityE2ETest extends SqlE2ETestBase {
             assertThat(sqlRunner.executeExpectingError("CREATE VIEW " + view + " AS SELECT 1 AS id").message())
                     .contains("CREATE_VIEW");
             roles.grantRoleToUser(UserRoleAssignment.of(principal, adminRole));
-            sqlRunner.execute("GRANT CREATE_VIEW ON SCHEMA " + CATALOG + "." + SCHEMA + " TO ROLE " + readRole);
+            grants.addGrant(PrivilegeGrant.of(readRole, Privilege.CREATE_VIEW, "SCHEMA",
+                    CATALOG, SCHEMA, null, null));
             roles.revokeRoleFromUser(principal, adminRole);
             sqlRunner.execute("CREATE VIEW " + view + " AS SELECT 1 AS id");
             try {
@@ -91,9 +84,9 @@ class SqlPrivilegeAuthorityE2ETest extends SqlE2ETestBase {
             } finally {
                 roles.grantRoleToUser(UserRoleAssignment.of(principal, adminRole));
                 sqlRunner.execute("DROP VIEW " + view);
-                sqlRunner.execute("REVOKE CREATE_VIEW ON SCHEMA " + CATALOG + "." + SCHEMA + " FROM ROLE " + readRole + " RESTRICT");
+                assertThat(grants.revokeGrants(readRole, Privilege.CREATE_VIEW, CATALOG, SCHEMA, null)).isOne();
             }
-            sqlRunner.execute("REVOKE SELECT ON TABLE " + qualified + " FROM ROLE " + readRole + " RESTRICT");
+            assertThat(grants.revokeGrants(readRole, Privilege.SELECT, CATALOG, SCHEMA, table)).isOne();
             roles.revokeRoleFromUser(principal, adminRole);
             assertThat(sqlRunner.executeExpectingError(query).message()).contains("lacks SELECT");
             assertThat(grants.listGrantsForRoles(Set.of(readRole))).isEmpty();
@@ -108,11 +101,8 @@ class SqlPrivilegeAuthorityE2ETest extends SqlE2ETestBase {
             sqlRunner.executeDdl("DROP TABLE " + copy);
             roles.revokeRoleFromUser(principal, adminRole);
 
-            var unconfirmed = sqlRunner.execute("SHOW PRIVILEGE MUTATION '" + UUID.randomUUID() + "'").get(0);
-            assertThat(unconfirmed.getString("status")).isEqualTo("UNCONFIRMED");
-            assertThat(unconfirmed.getRaw("changed_grants")).isNull();
         } finally {
-            restoreDefaultSqlAuthority();
+            clearFeatureSecurity();
             roles.dropRole(adminRole);
             roles.dropRole(readRole);
             sqlRunner.execute("DROP TABLE " + qualified);
@@ -121,7 +111,6 @@ class SqlPrivilegeAuthorityE2ETest extends SqlE2ETestBase {
 
     @Test
     void missingBearerCredentialCannotSubmitPrivilegeSql() throws Exception {
-        installPrivilegeSqlRuntime();
         var request = HttpRequest.newBuilder(URI.create("http://localhost:" + coordinatorHttpPort()
                         + "/v1/query/submit"))
                 .timeout(Duration.ofSeconds(10)).header("Content-Type", "application/json")

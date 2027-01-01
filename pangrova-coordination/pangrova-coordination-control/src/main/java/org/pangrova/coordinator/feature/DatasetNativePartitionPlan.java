@@ -4,7 +4,6 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.ai.control.feature.DatasetPhysicalLocator;
 import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
-import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
@@ -14,7 +13,6 @@ import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.coordinator.query.execution.split.RetainedScanEvidence;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.filesystem.api.object.ObjectLocation;
-import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
@@ -54,13 +52,9 @@ final class DatasetNativePartitionPlan {
                 || read.members().size() != 1) {
             throw new IllegalArgumentException("Native partition inventory requires one retained Lance source");
         }
-        var handle = registry.getCatalog(TrainingDatasetSourceRetention.name(source).catalog());
-        var descriptor = handle.getDescriptor();
-        if (handle.getState() != CatalogState.ACTIVE
-                || !Sha256Digests.matchesSha256(CatalogExecutionBindingFactory.from(descriptor).toByteArray(),
-                        fence.catalogSha256())) {
-            throw new IllegalStateException("Partition inventory requires its original catalog deployment");
-        }
+        var descriptor = TrainingDatasetSourceRetention.physicalDeployment(
+                registry, read.version(), source, fence.catalogSha256()).orElseThrow(() ->
+                        new IllegalStateException("Partition inventory requires its original catalog deployment"));
         boolean oss = source.location().startsWith("oss://");
         var route = oss ? retainedOssSourceRoute(descriptor, source.location())
                 : retainedSourceRoute(descriptor, source.location());

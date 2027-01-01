@@ -39,12 +39,31 @@ final class IcebergWriteFiles {
 
     static List<DataFile> original(IcebergOriginalWriteIntent intent, IcebergOutputTableHandle handle, Table base,
             IcebergPublicationOperation operation) {
+        return original(intent,handle,base,operation,false);
+    }
+
+    /** Only the explicitly qualified private refresh may author a real zero-file initial generation. */
+    static List<DataFile> original(IcebergOriginalWriteIntent intent,IcebergOutputTableHandle handle,Table base,
+            IcebergPublicationOperation operation,boolean privateRefresh) {
         var fragments = intent.fragments();
         verifyOriginal(intent, handle, fragments, operation);
+        return reopenedFiles(handle,base,operation,privateRefresh,fragments);
+    }
+
+    /** The independent verifier already authenticated the bounded fragments against the original elected journal hash. */
+    static List<DataFile> reopenedFiles(IcebergOutputTableHandle handle,Table base,IcebergPublicationOperation operation,
+            boolean privateRefresh,List<byte[]> fragments){
+        if(privateRefresh && fragments.stream().anyMatch(raw->!issued(raw))){
+            throw new IllegalArgumentException("Private refresh requires actual original issued Worker receipts");
+        }
         List<DataFile> files;
         if (issued(fragments.get(0))) {
             files = new ArrayList<>();
             for (byte[] raw : fragments) {
+                if (org.pangrova.protocol.catalog.IcebergPartitionAppendReceipt.isEnvelope(raw)) {
+                    files.addAll(IcebergPartitionAppendFiles.reopen(handle,base.spec(),raw,operation));
+                    continue;
+                }
                 if (empty(raw, operation)) continue;
                 var receipt = IcebergWorkerWriteReceipt.decode(raw);
                 receipt.requireOperation(operation);
@@ -58,7 +77,10 @@ final class IcebergWriteFiles {
         } else {
             files = collect(base, handle, fragments, operation);
         }
-        if (files.isEmpty()) throw new IllegalArgumentException("Empty APPEND cannot prepare a physical snapshot");
+        if (files.isEmpty() && (!privateRefresh || base.currentSnapshot()!=null || operation!=IcebergPublicationOperation.APPEND
+                || !fragments.stream().allMatch(raw->empty(raw,operation)))) {
+            throw new IllegalArgumentException("Empty APPEND cannot prepare a physical snapshot");
+        }
         validateFiles(files, base.spec());
         return files;
     }
@@ -72,6 +94,10 @@ final class IcebergWriteFiles {
                 IcebergTableHandleFactory.parseSchema(handle), handle.partitionSpecJson());
         var files = new ArrayList<DataFile>();
         for (var raw : fragments) {
+            if (org.pangrova.protocol.catalog.IcebergPartitionAppendReceipt.isEnvelope(raw)) {
+                files.addAll(IcebergPartitionAppendFiles.reopen(handle,spec,raw,operation));
+                continue;
+            }
             if (empty(raw, operation)) continue;
             var receipt = IcebergWorkerWriteReceipt.decode(raw);
             receipt.requireOperation(operation);
@@ -88,6 +114,23 @@ final class IcebergWriteFiles {
                 operation == IcebergPublicationOperation.APPEND, rows);
     }
 
+    /** Stronger than URI/length: for a Worker-issued append each admitted revision must be the elected one. */
+    static void requireOriginalAppendReceipts(IcebergOriginalWriteIntent intent,
+            org.pangrova.protocol.catalog.CatalogWriteObjectReservation.Plan plan,
+            java.util.Map<String, org.pangrova.protocol.catalog.CatalogObjectMembership.Receipt> admitted) {
+        if (intent.cdcSource() != null || !"INSERT".equals(intent.writeMode())
+                || intent.winners().stream().noneMatch(bytes -> bytes.size() >= Integer.BYTES
+                        && issued(bytes.substring(0, Integer.BYTES).toByteArray()))) return;
+        if (intent.winners().size() > IcebergCatalogPublication.MAX_MEMBERS
+                || intent.winners().stream().mapToLong(com.google.protobuf.ByteString::size).sum() > MAX_FRAGMENT_BYTES) {
+            throw new IllegalArgumentException("Iceberg winner fragments exceed bounds");
+        }
+        var winners = org.pangrova.protocol.catalog.IcebergAppendWinner.receipts(plan,
+                org.pangrova.protocol.catalog.IcebergIssuedWrite.originalOutputHandleSha256(intent.writeOutputBinding()),
+                intent.fragments());
+        org.pangrova.protocol.catalog.IcebergAppendWinner.requireOriginals(winners, admitted);
+    }
+
     static void requireEmptyAppend(IcebergOriginalWriteIntent intent, IcebergOutputTableHandle handle) {
         var operation = IcebergReservedWritePlan.requireExactOperation(handle);
         var fragments = intent.fragments();
@@ -99,7 +142,8 @@ final class IcebergWriteFiles {
     }
 
     private static boolean issued(byte[] fragment) {
-        return IcebergWorkerWriteReceipt.isEnvelope(fragment) || IcebergEmptyAppendReceipt.isEnvelope(fragment);
+        return IcebergWorkerWriteReceipt.isEnvelope(fragment) || IcebergEmptyAppendReceipt.isEnvelope(fragment)
+                || org.pangrova.protocol.catalog.IcebergPartitionAppendReceipt.isEnvelope(fragment);
     }
 
     private static boolean empty(byte[] fragment, IcebergPublicationOperation operation) {

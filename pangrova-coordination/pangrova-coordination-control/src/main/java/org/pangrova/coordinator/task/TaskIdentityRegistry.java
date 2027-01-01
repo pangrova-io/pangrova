@@ -5,10 +5,12 @@ import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;
 import org.pangrova.coordinator.task.TaskReportPublication.Fact;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
+import org.pangrova.protocol.substrait.GeneratedInputWitnessReadContract;
 import org.pangrova.protocol.v2.LanceDatasetSchemaProfile;
 import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.TaskKind;
 
+import java.util.ArrayList;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -35,6 +37,10 @@ final class TaskIdentityRegistry {
     private boolean realtimeInitialWritesClosed;
     private final java.util.function.LongSupplier clock;
     private volatile java.util.function.Consumer<String> connectorOperationExited = ignored -> { };
+    private static final java.util.function.Function<SubmitTaskRequest, java.util.Optional<Boolean>>
+            ORIGINAL_DISPATCH_UNAVAILABLE = ignored -> java.util.Optional.empty();
+    private volatile java.util.function.Function<SubmitTaskRequest, java.util.Optional<Boolean>>
+            originalDispatchResolver = ORIGINAL_DISPATCH_UNAVAILABLE;
 
     TaskIdentityRegistry() { this(System::nanoTime); }
     TaskIdentityRegistry(java.util.function.LongSupplier clock) {
@@ -43,6 +49,26 @@ final class TaskIdentityRegistry {
 
     void onConnectorOperationExit(java.util.function.Consumer<String> listener) {
         connectorOperationExited = java.util.Objects.requireNonNull(listener);
+    }
+
+    /** One durable resolver supplies original-dispatch state lost with a previous process. */
+    void onOriginalDispatchResolver(
+            java.util.function.Function<SubmitTaskRequest, java.util.Optional<Boolean>> listener) {
+        synchronized (this) {
+            if (originalDispatchResolver != ORIGINAL_DISPATCH_UNAVAILABLE) {
+                throw new IllegalStateException("Original dispatch resolver is already installed");
+            }
+            originalDispatchResolver = java.util.Objects.requireNonNull(listener);
+        }
+    }
+
+    /** Resolves outside the identity lock; the durable owner performs its own exact query. */
+    java.util.Optional<Boolean> resolveOriginalDispatch(SubmitTaskRequest request) {
+        String taskId = request.taskRequest().getAttempt().getTaskId();
+        synchronized (this) {
+            if (originalDispatchAcknowledgedLocked(taskId)) return java.util.Optional.of(true);
+        }
+        return originalDispatchResolver.apply(request);
     }
 
     synchronized org.pangrova.connector.api.query.ConnectorQueryAuthority openQuery(String queryId) {
@@ -198,6 +224,23 @@ final class TaskIdentityRegistry {
         return pending;
     }
 
+    /** Reopen only the already validated original report while the elected winner owns its publication operation. */
+    synchronized org.pangrova.protocol.rest.task.TaskStatusReport originalPaimonDelete(
+            SubmitTaskRequest expected, org.pangrova.protocol.rest.task.TaskStatusReport elected) {
+        var seal=org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(expected.taskRequest());
+        var attempt=seal.getAttempt();
+        Scope scope=scopes.get(attempt.getQueryOrJobId());
+        Fact fact=scope==null?null:scope.publications.get(attempt.getTaskId());
+        if (fact==null || fact.operations==0 || fact.resourceOnly || fact.notificationsCompleted
+                || fact.request==null || fact.report==null || fact.writeResult==null || fact.terminalDrain==null
+                || !fact.matches(elected) || !elected.canonicalStatus().getAttempt().equals(attempt) || !"FINISHED".equals(fact.state)
+                || !fact.request.taskApproval().equals(expected.taskApproval())
+                || !org.pangrova.protocol.catalog.PaimonMutationTaskContract.candidate(fact.request.taskRequest())
+                || !org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(fact.request.taskRequest()).equals(seal))
+            throw new IllegalStateException("Missing original Paimon DELETE winner publication operation");
+        return fact.report;
+    }
+
     synchronized void finishDrainNotification(org.pangrova.protocol.v2.TaskReport receipt, boolean completed) {
         String taskId = receipt.getAttempt().getTaskId();
         Identity identity = identities.get(taskId);
@@ -253,6 +296,10 @@ final class TaskIdentityRegistry {
             scheduled = new org.pangrova.query.api.journal.TaskStateEvent(
                     TaskJournalEventContext.scheduled(request.taskRequest(), System.currentTimeMillis()),
                     canonicalAttempt.getQueryOrJobId(), taskId, null, "SCHEDULED", canonicalAttempt.getStageId(), 0L);
+        } else if (!scheduled.context().equals(TaskJournalEventContext.scheduled(
+                request.taskRequest(), scheduled.context().timestampMs()))) {
+            // Unentered rollback retains the original event for an exact retry, never for a new target.
+            throw new IllegalStateException("Scheduled task event belongs to another attempt: " + taskId);
         }
         if (!identities.containsKey(taskId) && identities.size()
                 >= org.pangrova.protocol.constants.TerminalReportDeliveryPolicy.MAX_RETAINED_IDENTITIES) {
@@ -324,7 +371,7 @@ final class TaskIdentityRegistry {
 
     CoordinatorTaskTracker.IssuedTask liveGeneratedWitnessTarget(String taskId, String queryId) {
         return liveReadTarget(taskId, queryId, task -> task.getSplitsCount() == 0
-                && org.pangrova.protocol.catalog.GeneratedInputWitnessReadContract.directLeaf(task).isPresent());
+                && GeneratedInputWitnessReadContract.directLeaf(task.getSubstraitPlan()).isPresent());
     }
 
     private CoordinatorTaskTracker.IssuedTask liveReadTarget(String taskId, String queryId,
@@ -441,6 +488,10 @@ final class TaskIdentityRegistry {
     }
 
     synchronized boolean originalDispatchAcknowledged(String taskId) {
+        return originalDispatchAcknowledgedLocked(taskId);
+    }
+
+    private boolean originalDispatchAcknowledgedLocked(String taskId) {
         Identity identity = identities.get(taskId);
         if (identity == null) return false;
         if (identity.drainReceipt() != null) return true;
@@ -796,6 +847,19 @@ final class TaskIdentityRegistry {
     synchronized SubmitTaskRequest request(String taskId) {
         Identity identity = identities.get(taskId);
         return retainedRequest(taskId, identity);
+    }
+
+    /** Exact currently retained issued requests for one original query scope, without a second index. */
+    synchronized List<SubmitTaskRequest> queryRequests(String queryId) {
+        Scope scope = scopes.get(queryId);
+        if (scope == null || scope.retired || scope.cleanupClaimed) return List.of();
+        List<SubmitTaskRequest> result = new ArrayList<>();
+        for (String taskId : scope.tasks) {
+            Identity identity = identities.get(taskId);
+            SubmitTaskRequest request = retainedRequest(taskId, identity);
+            if (request != null) result.add(request);
+        }
+        return List.copyOf(result);
     }
 
     synchronized void remove(String taskId) {

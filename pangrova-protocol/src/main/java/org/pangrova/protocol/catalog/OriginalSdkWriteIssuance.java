@@ -25,6 +25,14 @@ public interface OriginalSdkWriteIssuance {
     /** Some fixed original SDK mutation cohorts own exactly one issued writer. */
     default boolean requiresExclusiveWriter() { return false; }
 
+    /** Immutable stage and partition selected by a single format-owned writer. */
+    record Partition(int stageId, int partitionId) {
+        static Partition from(org.pangrova.protocol.v2.TaskAdmissionSealRequest seal) {
+            var attempt = seal.getAttempt();
+            return new Partition(attempt.getStageId(), attempt.getPartitionId());
+        }
+    }
+
     String format();
     SourceCatalogDeployment deployment();
     String tenant();

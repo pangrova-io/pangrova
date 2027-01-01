@@ -6,10 +6,9 @@ import jakarta.ws.rs.WebApplicationException;
 
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.api.exception.SchemaNotFoundException;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
-import org.pangrova.metadata.api.enums.CatalogState;
-import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.metadata.api.exception.CatalogNotFoundException;
 import org.pangrova.metadata.api.exception.MetadataException;
 import org.pangrova.metadata.api.exception.TableNotFoundException;
@@ -23,6 +22,8 @@ import org.pangrova.metadata.api.session.MetadataSessionContext;
 import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogMetadataReadAuthority.Declaration;
+import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogMetadataReadAuthority.Declarations;
 import org.pangrova.server.coordinator.http.endpoint.catalog.response.CatalogRestResponse.CreateNamespaceResponse;
 import org.pangrova.server.coordinator.http.endpoint.catalog.response.CatalogRestResponse.FieldPayload;
 import org.pangrova.server.coordinator.http.endpoint.catalog.response.CatalogRestResponse.GetNamespaceResponse;
@@ -36,6 +37,7 @@ import org.pangrova.server.coordinator.http.endpoint.catalog.response.CatalogRes
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -83,16 +85,19 @@ public final class CatalogRestOperations {
 
     private final MetadataService metadataService;
     private final AccessControl accessControl;
+    private final CatalogMetadataReadAuthority metadataReads;
 
     public CatalogRestOperations(MetadataService metadataService, AccessControl accessControl) {
         this.metadataService = checkNotNull(metadataService, "metadataService must not be null");
         this.accessControl = checkNotNull(accessControl, "accessControl must not be null");
+        this.metadataReads = accessControl instanceof CatalogMetadataReadAuthority authority ? authority : null;
     }
 
     /** The authenticated caller and the tenant its catalog visibility is resolved against. */
-    public record Actor(UserIdentity user, String tenantId) {
+    public record Actor(UserIdentity user, String tenantId, java.util.function.Consumer<String> submit) {
         public Actor {
             checkNotNull(user, "user must not be null");
+            checkNotNull(submit, "catalog submission must not be null");
             checkNotNull(tenantId, "tenantId must not be null");
         }
     }
@@ -151,8 +156,13 @@ public final class CatalogRestOperations {
             return List.of();
         }
         String catalog = levels.get(0);
-        requireCatalogAccess(actor, catalog);
+        var descriptor = requireCatalogAccess(actor, catalog);
         accessControl.checkCanShowSchemas(actor.user(), catalog);
+        var schemas = visibleSchemas(actor, descriptor);
+        if (schemas.isPresent()) {
+            return schemas.get().stream().map(schema -> List.of(catalog, schema)).toList();
+        }
+        requireCatalogMetadataRead(actor, descriptor);
         return metadataService.listSchemas(session(actor, catalog, null), catalog).stream()
                 .map(schema -> List.of(catalog, schema))
                 .toList();
@@ -179,17 +189,19 @@ public final class CatalogRestOperations {
                         "Creating a catalog namespace requires an explicit 'connector' provider property");
             }
             Set<String> allowedTenants = declaredTenantPolicy(catalog, declared);
-            metadataService.createCatalog(session(actor, catalog, null), new CatalogDescriptor(
-                    catalog, CatalogType.CONNECTOR, provider, CatalogState.ACTIVE,
-                    withoutTenantPolicy(declared), "", allowedTenants));
-            var registered = metadataService.getCatalogDescriptor(catalog);
-            if (registered.isEmpty()) {
+            if (!allowedTenants.equals(Set.of(actor.tenantId()))) {
+                throw new AccessDeniedException("Creation requires exactly the active tenant");
+            }
+            actor.submit().accept(CatalogDdl.create(catalog, withoutTenantPolicy(declared)));
+            var registered = visibleCatalog(actor, catalog);
+            if (registered.isEmpty() || !registered.get().allowedTenants().equals(allowedTenants)
+                    || !provider.equalsIgnoreCase(registered.get().provider())) {
                 throw new MetadataException(PangrovaErrorCode.METADATA_METASTORE_ERROR,
                         "Catalog registration could not be confirmed: " + catalog);
             }
             LOG.info("event=rest_catalog_created catalog={} provider={} tenants={}", catalog, provider,
                     allowedTenants.isEmpty() ? "all" : allowedTenants.size());
-            return new CreateNamespaceResponse(namespace, registered.get().properties());
+            return new CreateNamespaceResponse(namespace, CatalogDdl.visible(registered.get().properties()));
         }
         String catalog = namespace.get(0);
         String schema = namespace.get(1);
@@ -212,11 +224,19 @@ public final class CatalogRestOperations {
         NamespaceRef ref = namespace(namespace);
         if (ref.catalogLevel()) {
             return visibleCatalog(actor, ref.catalog())
-                    .map(descriptor -> new GetNamespaceResponse(ref.levels(), descriptor.properties()))
+                    .map(descriptor -> {
+                        requireCatalogMetadataRead(actor, descriptor);
+                        return new GetNamespaceResponse(ref.levels(), CatalogDdl.visible(descriptor.properties()));
+                    })
                     .orElse(null);
         }
-        requireCatalogAccess(actor, ref.catalog());
+        var descriptor = requireCatalogAccess(actor, ref.catalog());
         accessControl.checkCanAccessSchema(actor.user(), ref.catalog(), ref.schema());
+        var schemas = visibleSchemas(actor, descriptor);
+        if (schemas.isPresent()) {
+            return schemas.get().contains(ref.schema()) ? new GetNamespaceResponse(ref.levels(), null) : null;
+        }
+        requireSchemaMetadataRead(actor, descriptor, ref.schema());
         try {
             return new GetNamespaceResponse(ref.levels(), schemaProperties(actor, ref.catalog(), ref.schema()));
         } catch (SchemaNotFoundException absent) {
@@ -252,7 +272,8 @@ public final class CatalogRestOperations {
         requireCatalogAccess(actor, ref.catalog());
         accessControl.checkCanDropCatalog(actor.user(), ref.catalog());
         try {
-            metadataService.dropCatalog(session(actor, ref.catalog(), null), ref.catalog(), true);
+            if (visibleCatalog(actor, ref.catalog()).isEmpty()) return false;
+            actor.submit().accept(CatalogDdl.drop(ref.catalog()));
             LOG.info("event=rest_catalog_dropped catalog={}", ref.catalog());
             return true;
         } catch (CatalogNotFoundException absent) {
@@ -283,14 +304,10 @@ public final class CatalogRestOperations {
         }
         accessControl.checkCanAlterCatalog(actor.user(), ref.catalog());
         rejectTenantPolicyMutation(ref.catalog(), updates, removals);
-        if (metadataService.getCatalogDescriptor(ref.catalog()).isEmpty()) {
-            return null;
-        }
-        var mutation = metadataService.alterCatalogProperties(session(actor, ref.catalog(), null), ref.catalog(),
+        var prior = visibleCatalog(actor, ref.catalog());
+        if (prior.isEmpty()) return null;
+        return CatalogDdl.alter(actor.submit(), prior.orElseThrow(),
                 updates == null ? Map.of() : updates, removals == null ? List.of() : removals);
-        LOG.info("event=rest_catalog_properties_updated catalog={} updated={} removed={} missing={}",
-                ref.catalog(), mutation.updated().size(), mutation.removed().size(), mutation.missing().size());
-        return new UpdatePropertiesResponse(mutation.updated(), mutation.removed(), mutation.missing());
     }
 
     // ─── Table Operations ────────────────────────────────────────────────────────
@@ -298,15 +315,39 @@ public final class CatalogRestOperations {
     /** Lists the tables of exactly the schema this namespace addresses. */
     public List<TableIdentifier> listTables(Actor actor, String namespace) {
         NamespaceRef ref = namespace(namespace);
-        requireCatalogAccess(actor, ref.catalog());
+        var descriptor = requireCatalogAccess(actor, ref.catalog());
         accessControl.checkCanShowTables(actor.user(), ref.catalog(), ref.schema());
+        var declarations = declarations(actor, descriptor, ref.schema());
+        if (declarations.isPresent()) {
+            return declarations.get().visibleTables().stream()
+                    .map(name -> new TableIdentifier(ref.levels(), name)).toList();
+        }
+        requireSchemaMetadataRead(actor, descriptor, ref.schema());
         if (!catalogExists(ref.catalog())) {
             return null;
         }
-        return metadataService.listTables(session(actor, ref.catalog(), ref.schema()), ref.catalog(), ref.schema())
-                .stream()
-                .map(table -> new TableIdentifier(ref.levels(), table.table()))
-                .toList();
+        List<TableIdentifier> visible = new ArrayList<>();
+        for (var table : metadataService.listTables(
+                session(actor, ref.catalog(), ref.schema()), ref.catalog(), ref.schema())) {
+            String name = table.table();
+            try {
+                requireTableVisibility(actor, descriptor, ref.catalog(), ref.schema(), name);
+                if (metadataReads != null) {
+                    ResolvedTable resolved = resolve(actor, ref, name);
+                    if (resolved == null) {
+                        continue;
+                    }
+                    requireTableMetadataRead(actor, descriptor, ref.catalog(), ref.schema(), name, resolved);
+                }
+            } catch (AccessDeniedException denied) {
+                // A hidden table is omitted rather than counted or named in the listing.
+                LOG.debug("event=rest_table_listing_hidden catalog={} schema={} table={}",
+                        ref.catalog(), ref.schema(), name);
+                continue;
+            }
+            visible.add(new TableIdentifier(ref.levels(), name));
+        }
+        return visible;
     }
 
     /** Creates a table in the namespace's schema and returns its real connector projection. */
@@ -330,18 +371,32 @@ public final class CatalogRestOperations {
     /** Loads the real connector projection of a table. Returns null when it does not exist. */
     public LoadTableResponse loadTable(Actor actor, String namespace, String table) {
         NamespaceRef ref = namespace(namespace);
-        requireCatalogAccess(actor, ref.catalog());
+        var descriptor = requireCatalogAccess(actor, ref.catalog());
         accessControl.checkCanShowColumns(actor.user(), ref.catalog(), ref.schema(), table);
+        var declaration = declaration(actor, descriptor, ref.schema(), table);
+        if (declaration.isPresent()) return projection(declaration.get());
+        requireTableVisibility(actor, descriptor, ref.catalog(), ref.schema(), table);
         ResolvedTable resolved = resolve(actor, ref, table);
-        return resolved == null ? null : projection(resolved);
+        if (resolved == null) {
+            return null;
+        }
+        requireTableMetadataRead(actor, descriptor, ref.catalog(), ref.schema(), table, resolved);
+        return projection(resolved);
     }
 
     /** Checks if a table exists. */
     public boolean tableExists(Actor actor, String namespace, String table) {
         NamespaceRef ref = namespace(namespace);
-        requireCatalogAccess(actor, ref.catalog());
+        var descriptor = requireCatalogAccess(actor, ref.catalog());
         accessControl.checkCanShowColumns(actor.user(), ref.catalog(), ref.schema(), table);
-        return resolve(actor, ref, table) != null;
+        if (declaration(actor, descriptor, ref.schema(), table).isPresent()) return true;
+        requireTableVisibility(actor, descriptor, ref.catalog(), ref.schema(), table);
+        ResolvedTable resolved = resolve(actor, ref, table);
+        if (resolved == null) {
+            return false;
+        }
+        requireTableMetadataRead(actor, descriptor, ref.catalog(), ref.schema(), table, resolved);
+        return true;
     }
 
     /** Drops a table. Returns false if the table does not exist. */
@@ -443,6 +498,28 @@ public final class CatalogRestOperations {
         }
     }
 
+    private Optional<List<String>> visibleSchemas(Actor actor, CatalogDescriptor descriptor) {
+        if (metadataReads == null) return Optional.empty();
+        return metadataReads.visibleSchemas(actor.user(), actor.tenantId(), descriptor);
+    }
+
+    private Optional<Declarations> declarations(Actor actor, CatalogDescriptor descriptor, String schema) {
+        if (metadataReads == null) return Optional.empty();
+        return metadataReads.declarations(actor.user(), actor.tenantId(), descriptor, schema);
+    }
+
+    private Optional<Declaration> declaration(Actor actor, CatalogDescriptor descriptor,
+            String schema, String table) {
+        var reader = declarations(actor, descriptor, schema);
+        if (reader.isEmpty()) return Optional.empty();
+        var value = reader.get().describe(table);
+        var name = value.metadata().table();
+        if (!schema.equals(name.schema()) || !table.equals(name.table())) {
+            throw new AccessDeniedException("Catalog declaration differs from the requested table");
+        }
+        return Optional.of(value);
+    }
+
     private ResolvedTable resolve(Actor actor, NamespaceRef ref, String table) {
         try {
             return metadataService.resolveTable(session(actor, ref.catalog(), ref.schema()),
@@ -474,8 +551,8 @@ public final class CatalogRestOperations {
      * Requires both the catalog RBAC grant and the deployment's declared tenant policy.
      * The RBAC check alone would let a broadly granted user reach another tenant's catalog.
      */
-    private void requireCatalogAccess(Actor actor, String catalog) {
-        visibleCatalog(actor, catalog).orElseThrow(() ->
+    private CatalogDescriptor requireCatalogAccess(Actor actor, String catalog) {
+        return visibleCatalog(actor, catalog).orElseThrow(() ->
                 new CatalogNotFoundException("Catalog '" + catalog + "' not found"));
     }
 
@@ -492,10 +569,56 @@ public final class CatalogRestOperations {
 
     private boolean canAccessCatalog(Actor actor, String catalog) {
         try {
-            return visibleCatalog(actor, catalog).isPresent();
+            var descriptor = visibleCatalog(actor, catalog);
+            if (descriptor.isEmpty()) {
+                return false;
+            }
+            requireCatalogMetadataRead(actor, descriptor.orElseThrow());
+            return true;
         } catch (AccessDeniedException denied) {
             return false;
         }
+    }
+
+    private void requireCatalogMetadataRead(Actor actor, CatalogDescriptor descriptor) {
+        if (metadataReads != null) {
+            metadataReads.requireMetadataRead(actor.user(), actor.tenantId(), descriptor, null, null, null);
+        }
+    }
+
+    private void requireSchemaMetadataRead(Actor actor, CatalogDescriptor descriptor, String schema) {
+        if (metadataReads != null) {
+            metadataReads.requireMetadataRead(actor.user(), actor.tenantId(), descriptor, schema, null, null);
+        }
+    }
+
+    /**
+     * Requires the base-table metadata visibility decision before a table is resolved, so an
+     * unauthorized caller cannot turn denial into a missing-table response.
+     */
+    private void requireTableVisibility(Actor actor, CatalogDescriptor descriptor,
+            String catalog, String schema, String table) {
+        if (metadataReads != null) {
+            metadataReads.requireMetadataRead(actor.user(), actor.tenantId(), descriptor, schema, table, null);
+            return;
+        }
+        accessControl.beginReadAuthorization(actor.user())
+                .requireUnfilteredMetadata(catalog, schema, table);
+    }
+
+    /**
+     * Binds the resolved table's stable identity to the metadata policy decision before any
+     * schema or property is returned. The generic access-control SPI checked its policy pass above.
+     */
+    private void requireTableMetadataRead(Actor actor, CatalogDescriptor descriptor,
+            String catalog, String schema, String table, ResolvedTable resolved) {
+        if (metadataReads == null) {
+            return;
+        }
+        var identity = resolved.tableMetadata().identity().orElseThrow(() ->
+                new org.pangrova.security.api.exception.AuthorizationDeniedException(
+                        "REST table metadata requires a stable table identity"));
+        metadataReads.requireMetadataRead(actor.user(), actor.tenantId(), descriptor, schema, table, identity);
     }
 
     private static void requireTenantPolicy(CatalogDescriptor descriptor, Actor actor) {
@@ -529,6 +652,24 @@ public final class CatalogRestOperations {
                 .toList();
     }
 
+    private static List<FieldPayload> fields(ConnectorTableMetadata declared) {
+        return declared.typedColumns().stream()
+                .map(column -> new FieldPayload(
+                        column.fieldId().isPresent() ? column.fieldId().getAsInt() : null,
+                        column.name(),
+                        column.type().name(),
+                        null))
+                .toList();
+    }
+
+    private static LoadTableResponse projection(Declaration declaration) {
+        var identity = declaration.identity();
+        var schema = new SchemaPayload(declaration.schemaId(), fields(declaration.metadata()));
+        var metadata = new TableMetadataPayload(null, identity.formatTableUuid(), identity.location(),
+                List.of(schema), declaration.schemaId(), List.of(), null, declaration.metadata().properties());
+        return new LoadTableResponse(null, null, metadata);
+    }
+
     /**
      * Projects the connector's own declaration. Field identifiers, format version, table identity
      * and location are emitted only when the connector publishes them; a missing value stays null
@@ -536,13 +677,7 @@ public final class CatalogRestOperations {
      */
     private static LoadTableResponse projection(ResolvedTable resolved) {
         var declared = resolved.tableMetadata();
-        List<FieldPayload> fields = declared.typedColumns().stream()
-                .map(column -> new FieldPayload(
-                        column.fieldId().isPresent() ? column.fieldId().getAsInt() : null,
-                        column.name(),
-                        column.type().name(),
-                        null))
-                .toList();
+        List<FieldPayload> fields = fields(declared);
         Map<String, String> properties = declared.properties();
         var identity = declared.identity();
         var handle = resolved.tableHandle();

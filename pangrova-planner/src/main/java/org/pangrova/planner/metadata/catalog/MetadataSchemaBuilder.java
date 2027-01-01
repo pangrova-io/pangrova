@@ -80,6 +80,17 @@ public final class MetadataSchemaBuilder {
         return CalciteSchema.createRootSchema(false, false, "", root);
     }
 
+    /** Builds a lazy three-level schema from a single read authority, without a catalog registry. */
+    public static CalciteSchema buildPlanningRoot(ConnectorSession session, PlanningCatalog catalog) {
+        var bindings = new PlanningTableResolver(session, catalog);
+        var root = new NamespaceSchema(session, bindings::catalogs,
+                name -> new NamespaceSchema(session, () -> bindings.schemas(name),
+                        schema -> LazyMetadataSchema.selected(name, schema, bindings),
+                        schema -> bindings.hasSchema(name, schema), null),
+                bindings::hasCatalog, null);
+        return CalciteSchema.createRootSchema(false, false, "", root);
+    }
+
     /** The metadata root contains only catalogs, with tables two namespace levels below it. */
     public static boolean hasCatalogNamespaces(CalciteSchema root) {
         return root.isRoot() && root.schema instanceof NamespaceSchema;

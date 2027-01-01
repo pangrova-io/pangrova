@@ -257,7 +257,8 @@ Use `client.query_status(query_id)`, `client.cancel_query(query_id)`,
 configured ingress. Historical state has no result ticket or drain proof.
 Use the original signed receipt with `resume_query()` for owner-aware
 routing/recovery. SVG is bounded raw bytes from the live endpoint, not
-rendered HTML or retained historical telemetry.
+rendered HTML or retained historical telemetry. A successful HTTP response
+with an empty SVG body is a protocol error.
 
 The default is one Coordinator origin. For an HA deployment, configure
 explicit approved alternate origins of the same HTTP(S) scheme:
@@ -431,14 +432,53 @@ This value is not the historical read default or an expression to execute.
 Additional governed metadata methods: `describe_catalog`, `list_views`,
 `list_stages`, `describe_stage`, `list_volumes`, `describe_volume`,
 `list_table_controls`, `list_snapshots`, `list_data_files`, `list_manifests`,
-`list_partitions`, `list_indexes`, `list_branches`, `list_tags`,
-`list_streams` and `describe_stream`. Each stream description includes
+`list_partitions`, `list_indexes`, `list_indexes_with_status`, `list_branches`, `list_tags`,
+`list_materializations`, `list_semantic_views`, `list_embedding_models`, `list_streams`
+and `describe_stream`. Each stream description includes
 `target_kind` and `event_worker_capacity`. See the
 [capacity states](../../sql-reference/streaming.md#describe-stream)
 before interpreting a running stream's current placement limits.
 Table-scoped methods take the three
 identifier components; namespace-scoped methods take catalog and schema.
 Connector-specific unsupported metadata raises the actual server error.
+
+To inspect index publication and coverage, use
+`iter_indexes_with_status(table)` or its bounded `list_indexes_with_status`
+counterpart. They submit `SHOW INDEXES FROM ... WITH STATUS` and validate the
+23-column typed result, including integer generation and file counts, floating
+coverage ratio, and SQL nulls for unknown or restricted measurements.
+`iter_materializations()` and `list_materializations()` submit
+`SHOW MATERIALIZATIONS` and validate its 33-column typed result, including
+unpublished objects, exact integer revisions and boolean publication status.
+A null is returned as `None`, never a fabricated zero or false. Both methods
+report the original query failure rather than substituting a different relation.
+
+Use `iter_semantic_views()` or `list_semantic_views()` to submit
+`SHOW SEMANTIC VIEWS`, or pass a one-component schema or two-component
+catalog/schema sequence to scope the existing listing. The ten columns
+retain exact BIGINT versions and publication epochs, BOOLEAN activity, and
+`None` for an unpublished active version. `iter_embedding_models()` or
+`list_embedding_models()` submit `SHOW EMBEDDING MODELS` with its eight
+public columns, including INTEGER dimension, batch size and version.
+Both methods validate the ordered SQL result types even when the result is
+empty; they do not modify models or view definitions.
+
+```python
+import os
+
+from pangrova import CatalogCollectionLimits, Client
+
+with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as client:
+    with client.iter_indexes_with_status(("lakehouse", "raw", "samples"), timeout=30) as indexes:
+        for index in indexes:
+            print(index["index_name"], index["freshness_status"], index["coverage_ratio"])
+
+    for materialization in client.list_materializations(
+        limits=CatalogCollectionLimits(max_rows=1000), timeout=30
+    ):
+        print(materialization["name"], materialization["object_revision"], materialization["published_readable"])
+```
+
 Use the context-managed `iter_*` methods for large metadata results. They
 detach one row at a time from bounded Arrow batches and preserve server result
 order. A catalog-wide `iter_tables` first completely consumes and drains its
@@ -447,19 +487,24 @@ then queries one schema at a time. Select an exact schema if the manifest
 exceeds that limit. One monotonic timeout covers the entire traversal.
 
 ```python
-from pangrova import CatalogCollectionLimits
+import os
 
-with client.iter_tables(("lakehouse",), schema_pattern="raw%", timeout=60) as tables:
-    for namespace, table in tables:
-        print(namespace, table)
+from pangrova import CatalogCollectionLimits, Client
 
-with client.iter_data_files(("lakehouse", "raw", "samples")) as files:
-    for file in files:
-        print(file)
+with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as client:
+    with client.iter_tables(("lakehouse",), schema_pattern="raw%", timeout=60) as tables:
+        for namespace, table in tables:
+            print(namespace, table)
 
-# Intentionally collect a small listing; a limit error returns no partial list.
-tables = client.list_tables(("lakehouse", "raw"),
-    limits=CatalogCollectionLimits(max_rows=1000, max_bytes=8 * 1024 * 1024))
+    with client.iter_data_files(("lakehouse", "raw", "samples")) as files:
+        for file in files:
+            print(file)
+
+    # Intentionally collect a small listing; a limit error returns no partial list.
+    tables = client.list_tables(
+        ("lakehouse", "raw"),
+        limits=CatalogCollectionLimits(max_rows=1000, max_bytes=8 * 1024 * 1024),
+    )
 ```
 
 Every `list_*` and `describe_*` convenience call is bounded: the defaults

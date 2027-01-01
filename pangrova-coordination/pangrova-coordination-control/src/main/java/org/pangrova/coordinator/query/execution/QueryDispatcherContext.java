@@ -2,6 +2,7 @@ package org.pangrova.coordinator.query.execution;
 
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.coordinator.indexing.IndexAwareSplitFetcher;
+import org.pangrova.coordinator.query.execution.split.StageSplitSource;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.scheduler.placement.TaskScheduler;
 import org.pangrova.scheduler.speculation.SpeculativeStageHandler;
@@ -41,12 +42,37 @@ public record QueryDispatcherContext(
         HighAvailabilityCoordinationService haService,
         String coordinatorId,
         QueryStateJournal stateJournal,
-        IndexAwareSplitFetcher indexAwareSplitFetcher,
+        StageSplitSource stageSplitSource,
         org.pangrova.ai.control.embedding.EmbeddingModelRegistry
                 embeddingModelRegistry,
+        org.pangrova.ai.control.model.AiModelRegistry aiModelRegistry,
         org.pangrova.generation.publication.read.PublishedGenerationBindingResolver artifactBindingResolver,
         org.pangrova.coordinator.generation.read.GeneratedValueReadResolver generatedValueReadResolver,
         org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts nativeReadReceiptPorts) {
+
+    /** Compatibility shape for callers without a native AI model catalog. */
+    public QueryDispatcherContext(
+            SqlCompiler compiler,
+            SecurityContextBundle security,
+            SchedulingContextBundle scheduling,
+            CatalogRegistry catalogRegistry,
+            LineageEventEmitter lineageEmitter,
+            long taskTimeoutSeconds,
+            AdaptiveQueryConfig adaptiveQueryConfig,
+            ShuffleLifecycleManager shuffleLifecycleManager,
+            HighAvailabilityCoordinationService haService,
+            String coordinatorId,
+            QueryStateJournal stateJournal,
+            StageSplitSource stageSplitSource,
+            org.pangrova.ai.control.embedding.EmbeddingModelRegistry embeddingModelRegistry,
+            org.pangrova.generation.publication.read.PublishedGenerationBindingResolver artifactBindingResolver,
+            org.pangrova.coordinator.generation.read.GeneratedValueReadResolver generatedValueReadResolver,
+            org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts nativeReadReceiptPorts) {
+        this(compiler, security, scheduling, catalogRegistry, lineageEmitter, taskTimeoutSeconds,
+                adaptiveQueryConfig, shuffleLifecycleManager, haService, coordinatorId, stateJournal,
+                stageSplitSource, embeddingModelRegistry, null, artifactBindingResolver,
+                generatedValueReadResolver, nativeReadReceiptPorts);
+    }
 
     /** Compatibility shape for callers without Native exact read-receipt planning. */
     public QueryDispatcherContext(
@@ -61,14 +87,20 @@ public record QueryDispatcherContext(
             HighAvailabilityCoordinationService haService,
             String coordinatorId,
             QueryStateJournal stateJournal,
-            IndexAwareSplitFetcher indexAwareSplitFetcher,
+            StageSplitSource stageSplitSource,
             org.pangrova.ai.control.embedding.EmbeddingModelRegistry embeddingModelRegistry,
             org.pangrova.generation.publication.read.PublishedGenerationBindingResolver artifactBindingResolver,
             org.pangrova.coordinator.generation.read.GeneratedValueReadResolver generatedValueReadResolver) {
         this(compiler, security, scheduling, catalogRegistry, lineageEmitter, taskTimeoutSeconds,
                 adaptiveQueryConfig, shuffleLifecycleManager, haService, coordinatorId, stateJournal,
-                indexAwareSplitFetcher, embeddingModelRegistry, artifactBindingResolver, generatedValueReadResolver,
+                stageSplitSource, embeddingModelRegistry, null, artifactBindingResolver,
+                generatedValueReadResolver,
                 new org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts());
+    }
+
+    /** Only an indexed stage source can supply optional pruning hints. */
+    public IndexAwareSplitFetcher indexAwareSplitFetcher() {
+        return stageSplitSource instanceof IndexAwareSplitFetcher indexed ? indexed : null;
     }
 
     /** Compact constructor — validates required dependencies. */
@@ -153,7 +185,7 @@ public record QueryDispatcherContext(
         return new QueryDispatcherContext(
                 compiler, security, scheduling,
                 catalogRegistry, lineageEmitter, taskTimeoutSeconds,
-                null, null, null, null, null, null, null, null, null,
+                null, null, null, null, null, null, null, null, null, null,
                 new org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts());
     }
 }

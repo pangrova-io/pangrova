@@ -34,7 +34,9 @@ public final class SourceFreeQueryFixture {
                 context.catalogRegistry(), context.lineageEmitter(), context.taskTimeoutSeconds(),
                 context.adaptiveQueryConfig(),
                 context.shuffleLifecycleManager(), context.haService(), context.coordinatorId(),
-                context.stateJournal(), context.indexAwareSplitFetcher(), context.embeddingModelRegistry(), context.artifactBindingResolver(), context.generatedValueReadResolver());
+                context.stateJournal(), context.indexAwareSplitFetcher(), context.embeddingModelRegistry(),
+                context.aiModelRegistry(), context.artifactBindingResolver(), context.generatedValueReadResolver(),
+                context.nativeReadReceiptPorts());
     }
 
     /** Creates complete production policy processors with no table grants for compiler component tests. */

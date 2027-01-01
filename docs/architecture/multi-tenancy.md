@@ -64,51 +64,25 @@ public class ResourceQuota {
 
 ### 2.2 Tenant Storage
 
+MetaServer resolves the principal's membership and active tenant from the
+same authorization view. A signed tenant claim must match that membership.
+Ambiguous membership, a suspended tenant or an unavailable authority prevents
+admission. The Coordinator does not create a default tenant on lookup failure.
 
+A Ready Coordinator authorized for both source metadata and execution
+ownership can request the active query count for a specific tenant and
+principal. MetaServer resolves the membership and checks that tenant's
+charged slots against their execution anchors in one snapshot. A borrowed
+quality check shares its parent's slot. A lease expiring does not free the
+slot. Fenced retirement releases it. Ordinary membership reads omit the
+count, so an omitted value must never be interpreted as zero. Admission
+checks the limit again when committing a new grant.
 
-```sql
--- Tenant table
-CREATE TABLE tenants (
-    tenant_id VARCHAR(64) PRIMARY KEY,
-    name VARCHAR(255) NOT NULL,
-    status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',  -- ACTIVE, SUSPENDED, DELETED
-
-    -- Resource quota
-    max_memory_bytes BIGINT DEFAULT 10737418240,   -- 10GB
-    max_concurrent_queries INT DEFAULT 10,
-    max_queued_queries INT DEFAULT 100,
-    max_cpu_time_per_query_ms BIGINT DEFAULT 3600000,  -- 1 hour
-    max_scan_bytes_per_query BIGINT DEFAULT 107374182400,  -- 100GB
-    max_daily_query_count BIGINT DEFAULT 10000,
-    max_daily_scan_bytes BIGINT DEFAULT 1099511627776,  -- 1TB
-    max_storage_bytes BIGINT DEFAULT 1099511627776,  -- 1TB
-
-    -- Namespace
-    allowed_catalogs JSON,                         -- ["iceberg", "paimon"]
-    allowed_schemas JSON,                          -- ["iceberg.tenant_a.*"]
-
-    -- Resource pool
-    resource_pool VARCHAR(64),
-
-    -- Configuration
-    properties JSON,
-
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    created_by VARCHAR(255),
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-);
-
--- Tenant-user mapping
-CREATE TABLE tenant_users (
-    tenant_id VARCHAR(64) NOT NULL,
-    user_principal VARCHAR(255) NOT NULL,
-    role VARCHAR(50) NOT NULL DEFAULT 'MEMBER',    -- OWNER, ADMIN, MEMBER
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (tenant_id, user_principal)
-);
-```
-
----
+Membership DDL binds the tenant, administrator, target principal, operation
+and authorization revision to the admitted statement. The state machine
+checks the administrator again when applying the command. A new member
+receives no implicit role grants. The original receipt distinguishes a
+completed mutation from a later statement that observes no change.
 
 ## 3. Resource Isolation
 
@@ -271,8 +245,9 @@ GRANT TENANT finance_team TO alice;
 REVOKE TENANT finance_team FROM bob;
 ```
 
-Use existing provisioned tenants and identities, and follow the actual
-authorization and configuration requirements.
+Only an OWNER or ADMIN of the active tenant can execute these statements.
+See [tenant membership](../sql-reference/ddl.md#tenant-membership) for the
+result fields, authority checks and lost-response behavior.
 
 ## 6. Configuration Summary
 

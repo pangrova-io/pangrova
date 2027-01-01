@@ -5,8 +5,8 @@ description: "Build Pangrova from source and run a first query"
 
 # Quickstart
 
-Use this guide to build Pangrova from source, launch an isolated standalone
-Coordinator and Worker, and run your first SQL query. A first Native build also
+Use this guide to build Pangrova from source, prepare a MetaServer connection,
+launch an isolated standalone Coordinator and Worker, and run your first SQL query. A first Native build also
 compiles external dependencies; allow time and host resources for this step.
 
 If you already have a running service, skip the build and
@@ -63,7 +63,15 @@ the services' protocol classes.
 
 ## Start Standalone Mode
 
-Standalone mode runs both Coordinator and Worker in a single JVM — ideal for development and testing.
+Standalone mode runs both Coordinator and Worker in a single JVM for development
+and testing. It still requires a separate reachable MetaServer; it does not embed
+a PostgreSQL metadata service or an authentication fallback.
+
+For an isolated development topology, prepare a one-voter MetaServer according to
+the [MetaServer host guide](../deployment/meta-server-bare-metal.md). Complete its
+documented release, startup and enrollment prerequisites and configure both
+application role identities using the existing configuration references below.
+A single-host development instance does not establish HA or production acceptance.
 
 ### Configure the Runtime
 
@@ -73,9 +81,9 @@ runnable profile. Copy it to a local file and supply the deployment prerequisite
 | Setting | Required preparation |
 |---|---|
 | `coordinator.internal-auth-secret` / `worker.internal-auth-secret` | The same secret of at least 32 UTF-8 bytes, supplied through explicit YAML environment placeholders |
-| `metadata.jdbc-url`, `metadata.jdbc-username`, `metadata.jdbc-password` | A reachable PostgreSQL authority and an account allowed to initialize its schema |
-| `security.enabled`, `security.auth.type` | Configure authentication and provision the required authority; `NOOP` accepts unauthenticated users and is only for isolated development |
-| `tenant.enabled` | Keep `false` with `NOOP`; multi-tenancy requires a real authenticator and provisioned membership |
+| MetaServer | Configure a reachable MetaServer route and enrolled process identities with the [Coordinator credentials](../configuration/coordinator.md) |
+| `security.enabled`, `security.auth.type` | Configure client authentication and signed peer routing |
+| `tenant.enabled` | Enable tenant isolation and provision membership and role grants in MetaServer |
 | `worker.advertised-host` | A concrete non-loopback address reachable by the Coordinator and client |
 | `worker.shuffle.service.spill-directory` | An existing, writable absolute directory with space for the configured quota and headroom |
 | `indexing.enabled` | Defaults to `false`. Set `indexing.base-path` (or `PANGROVA_INDEX_BASE_PATH`) to a durable shared root and configure each Worker's artifact cache before enabling |
@@ -86,7 +94,7 @@ See [Coordinator configuration](../configuration/coordinator.md),
 The production JVM configuration is loaded by default and currently requests a
 16 GiB heap; do not mistake the launcher's smaller fallback for the loaded value.
 For a smaller development host, explicitly size the JVM, leaving room for Native
-execution and the database:
+execution and any colocated MetaServer process:
 
 ```bash
 export JAVA_HOME=/path/to/jdk-17
@@ -167,16 +175,12 @@ tail -f logs/standalone.out
 
 ### Using the CLI
 
-The following plaintext, unauthenticated examples are intended only for the
-isolated development profile described above. For an authenticated deployment,
-use the configured HTTPS endpoint and the appropriate
-[CLI authentication and TLS options](clients/cli.md#command-line-options).
+Use the configured client endpoint and the documented
+[CLI authentication and TLS options](clients/cli.md#command-line-options)
+for your enrolled deployment. The shipped Standalone template is not an
+unauthenticated quick-start profile.
 
-```bash
-bin/pangrova-cli.sh --host localhost --port 8080
-```
-
-At the Pangrova prompt:
+At the authenticated Pangrova prompt:
 
 ```sql
 SELECT 1 + 1 AS result;
@@ -184,17 +188,11 @@ SELECT 1 + 1 AS result;
 
 ### Using curl (REST API)
 
-```bash
-curl -X POST http://localhost:8080/v1/query/submit \
-  -H "Content-Type: application/json" \
-  -d '{"query": "SELECT 1 + 1 AS result"}'
-```
-
-The response includes a `query_id` and `state`. This is an acceptance receipt,
-not proof that the SQL has completed or that all rows have been read. Check the
-query's state and consume its result using the
-[REST API and Arrow Flight workflow](clients/rest-api.md). For an authenticated
-deployment use HTTPS, the configured trust roots, and its required credentials.
+Submit the same SQL to the configured authenticated endpoint using the
+[REST API and Arrow Flight workflow](clients/rest-api.md). The response includes
+a `query_id` and `state`. This is an acceptance receipt, not proof that the SQL
+has completed or that all rows have been read. Check the query's state and
+consume its actual result.
 
 ## Stop the Server
 
@@ -206,9 +204,9 @@ bin/pangrova-stop.sh --all
 
 This optional trial assumes the [source build](#build-from-source) is complete.
 Provision a **separate, disposable, host-local Standalone instance** with
-OAuth2 authentication, `tenant.enabled: true`, one active Worker, and no
-catalogs. Do not point the script at the basic `NOOP` instance used for
-the first-query walkthrough. Set `PANGROVA_ICEBERG_TRIAL_TOKEN` to a valid
+OAuth2 authentication, `tenant.enabled: true`, one active Worker, a reachable
+enrolled MetaServer connection, and no catalogs. Do not run the trial against
+a shared or production service. Set `PANGROVA_ICEBERG_TRIAL_TOKEN` to a valid
 OAuth2 Bearer token for a trial principal who belongs to an active tenant with
 enough query and scan quota.
 Provision that principal with catalog-scoped grants for `CREATE_CATALOG`,
@@ -343,57 +341,29 @@ DROP CATALOG local_iceberg;
 
 ## Docker Quick Start
 
-The Docker Compose profile is for isolated development only: it publishes
-service ports and uses a development authentication mode that accepts
-unauthenticated clients. Do not expose it to untrusted networks. For the local
-warehouse SQL example above, use standalone mode.
-
-Follow [Docker deployment](../deployment/docker.md) to prepare the image and
-required database password/internal secret before starting Compose. From the
-repository root, prepare a local environment file:
+The one-voter Docker Compose profile is for isolated development only. Follow
+[Docker deployment](../deployment/docker.md) to build or obtain the same-source
+verified MetaServer and Pangrova image digests, and prepare the per-process
+operator configuration, credentials, persistent state, and real Meta enrollment.
+The deployment does not start a PostgreSQL metadata service or use a NOOP client
+authentication fallback. It requires explicit approved deployment inputs.
 
 ```bash
 cd deploy/docker
-if [ ! -e .env ]; then
-  cp .env.example .env
-fi
-```
-
-Set a unique `PANGROVA_DB_PASSWORD` and a random
-`PANGROVA_INTERNAL_AUTH_SECRET` of at least 32 bytes in `.env` (for example,
-generate the secret with `openssl rand -base64 48`). Do not commit the populated
-file.
-
-Before starting Compose, confirm you have a locally built or pullable Pangrova
-image for your platform, matching `pangrova/pangrova:$PANGROVA_VERSION`. Set
-`PANGROVA_VERSION` in `.env` to that exact tag; do not assume `latest` is
-available. To build and load a local image, follow the Buildx/Bake instructions
-in the [Docker deployment guide](../deployment/docker.md), using the same tag
-for `IMAGE`. If a compatible image is not available, use the standalone build
-above.
-
-```bash
+if [ ! -e .env ]; then cp .env.example .env; fi
+# Fill the prepared image and bundle references in .env.
 docker compose config --quiet
 docker compose up -d
 docker compose ps
-```
-
-Check Coordinator liveness (replace `8080` if you changed `COORDINATOR_PORT`):
-
-```bash
 curl -f http://localhost:8080/v1/health/live
+curl -f http://localhost:8080/v1/health
 ```
 
-Liveness confirms the process responds. SQL readiness is checked separately at
-`/v1/health` and can return HTTP 503 until a catalog is configured. See the
-[Docker deployment guide](../deployment/docker.md) for configuration and
-troubleshooting.
+The live endpoint confirms only that the Coordinator responds. Readiness needs
+valid Meta enrollment, an active Worker and a serving catalog. A configuration
+render or live PID is not SQL or distributed-production qualification.
 
-Stop:
-
-```bash
-docker compose down
-```
+Stop with `docker compose down`; preserve the operator's persistent directories.
 
 ---
 

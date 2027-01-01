@@ -88,7 +88,8 @@ class FilesystemProviderBoundaryTest(unittest.TestCase):
         source = '#include <alibabacloud/oss/OssClient.h>'
         self.assertFalse(direct_native_violation(
             'pangrova-velox/src/engine/resource/oss/OssScopedVersionReader.cc', source))
-        for path in ('pangrova-velox/src/engine/resource/ScopedVersionReadLease.cpp',
+        for path in ('pangrova-velox/src/engine/resource/storage/lease/ScopedVersionReadLease.cpp',
+                     'pangrova-velox/src/engine/resource/storage/lease/StorageReadLease.cpp',
                      'pangrova-velox/src/providers/oss/RetiredReader.cpp',
                      'pangrova-velox/src/providers/s3/RetiredReader.cpp'):
             with self.subTest(path=path):

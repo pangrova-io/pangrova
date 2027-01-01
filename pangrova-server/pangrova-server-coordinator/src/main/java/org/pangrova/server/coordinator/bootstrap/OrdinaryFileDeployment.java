@@ -42,11 +42,30 @@ final class OrdinaryFileDeployment {
             java.util.Optional<org.pangrova.coordinator.generation.GenerationMultipartEndpoint> multipart,
             java.util.Optional<org.pangrova.server.coordinator.http.endpoint.ExternalIcebergIssuedReadProofResource
                     .OriginalRead> externalProof) {
+        return services(roster, tls, workers, health, java.util.Optional.of(exchange), java.util.Optional.empty(),
+                paimonReads, icebergReads, multipart, externalProof);
+    }
+
+    static CoordinatorHttpServer.FileControl services(Roster roster, ShuffleTlsConfig tls, WorkerRegistry workers,
+            CoordinatorBootstrapConfig.WorkerHealthConfig health,
+            java.util.Optional<OrdinaryFileCustodyExchange> exchange,
+            java.util.Optional<CoordinatorTaskResource.HistoryProof> history,
+            java.util.Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads,
+            java.util.Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads,
+            java.util.Optional<org.pangrova.coordinator.generation.GenerationMultipartEndpoint> multipart,
+            java.util.Optional<org.pangrova.server.coordinator.http.endpoint.ExternalIcebergIssuedReadProofResource
+                    .OriginalRead> externalProof) {
+        if (exchange.isEmpty() && history.isEmpty() && paimonReads.isEmpty() && icebergReads.isEmpty()
+                && multipart.isEmpty() && externalProof.isEmpty() && !roster.indexReferenceObserver()) {
+            throw new IllegalStateException("Worker enrollment has no selected private task service");
+        }
         return new CoordinatorHttpServer.FileControl(roster.port(),
                 PemMutualTls.context(tls.certificateChain(), tls.privateKey(), tls.rootCa()),
-                CoordinatorTaskResource.FileCustody.registered(roster.peers(), workers,
-                        Duration.ofMillis(health.suspectThresholdMs()), exchange, paimonReads,
-                        icebergReads, multipart), externalProof);
+                CoordinatorTaskResource.FileCustody.services(roster.peers(), workers,
+                        Duration.ofMillis(health.suspectThresholdMs()), exchange, history, paimonReads,
+                        icebergReads, multipart), externalProof,
+                workers instanceof MetaWorkerRegistry meta ? java.util.Optional.of(meta::observeTelemetry)
+                        : java.util.Optional.empty());
     }
 
     static Roster readRoster(Path file) {
@@ -65,9 +84,13 @@ final class OrdinaryFileDeployment {
         }
     }
 
-    record Roster(int version, int port, Map<String, WorkerRegistrationIdentity> peers) {
+    record Roster(int version, int port, Map<String, WorkerRegistrationIdentity> peers,
+            boolean indexReferenceObserver, java.net.URI indexReferencePeer) {
+        Roster(int version,int port,Map<String,WorkerRegistrationIdentity> peers){this(version,port,peers,false,null);}
         Roster {
             peers = Map.copyOf(peers);
+            if(indexReferenceObserver && indexReferencePeer!=null)
+                throw new IllegalArgumentException("A reference writer cannot enroll as its own private observer");
         }
 
         WorkerRegistrationIdentity requirePeer(String workerId) {

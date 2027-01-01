@@ -16,6 +16,25 @@ namespace pangrova::resource {
 inline constexpr size_t kMaximumWindowRanges = 1024;
 inline constexpr uint64_t kExactBorrowedScratchBytes = 64ULL * 1024;
 
+// Regions carry independent offsets. Limit the borrowed descriptors for one
+// owned read to the same bounds as the scatter scratch. A zero-length output,
+// gap, overlap or reverse seek ends the run; the caller retains region order.
+template <typename Regions>
+size_t adjacentExactRegionEnd(const Regions& regions, size_t begin) {
+  const auto& first = regions[begin];
+  size_t end = begin + 1;
+  uint64_t bytes = first.length;
+  while (end < regions.size() && end - begin < kMaximumWindowRanges &&
+      bytes > 0 && bytes < kExactBorrowedScratchBytes) {
+    const auto& next = regions[end];
+    if (!next.length || next.length > kExactBorrowedScratchBytes - bytes ||
+        next.offset != exactReadAdd(first.offset, bytes)) break;
+    bytes += next.length;
+    ++end;
+  }
+  return end;
+}
+
 // A caller reserves the complete logical span, including gaps that the backend
 // may coalesce over. Borrowed vector windows retain range order, destinations
 // and gaps while bounding both the span and temporary descriptor count.

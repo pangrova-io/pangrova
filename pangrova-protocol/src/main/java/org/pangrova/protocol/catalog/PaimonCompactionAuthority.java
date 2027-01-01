@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.connector.api.metadata.ManagedPaimonCatalogProperties;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
@@ -233,7 +234,7 @@ public interface PaimonCompactionAuthority {
                     || !key.table().table().equals(root.table())
                     || !declaration.deployment().equals(root.deployment())
                     || !"paimon".equals(declaration.provider())
-                    || !"pangrova".equals(declaration.properties().get("metastore"))
+                    || !ManagedPaimonCatalogProperties.usesMeta(declaration.properties())
                     || !seed.fingerprint().equals(root.schemaFingerprint())
                     || !version(publication).token().equals(run.versionBefore())) {
                 throw new IllegalArgumentException("Paimon compaction admission differs from the retained head");

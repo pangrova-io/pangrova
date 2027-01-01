@@ -2,7 +2,6 @@ package org.pangrova.security.authorization.deferred;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
-import org.pangrova.persistence.jdbc.api.security.policy.CurrentPolicyReader;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission;
@@ -12,9 +11,8 @@ import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.policy.PrivilegeGrant;
 import org.pangrova.security.api.rowfilter.RowPolicy;
 
+import java.io.IOException;
 import java.lang.reflect.Proxy;
-import java.sql.Connection;
-import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -33,24 +31,24 @@ class DeferredAuthorizationTransactionTest {
 
     @Test
     void authorityAndPolicyUseTheSameBorrowedTransactionInOrder() throws Exception {
-        var connection = borrowedConnection();
+        var view = borrowedView();
         var calls = new ArrayList<String>();
-        var authorization = new DeferredAuthorization(c -> {
-            assertThat(c).isSameAs(connection);
+        var authorization = new DeferredAuthorization<AuthorityView, IOException>(c -> {
+            assertThat(c).isSameAs(view);
             calls.add("lock");
         }, (c, principal) -> {
-            assertThat(c).isSameAs(connection);
+            assertThat(c).isSameAs(view);
             assertThat(principal).isEqualTo("alice");
             calls.add("roles");
             return ROLES;
         }, (c, roles) -> {
-            assertThat(c).isSameAs(connection);
+            assertThat(c).isSameAs(view);
             assertThat(roles).isEqualTo(ROLES);
             calls.add("grants");
             return grants();
         });
-        authorization.requireCurrent(connection, "alice", SCOPE, (c, principal, roles, permission) -> {
-            assertThat(c).isSameAs(connection);
+        authorization.requireCurrent(view, "alice", SCOPE, (c, principal, roles, permission) -> {
+            assertThat(c).isSameAs(view);
             assertThat(principal).isEqualTo("alice");
             assertThat(roles).isEqualTo(ROLES);
             assertThat(permission.privilege()).isEqualTo(Privilege.SELECT);
@@ -63,47 +61,47 @@ class DeferredAuthorizationTransactionTest {
 
     @Test
     void rawReadRequiresOnlySelectButNeverBypassesCurrentRowOrColumnPolicy() throws Exception {
-        var connection = borrowedConnection();
-        var authorization = new DeferredAuthorization(c -> assertThat(c).isSameAs(connection),
+        var view = borrowedView();
+        var authorization = new DeferredAuthorization<AuthorityView, IOException>(c -> assertThat(c).isSameAs(view),
                 (c, p) -> ROLES,
                 (c, r) -> grants().stream().filter(grant -> grant.privilege() == Privilege.SELECT).toList());
         var permission = SCOPE.permissions().get(0);
-        assertThat(authorization.requireRawSelect(connection, "alice", permission,
+        assertThat(authorization.requireRawSelect(view, "alice", permission,
                 (c, p, r, scope) -> PolicySnapshot.empty())).isEqualTo(ROLES);
-        assertThatThrownBy(() -> authorization.requireRawSelect(connection, "alice", permission,
+        assertThatThrownBy(() -> authorization.requireRawSelect(view, "alice", permission,
                 (c, p, r, scope) -> new PolicySnapshot(Optional.of("true"), Map.of())))
                 .isInstanceOf(AuthorizationDeniedException.class).hasMessageContaining("row or column");
-        assertThatThrownBy(() -> authorization.requireRawSelect(connection, "alice", permission,
+        assertThatThrownBy(() -> authorization.requireRawSelect(view, "alice", permission,
                 (c, p, r, scope) -> new PolicySnapshot(Optional.empty(), Map.of("email", Optional.of("NULL")))))
                 .isInstanceOf(AuthorizationDeniedException.class).hasMessageContaining("row or column");
     }
 
     @Test
     void lockFailureDoesNotReadStaleAuthorityOrReplaceTheFailure() {
-        var failure = new SQLException("publication lock unavailable");
-        var authorization = new DeferredAuthorization(c -> { throw failure; },
+        var failure = new IOException("publication lock unavailable");
+        var authorization = new DeferredAuthorization<AuthorityView, IOException>(c -> { throw failure; },
                 (c, p) -> { throw new AssertionError("roles read before lock"); },
                 (c, r) -> { throw new AssertionError("grants read before lock"); });
-        assertThatThrownBy(() -> authorization.requireCurrent(borrowedConnection(), "alice", SCOPE,
+        assertThatThrownBy(() -> authorization.requireCurrent(borrowedView(), "alice", SCOPE,
                 (c, p, r, permission) -> { throw new AssertionError("policy read before lock"); }))
                 .isSameAs(failure);
     }
 
     @Test
     void revokedPermissionStopsBeforePolicyProjection() {
-        var authorization = new DeferredAuthorization(c -> {}, (c, p) -> ROLES, (c, r) -> List.of());
-        assertThatThrownBy(() -> authorization.requireCurrent(borrowedConnection(), "alice", SCOPE,
+        var authorization = new DeferredAuthorization<AuthorityView, IOException>(c -> {}, (c, p) -> ROLES, (c, r) -> List.of());
+        assertThatThrownBy(() -> authorization.requireCurrent(borrowedView(), "alice", SCOPE,
                 (c, p, r, permission) -> { throw new AssertionError("policy read after denial"); }))
                 .isInstanceOf(AuthorizationDeniedException.class).hasMessageContaining("revoked");
     }
 
     @Test
     void absentAuthenticatedSubjectStopsBeforeAcquiringLock() {
-        var authorization = new DeferredAuthorization(c -> {
+        var authorization = new DeferredAuthorization<AuthorityView, IOException>(c -> {
             throw new AssertionError("lock acquired");
         },
                 (c, p) -> ROLES, (c, r) -> grants());
-        assertThatThrownBy(() -> authorization.requireCurrent(borrowedConnection(), " ", SCOPE,
+        assertThatThrownBy(() -> authorization.requireCurrent(borrowedView(), " ", SCOPE,
                 (c, p, r, permission) -> PolicySnapshot.empty()))
                 .isInstanceOf(AuthorizationDeniedException.class).hasMessageContaining("authenticated subject");
     }
@@ -111,41 +109,41 @@ class DeferredAuthorizationTransactionTest {
     @Test
     void unstableRowPolicyStopsBeforeReadingMasks() {
         var calls = new ArrayList<String>();
-        var reader = new DeferredPolicyReader(new CurrentPolicyReader() {
+        var reader = new DeferredPolicyReader<>(new DeferredPolicyReader.Policies<AuthorityView, IOException>() {
             @Override
-            public List<RowPolicy> readRows(Connection connection, TablePermission permission) {
+            public List<RowPolicy> readRows(AuthorityView view, TablePermission permission) {
                 calls.add("rows");
                 return List.of(new RowPolicy(1, "groups", "lake", "public", "orders",
                         "current_groups() IS NOT NULL", List.of("reader"), true, 1, null));
             }
 
             @Override
-            public List<ColumnMask> readMasks(Connection connection, TablePermission permission) {
+            public List<ColumnMask> readMasks(AuthorityView view, TablePermission permission) {
                 throw new AssertionError("mask read after unstable row policy");
             }
         });
-        assertThatThrownBy(() -> reader.observe(borrowedConnection(), "alice", ROLES, SCOPE.permissions().get(0)))
+        assertThatThrownBy(() -> reader.observe(borrowedView(), "alice", ROLES, SCOPE.permissions().get(0)))
                 .isInstanceOf(AuthorizationDeniedException.class);
         assertThat(calls).containsExactly("rows");
     }
 
     @Test
     void requestedMaskColumnsShareOneReadOnTheBorrowedTransaction() throws Exception {
-        var connection = borrowedConnection();
+        var view = borrowedView();
         var columns = Set.of("email", "phone");
         var scope = DeferredAuthorizationScope.raw(TABLE, columns, TABLE);
         var calls = new ArrayList<String>();
-        var reader = new DeferredPolicyReader(new CurrentPolicyReader() {
+        var reader = new DeferredPolicyReader<>(new DeferredPolicyReader.Policies<AuthorityView, IOException>() {
             @Override
-            public List<RowPolicy> readRows(Connection supplied, TablePermission permission) {
-                assertThat(supplied).isSameAs(connection);
+            public List<RowPolicy> readRows(AuthorityView supplied, TablePermission permission) {
+                assertThat(supplied).isSameAs(view);
                 calls.add("rows");
                 return List.of();
             }
 
             @Override
-            public List<ColumnMask> readMasks(Connection supplied, TablePermission permission) {
-                assertThat(supplied).isSameAs(connection);
+            public List<ColumnMask> readMasks(AuthorityView supplied, TablePermission permission) {
+                assertThat(supplied).isSameAs(view);
                 assertThat(permission.columns()).isEqualTo(columns);
                 calls.add("masks");
                 return List.of(new ColumnMask(1, "hidden", "lake", "public", "orders",
@@ -153,25 +151,25 @@ class DeferredAuthorizationTransactionTest {
             }
         });
 
-        assertThat(reader.observe(connection, "alice", ROLES, scope.permissions().get(0)).columnMasks())
+        assertThat(reader.observe(view, "alice", ROLES, scope.permissions().get(0)).columnMasks())
                 .isEqualTo(Map.of("email", Optional.of("NULL"), "phone", Optional.empty()));
         assertThat(calls).containsExactly("rows", "masks");
     }
 
     @Test
     void absentPolicySubjectIsRejectedBeforeAnyDatabaseRead() {
-        var reader = new DeferredPolicyReader(new CurrentPolicyReader() {
+        var reader = new DeferredPolicyReader<>(new DeferredPolicyReader.Policies<AuthorityView, IOException>() {
             @Override
-            public List<RowPolicy> readRows(Connection connection, TablePermission permission) {
+            public List<RowPolicy> readRows(AuthorityView view, TablePermission permission) {
                 throw new AssertionError("row read before subject validation");
             }
 
             @Override
-            public List<ColumnMask> readMasks(Connection connection, TablePermission permission) {
+            public List<ColumnMask> readMasks(AuthorityView view, TablePermission permission) {
                 throw new AssertionError("mask read before subject validation");
             }
         });
-        assertThatThrownBy(() -> reader.observe(borrowedConnection(), "", ROLES, SCOPE.permissions().get(0)))
+        assertThatThrownBy(() -> reader.observe(borrowedView(), "", ROLES, SCOPE.permissions().get(0)))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -180,12 +178,19 @@ class DeferredAuthorizationTransactionTest {
                 PrivilegeGrant.of("reader", Privilege.ALTER, "TABLE", "lake", "public", "orders", null));
     }
 
+    private interface AuthorityView extends AutoCloseable {
+        void commit();
+        void rollback();
+        @Override
+        void close();
+    }
+
     /** Any access, including commit/rollback/close, would violate the Core's borrowed ownership. */
-    private static Connection borrowedConnection() {
-        return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class<?>[]{Connection.class},
+    private static AuthorityView borrowedView() {
+        return (AuthorityView) Proxy.newProxyInstance(AuthorityView.class.getClassLoader(), new Class<?>[]{AuthorityView.class},
                 (proxy, method, args) -> {
                     if (method.getName().equals("toString")) return "borrowed-transaction";
-                    throw new AssertionError("Core touched the borrowed connection: " + method.getName());
+                    throw new AssertionError("Core touched the borrowed view: " + method.getName());
                 });
     }
 }

@@ -1,6 +1,7 @@
 package org.pangrova.config;
 
 import org.pangrova.config.constants.CoordinatorOptions;
+import org.pangrova.config.constants.MetaDeploymentOptions;
 
 
 import java.time.Duration;
@@ -50,7 +51,6 @@ class CoordinatorOptionsTest {
     @Test
     void remainingFeatureFlagsDefaultTrue() {
         List<ConfigOption<Boolean>> enabledByDefault = List.of(
-                CoordinatorOptions.METADATA_ENABLED,
                 CoordinatorOptions.GOVERNANCE_ENABLED,
                 CoordinatorOptions.RESILIENCE_ENABLED,
                 CoordinatorOptions.STREAMING_ENABLED,
@@ -136,18 +136,18 @@ class CoordinatorOptionsTest {
     // ---- Metadata defaults ----
 
     @Test
-    void metadataJdbcUrlHasNoDefault() {
-        assertThat(CoordinatorOptions.METADATA_JDBC_URL.defaultValue()).isNull();
-        assertThat(CoordinatorOptions.METADATA_JDBC_URL.hasDefaultValue()).isFalse();
+    void metaServerHasNoImplicitEndpoint() {
+        assertThat(MetaDeploymentOptions.HOST.hasDefaultValue()).isFalse();
+        assertThat(MetaDeploymentOptions.PORT.hasDefaultValue()).isFalse();
     }
 
     @Test
-    void metadataCredentialsDefaultToEmptyAndHaveIndependentTypedKeys() {
+    void metaServerCredentialsMustBeSuppliedByEachRole() {
         var config = PangrovaConfiguration.fromYaml(Map.of());
-        assertThat(config.getString(CoordinatorOptions.METADATA_JDBC_USERNAME)).isEmpty();
-        assertThat(config.getString(CoordinatorOptions.METADATA_JDBC_PASSWORD)).isEmpty();
-        assertThat(CoordinatorOptions.METADATA_JDBC_USERNAME.key()).isEqualTo("metadata.jdbc-username");
-        assertThat(CoordinatorOptions.METADATA_JDBC_PASSWORD.key()).isEqualTo("metadata.jdbc-password");
+        assertThat(config.getOptional(MetaDeploymentOptions.PRIVATE_KEY)).isEmpty();
+        assertThat(config.getOptional(MetaDeploymentOptions.WORKER_PRIVATE_KEY)).isEmpty();
+        assertThat(MetaDeploymentOptions.CERTIFICATE_CHAIN.hasDefaultValue()).isFalse();
+        assertThat(MetaDeploymentOptions.WORKER_CERTIFICATE_CHAIN.hasDefaultValue()).isFalse();
     }
 
     @Test
@@ -166,7 +166,7 @@ class CoordinatorOptionsTest {
     void emptyConfigDisablesSecurityAndTenancy() {
         PangrovaConfiguration emptyConfig = PangrovaConfiguration.fromYaml(Map.of());
 
-        assertThat(emptyConfig.getBoolean(CoordinatorOptions.METADATA_ENABLED)).isTrue();
+        assertThat(emptyConfig.getOptional(MetaDeploymentOptions.HOST)).isEmpty();
         assertThat(emptyConfig.getBoolean(CoordinatorOptions.GOVERNANCE_ENABLED)).isTrue();
         assertThat(emptyConfig.getBoolean(CoordinatorOptions.RESILIENCE_ENABLED)).isTrue();
         assertThat(emptyConfig.getBoolean(CoordinatorOptions.STREAMING_ENABLED)).isTrue();

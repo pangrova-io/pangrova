@@ -45,7 +45,7 @@ final class TaskHttpTransport implements AutoCloseable {
 
     TaskHttpTransport(URI worker) throws IOException {
         this.worker = worker;
-        server = HttpServer.create(new InetSocketAddress(0), 4);
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 4);
         server.createContext("/v1/task", this::forward);
         server.setExecutor(executor);
         server.start();
@@ -107,7 +107,12 @@ final class TaskHttpTransport implements AutoCloseable {
     }
 
     private HttpRequest forwardedRequest(HttpExchange exchange, byte[] body) {
-        var request = HttpRequest.newBuilder(worker.resolve(exchange.getRequestURI().toString()))
+        URI target = exchange.getRequestURI();
+        if (!worker.getScheme().equals(target.getScheme())
+                || !worker.getRawAuthority().equals(target.getRawAuthority())) {
+            throw new IllegalArgumentException("Unexpected task relay destination");
+        }
+        var request = HttpRequest.newBuilder(target)
                 .timeout(Duration.ofSeconds(30));
         exchange.getRequestHeaders().forEach((name, values) -> {
             if (!HOP_HEADERS.contains(name.toLowerCase(java.util.Locale.ROOT))) {

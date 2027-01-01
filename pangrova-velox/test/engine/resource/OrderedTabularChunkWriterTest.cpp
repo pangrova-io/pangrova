@@ -152,6 +152,41 @@ TEST(OrderedTabularChunkWriterTest, PacksOrdinaryVariableWidthBatchesIntoExistin
   }
 }
 
+TEST(OrderedTabularChunkWriterTest, FullChunksMatchIndependentArrowWriterByteForByte) {
+  pangrova::test::TestTempDirectory directory;
+  constexpr int64_t per_chunk = 256;
+  constexpr int64_t count = 16384;
+  const auto schema = arrow::schema({arrow::field("text", arrow::utf8())});
+  arrow::StringBuilder values;
+  for (int64_t row = 0; row < count; ++row) {
+    ASSERT_TRUE(values.Append(std::string(32, static_cast<char>('a' + row % 26))).ok());
+  }
+  const auto input = arrow::RecordBatch::Make(schema, count, {values.Finish().ValueOrDie()});
+  auto independent = [&](int64_t start) {
+    auto sink = arrow::io::BufferOutputStream::Create().ValueOrDie();
+    auto writer = arrow::ipc::MakeStreamWriter(sink, schema).ValueOrDie();
+    EXPECT_TRUE(writer->WriteRecordBatch(*input->Slice(start, per_chunk)).ok());
+    EXPECT_TRUE(writer->Close().ok());
+    return sink->Finish().ValueOrDie();
+  };
+  const auto bound = static_cast<uint64_t>(independent(0)->size());
+  arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+  OrderedTabularChunkWriter writer(directory.path(), schema, &pool,
+      bound + 8, (bound + 8) * (count / per_chunk), count / per_chunk, [] { return false; });
+  writer.append(input);
+  const auto& chunks = writer.finish();
+  ASSERT_EQ(chunks.size(), count / per_chunk);
+  for (size_t i = 0; i < chunks.size(); ++i) {
+    EXPECT_EQ(chunks[i].ordinal, i);
+    ASSERT_EQ(chunks[i].row_count, per_chunk);
+    ASSERT_EQ(chunks[i].size_bytes, bound);
+    auto file = arrow::io::ReadableFile::Open(chunks[i].path).ValueOrDie();
+    auto bytes = file->Read(static_cast<int64_t>(bound)).ValueOrDie();
+    EXPECT_TRUE(bytes->Equals(*independent(static_cast<int64_t>(i) * per_chunk)));
+  }
+  RecordProperty("arrow_pool_allocations", std::to_string(pool.num_allocations()));
+}
+
 TEST(OrderedTabularChunkWriterTest, PacksSkewedMediaAtExactIpcBoundariesAcrossOneLargeInput) {
   pangrova::test::TestTempDirectory directory;
   const auto schema = arrow::schema({arrow::field("media", arrow::binary())});

@@ -10,7 +10,7 @@ import org.pangrova.indexing.pruning.IndexSplitSourceProof;
 import org.pangrova.planner.analysis.ScanPredicates;
 import org.pangrova.coordinator.query.execution.split.SplitFetcher;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
-import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
+import org.pangrova.persistence.indexing.api.metadata.IndexQueryMetadata;
 import org.pangrova.persistence.indexing.api.metadata.PublishedIndexCandidate;
 import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
@@ -50,7 +50,7 @@ public final class IndexAwareSplitFetcher implements org.pangrova.coordinator.qu
 
     private final CatalogRegistry catalogRegistry;
     private final IndexSplitFilter splitFilter;
-    private final IndexMetadataStore metadataStore;
+    private final IndexQueryMetadata metadataStore;
     private final IndexPredicateAnalyzer predicateAnalyzer;
     private final IndexSkipRatioRecorder skipRatioRecorder;
 
@@ -64,7 +64,7 @@ public final class IndexAwareSplitFetcher implements org.pangrova.coordinator.qu
     public IndexAwareSplitFetcher(
             CatalogRegistry catalogRegistry,
             IndexSplitFilter splitFilter,
-            IndexMetadataStore metadataStore,
+            IndexQueryMetadata metadataStore,
             IndexSkipRatioRecorder skipRatioRecorder) {
         this.catalogRegistry = catalogRegistry;
         this.splitFilter = splitFilter;
@@ -360,7 +360,47 @@ public final class IndexAwareSplitFetcher implements org.pangrova.coordinator.qu
         return Optional.of(matching.get(0));
     }
 
-    private boolean matchesSourceSchema(
+    /** Verify a named index against the original physical scan and its selected typed column schema. */
+    public static boolean originalPhysicalIndex(org.pangrova.indexing.api.descriptor.IndexDescriptor index,
+            List<SplitSourceDescriptor> sources,Map<String,Long> snapshots) {
+        var table=new org.pangrova.connector.api.metadata.table.QualifiedTableName(index.catalogName(),index.schemaName(),index.tableName());
+        var source=sourceForTable(sources,table);
+        return source.filter(s->index.buildSnapshotId().equals(selectedSnapshotToken(s,snapshots)) && matchesSourceSchema(index,s)).isPresent();
+    }
+
+    /** Only an independently retained, measured embedding may serve this generated column. */
+    public static boolean originalGeneratedVector(org.pangrova.indexing.api.descriptor.IndexDescriptor index,
+            List<SplitSourceDescriptor> sources, Map<String, Long> snapshots) {
+        if (index.indexType() != org.pangrova.indexing.api.enums.IndexType.VECTOR
+                || index.columnNames().size() != 1) return false;
+        var table = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
+                index.catalogName(), index.schemaName(), index.tableName());
+        return sourceForTable(sources, table)
+                .filter(s -> index.buildSnapshotId().equals(selectedSnapshotToken(s, snapshots)))
+                .filter(s -> matchesSelectedSchema(index, s))
+                .flatMap(SplitSourceDescriptor::readBinding)
+                .filter(selected -> generatedVectorTarget(selected, index.columnNames().get(0))).isPresent();
+    }
+
+    public static boolean generatedVectorTarget(ConnectorReadSelection selected, String column) {
+        var definitions = org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec.decode(
+                selected.declaration().requireExactDeclaration().properties());
+        return definitions.getDefinitionsList().stream()
+                .filter(d -> column.equals(d.getTargetColumn()))
+                .filter(d -> d.getExecutionMode() == org.pangrova.protocol.v2.ExecutionMode.EXECUTION_MODE_ASYNC)
+                .filter(d -> org.pangrova.protocol.capability.CapabilityIdentities.matches(d.getCapability(),
+                        org.pangrova.protocol.capability.BuiltInCapabilityCatalog.aiEmbeddingPlanRef()))
+                .count() == 1;
+    }
+
+    private static boolean matchesSourceSchema(
+            org.pangrova.indexing.api.descriptor.IndexDescriptor index,
+            SplitSourceDescriptor source) {
+        return matchesSelectedSchema(index, source) && source.readBinding().filter(selected ->
+                PhysicalIndexColumnAuthority.supports(selected, index.columnNames())).isPresent();
+    }
+
+    private static boolean matchesSelectedSchema(
             org.pangrova.indexing.api.descriptor.IndexDescriptor index,
             SplitSourceDescriptor source) {
         if (!org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint.isCurrent(index.sourceSchemaFingerprint())) {
@@ -379,10 +419,7 @@ public final class IndexAwareSplitFetcher implements org.pangrova.coordinator.qu
             logSelectedSchemaMismatch(index, source, "indexed_column_missing");
             return false;
         }
-        if (fingerprint.equals(index.sourceSchemaFingerprint())) {
-            return source.readBinding().filter(selected ->
-                    PhysicalIndexColumnAuthority.supports(selected, index.columnNames())).isPresent();
-        }
+        if (fingerprint.equals(index.sourceSchemaFingerprint())) return true;
         logSelectedSchemaMismatch(index, source, "source_schema_mismatch");
         return false;
     }

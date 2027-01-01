@@ -54,6 +54,11 @@ fn require_projection(columns: &[String]) -> Result<(), String> {
 }
 
 fn require_selection(request: &Request) -> Result<(), String> {
+    if request.manifest_partition.as_ref().is_some_and(|p|
+        !p.protected_lance_sql_pin.is_empty() || p.protected_lance_scalar_read.is_some() || !p.ordinary_lance_scalar_pin.is_empty()
+        || p.ordinary_lance_scalar_read.is_some() || !p.lance_quality_pin.is_empty() || p.lance_quality_read.is_some()) {
+        return Err("Protected SQL task is not a partition read-planning owner".into());
+    }
     match request.blob_field_id {
         Some(id) if id >= 0 && request.physical_projection.is_empty()
             && (1..=MAX_BLOB_OBSERVATION_BYTES).contains(&request.metadata_budget_bytes) => Ok(()),
@@ -507,6 +512,27 @@ mod tests {
         assert!(require_projection(&["a".repeat(MAX_COLUMN_BYTES + 1)]).is_err());
         assert!(require_projection(&vec!["a".to_owned(); MAX_PROJECTION + 1]).is_err());
         assert!(require_projection(&["a".to_owned(), "b".to_owned()]).is_ok());
+    }
+
+    #[test]
+    fn retained_planning_does_not_reinterpret_local_only_protected_sql_evidence() {
+        let mut request = Request{physical_projection:vec!["id".into()], ..Default::default()};
+        request.manifest_partition = Some(Default::default());
+        assert!(require_selection(&request).is_ok());
+        request.manifest_partition.as_mut().unwrap().protected_lance_sql_pin = vec![1;32];
+        assert!(require_selection(&request).is_err());
+        let partition = request.manifest_partition.as_mut().unwrap();
+        partition.protected_lance_sql_pin.clear();
+        partition.protected_lance_scalar_read = Some(Default::default());
+        assert!(require_selection(&request).is_err());
+        let partition = request.manifest_partition.as_mut().unwrap();
+        partition.protected_lance_scalar_read = None;
+        partition.lance_quality_pin = vec![1;125];
+        assert!(require_selection(&request).is_err());
+        let partition = request.manifest_partition.as_mut().unwrap();
+        partition.lance_quality_pin.clear();
+        partition.lance_quality_read = Some(Default::default());
+        assert!(require_selection(&request).is_err());
     }
 
     #[test]

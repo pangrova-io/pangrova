@@ -3,6 +3,7 @@ package org.pangrova.connector.paimon;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.reader.RecordReader;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.util.function.Consumer;
 
@@ -12,6 +13,9 @@ final class PaimonRetainedLogicalRows {
 
     static long consume(RecordReader<InternalRow> reader, long physical,
             Runnable checkpoint, Consumer<InternalRow> rows) throws IOException {
+        if (physical < 0) {
+            throw new IOException("Retained Paimon physical row bound is negative");
+        }
         long logical = 0;
         for (;;) {
             checkpoint.run();
@@ -20,7 +24,8 @@ final class PaimonRetainedLogicalRows {
                 checkpoint.run();
                 return logical;
             }
-            try {
+            Closeable release = batch::releaseBatch;
+            try (release) {
                 // An SDK fetch can block; its returned rows still belong to the original owner.
                 checkpoint.run();
                 for (var row = batch.next(); row != null; row = batch.next()) {
@@ -30,8 +35,6 @@ final class PaimonRetainedLogicalRows {
                     rows.accept(row);
                     logical++;
                 }
-            } finally {
-                batch.releaseBatch();
             }
         }
     }

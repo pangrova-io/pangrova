@@ -29,7 +29,19 @@ final class ScalarObjectFiles implements FileSystemAccessor {
     private final String root;
     private final ObjectLocation location;
 
+    private final java.util.function.Supplier<java.time.Duration> remaining;
+
     ScalarObjectFiles(ScalarArtifactIntents receipts, ObjectScope scope, String root, ObjectLocation location) {
+        this(receipts, scope, root, location, null);
+    }
+
+    ScalarObjectFiles(
+            ScalarArtifactIntents receipts,
+            ObjectScope scope,
+            String root,
+            ObjectLocation location,
+            java.util.function.Supplier<java.time.Duration> remaining) {
+        this.remaining = remaining;
         this.receipts = receipts;
         this.scope = scope;
         this.root = root;
@@ -71,7 +83,17 @@ final class ScalarObjectFiles implements FileSystemAccessor {
                     throw new SecurityException("Scalar artifact reservation differs from its original route");
                 }
                 receipts.claimScalarObject(scope, path, target, sha);
-                var version = accessor.putReservedRevision(location, key, bytes, size, "application/octet-stream");
+                var version =
+                        remaining == null
+                                ? accessor.putReservedRevision(
+                                        location, key, bytes, size, "application/octet-stream")
+                                : accessor.putReservedRevision(
+                                        location,
+                                        key,
+                                        bytes,
+                                        size,
+                                        "application/octet-stream",
+                                        remaining.get());
                 if (!target.acknowledged(version.versionId()).equals(version)) {
                     throw new IOException("Scalar index PUT acknowledged a different target");
                 }
@@ -86,6 +108,27 @@ final class ScalarObjectFiles implements FileSystemAccessor {
 
     private void verify(ObjectStoreAccessor accessor, ObjectReceipt receipt) throws IOException {
         var version = receipt.object();
+        if (remaining != null) {
+            var cancellation =
+                    org.pangrova.common.concurrency.ManagedExecutorFactory
+                            .newSingleThreadScheduledExecutor("scalar-object-readback");
+            try {
+                org.pangrova.filesystem.api.object.ExactObjectRangeTransfer
+                        .readVerifiedReservedWhole(
+                                accessor,
+                                location,
+                                version,
+                                receipt.sha256(),
+                                50L * 1024 * 1024,
+                                size -> remaining.get(),
+                                remaining,
+                                cancellation,
+                                () -> remaining.get());
+            } finally {
+                cancellation.shutdownNow();
+            }
+            return;
+        }
         accessor.statReservedRevision(location, version);
         var digest = Sha256Digests.sha256();
         try (var bytes = new DigestInputStream(

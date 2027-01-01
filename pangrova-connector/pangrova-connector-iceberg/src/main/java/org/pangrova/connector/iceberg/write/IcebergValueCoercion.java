@@ -8,8 +8,6 @@ import org.apache.iceberg.types.Types;
 import org.pangrova.connector.api.write.ExactValueCoercion;
 import org.pangrova.protocol.function.declaration.FunctionBindingDeclarations;
 
-import java.math.BigDecimal;
-import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -63,34 +61,8 @@ final class IcebergValueCoercion {
         };
     }
 
-    /**
-     * Rescales a BigDecimal to the exact column scale. Iceberg's decimal
-     * writer rejects values whose scale differs from the column type
-     * ("Cannot write value as decimal(p,s), wrong scale"), so SQL literals
-     * like 129.99 (scale 2) must be widened losslessly to e.g. scale 18.
-     * Values that would require rounding are passed through unchanged and
-     * fail loud in the writer — silent precision loss is never acceptable.
-     */
     private static Object coerceDecimal(Object value, Types.DecimalType type, String column) {
-        if (value instanceof Float || value instanceof Double) {
-            return ExactValueCoercion.binaryToDecimal((Number) value, type.precision(), type.scale(), column);
-        }
-        // An exact integral source can be represented in the SDK decimal domain
-        // without rewriting its value.
-        if (value instanceof BigInteger integer) {
-            value = new BigDecimal(integer);
-        } else if (value instanceof Byte || value instanceof Short
-                || value instanceof Integer || value instanceof Long) {
-            value = BigDecimal.valueOf(((Number) value).longValue());
-        }
-        if (value instanceof BigDecimal bd && bd.scale() != type.scale()) {
-            try {
-                return bd.setScale(type.scale());
-            } catch (ArithmeticException lossy) {
-                return bd;
-            }
-        }
-        return value;
+        return IcebergFixedPointDecimal.require(value, type.precision(), type.scale(), column);
     }
 
     private static Object coerceToString(Object value) {

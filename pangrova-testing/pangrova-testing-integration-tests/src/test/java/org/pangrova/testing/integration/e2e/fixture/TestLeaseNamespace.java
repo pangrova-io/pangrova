@@ -1,10 +1,8 @@
 package org.pangrova.testing.integration.e2e.fixture;
 
-import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.coordination.api.lease.LeaseEntry;
 
-import javax.sql.DataSource;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
@@ -14,10 +12,6 @@ import java.util.UUID;
 public final class TestLeaseNamespace {
 
     private final String prefix = "e2e-" + UUID.randomUUID() + ":";
-
-    public DistributedLease jdbc(DataSource dataSource) {
-        return wrap(new JdbcDistributedLease(dataSource));
-    }
 
     public DistributedLease wrap(DistributedLease delegate) {
         Objects.requireNonNull(delegate, "delegate must not be null");

@@ -20,6 +20,23 @@ class NativeIndexManifestDigestTest {
             "fixture-native-format", 1, 2, SHA, "fixture-writer");
 
     @Test
+    void issuedVectorRosterMatchesTheIndependentMetaPublicationCheck() {
+        String artifact="10000000-0000-4000-8000-000000000001";
+        String job="index-build:tenant-"+org.pangrova.common.crypto.Sha256Digests.sha256Hex("tenant").substring(0,32)
+                +":"+artifact+":generation:1:attempt:"+"0b".repeat(32);
+        var identity=new NativeIndexManifestDigest.Identity("tenant",artifact,"VECTOR_INDEX","1","lake.db.t","42","BUILD","01".repeat(32),
+                "FORBID","pangrova.hnsw.segment",1,2,"02".repeat(32),"fixed-worker");
+        var members=new java.util.ArrayList<NativeIndexManifestDigest.Member>();
+        var roles=List.of("HNSW_GRAPH","RAW_VECTORS","ROW_LOCATORS");
+        for(int i=0;i<roles.size();i++){
+            String key="output/attempt-"+org.pangrova.common.crypto.Sha256Digests.sha256Hex(job+":map:0:13")+"/object-"+i;
+            members.add(new NativeIndexManifestDigest.Member("id-"+i,"s3://test-bucket/"+key,roles.get(i),"split-A",i,"SOURCE_OBJECT",
+                    8,3,"03".repeat(32),"","v"+i,Optional.of(new ExactObjectRevision(StorageType.S3,"04".repeat(32),key,"v"+i,8))));
+        }
+        assertThat(NativeIndexManifestDigest.compute(identity,members)).isEqualTo("8b54595fd49cec28d0446eca66c54626bc7c4aeb5fcbb59aa9bddea5a7503808");
+    }
+
+    @Test
     void unversionedAndEmptyPublicationDigestsKeepTheirExistingBytesAndOrder() {
         assertThat(digest(List.of()))
                 .isEqualTo("968b942fa47b5716b543b21553f51796873115deabbaf0f5cd36e49dc46e3797");

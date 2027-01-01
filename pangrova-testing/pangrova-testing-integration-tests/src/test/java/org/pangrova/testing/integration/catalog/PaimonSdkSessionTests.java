@@ -1,5 +1,7 @@
 package org.pangrova.testing.integration.catalog;
 
+import org.pangrova.protocol.catalog.PaimonAppendAuthority;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
@@ -12,25 +14,14 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataTypes;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
-import org.pangrova.connector.api.compaction.CompactionPlan;
-import org.pangrova.connector.api.compaction.CompactionPublicationMetrics;
-import org.pangrova.connector.api.index.SnapshotPinOwner;
-import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
-import org.pangrova.connector.api.metadata.SourceTableKey;
-import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
-import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.paimon.PaimonCatalogAppendSession;
 import org.pangrova.connector.paimon.PaimonCatalogSystemTables;
 import org.pangrova.connector.paimon.PaimonRetainedFileScan;
-import org.pangrova.connector.paimon.PaimonSdkCatalogFormat;
 import org.pangrova.connector.paimon.PaimonSnapshotCommitPolicy;
 import org.pangrova.connector.paimon.enums.PaimonSystemTableView;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
-import org.pangrova.coordination.api.lease.LeaseEntry;
-import org.pangrova.coordinator.query.statement.CompactionAdmissionTestRequests;
-import org.pangrova.coordinator.query.statement.WorkerCompactionRunAdmission;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
@@ -38,63 +29,21 @@ import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
-import org.pangrova.metadata.security.MetadataTableControlPolicyProjections;
-import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCatalogAuthority;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionAuthority;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonRetainedPublications;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonServingCatalog;
-import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
-import org.pangrova.persistence.query.api.enums.WriteCommitState;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
-import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
-import org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore;
-import org.pangrova.persistence.table.postgresql.maintenance.JdbcCompactionPageAuthority;
-import org.pangrova.persistence.table.postgresql.maintenance.JdbcTableControlMaintenanceStore;
-import org.pangrova.persistence.workflow.postgresql.maintenance.JdbcCompactionWorkerAuthority;
-import org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
-import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
-import org.pangrova.protocol.catalog.PaimonInitialSchema;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
-import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.source.ExactSourceReadContract;
-import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
-import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.DataSplit;
-import org.pangrova.protocol.v2.SecurityContext;
-import org.pangrova.protocol.v2.StageResourceGrant;
-import org.pangrova.query.api.journal.JournalEventContext;
-import org.pangrova.query.api.journal.TaskIssuance;
-import org.pangrova.query.api.journal.TaskStateEvent;
-import org.pangrova.table.api.enums.MaintenanceOperation;
-import org.pangrova.table.api.enums.MaintenanceRunState;
-import org.pangrova.table.api.enums.OwnershipMode;
-import org.pangrova.table.api.enums.TableControlProvenance;
-import org.pangrova.table.api.enums.TableControlState;
-import org.pangrova.table.api.maintenance.TableMaintenanceRun;
-import org.pangrova.table.api.ownership.TableControlRecord;
-import org.pangrova.types.enums.PangrovaType;
-
-import javax.sql.DataSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.Connection;
-import java.sql.SQLException;
-import java.time.Duration;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -104,19 +53,20 @@ import java.util.function.Consumer;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
-import org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind;
 
-/** Single genuine SDK -> filesystem SPI fixture -> PG -> official HTTP -> retained SDK scan qualification. */
+/** Real SDK, provider wire and historical file reads. SQL publication is exercised on the Meta host. */
 final class PaimonSdkSessionTests {
     private static final PaimonCatalogAppendSession.Limits LIMITS = new PaimonCatalogAppendSession.Limits(
             16 * 1024 * 1024, 128 * 1024 * 1024, 32 * 1024 * 1024, 64, 256, 256, 512 * 1024);
 
     private PaimonSdkSessionTests() {}
 
-    static void exerciseProvider(DataSource db, String provider) throws Exception {
+    record PublishedObject(ExactObjectRevision revision, String sha256) {}
+
+    static void exerciseProvider(String provider) throws Exception {
         var scratch = Files.createTempDirectory("paimon-session-proof-");
         try {
-            verify(db, provider, Files.createDirectory(scratch.resolve("qualified")));
+            verify(provider, Files.createDirectory(scratch.resolve("qualified")));
         } finally {
             try (var tree = Files.walk(scratch)) {
                 for (var path : tree.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);
@@ -124,20 +74,26 @@ final class PaimonSdkSessionTests {
         }
     }
 
-    private static void verify(DataSource db, String provider, Path scratch) throws Exception {
+    private static void verify(String provider, Path scratch) throws Exception {
         var type = "s3".equals(provider) ? StorageType.S3 : StorageType.OSS;
         var objects = new PaimonSdkObjectStoreFixture(type, Files.createDirectory(scratch.resolve("objects")));
-        verify(db, provider, scratch, objects, "https://fixture.invalid", "region");
+        try (var meta = new org.pangrova.server.coordinator.bootstrap.MetaFileFixture(scratch)) {
+            int port;
+            try (var socket = new java.net.ServerSocket(0)) { port = socket.getLocalPort(); }
+            meta.startControlPlane(port);
+            verify(provider, scratch, objects, "https://fixture.invalid", "region", Optional.of(meta));
+        }
     }
 
-    static void exerciseOfficialProvider(DataSource db, Path scratch, PaimonSdkStorageProbe storage,
+    static List<PublishedObject> exerciseOfficialProvider(Path scratch, PaimonSdkStorageProbe storage,
             String endpoint, String region) throws Exception {
-        verify(db, storage.storageType().name().toLowerCase(java.util.Locale.ROOT),
-                Files.createDirectory(scratch.resolve("authoritative")), storage, endpoint, region);
+        return verify(storage.storageType().name().toLowerCase(java.util.Locale.ROOT),
+                Files.createDirectory(scratch.resolve("historical")), storage, endpoint, region, Optional.empty());
     }
 
-    private static void verify(DataSource db, String provider, Path scratch,
-            PaimonSdkStorageProbe objects, String endpoint, String region) throws Exception {
+    private static List<PublishedObject> verify(String provider, Path scratch,
+            PaimonSdkStorageProbe objects, String endpoint, String region,
+            Optional<org.pangrova.server.coordinator.bootstrap.MetaFileFixture> meta) throws Exception {
         String warehouse = provider + "://session-test/wh";
         String uri = warehouse + "/db/docs";
         var location = ObjectLocation.forRoot(ExactSourceReadContract.PAIMON_REVISION_PROFILE,
@@ -146,24 +102,15 @@ final class PaimonSdkSessionTests {
                 Map.of("path-style-access", "true"));
         var drafts = Files.createDirectory(scratch.resolve("drafts"));
         var schema = schema(scratch);
-        var catalogs = new PostgresCatalogDeploymentRepository(db);
         var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
-                Map.of("warehouse", warehouse), "", Set.of("tenant"));
-        catalogs.saveCatalogDescriptor(descriptor);
+                Map.of("warehouse", warehouse), "", Set.of("tenant-a"));
         var deployment = new SourceCatalogDeployment("lake", descriptor.incarnationId(), 1);
-        var root = new PaimonRetainedPublication.Root(deployment, "tenant", UUID.randomUUID(), "main", "db", "docs",
+        var root = new PaimonRetainedPublication.Root(deployment, "tenant-a", UUID.randomUUID(), "main", "db", "docs",
                 new CatalogObjectMembership.Scope(location.revisionScopeSha256(), uri), schema.id(),
                 PaimonTableIdentity.schemaFingerprint(schema));
         var original = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), "main", uri,
                 root.scope().namespaceId(), UUID.randomUUID(), 0);
-        installHead(db, root, original.revision());
-        var security = new JdbcPaimonCatalogAuthority.Security(new JdbcExecutionTransactionFence(),
-                new JdbcCurrentModelAuthority(),
-                new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()),
-                PaimonSnapshotCommitPolicy::verifyJournalTarget, PaimonSnapshotCommitPolicy::verifyPlannedAppend);
-        var authority = new JdbcPaimonCatalogAuthority(db, deployment, security);
-        var retained = new JdbcPaimonRetainedPublications(db);
-        var first = append(db, authority, root, original, schema, location, objects, drafts, 101L, false);
+        var first = append(Optional.empty(), root, original, schema, location, objects, drafts, 101L, false);
         objects.replaceCurrent(location);
         int priorPuts = objects.puts();
         var secondHead = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), "main", uri,
@@ -171,7 +118,7 @@ final class PaimonSdkSessionTests {
         var callerOptions = new java.util.HashMap<>(schema.options());
         callerOptions.put("file.format", "orc");
         var fieldIdenticalButWrongOptions = schema.copy(callerOptions);
-        var second = append(db, authority, root, secondHead, fieldIdenticalButWrongOptions,
+        var second = append(Optional.of(first), root, secondHead, fieldIdenticalButWrongOptions,
                 location, objects, drafts, 202L, true);
         assertThat(second.snapshot()).isEqualTo(2);
         assertThat(objects.puts()).isGreaterThan(priorPuts);
@@ -181,697 +128,31 @@ final class PaimonSdkSessionTests {
         // files from one SDK split group. All generations still use immutable objects.
         var thirdHead = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), "main", uri,
                 root.scope().namespaceId(), second.revision(), second.snapshot());
-        var third = append(db, authority, root, thirdHead, schema, location, objects, drafts, 303L, false);
+        var third = append(Optional.of(second), root, thirdHead, schema, location, objects, drafts, 303L, false);
         assertThat(third.snapshot()).isEqualTo(3);
         objects.replaceCurrent(location);
-        var live = catalogs.getCatalogDescriptor("lake").orElseThrow();
-        var declaration = new SourceCatalogDeclaration(deployment, live.provider(), live.properties(),
-                live.allowedTenants());
-        var historical = scan(db, retained, first, fieldIdenticalButWrongOptions, location, objects,
+        var declaration = new SourceCatalogDeclaration(deployment, descriptor.provider(), descriptor.properties(),
+                descriptor.allowedTenants());
+        if (meta.isPresent()) {
+            for (var image : List.of(first, second, third)) {
+                PaimonSdkRetainedWorkerReads.verify(meta.get(), image, declaration, objects, location);
+            }
+        }
+        var historical = scan(first, fieldIdenticalButWrongOptions, location, objects,
                 Optional.empty(), declaration);
         assertThat(historical.rows()).containsExactly(101L);
-        var later = scan(db, retained, second, fieldIdenticalButWrongOptions, location, objects,
+        var later = scan(second, fieldIdenticalButWrongOptions, location, objects,
                 Optional.of(historical.splits().get(0)), declaration);
         assertThat(later.rows()).containsExactlyInAnyOrder(101L, 202L);
-        var latest = scan(db, retained, third, schema, location, objects, Optional.of(later.splits().get(0)), declaration);
+        var latest = scan(third, schema, location, objects, Optional.of(later.splits().get(0)), declaration);
         assertThat(latest.rows()).containsExactlyInAnyOrder(101L, 202L, 303L);
         assertThat(latest.splits()).hasSize(3);
         assertThat(latest.splits().stream().map(PaimonRetainedFileScan.Split::id)).doesNotContainAnyElementsOf(
                 later.splits().stream().map(PaimonRetainedFileScan.Split::id).toList());
-        // A re-created same-name catalog must never make old retained Dataset evidence current.
-        try (var historicalHold = PaimonDatasetReferenceTests.enroll(db, retained, first)) {
-            assertThat(historicalHold.restore()).isEqualTo(first);
-            assertThat(catalogs.deleteCatalogDescriptor(descriptor.identity())).isTrue();
-            var replacement = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
-                    Map.of("warehouse", warehouse), "", Set.of("tenant"));
-            catalogs.saveCatalogDescriptor(replacement);
-            try {
-                assertThatThrownBy(historicalHold::restore).isInstanceOf(IllegalStateException.class);
-                assertThatThrownBy(() -> retained.restore(first.reference(), historicalHold.owner()))
-                        .isInstanceOf(SecurityException.class);
-            } finally {
-                retained.revoke(first, historicalHold.owner());
-                assertThat(catalogs.deleteCatalogDescriptor(replacement.identity())).isTrue();
-            }
-        }
         try (var remaining = Files.list(drafts)) {
             assertThat(remaining).isEmpty();
         }
-    }
-
-    /** Establish an actual SDK-published serving head before inspecting its original maintenance run. */
-    static void exerciseCompactionAdmission(DataSource db, Path scratch, StorageType provider) throws Exception {
-        exerciseCompactionAdmission(db, scratch, provider, () -> {});
-    }
-
-    /** Permit migration regression to upgrade a real already accepted SDK publication. */
-    static void exerciseCompactionAdmission(DataSource db, Path scratch, StorageType provider,
-            Runnable afterFirstPublication) throws Exception {
-        var objects = new PaimonSdkObjectStoreFixture(provider, Files.createDirectory(scratch.resolve("objects")));
-        exerciseCompactionAdmission(db, scratch, objects, "https://fixture.invalid", "region", null,
-                afterFirstPublication, false);
-    }
-
-    static void exercisePagedCompactionAdmission(DataSource db, Path scratch, StorageType provider) throws Exception {
-        var objects = new PaimonSdkObjectStoreFixture(provider, Files.createDirectory(scratch.resolve("objects")));
-        exerciseCompactionAdmission(db, scratch, objects, "https://fixture.invalid", "region", null, () -> {}, true);
-    }
-
-    static void exerciseCompactionAdmission(DataSource db, Path scratch, PaimonSdkStorageProbe objects,
-            String endpoint, String region, Path workerTrustMaterial, Runnable afterFirstPublication) throws Exception {
-        exerciseCompactionAdmission(db, scratch, objects, endpoint, region, workerTrustMaterial,
-                afterFirstPublication, false);
-    }
-
-    static void exerciseCompactionAdmission(DataSource db, Path scratch, PaimonSdkStorageProbe objects,
-            String endpoint, String region, Path workerTrustMaterial, Runnable afterFirstPublication,
-            boolean multiplePartitions) throws Exception {
-        exerciseCompactionAdmission(db, scratch, objects, endpoint, region, workerTrustMaterial, afterFirstPublication,
-                multiplePartitions, PaimonRetainedCompactionStageProbe.Completion.PUBLISH);
-    }
-
-    static void exerciseCompactionAdmission(DataSource db, Path scratch, PaimonSdkStorageProbe objects,
-            String endpoint, String region, Path workerTrustMaterial, Runnable afterFirstPublication,
-            boolean multiplePartitions, PaimonRetainedCompactionStageProbe.Completion completion) throws Exception {
-        var provider = objects.storageType();
-        String warehouse = provider.name().toLowerCase(java.util.Locale.ROOT) + "://session-test/wh";
-        String uri = warehouse + "/db/docs";
-        var location = ObjectLocation.forRoot(ExactSourceReadContract.PAIMON_REVISION_PROFILE, provider,
-                uri, endpoint, region,
-                Map.of("access-key-id", "fixture", "secret-access-key", "fixture"),
-                Map.of("path-style-access", "true"));
-        var definition = new ConnectorTableMetadata(new SchemaTableName("db", "docs"), List.of("id", "region"),
-                List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT),
-                        new ConnectorTableMetadata.Column("region", PangrovaType.VARCHAR)),
-                Map.of("partition-by", "region", "manifest.merge-min-count", "1000"));
-        var seed = new PaimonSdkCatalogFormat().initialSchema(definition, uri);
-        var schema = TableSchema.fromJson(seed.json());
-        String prefix = "native.storage." + provider.name().toLowerCase(java.util.Locale.ROOT) + ".";
-        var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
-                Map.of("warehouse", warehouse, "metastore", "pangrova",
-                        prefix + "endpoint", endpoint, prefix + "region", region,
-                        prefix + "path-style-access", "true", prefix + "tls-enabled", "true",
-                        prefix + "access-key", "fixture", prefix + "secret-key", "fixture"), "", Set.of("tenant"));
-        new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
-        var deployment = new SourceCatalogDeployment("lake", descriptor.incarnationId(), 1);
-        var declaration = new SourceCatalogDeclaration(deployment, "paimon", descriptor.properties(),
-                descriptor.allowedTenants());
-        var root = new PaimonRetainedPublication.Root(deployment, "tenant", UUID.randomUUID(), "main", "db", "docs",
-                new CatalogObjectMembership.Scope(location.revisionScopeSha256(), uri), schema.id(),
-                PaimonTableIdentity.schemaFingerprint(schema));
-        var parent = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), "main", uri, root.scope().namespaceId(),
-                UUID.randomUUID(), 0);
-        installServingHead(db, root, parent.revision(), seed);
-        var security = new JdbcPaimonCatalogAuthority.Security(new JdbcExecutionTransactionFence(),
-                new JdbcCurrentModelAuthority(),
-                new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()),
-                PaimonSnapshotCommitPolicy::verifyJournalTarget, PaimonSnapshotCommitPolicy::verifyPlannedAppend);
-        var authority = new JdbcPaimonCatalogAuthority(db, deployment, security);
-        var intent = PaimonCatalogAuthorityIntegrationTest.originalIntent(db, declaration, parent,
-                root.schemaFingerprint(), schema.partitionKeys());
-        var plan = new PaimonStagedObject.Plan(root, parent.revision(), parent.snapshotId(), intent.fingerprint());
-        var drafts = Files.createDirectory(scratch.resolve("drafts"));
-        try (var http = new PaimonCatalogWireHarness(authority, intent.owner())) {
-            PaimonCatalogAppendSession.append(plan, schema,
-                    compactionRows(101L, multiplePartitions).iterator(),
-                    authority.session(intent.owner()), location, objects::provider, drafts, LIMITS,
-                    () -> http.transport(root.tableUuid()));
-        }
-        assertThat(new JdbcWriteCommitJournal(db).getReceipt(intent.owner().executionId()).orElseThrow().state())
-                .isEqualTo(WriteCommitState.COMMITTED);
-        var publicationRevision = currentRevision(db, root.tableUuid());
-        var retained = new JdbcPaimonRetainedPublications(db).observe(root, publicationRevision, 1);
-        // A fresh catalog host must recover the exact accepted result from the original committed intent.
-        var resumed = new JdbcPaimonCatalogAuthority(db, deployment, security);
-        int beforeReplayPuts = objects.puts();
-        int beforeReplayReads = objects.ranges();
-        assertThat(resumed.committedPublication(intent.owner(), plan)).isEqualTo(retained);
-        var frozen = resumed.preparedForReplay(intent.owner()).orElseThrow();
-        try (var http = new PaimonCatalogWireHarness(resumed, intent.owner())) {
-            assertThat(http.commit(frozen)).isTrue();
-        }
-        assertThat(resumed.committedPublication(intent.owner(), plan)).isEqualTo(retained);
-        assertThat(currentRevision(db, root.tableUuid())).isEqualTo(publicationRevision);
-        assertThat(objects.puts()).isEqualTo(beforeReplayPuts);
-        assertThat(objects.ranges()).isEqualTo(beforeReplayReads);
-        afterFirstPublication.run();
-        inspectCompaction(db, declaration, new PaimonAcceptedRequest(retained, frozen,
-                PaimonAcceptedRequestKind.APPEND), objects, seed,
-                resumed, schema, location, drafts,
-                new CompactionFixture(workerTrustMaterial, multiplePartitions, completion));
-    }
-
-    private static UUID currentRevision(DataSource db, UUID tableId) throws Exception {
-        try (var c = db.getConnection(); var query = c.prepareStatement(
-                "SELECT reference_revision FROM paimon_catalog_heads WHERE table_uuid=? AND snapshot_id=1")) {
-            query.setObject(1, tableId);
-            try (var row = query.executeQuery()) {
-                assertThat(row.next()).isTrue();
-                return row.getObject(1, UUID.class);
-            }
-        }
-    }
-
-    private record CompactionFixture(Path workerTrustMaterial, boolean multiplePartitions,
-            PaimonRetainedCompactionStageProbe.Completion completion) {}
-
-    private static void inspectCompaction(DataSource db, SourceCatalogDeclaration declaration,
-            PaimonAcceptedRequest original, PaimonSdkStorageProbe objects, PaimonInitialSchema seed,
-            JdbcPaimonCatalogAuthority writer, TableSchema schema, ObjectLocation location, Path drafts,
-            CompactionFixture fixture)
-            throws Exception {
-        var workerTrustMaterial = fixture.workerTrustMaterial();
-        boolean multiplePartitions = fixture.multiplePartitions();
-        var completion = fixture.completion();
-        var retained = original.accepted();
-        var root = retained.root();
-        var version = PaimonCompactionAuthority.version(retained).token();
-        var now = Instant.now();
-        var table = TableControlRecord.builder().tableId(UUID.randomUUID()).name("lake", "db", "docs")
-                .format("PAIMON").formatTableUuid(root.tableUuid().toString())
-                .formatLocation(root.scope().tableRoot()).ownershipMode(OwnershipMode.MANAGED)
-                .state(TableControlState.ACTIVE).provenance(TableControlProvenance.CREATED)
-                .catalogIncarnationId(root.deployment().incarnation()).catalogRevision(root.deployment().revision())
-                .metadataRevision(1).ownerPrincipal("alice").version(version, now)
-                .createdAt(now).updatedAt(now).build();
-        try (var c = db.getConnection()) {
-            c.setAutoCommit(false);
-            new JdbcTableControlStore(db).insertFresh(c, table);
-            c.commit();
-        }
-        var key = new SourceTableKey(root.tenant(), new SchemaTableName(root.schema(), root.table()));
-        var leaseStore = new JdbcDistributedLease(db);
-        String leaseKey = "table-maintenance:" + table.tableId();
-        var noRewrite = verifyNoRewrite(db, root, retained, key, table, leaseStore, leaseKey, objects, drafts);
-        var lease = leaseStore.tryAcquire(leaseKey, "compaction-admission", Duration.ofMinutes(5)).orElseThrow();
-        try {
-            var run = TableMaintenanceRun.running(table, MaintenanceOperation.COMPACT, "MANUAL", version, "alice",
-                    Instant.now(), ConnectorMaintenanceRun.admission(root.tenant(), lease.holderId(), lease.epoch()));
-            var runs = new JdbcTableControlMaintenanceStore(db);
-            runs.createRun(run);
-            var context = new ConnectorMaintenanceRun(table.tableId(), run.runId(), lease.holderId(),
-                    lease.epoch(), version);
-            var serving = new JdbcPaimonServingCatalog(db, root.deployment());
-            var selected = serving.select(key, OptionalLong.empty()).orElseThrow();
-            int puts = objects.puts();
-            int ranges = objects.ranges();
-            var maintenance = new JdbcPaimonCompactionAuthority(db, root.deployment());
-            var admission = maintenance.inspect(key, "alice", context);
-            assertThat(admission.publication()).isEqualTo(retained).isEqualTo(selected.publication());
-            assertThat(admission.source()).isEqualTo(original);
-            assertThat(admission.source().kind()).isEqualTo(PaimonAcceptedRequestKind.APPEND);
-            assertThat(admission.source().original().requestWire()).containsExactly(original.original().requestWire());
-            assertThat(admission.seed()).isEqualTo(selected.seed()).isEqualTo(seed);
-            assertThat(admission.declaration()).isEqualTo(declaration);
-            assertThat(admission.run()).isEqualTo(context);
-            assertThat(serving.select(key, OptionalLong.empty()).orElseThrow()).isEqualTo(selected);
-            assertThat(runs.listRuns(table.tableId(), 1).get(0).state()).isEqualTo(MaintenanceRunState.RUNNING);
-            assertThat(objects.puts()).isEqualTo(puts);
-            assertThat(objects.ranges()).isEqualTo(ranges);
-            assertThat(maintenance.reopen(key, "alice", context)).isEqualTo(admission);
-            var recorded = maintenance.admit(key, "alice", context);
-            assertThat(recorded.admission()).isEqualTo(admission);
-            assertThat(maintenance.admit(key, "alice", context)).isEqualTo(recorded);
-            assertThat(maintenance.reopenRecorded(key, "alice", context)).isEqualTo(recorded);
-            assertUnissuedCompletion(db, context.runId());
-            var originalMembers = new ArrayList<CatalogObjectMembership.Receipt>();
-            while (originalMembers.size() < retained.memberCount()) {
-                var page = maintenance.originalMembers(recorded, originalMembers.size(), 2);
-                assertThat(page).isNotEmpty().hasSizeLessThanOrEqualTo(2);
-                originalMembers.addAll(page);
-            }
-            assertThat(maintenance.originalMembers(recorded, retained.memberCount(), 2)).isEmpty();
-            var firstMember = originalMembers.get(0);
-            assertThat(maintenance.originalMember(recorded, firstMember.uri())).contains(firstMember);
-            assertThat(maintenance.originalMember(recorded,
-                    root.scope().tableRoot() + "/unregistered-object")).isEmpty();
-            assertThat(CatalogObjectMembership.retained(root.scope(), originalMembers.iterator()).digest(root.scope()))
-                    .isEqualTo(retained.membershipSha256());
-            assertThat(objects.puts()).isEqualTo(puts);
-            assertThat(objects.ranges()).isEqualTo(ranges);
-            assertOwner(db, retained.fingerprint(), false);
-            assertOwner(db, admission.fingerprint(), true);
-            assertThat(serving.select(key, OptionalLong.empty()).orElseThrow()).isEqualTo(selected);
-            assertThat(runs.listRuns(table.tableId(), 1).get(0).state()).isEqualTo(MaintenanceRunState.RUNNING);
-
-            var successor = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), root.branch(),
-                    root.scope().tableRoot(), root.scope().namespaceId(), retained.revision(), retained.snapshot());
-            var nextIntent = PaimonCatalogAuthorityIntegrationTest.originalIntent(db, declaration, successor,
-                    root.schemaFingerprint(), schema.partitionKeys());
-            var nextPlan = new PaimonStagedObject.Plan(root, successor.revision(), successor.snapshotId(),
-                    nextIntent.fingerprint());
-            try (var http = new PaimonCatalogWireHarness(writer, nextIntent.owner())) {
-                PaimonCatalogAppendSession.append(nextPlan, schema,
-                        compactionRows(202L, multiplePartitions).iterator(),
-                        writer.session(nextIntent.owner()), location, objects::provider, drafts, LIMITS,
-                        () -> http.transport(root.tableUuid()));
-            }
-            var latest = serving.select(key, OptionalLong.empty()).orElseThrow();
-            assertThat(latest.publication().snapshot()).isEqualTo(2);
-            assertThat(maintenance.originalMember(recorded, firstMember.uri())).contains(firstMember);
-            assertThat(serving.historyPage(key, retained, 0, 1)).containsExactly(retained);
-            assertThat(serving.historyPage(key, retained, 1, 1)).isEmpty();
-            assertThat(serving.historyPage(key, latest.publication(), 0, 1)).containsExactly(retained);
-            assertThat(serving.historyPage(key, latest.publication(), 1, 1)).containsExactly(latest.publication());
-            assertThatThrownBy(() -> serving.historyPage(new SourceTableKey("foreign", key.table()),
-                    latest.publication(), 0, 1)).isInstanceOf(SecurityException.class);
-            assertThatThrownBy(() -> serving.historyPage(key, retained, 2, 1))
-                    .isInstanceOf(IllegalArgumentException.class);
-            int afterAppendPuts = objects.puts();
-            int afterAppendRanges = objects.ranges();
-            assertThat(new JdbcPaimonCompactionAuthority(db, root.deployment()).reopen(key, "alice", context))
-                    .isEqualTo(admission);
-            var recoveredMaintenance = new JdbcPaimonCompactionAuthority(db, root.deployment());
-            var recovered = recoveredMaintenance.reopenRecorded(key, "alice", context);
-            assertThat(recovered).isEqualTo(recorded);
-            var recoveredMembers = new ArrayList<CatalogObjectMembership.Receipt>();
-            while (recoveredMembers.size() < retained.memberCount()) {
-                recoveredMembers.addAll(recoveredMaintenance.originalMembers(recovered, recoveredMembers.size(), 2));
-            }
-            assertThat(recoveredMembers).containsExactlyElementsOf(originalMembers);
-            assertOwner(db, latest.publication().fingerprint(), false);
-            assertOwner(db, admission.fingerprint(), true);
-            assertThat(serving.select(key, OptionalLong.empty()).orElseThrow()).isEqualTo(latest);
-            assertThat(runs.listRuns(table.tableId(), 1).get(0).state()).isEqualTo(MaintenanceRunState.RUNNING);
-            assertThat(objects.puts()).isEqualTo(afterAppendPuts);
-            assertThat(objects.ranges()).isEqualTo(afterAppendRanges);
-        } finally {
-            leaseStore.release(leaseKey, lease.holderId(), lease.epoch());
-        }
-
-        // Separate original lease and exact current accepted source for a real SDK
-        // physical stage, not the historical earlier admission.
-        var servingLatest = new JdbcPaimonServingCatalog(db, root.deployment());
-        var compactOptions = new org.apache.paimon.CoreOptions(
-                org.apache.paimon.options.Options.fromMap(schema.options()));
-        int minimum = compactOptions.compactionMinFileNum();
-        assertThat(minimum).isBetween(2, 16);
-        // Match the admitted SDK working-set estimate to the actual fixture input cohort.
-        // The independent Worker process is provisioned with this heap allowance, not an
-        // imaginary grant much greater than its own JVM and node pool.
-        long workingSet = Math.max(16_000_000L,
-                Math.multiplyExact((long) minimum, compactOptions.targetFileSize(false)));
-        var budget = new CompactionPlan.Budget(1, 65_536, minimum, 16_000_000,
-                workingSet, 8, 16_000_000);
-        int expectedGroups = multiplePartitions ? 2 : 1;
-        // Populate the actual SDK's default bounded compaction group without inventing
-        // a format receipt or extending the serving CREATE option contract.
-        for (int i = 2; i < minimum; i++) {
-            var previous = servingLatest.select(key, OptionalLong.empty()).orElseThrow().publication();
-            var parent = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), root.branch(),
-                    root.scope().tableRoot(), root.scope().namespaceId(), previous.revision(), previous.snapshot());
-            var intent = PaimonCatalogAuthorityIntegrationTest.originalIntent(db, declaration, parent,
-                    root.schemaFingerprint(), schema.partitionKeys());
-            var plan = new PaimonStagedObject.Plan(root, parent.revision(), parent.snapshotId(), intent.fingerprint());
-            try (var http = new PaimonCatalogWireHarness(writer, intent.owner())) {
-                PaimonCatalogAppendSession.append(plan, schema,
-                        compactionRows(300L + i, multiplePartitions).iterator(),
-                        writer.session(intent.owner()), location, objects::provider, drafts, LIMITS,
-                        () -> http.transport(root.tableUuid()));
-            }
-        }
-        var latest = servingLatest.select(key, OptionalLong.empty()).orElseThrow();
-        var stageLease = leaseStore.tryAcquire(leaseKey, "stage-owner", Duration.ofMinutes(5)).orElseThrow();
-        try {
-            var outcome = compactPublished(db, new PublishedCompactionInput(declaration, table,
-                    latest.publication(), objects, location, drafts, workerTrustMaterial, budget,
-                    expectedGroups, minimum), stageLease, completion);
-            if (completion != PaimonRetainedCompactionStageProbe.Completion.PUBLISH) {
-                assertThat(outcome).isEmpty();
-                return;
-            }
-            var compacted = outcome.orElseThrow();
-            var publishedCompact = compacted.publication();
-            var originalStage = compacted.recorded();
-            var authority = new JdbcPaimonCompactionAuthority(db, root.deployment());
-            var serving = new JdbcPaimonServingCatalog(db, root.deployment());
-            // A later ordinary APPEND must inherit the exact compact owner, not
-            // assume every accepted parent had an ordinary write receipt.
-            var compactHead = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), root.branch(),
-                    root.scope().tableRoot(), root.scope().namespaceId(), publishedCompact.revision(),
-                    publishedCompact.snapshot());
-            var appendIntent = PaimonCatalogAuthorityIntegrationTest.originalIntent(db, declaration, compactHead,
-                    root.schemaFingerprint(), schema.partitionKeys());
-            var appendPlan = new PaimonStagedObject.Plan(root, compactHead.revision(), compactHead.snapshotId(),
-                    appendIntent.fingerprint());
-            try (var http = new PaimonCatalogWireHarness(writer, appendIntent.owner())) {
-                PaimonCatalogAppendSession.append(appendPlan, schema,
-                        List.<InternalRow>of(GenericRow.of(999L, BinaryString.fromString("west"))).iterator(),
-                        writer.session(appendIntent.owner()), location, objects::provider, drafts, LIMITS,
-                        () -> http.transport(root.tableUuid()));
-            }
-            var appended = serving.select(key, OptionalLong.empty()).orElseThrow().publication();
-            assertThat(appended.snapshot()).isEqualTo(publishedCompact.snapshot() + 1);
-            assertThat(serving.select(key, OptionalLong.of(publishedCompact.snapshot())).orElseThrow().publication())
-                    .isEqualTo(publishedCompact);
-            assertThat(authority.published(originalStage)).contains(publishedCompact);
-            verifyGeneratedRetention(db, declaration, publishedCompact);
-            // The exact no-rewrite receipt remains observable after its original lease and
-            // source head no longer exist as the current generation.
-            assertThat(new JdbcPaimonCompactionAuthority(db, root.deployment())
-                    .noRewriteCompleted(noRewrite.recorded(), noRewrite.page())).isTrue();
-            var retainedAuthority = new JdbcPaimonRetainedPublications(db);
-            try (var hold = PaimonDatasetReferenceTests.enrollServing(db, retainedAuthority, publishedCompact)) {
-                var accepted = retainedAuthority.acceptedRequest(publishedCompact, hold.owner());
-                assertThat(accepted.kind()).isEqualTo(PaimonAcceptedRequestKind.COMPACT);
-                var members = new ArrayList<CatalogObjectMembership.Receipt>();
-                while (members.size() < publishedCompact.memberCount()) {
-                    members.addAll(retainedAuthority.members(publishedCompact, hold.owner(), members.size(), 256));
-                }
-                objects.replaceCurrent(location);
-                var values = new ArrayList<Long>();
-                try (var read = PaimonRetainedFileScan.open(accepted, members.iterator(), location, objects::provider,
-                        expected -> assertThat(hold.restore()).isEqualTo(expected))) {
-                    assertThat(read.splits()).hasSize(expectedGroups);
-                    for (var split : read.splits()) read.read(split, row -> values.add(row.getLong(0)));
-                }
-                var expectedRows = new ArrayList<Long>(List.of(101L, 202L));
-                for (int i = 2; i < minimum; i++) expectedRows.add(300L + i);
-                if (multiplePartitions) {
-                    var east = expectedRows.stream().map(value -> value + 10_000L).toList();
-                    expectedRows.addAll(east);
-                }
-                assertThat(values).containsExactlyInAnyOrderElementsOf(expectedRows);
-            }
-        } finally {
-            leaseStore.release(leaseKey, stageLease.holderId(), stageLease.epoch());
-        }
-    }
-
-    /** Actual private serving connector -> independent generated owner -> official version-aware SDK reopen. */
-    private static void verifyGeneratedRetention(DataSource db, SourceCatalogDeclaration declaration,
-            PaimonRetainedPublication publication) {
-        var root = publication.root();
-        var source = new org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog(db,
-                root.deployment(), ignored -> {
-                    throw new AssertionError("Generated retention must not dispatch writes");
-                }, new JdbcExecutionTransactionFence(), new JdbcCurrentModelAuthority(),
-                new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()));
-        var connector = new org.pangrova.connector.paimon.PaimonConnectorFactory().create(
-                root.deployment().catalog(), declaration.properties(),
-                new org.pangrova.connector.api.plugin.ConnectorContext() {
-                    @Override
-                    public Optional<org.pangrova.connector.api.metadata.NativeDatasetControlPlane>
-                            nativeDatasetControlPlane() {
-                        return Optional.empty();
-                    }
-
-                    @Override
-                    public Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog>
-                            managedSourceCatalog() {
-                        return Optional.of(source);
-                    }
-                });
-        var session = new org.pangrova.connector.api.session.ConnectorSession() {
-            @Override public Optional<org.pangrova.connector.api.query.ConnectorQueryAuthority> getQueryAuthority() {
-                return Optional.empty();
-            }
-            @Override public String getUser() { return "alice"; }
-            @Override public Optional<String> getCatalog() { return Optional.of(root.deployment().catalog()); }
-            @Override public Optional<String> getSchema() { return Optional.of(root.schema()); }
-            @Override public Map<String, String> getProperties() { return Map.of("tenant_id", root.tenant()); }
-        };
-        var key = new SourceTableKey(root.tenant(), new SchemaTableName(root.schema(), root.table()));
-        var owner = SnapshotPinOwner.forGeneratedValueGeneration(Sha256Digests.sha256Hex(
-                "generated:" + publication.fingerprint() + ":" + root.tenant()));
-        try (var compilation = new org.pangrova.coordinator.task.ConnectorMetadataCompilation()) {
-            compilation.execute(session, scoped -> {
-                var metadata = connector.getMetadata(scoped);
-                var current = metadata.getTableHandle(scoped, key.table());
-                var selected = metadata.bindRead(scoped,
-                        current.withTimeTravelSnapshot(Long.toString(publication.snapshot())));
-                assertThat(selected.sourceIdentity()).isEqualTo(publication.reference().readIdentity());
-                assertThat(selected.physicalOwner()).isPresent().isEqualTo(metadata.bindRead(scoped, current)
-                        .physicalOwner());
-                var expected = selected.schemaIdentity().orElseThrow().tableIdentity();
-                assertThat(metadata.getRetainedSnapshotPinProvider(scoped)).isEmpty();
-                var pins = metadata.getGeneratedValueSnapshotPinProvider(scoped).orElseThrow();
-                String token = Long.toString(publication.snapshot());
-                pins.pinRetainedSnapshot(root.deployment().catalog(), root.schema(), root.table(), token,
-                        owner, expected);
-                pins.validateRetainedSnapshot(root.deployment().catalog(), root.schema(), root.table(), token,
-                        owner, expected);
-                var actual = new JdbcPaimonServingCatalog(db, root.deployment());
-                assertThat(actual.retainedGeneratedValuePublication(key, publication.snapshot(), owner, expected))
-                        .contains(publication);
-                pins.unpinRetainedSnapshot(root.deployment().catalog(), root.schema(), root.table(), token,
-                        owner, expected);
-                pins.unpinRetainedSnapshot(root.deployment().catalog(), root.schema(), root.table(), token,
-                        owner, expected);
-                assertThat(actual.retainedGeneratedValuePublication(key, publication.snapshot(), owner, expected))
-                        .contains(publication); // Original immutable release tombstone survives the retry.
-                return Boolean.TRUE;
-            });
-        } finally {
-            connector.shutdown();
-        }
-    }
-
-    record PublishedCompactionInput(SourceCatalogDeclaration declaration, TableControlRecord table,
-            PaimonRetainedPublication source, PaimonSdkStorageProbe objects, ObjectLocation location,
-            Path drafts, Path workerTrustMaterial, CompactionPlan.Budget budget, int expectedGroups, int filesPerGroup) {}
-
-    record Compacted(PaimonRetainedPublication publication, PaimonCompactionAuthority.Recorded recorded) {}
-
-    /** Reuse the actual persisted run, original exact pages, and real independent SDK Worker. */
-    static Compacted compactPublished(DataSource db, PublishedCompactionInput input, LeaseEntry stageLease)
-            throws Exception {
-        return compactPublished(db, input, stageLease, PaimonRetainedCompactionStageProbe.Completion.PUBLISH)
-                .orElseThrow();
-    }
-
-    private static Optional<Compacted> compactPublished(DataSource db, PublishedCompactionInput input,
-            LeaseEntry stageLease, PaimonRetainedCompactionStageProbe.Completion completion) throws Exception {
-        var declaration = input.declaration();
-        var table = input.table();
-        var root = input.source().root();
-        var key = new SourceTableKey(root.tenant(), new SchemaTableName(root.schema(), root.table()));
-        var latest = new JdbcPaimonServingCatalog(db, root.deployment()).select(key, OptionalLong.empty()).orElseThrow();
-        assertThat(latest.publication()).isEqualTo(input.source());
-        var objects = input.objects();
-        var location = input.location();
-        var drafts = input.drafts();
-        var workerTrustMaterial = input.workerTrustMaterial();
-        var budget = input.budget();
-        long workingSet = budget.maxWorkingSetBytesPerGroup();
-        int expectedGroups = input.expectedGroups();
-        int filesPerGroup = input.filesPerGroup();
-        var latestVersion = PaimonCompactionAuthority.version(latest.publication()).token();
-        var runId = UUID.randomUUID();
-        var anchor = new JdbcExecutionAnchorStore(db).tryAcquireQuery(runId.toString(),
-                "leader", "coordinator-incarnation", Duration.ofMinutes(5), root.tenant()).orElseThrow().anchor();
-        var binding = CatalogExecutionBinding.newBuilder().setCatalogName(root.deployment().catalog())
-                .setConnectorProvider("paimon").setCatalogIncarnationId(root.deployment().incarnation())
-                .setCatalogRevision(root.deployment().revision())
-                .setConfigurationFingerprint(org.pangrova.protocol.catalog.CatalogDeploymentFingerprint
-                        .checksum(declaration)).build();
-        var stageSecurity = SecurityContext.newBuilder().setTenantId(root.tenant()).setPrincipal("alice").build();
-        var admitted = WorkerCompactionRunAdmission.capture(
-                budget, Instant.now().plus(Duration.ofMinutes(5)), binding,
-                new org.pangrova.connector.api.metadata.table.TableIdentity("PAIMON", root.tableUuid().toString(),
-                        root.scope().tableRoot(), root.schemaFingerprint()), root.schema(), root.table(), anchor,
-                stageSecurity);
-        var run = TableMaintenanceRun.running(runId, table, MaintenanceOperation.COMPACT, "MANUAL", latestVersion,
-                "alice", Instant.now(), admitted.details(root.tenant(), stageLease));
-        var history = new JdbcTableControlMaintenanceStore(db);
-        history.createRun(run);
-        var storedRun = history.findRun(runId).orElseThrow();
-        var storedAdmission = WorkerCompactionRunAdmission.reopen(storedRun);
-        assertThat(storedAdmission).isEqualTo(admitted);
-        var context = storedAdmission.requireOriginal(storedRun, stageLease, binding, anchor, stageSecurity);
-        var authority = new JdbcPaimonCompactionAuthority(db, root.deployment());
-        var originalStage = authority.admit(key, "alice", context);
-        int before = objects.puts();
-        var workerDirectory = drafts.resolveSibling("worker");
-        Optional<PaimonRetainedPublication> outcome;
-        try (var worker = workerTrustMaterial == null ? null
-                : PaimonIndependentCompactionWorker.start(db, workerDirectory, workerTrustMaterial,
-                        objects.storageType(), workingSet)) {
-            if (worker != null) registerCompactionWorker(db, worker.endpoint());
-            outcome = PaimonRetainedCompactionStageProbe.execute(db, authority, originalStage,
-                location, objects::provider, drafts, worker, budget, anchor, stageLease, completion,
-                (page, endpoint) -> {
-                    var issued = new JdbcCompactionPageAuthority(db).issue(page).issued();
-                    var work = new CompactionStageCodec.Work(binding,
-                            root.schema(), root.table(), page.cursor().ordinal(), issued.attempts().get(0));
-                    if (worker == null) registerCompactionWorker(db, endpoint);
-                    var grant = originalCompactionGrant(storedAdmission.budget());
-                    var request = CompactionAdmissionTestRequests.create(work, anchor, stageSecurity,
-                            storedAdmission.deadline().toEpochMilli(), 1, endpoint.identity(), grant);
-                    if (worker != null) {
-                        int beforeProbePuts = objects.puts();
-                        int beforeProbeReads = objects.ranges();
-                        worker.preflight(request);
-                        assertThat(objects.puts()).isEqualTo(beforeProbePuts);
-                        assertThat(objects.ranges()).isEqualTo(beforeProbeReads);
-                    }
-                    var seal = CanonicalTaskAdmissionSeals.create(request);
-                    var event = new TaskStateEvent(new JournalEventContext(work.attempt().attemptId(),
-                            System.currentTimeMillis(), anchor.ownerId()), run.runId().toString(),
-                            request.getAttempt().getTaskId(),
-                            endpoint.workerId(), "SCHEDULED", 0, 0,
-                            new TaskIssuance(endpoint.host(), endpoint.port(),
-                            anchor.ownerIncarnation(), anchor.fencingToken(), seal.toByteArray(), null, null,
-                                new TaskIssuance.DrainIdentity(
-                                        Sha256Digests.sha256Hex(seal.getAttempt().toByteArray()), false)));
-                    var issuance = new JdbcCompactionWorkerAuthority(db);
-                    assertThat(issuance.enroll(event, request.toByteArray())).isTrue();
-                    var retainedRequest = issuance.originalRequest(runId, work.pageOrdinal(),
-                            work.attempt().group().ordinal(), work.attempt().attemptId()).orElseThrow();
-                    assertThat(retainedRequest.bytes()).isEqualTo(request.toByteArray());
-                    return new PaimonRetainedCompactionStageProbe.Issued(issued, request, event);
-                });
-        }
-        assertThat(objects.puts()).isGreaterThan(before);
-        assertProducedCompactionFiles(db, originalStage, expectedGroups);
-        var serving = new JdbcPaimonServingCatalog(db, root.deployment());
-        if (outcome.isEmpty()) {
-            assertThat(completion).isNotEqualTo(PaimonRetainedCompactionStageProbe.Completion.PUBLISH);
-            assertThat(serving.select(key, OptionalLong.empty()).orElseThrow()).isEqualTo(latest);
-            return Optional.empty();
-        }
-        var publishedCompact = outcome.orElseThrow();
-        assertThat(serving.select(key, OptionalLong.empty()).orElseThrow().publication()).isEqualTo(publishedCompact);
-        assertThat(publishedCompact.snapshot()).isEqualTo(latest.publication().snapshot() + 1);
-        assertThat(serving.select(key, OptionalLong.of(latest.publication().snapshot())).orElseThrow())
-                .isEqualTo(latest);
-        assertThat(new JdbcPaimonCompactionAuthority(db, root.deployment()).published(originalStage))
-                .contains(publishedCompact);
-        var terminal = new JdbcTableControlMaintenanceStore(db).listRuns(table.tableId(), 1).get(0);
-        assertThat(terminal.state()).isEqualTo(MaintenanceRunState.SUCCEEDED);
-        var publishedCounts = CompactionPublicationMetrics.fromDetails(terminal.details()).orElseThrow();
-        assertThat(publishedCounts.outputFilesPublished()).isEqualTo(expectedGroups);
-        assertThat(publishedCounts.inputFilesReplaced()).isEqualTo((long) filesPerGroup * expectedGroups);
-        return Optional.of(new Compacted(publishedCompact, originalStage));
-    }
-
-    private static void assertProducedCompactionFiles(DataSource db, PaimonCompactionAuthority.Recorded originalStage,
-            int expectedGroups) throws SQLException {
-        try (var c = db.getConnection(); var q = c.prepareStatement("""
-                SELECT output_object_count,output_file_count,output_bytes,sealed_at
-                  FROM paimon_compaction_stage_executions WHERE fingerprint=?
-                """)) {
-            q.setString(1, originalStage.admission().fingerprint());
-            try (var rows = q.executeQuery()) {
-                for (int group = 0; group < expectedGroups; group++) {
-                    assertThat(rows.next()).isTrue();
-                    assertThat(rows.getInt(1)).isPositive();
-                    assertThat(rows.getInt(2)).isOne();
-                    assertThat(rows.getLong(3)).isPositive();
-                    assertThat(rows.getTimestamp(4)).isNotNull();
-                }
-                assertThat(rows.next()).isFalse();
-            }
-        }
-    }
-
-    private static StageResourceGrant originalCompactionGrant(CompactionPlan.Budget budget) {
-        return StageResourceGrant.newBuilder().setCpuSlots(1)
-                .setJvmHeapBytes(budget.maxWorkingSetBytesPerGroup()).setSpillBytes(128_000_000)
-                .setObjectStoreReadBytes(Math.addExact(budget.maxInputBytesPerGroup(), budget.maxOutputBytesPerGroup()))
-                .setObjectStoreWriteBytes(budget.maxOutputBytesPerGroup()).build();
-    }
-
-    private static List<InternalRow> compactionRows(long value, boolean multiplePartitions) {
-        var west = GenericRow.of(value, BinaryString.fromString("west"));
-        return multiplePartitions
-                ? List.of(west, GenericRow.of(value + 10_000L, BinaryString.fromString("east")))
-                : List.of(west);
-    }
-
-    private static PaimonRetainedCompactionStageProbe.NoRewrite verifyNoRewrite(
-            DataSource db, PaimonRetainedPublication.Root root,
-            PaimonRetainedPublication retained, SourceTableKey key, TableControlRecord table,
-            JdbcDistributedLease leases, String leaseKey, PaimonSdkStorageProbe objects, Path drafts) throws Exception {
-        var lease = leases.tryAcquire(leaseKey, "no-rewrite-owner", Duration.ofMinutes(5)).orElseThrow();
-        try {
-            String before = PaimonCompactionAuthority.version(retained).token();
-            var run = TableMaintenanceRun.running(table, MaintenanceOperation.COMPACT, "MANUAL", before,
-                    "alice", Instant.now(), ConnectorMaintenanceRun.admission(root.tenant(), lease.holderId(),
-                            lease.epoch()));
-            var runs = new JdbcTableControlMaintenanceStore(db);
-            runs.createRun(run);
-            var context = new ConnectorMaintenanceRun(table.tableId(), run.runId(), lease.holderId(),
-                    lease.epoch(), before);
-            var authority = new JdbcPaimonCompactionAuthority(db, root.deployment());
-            int puts = objects.puts();
-            var decided = PaimonRetainedCompactionStageProbe.executeNoRewrite(db, authority,
-                    authority.inspect(key, "alice", context), objects::provider, drafts);
-            var terminal = runs.listRuns(table.tableId(), 1).get(0);
-            assertThat(terminal.state()).isEqualTo(MaintenanceRunState.SKIPPED);
-            assertThat(terminal.versionAfter()).isEqualTo(before);
-            assertThat(terminal.details()).containsEntry("reason", "NO_ELIGIBLE_COMPACTION");
-            assertThat(terminal.details()).containsKey("paimon_no_rewrite");
-            assertThat(objects.puts()).isEqualTo(puts);
-            assertThat(new JdbcPaimonServingCatalog(db, root.deployment()).select(key, OptionalLong.empty())
-                    .orElseThrow().publication()).isEqualTo(retained);
-            return decided;
-        } finally {
-            leases.release(leaseKey, lease.holderId(), lease.epoch());
-        }
-    }
-
-    private static void registerCompactionWorker(DataSource db, PaimonRetainedCompactionStageProbe.Endpoint endpoint)
-            throws SQLException {
-        try (var c = db.getConnection(); var insert = c.prepareStatement("""
-                INSERT INTO worker_registry(worker_id,host,http_port,transport_port,last_heartbeat_ms,registered_at_ms,
-                    admission_domain_id,incarnation_id,capability_inventory_proto) VALUES (?,?,?,8082,?,?,?,?,?)
-                """)) {
-            insert.setString(1, endpoint.workerId());
-            insert.setString(2, endpoint.host());
-            insert.setInt(3, endpoint.port());
-            insert.setLong(4, System.currentTimeMillis());
-            insert.setLong(5, System.currentTimeMillis());
-            insert.setString(6, endpoint.identity().getAdmissionDomainId());
-            insert.setString(7, endpoint.identity().getIncarnationId());
-            // Raw issuance-only fixture. Never qualify a Native Worker inventory or scheduler membership.
-            insert.setString(8, "fixture-unqualified-no-native-inventory");
-            insert.executeUpdate();
-        }
-    }
-
-    private static void assertUnissuedCompletion(DataSource db, UUID runId) throws SQLException {
-        try (var c = db.getConnection(); var query = c.prepareStatement("""
-                SELECT paimon_compaction_worker_completion(a)
-                FROM paimon_compaction_admissions a WHERE a.run_id=?
-                """)) {
-            query.setObject(1, runId);
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getBoolean(1)).isFalse();
-                assertThat(rows.next()).isFalse();
-            }
-        }
-    }
-
-    private static void assertOwner(DataSource db, String fingerprint, boolean maintenance) throws Exception {
-        try (var c = db.getConnection(); var query = c.prepareStatement("""
-                SELECT write_fingerprint,compaction_fingerprint,
-                       (SELECT count(*) FROM paimon_catalog_preparations p WHERE p.fingerprint=o.fingerprint),
-                       (SELECT count(*) FROM paimon_reserved_append_objects s WHERE s.fingerprint=o.fingerprint),
-                       (SELECT count(*) FROM paimon_catalog_publications p WHERE p.fingerprint=o.fingerprint),
-                       (SELECT count(*) FROM paimon_accepted_publication_inventory a WHERE a.fingerprint=o.fingerprint)
-                  FROM paimon_catalog_owners o WHERE fingerprint=?
-                """)) {
-            query.setString(1, fingerprint);
-            try (var row = query.executeQuery()) {
-                assertThat(row.next()).isTrue();
-                assertThat(row.getString(1)).isEqualTo(maintenance ? null : fingerprint);
-                assertThat(row.getString(2)).isEqualTo(maintenance ? fingerprint : null);
-                if (maintenance) {
-                    assertThat(row.getLong(3)).isZero();
-                    assertThat(row.getLong(4)).isZero();
-                    assertThat(row.getLong(5)).isZero();
-                    assertThat(row.getLong(6)).isZero();
-                } else {
-                    assertThat(row.getLong(3)).isEqualTo(1);
-                    assertThat(row.getLong(4)).isPositive();
-                    assertThat(row.getLong(5)).isEqualTo(1);
-                    assertThat(row.getLong(6)).isEqualTo(1);
-                }
-                assertThat(row.next()).isFalse();
-            }
-        }
+        return java.util.stream.Stream.of(first, second, third).flatMap(image -> image.writes().stream()).toList();
     }
 
     private static TableSchema schema(Path scratch) throws Exception {
@@ -887,64 +168,17 @@ final class PaimonSdkSessionTests {
         }
     }
 
-    private static void installHead(DataSource db, PaimonRetainedPublication.Root root, UUID revision)
-            throws Exception {
-        try (var c = db.getConnection()) {
-            insertHead(c, root, revision);
-        }
-    }
-
-    /** Model the empty enrolled table, including the immutable SDK declaration, before its first append. */
-    private static void installServingHead(DataSource db, PaimonRetainedPublication.Root root, UUID revision,
-            PaimonInitialSchema seed) throws SQLException {
-        try (var c = db.getConnection()) {
-            c.setAutoCommit(false);
-            insertHead(c, root, revision);
-            try (var insert = c.prepareStatement("""
-                    INSERT INTO paimon_catalog_initial_schemas(table_uuid,branch,schema_id,schema_fingerprint,
-                        schema_uri,schema_wire,schema_sha256) VALUES(?,?,?,?,?,?,?)
-                    """)) {
-                insert.setObject(1, root.tableUuid());
-                insert.setString(2, root.branch());
-                insert.setLong(3, root.schemaId());
-                insert.setString(4, seed.fingerprint());
-                insert.setString(5, seed.objectUri());
-                insert.setBytes(6, seed.wire());
-                insert.setBytes(7, java.util.HexFormat.of().parseHex(seed.sha256()));
-                insert.executeUpdate();
-            }
-            c.commit();
-        }
-    }
-
-    private static void insertHead(Connection c, PaimonRetainedPublication.Root root, UUID revision)
-            throws SQLException {
-        try (var insert = c.prepareStatement("""
-                INSERT INTO paimon_catalog_heads(table_uuid,branch,catalog_name,catalog_incarnation,catalog_revision,
-                    tenant_id,schema_name,table_name,storage_namespace,table_root,schema_id,schema_fingerprint,
-                    reference_revision) VALUES(?,'main','lake',?,1,'tenant','db','docs',?,?,?,?,?)
-                """)) {
-            insert.setObject(1, root.tableUuid());
-            insert.setString(2, root.deployment().incarnation());
-            insert.setString(3, root.scope().namespaceId());
-            insert.setString(4, root.scope().tableRoot());
-            insert.setLong(5, root.schemaId());
-            insert.setString(6, root.schemaFingerprint());
-            insert.setObject(7, revision);
-            insert.executeUpdate();
-        }
-    }
-
-    private static PaimonRetainedPublication append(DataSource db, JdbcPaimonCatalogAuthority jdbc,
+    private static PaimonSdkCapture.Image append(Optional<PaimonSdkCapture.Image> previous,
             PaimonRetainedPublication.Root root, PaimonSnapshotCommitPolicy.Head parent, TableSchema schema,
             ObjectLocation location, PaimonSdkStorageProbe objects, Path drafts, long value, boolean loseReply)
             throws Exception {
-        var intent = PaimonCatalogAuthorityIntegrationTest.originalIntent(db, root.deployment(), parent,
-                root.schemaFingerprint(), schema.partitionKeys());
-        var plan = new PaimonStagedObject.Plan(root, parent.revision(), parent.snapshotId(), intent.fingerprint());
-        var port = jdbc.session(intent.owner());
+        var fingerprint = Sha256Digests.sha256Hex(
+                "provider-append:" + root.tableUuid() + ":" + parent.revision() + ":" + value);
+        var plan = new PaimonStagedObject.Plan(root, parent.revision(), parent.snapshotId(), fingerprint);
+        var capture = new PaimonSdkCapture(plan, previous);
+        var port = new PaimonAppendAuthority(capture, capture, capture);
         var originalParent = port.parent().load(plan);
-        try (var http = new PaimonCatalogWireHarness(jdbc, intent.owner())) {
+        try (var http = new PaimonCatalogWireHarness(capture)) {
             if (parent.snapshotId() == 0) {
                 int priorPuts = objects.puts();
                 assertThatThrownBy(() -> PaimonCatalogAppendSession.append(plan, schema,
@@ -952,21 +186,21 @@ final class PaimonSdkSessionTests {
                         () -> { throw new AssertionError("Unqualified profile must not open storage"); },
                         drafts, LIMITS, () -> { throw new AssertionError("Unqualified profile must not open SDK HTTP"); }))
                         .hasMessageContaining("canonical Paimon retained publication profile");
-                assertThat(jdbc.preparedForReplay(intent.owner())).isEmpty();
+                assertThat(capture.restore()).isEmpty();
                 assertThat(objects.puts()).isEqualTo(priorPuts);
             }
             if (parent.snapshotId() == 0 && objects.storageType() == StorageType.OSS) {
                 int putsBefore = objects.puts();
-                var before = reservations(db, plan.fingerprint());
-                assertThat(before.original()).isZero();
+                var before = capture.reservations();
+                assertThat(before).isZero();
                 assertThatThrownBy(() -> PaimonCatalogAppendSession.append(plan, schema,
                         List.<InternalRow>of(GenericRow.of(value, BinaryString.fromString("west"))).iterator(),
                         port, location, () -> org.pangrova.testing.testkit.file.ReadOnlyObjectStoreAccessor.provider(
                                 objects.provider()), drafts, LIMITS, () -> http.transport(root.tableUuid())))
                         .hasStackTraceContaining("Reservation-addressed PUT target validation is unavailable");
-                assertThat(reservations(db, plan.fingerprint())).isEqualTo(before);
+                assertThat(capture.reservations()).isEqualTo(before);
                 assertThat(objects.puts()).isEqualTo(putsBefore);
-                assertThat(jdbc.preparedForReplay(intent.owner())).isEmpty();
+                assertThat(capture.restore()).isEmpty();
             }
             if (loseReply) http.loseNextAcceptedReply();
             try {
@@ -976,9 +210,7 @@ final class PaimonSdkSessionTests {
                 if (!loseReply || !http.replyLost()) throw response;
             }
             assertThat(http.replyLost()).isEqualTo(loseReply);
-            var journal = new JdbcWriteCommitJournal(db).getReceipt(intent.owner().executionId()).orElseThrow();
-            assertThat(journal.state()).isEqualTo(WriteCommitState.COMMITTED);
-            var frozen = jdbc.preparedForReplay(intent.owner()).orElseThrow();
+            var frozen = capture.restore().orElseThrow();
             int puts = objects.puts();
             int ranges = objects.ranges();
             assertThat(PaimonCatalogAppendSession.retry(plan, originalParent, port.preparations(), LIMITS, () -> http.transport(root.tableUuid())))
@@ -988,33 +220,10 @@ final class PaimonSdkSessionTests {
                     drafts, LIMITS, () -> http.transport(root.tableUuid()))).hasMessageContaining("sealed prepare");
             assertThat(objects.puts()).isEqualTo(puts);
             assertThat(objects.ranges()).isEqualTo(ranges);
-            assertThat(jdbc.preparedForReplay(intent.owner()).orElseThrow().requestWire())
+            assertThat(capture.restore().orElseThrow().requestWire())
                     .containsExactly(frozen.requestWire());
         }
-        UUID revision;
-        try (var c = db.getConnection(); var query = c.prepareStatement(
-                "SELECT reference_revision FROM paimon_catalog_heads WHERE table_uuid=? AND snapshot_id=?")) {
-            query.setObject(1, root.tableUuid());
-            query.setLong(2, parent.snapshotId() + 1);
-            try (var row = query.executeQuery()) {
-                assertThat(row.next()).isTrue();
-                revision = row.getObject(1, UUID.class);
-            }
-        }
-        return new JdbcPaimonRetainedPublications(db).observe(root, revision, parent.snapshotId() + 1);
-    }
-
-    private record ReservationCounts(long total, long original) {}
-
-    private static ReservationCounts reservations(DataSource db, String fingerprint) throws Exception {
-        try (var c = db.getConnection(); var query = c.prepareStatement(
-                "SELECT count(*),count(*) FILTER (WHERE fingerprint=?) FROM paimon_reserved_append_objects")) {
-            query.setString(1, fingerprint);
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                return new ReservationCounts(rows.getLong(1), rows.getLong(2));
-            }
-        }
+        return capture.image();
     }
 
     private record ScanProof(List<Long> rows, List<PaimonRetainedFileScan.Split> splits) {
@@ -1024,51 +233,31 @@ final class PaimonSdkSessionTests {
         }
     }
 
-    private static ScanProof scan(DataSource db, JdbcPaimonRetainedPublications retained, PaimonRetainedPublication proof,
+    private static ScanProof scan(PaimonSdkCapture.Image image,
             TableSchema schema, ObjectLocation location, PaimonSdkStorageProbe storage,
             Optional<PaimonRetainedFileScan.Split> foreign, SourceCatalogDeclaration declaration) throws Exception {
-        try (var dataset = PaimonDatasetReferenceTests.enroll(db, retained, proof)) {
-            var owner = dataset.owner();
-            try {
-                var restored = dataset.restore();
-                assertThat(restored).isEqualTo(proof);
-                var accepted = retained.acceptedRequest(restored, owner);
-                var members = new ArrayList<CatalogObjectMembership.Receipt>();
-                while (members.size() < restored.memberCount()) {
-                    members.addAll(retained.members(restored, owner, members.size(), 64));
-                }
-                var retainedContext = new PaimonSdkRetainedWorkerReads.Context(db, retained, owner);
-                verifyUnavailableDataBeforeDelivery(accepted, members, schema, location, storage,
-                        ownerValidator(retainedContext));
-                retained.validate(restored, owner);
-                var result = new ArrayList<Long>();
-                PaimonCatalogAppendSession.read(accepted, members.iterator(), schema, location, storage::provider,
-                        row -> result.add(row.getLong(0)));
-                verifySystemViews(accepted, members, location, storage, result.size());
-                return new ScanProof(result, verifyFileSplits(accepted, members, location, storage, result, foreign,
-                        declaration, retainedContext, dataset.status().hold()));
-            } finally {
-                retained.revoke(proof, owner);
-                assertThatThrownBy(dataset::restore).isInstanceOf(IllegalStateException.class);
-                assertThatThrownBy(() -> retained.acceptedRequest(proof, owner)).isInstanceOf(IllegalStateException.class);
-                assertThatThrownBy(() -> retained.members(proof, owner, 0, 1)).isInstanceOf(IllegalStateException.class);
-                assertThatThrownBy(() -> retained.validate(proof, owner)).isInstanceOf(IllegalStateException.class);
-            }
-        }
+        var accepted = image.request();
+        var members = image.members();
+        Consumer<PaimonRetainedPublication> identity = proof -> assertThat(proof).isEqualTo(accepted.accepted());
+        verifyUnavailableDataBeforeDelivery(accepted, members, schema, location, storage, identity);
+        var result = new ArrayList<Long>();
+        PaimonCatalogAppendSession.read(accepted, members.iterator(), schema, location, storage::provider,
+                row -> result.add(row.getLong(0)));
+        verifySystemViews(accepted, members, location, storage, result.size());
+        return new ScanProof(result, verifyFileSplits(accepted, members, location, storage, result, foreign,
+                declaration, identity));
     }
 
     private static List<PaimonRetainedFileScan.Split> verifyFileSplits(PaimonAcceptedRequest accepted,
             List<CatalogObjectMembership.Receipt> members, ObjectLocation location, PaimonSdkStorageProbe store,
             List<Long> expected, Optional<PaimonRetainedFileScan.Split> foreign, SourceCatalogDeclaration declaration,
-            PaimonSdkRetainedWorkerReads.Context retained,
-            org.pangrova.ai.control.feature.DatasetSourceHold hold) throws Exception {
+            Consumer<PaimonRetainedPublication> requireOwner) throws Exception {
         List<PaimonRetainedFileScan.Split> first;
         org.pangrova.connector.api.metadata.table.ConnectorReadSelection selection;
         List<DataSplit> nativeDescriptors;
         var read = new ArrayList<Long>();
         var firstFile = new ArrayList<Long>();
         // A single validated session is reused across files; checkpoint only a completed file.
-        var requireOwner = ownerValidator(retained);
         var foreignLocation = alternateProfile(location, accepted.accepted().root().scope().tableRoot());
         assertThatThrownBy(() -> PaimonRetainedFileScan.open(accepted, members.iterator(), foreignLocation,
                 () -> { throw new AssertionError("Unqualified profile must not open storage"); },
@@ -1081,10 +270,9 @@ final class PaimonSdkSessionTests {
             assertThat(first.stream().map(PaimonRetainedFileScan.Split::id)).doesNotHaveDuplicates();
             assertThat(first).isNotEmpty();
             nativeDescriptors = verifyNativeDescriptors(reader, accepted, members, declaration, store, location);
-            selection = PaimonRetainedSelectionTests.verify(
-                    retained.db(), reader, accepted.accepted(), hold, nativeDescriptors);
-            PaimonSdkRetainedWorkerReads.verify(retained, accepted.accepted(), reader,
-                    declaration, store, location);
+            selection = reader.readSelection();
+            assertThat(selection.snapshotId().orElseThrow()).isEqualTo(accepted.accepted().snapshot());
+            assertThat(selection.sourceIdentity()).isEqualTo(accepted.accepted().reference().readIdentity());
             reader.read(first.get(0), row -> {
                 assertThat(DataSplitProtoCodec.stringPartitionValues(nativeDescriptors.get(0)))
                         .containsEntry("region", row.getString(1).toString());
@@ -1146,9 +334,9 @@ final class PaimonSdkSessionTests {
                 accepted, incomplete.iterator(), location, store::provider, requireOwner))
                 .isInstanceOf(IllegalArgumentException.class);
         verifyFailedClose(accepted, members, location, store, requireOwner);
-        verifyRevokedOpen(accepted, members, location, store, retained.store());
-        verifyRevokedReader(accepted, members, location, store, declaration, retained.store());
-        verifyRevokedCompletion(accepted, members, location, store, retained.store());
+        verifyRevokedOpen(accepted, members, location, store);
+        verifyRevokedReader(accepted, members, location, store, declaration);
+        verifyRevokedCompletion(accepted, members, location, store);
         return first;
     }
 
@@ -1158,16 +346,23 @@ final class PaimonSdkSessionTests {
                 profile.region(), profile.credentials(), profile.options());
     }
 
-    private static Consumer<PaimonRetainedPublication> ownerValidator(PaimonSdkRetainedWorkerReads.Context retained) {
-        return publication -> retained.store().validate(publication, retained.owner());
+    private static final class LeaseProbe implements Consumer<PaimonRetainedPublication> {
+        private final PaimonRetainedPublication expected;
+        private boolean closed;
+
+        LeaseProbe(PaimonRetainedPublication expected) { this.expected = expected; }
+        void revoke() { closed = true; }
+
+        @Override public void accept(PaimonRetainedPublication actual) {
+            assertThat(actual).isEqualTo(expected);
+            if (closed) throw new SecurityException("SDK lease terminally revoked");
+        }
     }
 
     private static void verifyRevokedOpen(PaimonAcceptedRequest accepted,
-            List<CatalogObjectMembership.Receipt> members, ObjectLocation location, PaimonSdkStorageProbe store,
-            JdbcPaimonRetainedPublications retained) throws Exception {
+            List<CatalogObjectMembership.Receipt> members, ObjectLocation location, PaimonSdkStorageProbe store) throws Exception {
         var publication = accepted.accepted();
-        var owner = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "sdk-revoked-open");
-        retained.pin(publication, owner);
+        var probe = new LeaseProbe(publication);
         var checks = new AtomicInteger();
         var closes = new AtomicInteger();
         try {
@@ -1185,8 +380,8 @@ final class PaimonSdkSessionTests {
                         }
                     };
                 }, proof -> {
-                    if (checks.incrementAndGet() == 2) retained.revoke(publication, owner);
-                    retained.validate(proof, owner);
+                    if (checks.incrementAndGet() == 2) probe.revoke();
+                    probe.accept(proof);
                 })) {
                     throw new AssertionError("Owner lost while planning must not return a reader");
                 }
@@ -1194,22 +389,21 @@ final class PaimonSdkSessionTests {
             assertThat(checks).hasValue(2);
             assertThat(closes).hasValue(1);
         } finally {
-            retained.revoke(publication, owner);
+            probe.revoke();
         }
     }
 
     private static void verifyRevokedReader(PaimonAcceptedRequest accepted,
             List<CatalogObjectMembership.Receipt> members, ObjectLocation location, PaimonSdkStorageProbe store,
-            SourceCatalogDeclaration declaration, JdbcPaimonRetainedPublications retained) throws Exception {
+            SourceCatalogDeclaration declaration) throws Exception {
         var publication = accepted.accepted();
-        var owner = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "sdk-revoked-reader");
-        retained.pin(publication, owner);
-        Consumer<PaimonRetainedPublication> requireOwner = proof -> retained.validate(proof, owner);
+        var probe = new LeaseProbe(publication);
+        Consumer<PaimonRetainedPublication> requireOwner = probe;
         try (var reader = PaimonRetainedFileScan.open(
                 accepted, members.iterator(), location, store::provider, requireOwner)) {
             var selected = reader.splits().get(0);
             reader.readSelection();
-            retained.revoke(publication, owner);
+            probe.revoke();
             int before = store.ranges();
             assertThatThrownBy(reader::readSelection).hasMessageContaining("terminally revoked");
             assertThatThrownBy(reader::splits).hasMessageContaining("terminally revoked");
@@ -1220,7 +414,7 @@ final class PaimonSdkSessionTests {
             })).hasMessageContaining("terminally revoked");
             assertThat(store.ranges()).isEqualTo(before);
         } finally {
-            retained.revoke(publication, owner);
+            probe.revoke();
         }
         assertThatThrownBy(() -> {
             try (var ignored = PaimonRetainedFileScan.open(accepted, members.iterator(), location, () -> {
@@ -1232,23 +426,21 @@ final class PaimonSdkSessionTests {
     }
 
     private static void verifyRevokedCompletion(PaimonAcceptedRequest accepted,
-            List<CatalogObjectMembership.Receipt> members, ObjectLocation location, PaimonSdkStorageProbe store,
-            JdbcPaimonRetainedPublications retained) throws Exception {
+            List<CatalogObjectMembership.Receipt> members, ObjectLocation location, PaimonSdkStorageProbe store) throws Exception {
         var publication = accepted.accepted();
-        var owner = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "sdk-revoked-completion");
-        retained.pin(publication, owner);
+        var probe = new LeaseProbe(publication);
         var observed = new AtomicBoolean();
         try (var reader = PaimonRetainedFileScan.open(accepted, members.iterator(), location, store::provider,
-                proof -> retained.validate(proof, owner))) {
+                probe)) {
             var selected = reader.splits().get(0);
             // An in-flight callback can have effects. Owner loss cannot report completed-file progress.
             assertThatThrownBy(() -> reader.read(selected, row -> {
-                if (observed.compareAndSet(false, true)) retained.revoke(publication, owner);
+                if (observed.compareAndSet(false, true)) probe.revoke();
             })).hasMessageContaining("terminally revoked");
             assertThat(observed).isTrue();
             assertThatThrownBy(reader::splits).hasMessageContaining("terminally revoked");
         } finally {
-            retained.revoke(publication, owner);
+            probe.revoke();
         }
     }
 

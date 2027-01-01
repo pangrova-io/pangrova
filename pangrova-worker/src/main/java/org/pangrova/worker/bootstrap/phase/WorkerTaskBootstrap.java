@@ -113,7 +113,24 @@ public final class WorkerTaskBootstrap {
                         retainedOrchestrationExecutor(config, ownership));
         TaskManager tm = new TaskManager(deps, config.workerId(), refs.admissionIncarnation(),
                 new org.pangrova.worker.task.TaskLifecycleMetrics(refs.workerMetrics()));
-        if (catalogOwner != null) catalogOwner.installManagedOssReadOwner(tm.currentAdmissionOwner());
+        if (catalogOwner != null) catalogOwner.installManagedReadOwner(tm.currentAdmissionOwner());
+        if (catalogOwner != null) catalogOwner.installOrdinaryLanceRead(tm::requireOriginalOrdinaryLance);
+        if (catalogOwner != null) catalogOwner.installLanceQualityRead(tm::requireOriginalLanceQuality);
+        if (catalogOwner != null) catalogOwner.installProtectedLanceRead(tm::requireOriginalProtectedLance);
+        var materializationEmptyVerifier=refs.materializationEmptyVerifier();
+        if(materializationEmptyVerifier.isPresent()){
+            if(catalogOwner==null)throw new IllegalStateException("Original empty verifier has no actual Native catalog owner");
+            tm.installMaterializationEmptyVerifier(materializationEmptyVerifier.orElseThrow());
+            catalogOwner.installMaterializationEmptyAdmission(tm::requireOriginalMaterializationEmpty);
+        }
+        var materializationReader = refs.materializationReadRole();
+        if (materializationReader.isPresent()) {
+            if (catalogOwner == null) {
+                throw new IllegalStateException("Original materialization reader has no actual Native catalog owner");
+            }
+            tm.installMaterializationReadVerifier(materializationReader.orElseThrow().verifier());
+            catalogOwner.installMaterializationReadAdmission(tm::requireOriginalMaterializationRead);
+        }
         if (refs.realtimeHistoryQualification().isPresent()) {
             if (ordinaryFileOwner == null) {
                 throw new IllegalStateException("No registered Native retained event read owner");
@@ -210,9 +227,13 @@ public final class WorkerTaskBootstrap {
             }
             var actual = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
                     refs.nativeCapabilityInventory());
+            if (!(refs.requireMetaMembership()
+                    instanceof org.pangrova.worker.task.admission.TaskAdmissionAuthority.ExternalLance reads)) {
+                throw new IllegalStateException("External Lance requires its current Meta membership");
+            }
             ordinaryFileOwner.installExternalLanceRead(
                     new org.pangrova.worker.catalog.NativeExternalLanceRead(
-                            tm.currentAdmissionOwner(), role, actual, reporter::requireExternalIcebergProof));
+                            tm.currentAdmissionOwner(), role, actual, reads));
         });
         refs.externalPaimonRead().ifPresent(role -> {
             if (ordinaryFileOwner == null) {
@@ -321,11 +342,7 @@ public final class WorkerTaskBootstrap {
             WorkerComponentRefs refs,
             TaskManager tm,
             WorkerTaskOwnership ownership) {
-        if (config.coordinatorUrl() != null && !config.coordinatorUrl().isBlank()) {
-            // The task endpoint may become reachable before the first control
-            // handshake completes; reject every task during that window.
-            tm.requireControlEpochHandshake();
-        }
+        configureAdmissionFence(refs, tm);
         // F-CHAIN-CACHE-02: wire the recent-file-access tracker so every task
         // submission feeds split paths into the heartbeat-reported sample.
         // Reuse via refs so the heartbeat phase reads the same tracker.
@@ -344,6 +361,11 @@ public final class WorkerTaskBootstrap {
         LOG.info(
                 "event=task_manager_components_wired cancellationPropagator=true");
         startTaskCleanup(config, tm, ownership);
+    }
+
+    /** Keep the epoch fence armed until Meta authenticates the exact task. */
+    static void configureAdmissionFence(WorkerComponentRefs refs, TaskManager tm) {
+        tm.configureMetaTaskAdmission(refs.requireMetaMembership());
     }
 
     /** The task registry owns retention; the bootstrap owner closes its single timer. */

@@ -111,34 +111,16 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedS3SourceReader(
   return adoptS3VersionReader(std::move(reader));
 }
 
-std::unique_ptr<ScopedObjectVersionReader> openScopedS3ScalarIndexReader(
-    const split::ExactSourceReadContext& context, int ordinal, const std::string& tenant) {
-  const auto& selected = context.split;
-  const auto& detail = selected.file_detail();
-  if (!context.storage || ordinal < 0 || ordinal >= detail.index_eval_hints_size()) {
-    throw std::invalid_argument("Scalar index requires its original split and storage owner");
-  }
-  const auto source = split::requireExactSourceIdentity(selected);
-  const auto& hint = detail.index_eval_hints(ordinal);
-  const auto& original = hint.original_revision();
-  if (source.provider != protocol::v2::ExactObjectRevisionRef::PROVIDER_S3 ||
-      original.provider() != source.provider || hint.data_file_path() != source.uri ||
-      original.size_bytes() != hint.index_size_bytes()) {
-    throw std::invalid_argument("Scalar index differs from its original S3 source");
-  }
-  (void)split::requireExactSourceStorageRoute(source, *context.storage, tenant);
-  (void)requireRetainedExactObjectRoute(original, hint.index_file_path(), selected.catalog(),
-      hint.index_root_uri(), ExactObjectRouteProfile::ScalarIndex, *context.storage, tenant);
+S3IndexStorage openScopedS3IndexStorage(const protocol::v2::ObjectStoreExecutionBinding& owner) {
   if (pangrova_fs_abi_version() != PANGROVA_FS_ABI_VERSION) {
     throw std::runtime_error("Scalar index requires the exact Native filesystem ABI");
   }
-  const auto binding = context.storage->SerializeAsString();
-  std::unique_ptr<PangrovaFsS3Storage, decltype(&pangrova_fs_s3_close)> storage(
+  const auto binding = owner.SerializeAsString();
+  S3IndexStorage storage(
       pangrova_fs_s3_open(reinterpret_cast<const uint8_t*>(binding.data()), binding.size()),
       pangrova_fs_s3_close);
   if (!storage) throw std::runtime_error("Scalar index S3 session is unavailable");
-  return openScopedS3VersionReader(storage.get(), hint.index_file_path(),
-      original.version_id(), original.size_bytes());
+  return storage;
 }
 
 std::unique_ptr<ScopedObjectVersionReader> openScopedS3VersionReader(

@@ -28,6 +28,14 @@ public final class WorkerCdcTaskDispatcher implements CdcTaskDispatchPort {
     private final Function<TaskRequest, Optional<OriginalSdkWriteAdmission>> originalWrites;
     private final Predicate<TaskRequest> qualifiedCdc;
     private final long originalSpoolCeiling;
+    private final boolean managedAppend;
+
+    /** Managed CDC gets its exact spill and object I/O grants from the selected Worker. */
+    public static WorkerCdcTaskDispatcher managed(TaskDispatcher dispatcher, WorkerSelector selector,
+            CoordinatorTaskTracker tracker, Consumer<List<TaskStateEvent>> recordIssuances) {
+        return new WorkerCdcTaskDispatcher(dispatcher, selector, tracker, recordIssuances,
+                request -> Optional.empty(), request -> false, Long.MAX_VALUE, true);
+    }
 
     /** Uses the shared execution journal to fence CDC issuance before the Worker can start. */
     public WorkerCdcTaskDispatcher(
@@ -50,6 +58,14 @@ public final class WorkerCdcTaskDispatcher implements CdcTaskDispatchPort {
             Consumer<List<TaskStateEvent>> recordIssuances,
             Function<TaskRequest, Optional<OriginalSdkWriteAdmission>> originalWrites,
             Predicate<TaskRequest> qualifiedCdc, long originalSpoolCeiling) {
+        this(dispatcher, selector, tracker, recordIssuances, originalWrites, qualifiedCdc, originalSpoolCeiling, false);
+    }
+
+    private WorkerCdcTaskDispatcher(TaskDispatcher dispatcher, WorkerSelector selector, CoordinatorTaskTracker tracker,
+            Consumer<List<TaskStateEvent>> recordIssuances,
+            Function<TaskRequest, Optional<OriginalSdkWriteAdmission>> originalWrites,
+            Predicate<TaskRequest> qualifiedCdc, long originalSpoolCeiling, boolean managedAppend) {
+        this.managedAppend = managedAppend;
         this.qualifiedCdc = Objects.requireNonNull(qualifiedCdc);
         if (originalSpoolCeiling < 0) throw new IllegalArgumentException("Invalid original CDC spool ceiling");
         this.originalSpoolCeiling = originalSpoolCeiling;
@@ -86,6 +102,17 @@ public final class WorkerCdcTaskDispatcher implements CdcTaskDispatchPort {
 
     @Override
     public void dispatch(TaskRequest request) {
+        if (managedAppend) throw new IllegalStateException("Managed CDC requires a sealed task authorization");
+        issue(request, Optional.empty());
+    }
+
+    /** Pin the final bound original before any durable task window or send. */
+    public void dispatchManaged(TaskRequest request, Consumer<TaskRequest> prepare) {
+        if (!managedAppend) throw new IllegalStateException("Missing managed CDC owner");
+        issue(request, Optional.of(prepare));
+    }
+
+    private void issue(TaskRequest request, Optional<Consumer<TaskRequest>> prepare) {
         Objects.requireNonNull(request, "request");
         String queryId = request.getAttempt().getQueryOrJobId();
         String taskId = request.getAttempt().getTaskId();
@@ -96,7 +123,7 @@ public final class WorkerCdcTaskDispatcher implements CdcTaskDispatchPort {
         var worker = selector.selectForCdc(request.getSecurity().getTenantId(), fixedBytes);
         var submitted = dispatcher.bindControlIdentity(
                 dispatcher.bindWorkerIdentity(SubmitTaskRequest.from(request), worker));
-        if (qualified) submitted = originalResources(submitted, worker);
+        if (qualified || managedAppend) submitted = originalResources(submitted, worker);
         org.pangrova.protocol.catalog.CanonicalTaskRequests.validateForAdmission(submitted.taskRequest());
         var issuedOwner = submitted.taskRequest().getAttempt().getExecutionOwner();
         if (!issuedOwner.equals(request.getAttempt().getExecutionOwner())) {
@@ -111,6 +138,7 @@ public final class WorkerCdcTaskDispatcher implements CdcTaskDispatchPort {
             var fact = allocation.isPresent()
                     ? tracker.issuanceFact(submitted, worker, allocation.orElseThrow())
                     : tracker.issuanceFact(submitted, worker);
+            if (prepare.isPresent()) prepare.orElseThrow().accept(submitted.taskRequest());
             recordIssuances.accept(List.of(fact));
             tracker.enterTaskDispatch(submitted);
         } catch (RuntimeException | Error failure) {

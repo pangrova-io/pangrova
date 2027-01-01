@@ -39,8 +39,21 @@ public final class NativePaimonOssLogicalReadQualification {
 
     /** Lends the existing local read route to the same admitted and still active original task. */
     public TaskRequest prepare(TaskRequest original, WorkerCatalogRuntime catalogs) {
+        return prepare(original,catalogs,null);
+    }
+
+    public TaskRequest prepareFixedMutation(org.pangrova.protocol.rest.task.SubmitTaskRequest submitted,WorkerCatalogRuntime catalogs) {
+        var task=submitted.taskRequest();
+        if(!org.pangrova.protocol.catalog.PaimonMutationTaskContract.signedOss(submitted.taskApproval())) throw new SecurityException("Missing original OSS fixed writer");
+        org.pangrova.protocol.catalog.PaimonWriteTaskContract.require(task,submitted.taskApproval());
+        catalogs.requireOriginalFixedOssWriter(task);
+        return prepare(task,catalogs,org.pangrova.protocol.checksum.ProtocolChecksums.sha256(submitted.taskApproval()).getDigest());
+    }
+
+    private TaskRequest prepare(TaskRequest original,WorkerCatalogRuntime catalogs,ByteString approvedWriter) {
         CanonicalTaskRequests.validateForAdmission(original);
-        var source = PaimonOssLogicalReadContract.requireTask(original);
+        var source=approvedWriter==null ? PaimonOssLogicalReadContract.requireTask(original)
+                : PaimonOssLogicalReadContract.fixedMutationInputs(original);
         requireCurrent(original);
         if (catalogs == null || !qualification.supports(source, taskChecks.workerExecutionIdentity())) {
             throw new IllegalStateException("The Worker is not independently qualified for this Paimon OSS root");
@@ -62,6 +75,10 @@ public final class NativePaimonOssLogicalReadQualification {
             var role = QualifiedPaimonOssLogicalRead.newBuilder()
                     .setTaskSha256(ByteString.copyFrom(CanonicalTaskAdmissionSeals.digest(original)))
                     .setScopeSha256(ByteString.copyFrom(HexFormat.of().parseHex(source.scopeSha256())));
+            if (approvedWriter!=null) {
+                catalogs.requireOriginalFixedOssWriter(original);
+                role.setOriginalFixedMutationApprovalSha256(approvedWriter);
+            }
             return original.toBuilder().addWorkerLocalStorageBindings(
                     storage.toBuilder().setQualifiedPaimonOssLogicalRead(role)).build();
         }

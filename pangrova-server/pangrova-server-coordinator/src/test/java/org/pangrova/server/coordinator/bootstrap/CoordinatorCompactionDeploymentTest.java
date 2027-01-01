@@ -1,7 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
 import org.pangrova.observability.noop.NoOpTracingProvider;
 import org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole;
 
@@ -19,11 +18,11 @@ class CoordinatorCompactionDeploymentTest {
                 new CoordinatorBootstrapConfig.CoreConfig("coordinator", 0,
                         CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS,
                         CoordinatorDeploymentRole.MAINTENANCE, "127.0.0.1"),
-                new CoordinatorBootstrapConfig.FeatureFlags(false, false, false, false,
+                new CoordinatorBootstrapConfig.FeatureFlags(false, false, false,
                         false, false, false, false),
                 CoordinatorBootstrapConfig.QueryConfig.defaults(),
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null, null);
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null);
         assertThatThrownBy(() -> new CoordinatorBootstrap(config, null, deployment()))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("query owner");
     }
@@ -71,8 +70,7 @@ class CoordinatorCompactionDeploymentTest {
 
     private static QueryBootstrap query() {
         return new QueryBootstrap(CoordinatorBootstrapConfig.withDefaults("compaction", 0),
-                new NoOpTracingProvider(), null, null, null, new ModuleIntegrationBootstrap(),
-                null, ModelAuthorityFixtures.models());
+                new NoOpTracingProvider(), null, null, null, new ModuleIntegrationBootstrap());
     }
 
     private static CoordinatorCompactionDeployment deployment() {

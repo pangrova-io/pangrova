@@ -193,7 +193,7 @@ final class TaskLifecycleManager {
             throw new IllegalStateException(
                     "Write task rejected because connector runtime is not ready");
         }
-        executor.bindTask(canonicalWriteTaskId(taskId, info), info.request().taskRequest());
+        executor.bindSubmission(canonicalWriteTaskId(taskId, info), info.request(), info.writeHead());
     }
 
     private void releaseAllResources(TaskInfo info, String taskId) {

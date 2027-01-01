@@ -1,0 +1,148 @@
+syntax = "proto3";
+
+package pangrova.protocol.meta.v1;
+option java_package = "org.pangrova.protocol.meta.v1";
+option java_multiple_files = true;
+
+import "pangrova/protocol/meta/v1/meta_types.proto";
+
+// Shared Meta v1 protocol evolution additions: request/response identity,
+// deadline, route echo, error detail and intent envelope.
+
+// Shared request identity, deadline, applied-revision floor and route binding.
+// Requester identity, role and effective scope remain authenticated out of band.
+message RequestHeader {
+  optional bytes operation_id = 1; // Stable idempotent operation identity when the mutation is retryable.
+  optional bytes intent_sha256 = 2; // Exact original typed intent digest, re-derived and validated by Meta.
+  optional AnchorInstant absolute_deadline = 3; // Exact request deadline; never a caller-authoritative clock.
+  optional uint64 minimum_applied_revision = 4; // Only from a prior verified observation of this exact route.
+  optional uint32 protocol_version = 5; // Negotiated shared protocol revision.
+  optional string request_id = 6; // Correlation identity for tracing and support, not an authority grant.
+  optional ReadRoute route = 7; // Qualified route binding selected by the caller.
+}
+
+// Shared response route echo, observation revision and protocol correlation.
+message ResponseHeader {
+  optional ReadRoute route = 1; // Exact route authority used to produce this observation.
+  optional uint64 applied_revision = 2; // Exact applied revision observed by the serving authority.
+  optional AnchorInstant observed_at = 3; // Exact authoritative observation instant.
+  reserved 4; // Reserved for future shared response metadata.
+  optional uint32 protocol_version = 5; // Negotiated shared protocol revision.
+  optional string request_id = 6; // Echo of RequestHeader.request_id when provided.
+}
+
+// Structured shared failure detail; existing per-domain unavailable messages
+// remain authoritative until an RPC is explicitly migrated to this envelope.
+message MetaErrorDetail {
+  optional uint32 code = 1; // Cross-language numeric error classification.
+  optional string reason = 2; // Stable machine-readable reason identifier.
+  optional string domain = 3; // Owning Meta domain or service boundary.
+  optional bool retryable = 4; // Whether retrying the same intent may succeed without change.
+  optional bytes operation_id = 5; // Original operation identity when known.
+  optional bytes intent_sha256 = 6; // Original intent digest when known.
+}
+
+// SourceAuthority and QueryJournal require all four fields. The oneof arm
+// determines the domain discriminator. The outer request digest independently
+// binds the stable operation identity and deadline.
+message IntentEnvelope {
+  bytes canonical_original_body = 1; // Canonical domain body.
+  optional uint32 schema_version = 2; // Required value 1.
+  optional uint32 kind = 3; // Domain intent tag, independent of the protobuf field number.
+  optional bytes intent_sha256 = 4; // SHA-256 of canonical_original_body.
+}
+
+message CurrentAnchorUnavailable {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    NO_QUORUM = 1;
+    UNAVAILABLE = 2;
+    STALE_ROUTE = 3;
+    PERMISSION_DENIED = 4;
+    DEADLINE_EXCEEDED = 5;
+  }
+  Reason reason = 1;
+}
+
+message WorkerUnavailable {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    NO_QUORUM = 1;
+    UNAVAILABLE = 2;
+    STALE_ROUTE = 3;
+    PERMISSION_DENIED = 4;
+    DEADLINE_EXCEEDED = 5;
+    CAPACITY = 6;
+  }
+  Reason reason = 1;
+}
+
+enum RootRecoveryUnavailableReason {
+  ROOT_RECOVERY_UNAVAILABLE_REASON_UNSPECIFIED = 0;
+  ROOT_RECOVERY_UNAVAILABLE_REASON_NO_QUORUM = 1;
+  ROOT_RECOVERY_UNAVAILABLE_REASON_STALE_ROUTE = 2;
+  ROOT_RECOVERY_UNAVAILABLE_REASON_PERMISSION_DENIED = 3;
+  ROOT_RECOVERY_UNAVAILABLE_REASON_DEADLINE = 4;
+  ROOT_RECOVERY_UNAVAILABLE_REASON_CONFLICT = 5;
+  ROOT_RECOVERY_UNAVAILABLE_REASON_CAPACITY = 6;
+  ROOT_RECOVERY_UNAVAILABLE_REASON_ARCHIVE_UNAVAILABLE = 7;
+  ROOT_RECOVERY_UNAVAILABLE_REASON_UNAVAILABLE = 8;
+}
+
+message RootRecoveryUnavailable {
+  RootRecoveryUnavailableReason reason = 1;
+}
+
+// Coordinator self-membership uses the original enrolled mTLS process only.
+// No caller-supplied role, singleton lease, or cache-readiness assertion.
+message CoordinatorProcessIdentity {
+  string coordinator_id = 1;
+  string incarnation = 2;
+}
+
+message CoordinatorProcessFence {
+  CoordinatorProcessIdentity identity = 1;
+  optional uint64 generation = 2;
+  optional int64 token = 3;
+}
+
+message SourceAuthorityUnavailable {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    STALE_ROUTE = 1;
+    PERMISSION_DENIED = 2;
+    CONFLICT = 3;
+    CAPACITY = 4;
+    UNSUPPORTED = 5;
+    CLOCK_REGRESSION = 6;
+    NO_QUORUM = 7;
+    DEADLINE = 8;
+    ARCHIVE_UNAVAILABLE = 9;
+    UNAVAILABLE = 10;
+    STALE_PUBLICATION_EPOCH = 11;
+    SQL_SESSION_ACTIVE_QUOTA = 12; // OPEN at the active tenant or principal limit only
+  }
+  Reason reason = 1;
+}
+
+message TaskWindowUnavailable {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    STALE_ROUTE = 1;
+    PERMISSION_DENIED = 2;
+    CONFLICT = 3;
+    CAPACITY = 4;
+    STALE_OWNER_FENCE = 5;
+    STALE_SCOPE_FENCE = 6;
+    CLOCK_REGRESSION = 7;
+    DRAIN_UNPROVEN = 8;
+    UNKNOWN_OUTCOME = 9;
+    WINDOW_CLOSED = 10;
+    EXPIRED = 11;
+    NO_QUORUM = 12;
+    DEADLINE = 13;
+    UNAVAILABLE = 14;
+    STALE_ATTEMPT = 15;
+  }
+  Reason reason = 1;
+}

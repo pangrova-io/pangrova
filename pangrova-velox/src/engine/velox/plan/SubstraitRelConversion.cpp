@@ -22,7 +22,6 @@
 #include "engine/compat/NativeFeatureDetection.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "capabilities/artifact/GeneratedValueSegment.h"
-#include "engine/resource/ImmutableArtifactCache.h"
 #include "capabilities/artifact/TrainingReadOperator.h"
 #include "capabilities/artifact/GeneratedInputWitnessReadOperator.h"
 #include "lance/LanceRetainedBlobResultOperator.h"

@@ -49,6 +49,11 @@ final class DispatchContextEnricher {
     private static final Logger LOG = LoggerFactory.getLogger(DispatchContextEnricher.class);
 
     private final IndexAwareSplitFetcher indexAwareSplitFetcher;
+    private volatile QueryDispatcher.PhysicalIndexLookup physical;
+    synchronized void installPhysicalIndexLookup(QueryDispatcher.PhysicalIndexLookup p){
+        if(physical!=null)throw new IllegalStateException("Native query index lookup already installed");
+        physical=java.util.Objects.requireNonNull(p);
+    }
 
     DispatchContextEnricher(IndexAwareSplitFetcher indexAwareSplitFetcher) {
         this.indexAwareSplitFetcher = indexAwareSplitFetcher;
@@ -57,9 +62,15 @@ final class DispatchContextEnricher {
     DispatchQueryContext enrichWithVectorSearch(
             PlannedQuery plannedQuery, DispatchQueryContext ctx,
             String queryId, String tenantId) {
+        return enrichWithVectorSearch(plannedQuery,ctx,queryId,tenantId,null);
+    }
+    DispatchQueryContext enrichWithVectorSearch(PlannedQuery plannedQuery,DispatchQueryContext ctx,
+            String queryId,String tenantId,String principal){
+        var current=physical;
         var vectorNode = VectorSearchRewriter.tryRewrite(
                 plannedQuery,
-                (table, column) -> lookupVectorIndexes(
+                (table, column) -> current!=null ? (principal==null ? List.of() :
+                        current.candidates(queryId,tenantId,principal,table,column,plannedQuery.splitSources(),ctx.snapshotOverrides())) : lookupVectorIndexes(
                         tenantId, table, column, plannedQuery.splitSources(), ctx.snapshotOverrides()));
         if (vectorNode.isEmpty()) {
             return ctx;

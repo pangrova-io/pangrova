@@ -4,6 +4,7 @@ import java.util.function.BiFunction;
 import java.util.function.Supplier;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.write.CommittedWrite;
+import org.pangrova.coordinator.query.task.write.ManagedInsertAuthority;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
 import org.pangrova.coordinator.query.task.write.WriteCommitFencer;
@@ -22,6 +23,7 @@ import org.pangrova.planner.mv.DynamicTableRewriter;
 import org.pangrova.protocol.rest.data.WriteResultDescriptor;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority.Publication;
 import org.pangrova.connector.api.metadata.CopyFilePublicationMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
@@ -40,6 +42,8 @@ final class NativeTaskWriteCompletion {
     private final NativeWriteCommitTracker writeCommitTracker;
     private final WriteCommitJournal writeCommitJournal;
     private volatile WriteCommitFencer writeCommitFencer;
+    private final ManagedWriteQualityGate managedWriteQualityGate;
+    private final ManagedWriteJournal managedWriteJournal;
     private volatile BiFunction<ExecutionAnchor, Supplier<List<TypedRow>>, WriteQualityGate> writeQualityGate;
     private volatile org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime originalSdkWrites;
 
@@ -47,6 +51,8 @@ final class NativeTaskWriteCompletion {
         catalogRegistry = deps.catalogRegistry();
         writeCommitTracker = deps.writeCommitTracker();
         writeCommitJournal = deps.writeCommitJournal();
+        managedWriteQualityGate = deps.managedWrite() == null ? null : deps.managedWrite().gate();
+        managedWriteJournal = deps.managedWrite() == null ? null : deps.managedWrite().journal();
     }
 
     void setOriginalSdkWrites(org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime runtime) {
@@ -57,7 +63,6 @@ final class NativeTaskWriteCompletion {
     void setFencer(WriteCommitFencer fencer) { writeCommitFencer = fencer; }
     WriteCommitFencer fencer() { return writeCommitFencer; }
 
-    /** Installs the governance pre-commit gate; absent means writes are not gated. */
     void setWriteQualityGate(BiFunction<ExecutionAnchor, Supplier<List<TypedRow>>, WriteQualityGate> gate) {
         writeQualityGate = gate;
     }
@@ -73,7 +78,7 @@ final class NativeTaskWriteCompletion {
         }
         WriteResultDescriptor writeResult = report.writeResult();
         verifySelectedOriginalReceipt(queryId, report, expected, writeResult);
-        if (writeQualityGate != null) {
+        if (writeQualityGate != null || managedWriteQualityGate != null) {
             var state = writeCommitTracker.peekWriteState(queryId);
             if (state != null) state.observeQualityInput(expected == null ? null : expected.taskRequest(), report);
         }
@@ -118,6 +123,20 @@ final class NativeTaskWriteCompletion {
     private void verifySelectedOriginalReceipt(String queryId, TaskStatusReport report,
             org.pangrova.protocol.rest.task.SubmitTaskRequest expected, WriteResultDescriptor result) {
         var state = writeCommitTracker.peekWriteState(queryId);
+        if (state != null && writeCommitTracker.managedInserts().isPresent() && "WRITE".equals(report.taskType())) {
+            if (expected == null || result == null || !result.commitFragments().isEmpty()
+                    || result.commitMetadata() == null || !queryId.equals(report.queryId())
+                    || !report.taskId().equals(expected.taskRequest().getAttempt().getTaskId())) {
+                throw new SecurityException("Managed INSERT lacks its elected original output");
+            }
+            var approved = writeCommitTracker.managedApproval(queryId, state);
+            if (approved instanceof ManagedInsertAuthority.BlobExtentApproval genesis) {
+                genesis.requireReleased(expected.taskRequest(), report, result.commitMetadata());
+            } else {
+                approved.requireIssuedReceipt(expected.taskRequest(), result.commitMetadata());
+            }
+            return;
+        }
         var runtime = originalSdkWrites;
         if (state == null || runtime == null || !state.outputHandle().requiresOriginalSdkPublication()
                 || !"WRITE".equals(report.taskType())) return;
@@ -140,8 +159,11 @@ final class NativeTaskWriteCompletion {
      * already-committed writes (detected via journal) are skipped.</p>
      */
     WriteCommitOutcome commitDistributedWriteIfNeeded(String queryId, boolean readOnlyTaskExecution) {
-        if (writeCommitTracker == null || catalogRegistry == null) {
+        if (writeCommitTracker == null) {
             return WriteCommitOutcome.proceed(null);
+        }
+        if (catalogRegistry == null && writeCommitTracker.managedInserts().isEmpty()) {
+            return withoutWrite(queryId);
         }
 
         WriteCommitFencer fencer = this.writeCommitFencer;
@@ -151,27 +173,43 @@ final class NativeTaskWriteCompletion {
             return WriteCommitOutcome.fenced();
         }
         if (readOnlyTaskExecution) {
-            return WriteCommitOutcome.proceed(null);
+            return withoutWrite(queryId);
         }
 
         NativeWriteCommitTracker.WriteCommitState writeState = writeCommitTracker.peekWriteState(queryId);
         if (writeState == null) {
-            finishFromTerminalReceipt(queryId, null);
+            if (managedWriteJournal == null) finishFromTerminalReceipt(queryId, null);
             return WriteCommitOutcome.proceed(null);
         }
 
         List<byte[]> fragments = writeState.fragments();
         WriteCommitEntry intent = createWriteCommitIntent(queryId, writeState, fragments, anchor);
+        Publication publication;
         try {
-            enforceWriteQuality(writeState, intent, anchor);
+            publication = enforceWriteQuality(writeState, intent, anchor);
         } catch (PangrovaException qualityFailure) {
             // An already-published outcome remains authoritative if quality rules changed before a replay.
-            if (finishFromTerminalReceipt(queryId, intent)) {
+            if (writeCommitTracker.managedInserts().isEmpty() && finishFromTerminalReceipt(queryId, intent)) {
                 return WriteCommitOutcome.proceed(null);
             }
             throw qualityFailure;
         }
 
+        if (publication != null) {
+            var prepared = managedWriteJournal.recordIntent(intent, publication);
+            if (!isCurrentExecutionOwner(queryId, fencer, anchor, "before_catalog_commit")) {
+                return WriteCommitOutcome.fenced();
+            }
+            var applied = commitCatalog(writeState, intent, anchor, prepared);
+            prepared.requireCommitted();
+            writeCommitTracker.removeWriteState(queryId);
+            LOG.info("event=managed_write_committed queryId={} fragmentCount={} rows_written={}",
+                    queryId, fragments.size(), applied.committed().rowsWritten());
+            return WriteCommitOutcome.proceed(applied.committed());
+        }
+        if (writeCommitTracker.managedInserts().isPresent()) {
+            throw new SecurityException("Managed INSERT requires a guarded journal");
+        }
         if (writeCommitJournal.recordIntent(intent) == WriteCommitState.COMMITTED) {
             // A commit this coordinator did not perform itself has no row evidence in this process. Reporting
             // nothing is truthful; the journal receipt proves the commit, not its row counts.
@@ -183,7 +221,7 @@ final class NativeTaskWriteCompletion {
             return WriteCommitOutcome.fenced();
         }
 
-        var catalogCommit = commitCatalog(writeState, intent, anchor);
+        var catalogCommit = commitCatalog(writeState, intent, anchor, publication);
         CopyFilePublication copyPublication = catalogCommit.copyFile();
 
         if (copyPublication != null) {
@@ -206,6 +244,13 @@ final class NativeTaskWriteCompletion {
                 queryId, writeState.catalogName(), fragments.size(),
                 catalogCommit.committed().rowsWritten(), catalogCommit.committed().affectedRows());
         return WriteCommitOutcome.proceed(catalogCommit.committed());
+    }
+
+    private WriteCommitOutcome withoutWrite(String queryId) {
+        if (writeCommitTracker.hasWriteContext(queryId)) {
+            throw new IllegalStateException("Cannot finalize the original write without its publication authority");
+        }
+        return WriteCommitOutcome.proceed(null);
     }
 
     /**
@@ -272,8 +317,13 @@ final class NativeTaskWriteCompletion {
     }
 
     private CatalogCommit commitCatalog(NativeWriteCommitTracker.WriteCommitState writeState,
-            WriteCommitEntry intent, ExecutionAnchor owner) {
-        CatalogHandle catalogHandle = catalogRegistry.getCatalog(writeState.catalogName());
+            WriteCommitEntry intent, ExecutionAnchor owner,
+            org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority.Publication publication) {
+        var approval = writeCommitTracker.managedInserts().isPresent()
+                ? writeCommitTracker.managedApproval(intent.queryId(), writeState) : null;
+        CatalogHandle catalogHandle = approval == null
+                ? catalogRegistry.getCatalog(writeState.catalogName()) : approval.catalog();
+        if (approval != null && publication == null) throw new SecurityException("Missing managed INSERT permit");
         if (!(catalogHandle instanceof ConnectorCatalogHandle connectorCatalog)) {
             throw new IllegalStateException(
                     "Distributed write catalog is no longer a connector catalog");
@@ -281,7 +331,20 @@ final class NativeTaskWriteCompletion {
         var boundHandle = DefaultWriteCommitReconciler.decodeExactHandle(
                 intent, writeState.outputHandle().targetTable().orElseThrow(),
                 connectorCatalog);
+        if (approval != null && (approval.ordinaryIcebergAppend() || approval.privateMaterializationNative())
+                || approval instanceof ManagedInsertAuthority.OriginalSdk
+                || approval instanceof ManagedInsertAuthority.LanceApproval) {
+            if (!(publication instanceof ManagedWriteJournal.Original original)
+                    || owner == null || intent.copyFile() != null || intent.cdcSource() != null
+                    || !approval.receipt().equals(intent.authorizationReceipt())) {
+                throw new SecurityException("Missing original managed publication authority");
+            }
+            return new CatalogCommit(original.commitOriginal(approval, intent), null);
+        }
         if (boundHandle.requiresOriginalSdkPublication()) {
+            if (publication != null) {
+                throw new IllegalStateException("Managed gate cannot authorize an external SDK write");
+            }
             var runtime = originalSdkWrites;
             if (owner == null || runtime == null || intent.copyFile() != null || intent.cdcSource() != null
                     || !runtime.qualifies(catalogHandle.getDescriptor(), intent.tenantId())) {
@@ -289,11 +352,20 @@ final class NativeTaskWriteCompletion {
             }
             return new CatalogCommit(runtime.commit(owner, catalogHandle.getDescriptor(), boundHandle, intent), null);
         }
-        ConnectorMetadata metadata = catalogHandle.getMetadata(writeState.session());
+        ConnectorMetadata metadata = approval == null
+                ? catalogHandle.getMetadata(writeState.session()) : approval.metadata();
+        if (publication != null) {
+            if (metadata.requiresPublicationClaim() || intent.copyFile() != null || intent.cdcSource() != null
+                    || DynamicTableRewriter.isInternalExecution(writeState.session())) {
+                throw new SecurityException("Incompatible managed write publication");
+            }
+            return new CatalogCommit(metadata.finishDistributedWrite(writeState.session(), boundHandle,
+                    intent.fragments(), intent.commitContext().withPublication(publication)), null);
+        }
         boolean required = DynamicTableRewriter.isInternalExecution(writeState.session())
                 && writeCommitJournal.requiresPublication(intent);
         var committed = RequiredWritePublication.commit(writeCommitJournal, metadata, writeState.session(),
-                boundHandle, intent, intent.executionFencingToken(), required);
+                boundHandle, intent, intent.executionFencingToken(), required, publication);
         if (intent.copyFile() == null) {
             return new CatalogCommit(committed, null);
         }
@@ -312,12 +384,13 @@ final class NativeTaskWriteCompletion {
      * rejects. A gate that cannot evaluate its rules is treated as a failure:
      * a write is never admitted on missing evidence.</p>
      */
-    private void enforceWriteQuality(
+    private Publication enforceWriteQuality(
             NativeWriteCommitTracker.WriteCommitState writeState, WriteCommitEntry intent, ExecutionAnchor anchor) {
         String queryId = intent.queryId();
         var gate = writeQualityGate;
-        if (gate == null) {
-            return;
+        var managed = managedWriteQualityGate;
+        if (gate == null && managed == null) {
+            return null;
         }
         Optional<SchemaTableName> target = writeState.outputHandle().targetTable();
         if (target.isEmpty()) {
@@ -327,8 +400,50 @@ final class NativeTaskWriteCompletion {
         SchemaTableName table = target.get();
         boolean allowed;
         try {
+            if (managed != null) {
+                var approval = writeCommitTracker.managedInserts().isPresent()
+                        ? writeCommitTracker.managedApproval(queryId, writeState) : null;
+                var catalog = approval == null ? catalogRegistry.getCatalog(intent.catalogName()) : approval.catalog();
+                if (catalog == null) throw new IllegalStateException("Missing write catalog");
+                if (managed.managed(catalog.getDescriptor())) {
+                    if (approval instanceof ManagedInsertAuthority.StageApproval child) {
+                        if (!(managed instanceof ManagedWriteQualityGate.Stage gateOwner)) {
+                            throw new SecurityException("Stage write requires its parent publication authority");
+                        }
+                        return java.util.Objects.requireNonNull(gateOwner.authorizeStage(anchor, intent, table, child));
+                    }
+                    if (approval != null && approval.maintenanceStatementAuthority().isPresent()) {
+                        var authority = writeCommitTracker.requireStatementAuthority(queryId, writeState);
+                        if (!(managed instanceof ManagedWriteQualityGate.Materialization gateOwner)
+                                || approval.maintenanceStatementAuthority().orElseThrow() != authority) {
+                            throw new SecurityException("Scheduled write lacks its original refresh authority");
+                        }
+                        return java.util.Objects.requireNonNull(gateOwner.authorizeScheduledMaterialization(anchor,
+                                authority, intent, table, () -> writeState.qualityRows(anchor, intent.fragments()),
+                                approval, () -> writeCommitFencer.currentAnchor(queryId)));
+                    }
+                    if (approval != null && approval.retainedFileAuthority().isPresent()) {
+                        var file = approval.retainedFileAuthority().orElseThrow();
+                        if (!(approval instanceof ManagedInsertAuthority.BlobExtentApproval blob)
+                                || !(managed instanceof ManagedWriteQualityGate.RetainedFile gateOwner)
+                                || writeCommitTracker.requireStatementAuthority(queryId, writeState) != file) {
+                            throw new SecurityException("Retained FILE write lost its original statement");
+                        }
+                        return java.util.Objects.requireNonNull(gateOwner.authorizeFile(anchor, file, intent, table,
+                                () -> writeState.qualityRows(anchor, intent.fragments()), blob,
+                                () -> writeCommitFencer.currentAnchor(queryId)));
+                    }
+                    var admission = writeCommitTracker.requireAdmission(queryId, writeState);
+                    return java.util.Objects.requireNonNull(managed.authorize(anchor, admission, intent, table,
+                            () -> writeState.qualityRows(anchor, intent.fragments()), approval,
+                            () -> writeCommitFencer.currentAnchor(queryId)));
+                }
+            }
+            if (gate == null) return null;
             allowed = gate.apply(anchor, () -> writeState.qualityRows(anchor, intent.fragments()))
                     .allowsWrite(intent.tenantId(), intent.catalogName(), table.schema(), table.table());
+        } catch (ManagedWriteQualityGate.Rejected rejected) {
+            allowed = false;
         } catch (RuntimeException failure) {
             // A writer need not own the rule. Preserve the cause for operators only.
             String message = failure instanceof GovernanceQueryException query && query.runnerUnavailable()
@@ -341,6 +456,7 @@ final class NativeTaskWriteCompletion {
             throw new PangrovaException(PangrovaErrorCode.GOVERNANCE_QUALITY_CHECK_FAILED,
                     "Write blocked by quality rules");
         }
+        return null;
     }
 
     private void retireCommittedWrite(WriteCommitEntry entry) {
@@ -447,7 +563,7 @@ final class NativeTaskWriteCompletion {
         if (writeCommitTracker != null) {
             writeCommitTracker.clearWriteState(queryId);
         }
-        writeCommitJournal.purge(queryId);
+        if (managedWriteJournal == null) writeCommitJournal.purge(queryId);
     }
 
 }

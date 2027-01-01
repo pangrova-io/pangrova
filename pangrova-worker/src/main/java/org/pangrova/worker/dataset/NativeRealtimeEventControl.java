@@ -65,7 +65,7 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
         this.catalogs = Objects.requireNonNull(catalogs);
         this.allocation = Objects.requireNonNull(allocation);
         this.authority = Objects.requireNonNull(authority);
-        this.merge = new NativeRealtimeMergeControl(catalogs, allocation, authority, this::requireMergeFence,
+        this.merge = new NativeRealtimeMergeControl(catalogs, allocation, this::confirmMerge, this::requireMergeFence,
                 tasks::scheduleControlCleanup);
     }
 
@@ -79,6 +79,13 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
     synchronized byte[] executeMerge(RuntimeCommand command) throws InvalidProtocolBufferException {
         requireOriginalEnvelope(command);
         return merge.execute(command);
+    }
+
+    private void confirmMerge(RuntimeCommand command, LanceRealtimeMergeRequest request) {
+        var plan = request.getPlan();
+        var worker = request.hasObserve() ? request.getObserve().getObserverWorkerId() : plan.getTargetWorkerId();
+        var identity = request.hasObserve() ? request.getObserve().getObserverWorker() : plan.getTargetWorker();
+        confirmOriginal(command, worker, identity, plan.getDeadlineEpochMs(), plan.getControlEpoch());
     }
 
     private void requireMergeFence(LanceRealtimeMergeRequest request) {
@@ -105,9 +112,10 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
         if (prepare) {
             var request = command.getPayload().unpack(PrepareRealtimeEventInitializationRequest.class);
             NativeRealtimeEventInitializationCodec.requireRequest(request);
+            confirmOriginal(command, request.getTargetWorkerId(), request.getTargetWorker(),
+                    request.getDeadlineEpochMs(), request.getControlEpoch());
             requireMaintenanceFence(request.getExecutionId(), request.getExecutionOwner(), request.getControlEpoch(),
                     request.getTargetWorkerId(), request.getTargetWorker(), request.getDeadlineEpochMs());
-            authority.requireOriginal(command, request.getDeadlineEpochMs());
             var base = request.getSource().getAcceptedSnapshot();
             try (var lease = catalogs.leaseConfirmedRealtimeInitialization(base, request.getSecurity())) {
                 lease.requireDatasetLocation(
@@ -133,9 +141,10 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
         var request = command.getPayload().unpack(ObserveRealtimeEventInitializationRequest.class);
         NativeRealtimeEventInitializationCodec.requireObservationRequest(request);
         var original = request.getPreparation();
+        confirmOriginal(command, request.getTargetWorkerId(), request.getTargetWorker(),
+                request.getDeadlineEpochMs(), request.getControlEpoch());
         requireMaintenanceFence(original.getExecutionId(), request.getExecutionOwner(), request.getControlEpoch(),
                 request.getTargetWorkerId(), request.getTargetWorker(), request.getDeadlineEpochMs());
-        authority.requireOriginal(command, request.getDeadlineEpochMs());
         var base = original.getSource().getAcceptedSnapshot();
         try (var lease = catalogs.leaseConfirmedRealtimeInitialization(base, original.getSecurity())) {
             lease.requireDatasetLocation(base.getDatasetUri() + "/" + request.getCandidateManifest().getRelativePath());
@@ -157,6 +166,33 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
                 if (granted > 0) allocation.unreserve(granted);
             }
         }
+    }
+
+    // A newly enrolled observer need not have received a task. Only the exact command echoed over
+    // its authenticated original-proof channel may establish an epoch before the first admission.
+    private void confirmOriginal(RuntimeCommand command, String target, WorkerExecutionIdentity identity,
+            long deadline, long epoch) {
+        requireTarget(target, identity, deadline);
+        taskAuthority.confirmOriginalCommand(() -> authority.requireOriginal(command, deadline), deadline, epoch);
+    }
+
+    synchronized void confirmGenesis(RuntimeCommand command,
+            org.pangrova.protocol.v2.DatasetSchemaFingerprintRequest request) {
+        requireOriginalEnvelope(command);
+        org.pangrova.protocol.catalog.NativeRealtimeGenesisCodec.requireRequest(request);
+        var input = request.getEventGenesis();
+        confirmOriginal(command, input.getTargetWorkerId(), input.getTargetWorker(),
+                request.getDeadlineEpochMs(), input.getControlEpoch());
+        requireGenesis(command, request);
+    }
+
+    synchronized void requireGenesis(RuntimeCommand command,
+            org.pangrova.protocol.v2.DatasetSchemaFingerprintRequest request) {
+        requireOriginalEnvelope(command);
+        org.pangrova.protocol.catalog.NativeRealtimeGenesisCodec.requireRequest(request);
+        var input = request.getEventGenesis();
+        requireMaintenanceFence(input.getExecutionId(), input.getExecutionOwner(), input.getControlEpoch(),
+                input.getTargetWorkerId(), input.getTargetWorker(), request.getDeadlineEpochMs());
     }
 
     private void requireMaintenanceFence(String executionId, org.pangrova.protocol.v2.ExecutionOwnerIdentity owner,
@@ -206,7 +242,7 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
 
     private byte[] publish(RuntimeCommand command, LanceRealtimeEventPublishRequest request)
             throws InvalidProtocolBufferException {
-        requireFence(request);
+        requireTarget(request.getTargetWorkerId(), request.getTargetWorker(), request.getDeadlineEpochMs());
         var stage = request.getStage();
         var revision = stage.getOriginalRevision();
         long size = revision.getSizeBytes();
@@ -219,7 +255,8 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
                 || request.getNativeMemoryBytes() < size || request.getNativeMemoryBytes() > MAX_MEMORY) {
             throw new IllegalArgumentException("Original event publication requires its bounded VERIFIED fragment");
         }
-        authority.requireOriginal(command, request.getDeadlineEpochMs());
+        confirmOriginal(command, request.getTargetWorkerId(), request.getTargetWorker(),
+                request.getDeadlineEpochMs(), request.getControlEpoch());
         requireFence(request);
         var base = request.getOutput().getAcceptedBase();
         try (var lease = lease(base, request.getSecurity())) {

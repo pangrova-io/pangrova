@@ -1,0 +1,132 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
+import org.pangrova.connector.api.metadata.DistributedWriteAbortReceipt;
+import org.pangrova.connector.api.metadata.IcebergInitialWriteSeed;
+import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
+import org.pangrova.connector.api.metadata.PreparedSourcePublication;
+import org.pangrova.connector.api.metadata.RetainedIcebergSnapshot;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceCleanupBatch;
+import org.pangrova.connector.api.metadata.SourceObjectPage;
+import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
+import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.SourceTableState;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.protocol.catalog.OriginalRetainedFile;
+import org.pangrova.protocol.catalog.PaimonServingCatalog;
+import org.pangrova.protocol.catalog.StageFileSnapshotAuthority;
+
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+
+/**
+ * Connector-boundary aggregate for a Meta-managed source deployment. The Meta owners retain
+ * all validation and identity checks; unqualified tenant/key operations that Meta authorizes
+ * only with a ConnectorSession are denied. Managed Iceberg uses the SelectedNative role.
+ * Meta SQL planning and SDK writes
+ * consume MetaPaimonRead/MetaLanceInsert/MetaManagedInsert directly; a connector that calls
+ * an unqualified operation fails with an explicit absent-capability error instead of a
+ * silent empty authority.
+ */
+sealed class MetaNativeSourceCatalog implements ManagedSourceCatalog, StageFileSnapshotAuthority,
+        PaimonServingCatalog.Provider permits MetaSelectedIcebergCatalog, MetaObservedBtreeCatalog, MetaEventSourceCatalog {
+    private final CatalogDescriptor descriptor;
+    private final MetaNativeDatasetAuthorities.EligibleReads eligible;
+    private final MetaStageFileAuthority stageFiles;
+    private final Optional<MetaPaimonServingHost> paimon;
+
+    MetaNativeSourceCatalog(CatalogDescriptor descriptor,
+            MetaNativeDatasetAuthorities.EligibleReads eligible, MetaStageFileAuthority stageFiles) {
+        this(descriptor, eligible, stageFiles, null);
+    }
+
+    MetaNativeSourceCatalog(CatalogDescriptor descriptor,
+            MetaNativeDatasetAuthorities.EligibleReads eligible, MetaStageFileAuthority stageFiles,
+            MetaPaimonServingHost paimon) {
+        this.descriptor = Objects.requireNonNull(descriptor);
+        this.eligible = Objects.requireNonNull(eligible);
+        this.stageFiles = Objects.requireNonNull(stageFiles);
+        this.paimon = Optional.ofNullable(paimon);
+    }
+
+    @Override public SourceCatalogDeployment deployment() {
+        return new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(), descriptor.revision());
+    }
+
+    @Override public boolean supportsRetainedIcebergEquality(RetainedIcebergSnapshot snapshot) {
+        return snapshot != null && snapshot.catalog().deployment().equals(deployment())
+                && eligible.equality().test(snapshot);
+    }
+
+    @Override public boolean supportsRetainedIcebergMixed(RetainedIcebergSnapshot snapshot) {
+        return snapshot != null && snapshot.catalog().deployment().equals(deployment())
+                && eligible.mixed().test(snapshot);
+    }
+
+    @Override public PaimonServingCatalog paimonServingCatalog() {
+        return paimon.orElseThrow(() -> unsupported("Paimon serving"));
+    }
+
+    @Override public OriginalRetainedFile pinRetainedStageFile(Publication publication) {
+        return stageFiles.pinRetainedStageFile(publication);
+    }
+
+    @Override public ExactObjectRevision pinRetainedStageFile(Selection selection) {
+        return stageFiles.pinRetainedStageFile(selection);
+    }
+
+    @Override public ExactObjectRevision requireRetainedStageFile(Selection selection) {
+        return stageFiles.requireRetainedStageFile(selection);
+    }
+
+    @Override public Optional<IcebergInitialWriteSeed> retainedIcebergInitialSeed(SourceTableKey key) {
+        throw unsupported("retainedIcebergInitialSeed");
+    }
+
+    @Override public void createSchema(String tenant, String schema) { throw unsupported("createSchema"); }
+    @Override public List<String> listSchemas(String tenant, String afterSchema, int limit) {
+        throw unsupported("listSchemas");
+    }
+    @Override public boolean schemaExists(String tenant, String schema) { throw unsupported("schemaExists"); }
+    @Override public List<SchemaTableName> listTables(String tenant, Optional<String> schema,
+            SchemaTableName after, int limit) { throw unsupported("listTables"); }
+    @Override public void create(SourceTableState table) { throw unsupported("create"); }
+    @Override public Optional<SourceTableState> load(SourceTableKey key) { throw unsupported("load"); }
+    @Override public void drop(SourceTableState expected) { throw unsupported("drop"); }
+    @Override public SourceSnapshot snapshot(SourceTableState selector) { throw unsupported("snapshot"); }
+    @Override public SourcePublicationReservation reserve(SourceTableState base, List<byte[]> fragments,
+            DistributedWriteCommitContext intent) { throw unsupported("reserve"); }
+    @Override public SourcePrepareInvocation issuePreparation(SourcePublicationReservation reservation,
+            int pageIndex, String afterPath, String workerEndpoint, byte[] requestSha256) {
+        throw unsupported("issuePreparation");
+    }
+    @Override public void acknowledgePreparation(SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation, byte[] responseSha256) { throw unsupported("acknowledgePreparation"); }
+    @Override public void registerObjects(SourcePublicationReservation reservation,
+            PreparedSourcePublication publication, SourceObjectPage page) { throw unsupported("registerObjects"); }
+    @Override public SourceSnapshot accept(SourcePublicationReservation reservation,
+            PreparedSourcePublication publication, SourceTableState next) { throw unsupported("accept"); }
+    @Override public Optional<SourceSnapshot> accepted(SourceTableState base, List<byte[]> fragments,
+            DistributedWriteCommitContext intent) { throw unsupported("accepted"); }
+    @Override public Optional<SourceCleanupBatch> reserveCleanup(SourcePublicationReservation reservation) {
+        throw unsupported("reserveCleanup");
+    }
+    @Override public void completeCleanup(SourcePublicationReservation reservation, SourceCleanupBatch batch) {
+        throw unsupported("completeCleanup");
+    }
+    @Override public DistributedWriteAbortReceipt abort(SourcePublicationReservation reservation) {
+        throw unsupported("abort");
+    }
+
+    private UnsupportedOperationException unsupported(String operation) {
+        return new UnsupportedOperationException(
+                "Meta source catalog " + operation + " requires the original authenticated Meta owner");
+    }
+}

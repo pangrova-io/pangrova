@@ -1,101 +1,74 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
 import org.awaitility.Awaitility;
+import org.pangrova.common.client.stage.StageImportRequest;
+import org.pangrova.common.enums.StageImportState;
+import org.pangrova.file.api.importing.StageImportRows;
 
-import javax.sql.DataSource;
-import java.sql.Connection;
-import java.sql.SQLException;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
-import java.util.Optional;
-import java.util.UUID;
 
-/** Pauses only the terminal acknowledgement after the original Stage publication commits in the fixture database. */
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Private process fault window between the original Native commit and this one Stage parent acknowledgment. */
 final class FrozenStageTerminalGate implements AutoCloseable {
-    private final DataSource database;
-    private final UUID importId;
-    private final Connection lock;
+    private final Path root;
+    private final IndependentLocalProcesses processes;
+    private final StageImportRequest request;
+    private final String catalog;
+    private final String table;
 
-    private FrozenStageTerminalGate(DataSource database, UUID importId, Connection lock) {
-        this.database = database;
-        this.importId = importId;
-        this.lock = lock;
+    private FrozenStageTerminalGate(Path root, IndependentLocalProcesses processes, StageImportRequest request,
+            String catalog, String table) {
+        this.root = root;
+        this.processes = processes;
+        this.request = request;
+        this.catalog = catalog;
+        this.table = table;
     }
 
-    static FrozenStageTerminalGate install(DataSource database, UUID importId) throws SQLException {
-        var lock = database.getConnection();
-        try (var statement = lock.createStatement()) {
-            statement.execute("SELECT pg_advisory_lock(161, 216)");
-            statement.execute("""
-                    CREATE FUNCTION fixture_pause_frozen_stage_terminal() RETURNS trigger LANGUAGE plpgsql AS $$
-                    BEGIN
-                        PERFORM pg_advisory_xact_lock(161, 216);
-                        RETURN NEW;
-                    END;
-                    $$
-                    """);
-            // importId is a parsed UUID, not a SQL string supplied by the fixture caller.
-            statement.execute("""
-                    CREATE TRIGGER fixture_pause_frozen_stage_terminal
-                    BEFORE UPDATE OF terminal ON stage_import_jobs FOR EACH ROW
-                    WHEN (NEW.import_id = '%s'::uuid AND OLD.terminal IS NULL AND NEW.terminal = 'PUBLISHED')
-                    EXECUTE FUNCTION fixture_pause_frozen_stage_terminal()
-                    """.formatted(importId));
-            return new FrozenStageTerminalGate(database, importId, lock);
-        } catch (SQLException | RuntimeException failure) {
-            try {
-                lock.close();
-            } catch (SQLException closeFailure) {
-                failure.addSuppressed(closeFailure);
-            }
-            throw failure;
-        }
+    static FrozenStageTerminalGate install(Path root, IndependentLocalProcesses processes, StageImportRequest request,
+            String catalog, String table) throws IOException {
+        var path = root.toRealPath();
+        Files.writeString(path.resolve("hold-stage-publish"), request.importId().toString(), StandardOpenOption.CREATE_NEW);
+        return new FrozenStageTerminalGate(path, processes, request, catalog, table);
     }
 
     record Snapshot(long version, String manifestSha256, String fingerprint) {}
 
-    Snapshot awaitCommittedBeforeTerminal(Duration timeout) {
-        return Awaitility.await("official FILE snapshot committed; parent terminal update blocked")
-                .atMost(timeout).until(this::committedBeforeTerminal, Optional::isPresent).orElseThrow();
+    Snapshot awaitCommittedBeforeTerminal(Duration timeout) throws Exception {
+        var marker = root.resolve("held-publish-" + request.importId());
+        Awaitility.await("the packaged Coordinator reached the exact unsent Meta terminal command")
+                .atMost(timeout).until(() -> Files.isRegularFile(marker));
+        var command = Files.readAllLines(marker);
+        assertThat(command).hasSize(3);
+        assertThat(Long.parseLong(command.get(0))).isEqualTo(processes.coordinatorPid());
+        var original = OriginalBlobAdmissionEvidence.read(processes, StageImportRows.childExecutionId(request.importId()));
+        var receipt = original.receipt();
+        assertThat(receipt.fingerprint()).isEqualTo(command.get(1));
+        assertThat(receipt.table()).isEqualTo(request.destinationTableId());
+        var source = processes.lance(catalog, "default", table);
+        assertThat(source.table()).isEqualTo(receipt.table());
+        assertThat(source.reference().membershipId()).isEqualTo(receipt.fingerprint());
+        assertThat(source.manifest().sha256()).isEqualTo(command.get(2));
+        assertThat(source.reference().version()).isEqualTo(Math.addExact(original.base(), 1));
+        try (var client = processes.coordinatorClientBuilder().build()) {
+            assertThat(client.stageImports().statusFor(request).state()).isEqualTo(StageImportState.WRITING);
+        }
+        return new Snapshot(source.reference().version(), source.manifest().sha256(), receipt.fingerprint());
     }
 
-    private Optional<Snapshot> committedBeforeTerminal() throws SQLException {
-        try (var connection = database.getConnection(); var query = connection.prepareStatement("""
-                SELECT m.snapshot_version,m.snapshot_manifest_sha256,m.commit_identity
-                FROM stage_import_jobs j JOIN stage_import_manifests m USING(import_id)
-                WHERE j.import_id=? AND j.terminal IS NULL AND m.snapshot_version IS NOT NULL
-                    AND EXISTS (SELECT 1 FROM pg_locks WHERE locktype='advisory' AND classid=161
-                        AND objid=216 AND objsubid=2 AND NOT granted)
-                """)) {
-            query.setObject(1, importId);
-            try (var row = query.executeQuery()) {
-                return row.next() ? Optional.of(new Snapshot(row.getLong(1), row.getString(2), row.getString(3)))
-                        : Optional.empty();
-            }
+    void release() throws IOException {
+        var armed = root.resolve("hold-stage-publish");
+        if (Files.isRegularFile(armed) && Files.readString(armed).equals(request.importId().toString())) {
+            Files.delete(armed);
         }
     }
 
-    /** The old process is already dead when the replacement Coordinator is allowed to acknowledge. */
-    void release() throws SQLException {
-        if (lock.isClosed()) return;
-        try (var statement = lock.createStatement();
-                var result = statement.executeQuery("SELECT pg_advisory_unlock(161, 216)")) {
-            if (!result.next() || !result.getBoolean(1)) {
-                throw new IllegalStateException("Fixture did not own the terminal acknowledgement gate");
-            }
-        } finally {
-            lock.close();
-        }
-    }
-
-    @Override
-    public void close() throws SQLException {
-        try {
-            release();
-        } finally {
-            try (var connection = database.getConnection(); var statement = connection.createStatement()) {
-                statement.execute("DROP TRIGGER IF EXISTS fixture_pause_frozen_stage_terminal ON stage_import_jobs");
-                statement.execute("DROP FUNCTION IF EXISTS fixture_pause_frozen_stage_terminal()");
-            }
-        }
+    @Override public void close() throws IOException {
+        release();
     }
 }

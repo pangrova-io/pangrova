@@ -134,6 +134,15 @@ public final class AccessControlEnforcer {
             UserIdentity identity, Map<QualifiedTableName, QualifiedTableName> physicalToLogical,
             boolean internalMaterializationExecution,
             Map<QualifiedTableName, TableReadPolicySource.MetadataScope> metadataScopes) {
+        return authorizeReadRelations(relations, identity, physicalToLogical, internalMaterializationExecution,
+                metadataScopes, java.util.Optional.empty());
+    }
+
+    public AccessControl.ReadAuthorization authorizeReadRelations(List<PlanningRelationAuthority> relations,
+            UserIdentity identity, Map<QualifiedTableName, QualifiedTableName> physicalToLogical,
+            boolean internalMaterializationExecution,
+            Map<QualifiedTableName, TableReadPolicySource.MetadataScope> metadataScopes,
+            java.util.Optional<org.pangrova.connector.api.query.ConnectorQueryAuthority> owner) {
         rejectAnonymous(identity);
         var metadataTargets = metadataScopes.entrySet().stream().map(entry -> new TableReadPolicySource.Target(
                 entry.getKey().catalog(), entry.getKey().schema(), entry.getKey().table(),
@@ -157,7 +166,29 @@ public final class AccessControlEnforcer {
                 }
                 admittedMetadataScopes.add(physical);
             }
-            authorizeTarget(authorization, logical == null ? physical : logical, metadata, policyTargets);
+            if (relation.empty().isPresent()) {
+                if (logical != null || metadata || metadataScopes.containsKey(physical)
+                        || internalMaterializationExecution || relations.size() != 1) {
+                    throw new AccessDeniedException("An empty selected physical read requires its original query");
+                }
+                authorization.requireEmpty(relation.empty().orElseThrow(), owner.orElseThrow(() ->
+                        new AccessDeniedException("Original empty read requires its query owner")));
+                if (policyTargets != null) {
+                    policyTargets.add(new TableReadPolicySource.Target(physical.catalog(), physical.schema(),
+                            physical.table()));
+                }
+            } else if (relation.selected().isPresent()) {
+                if (logical != null || metadata || metadataScopes.containsKey(physical)) {
+                    throw new AccessDeniedException("A selected physical table cannot be remapped");
+                }
+                authorization.requireSelected(relation.selected().orElseThrow());
+                if (policyTargets != null) {
+                    policyTargets.add(new TableReadPolicySource.Target(physical.catalog(), physical.schema(),
+                            physical.table()));
+                }
+            } else {
+                authorizeTarget(authorization, logical == null ? physical : logical, metadata, policyTargets);
+            }
         }
         if (!admittedMetadataScopes.equals(metadataScopes.keySet())) {
             throw new AccessDeniedException("Exact metadata policy scope differs from the authorized read relations");

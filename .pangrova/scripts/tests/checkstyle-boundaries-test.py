@@ -208,8 +208,8 @@ def main():
             if errors:
                 findings[Path(file.get('name')).stem] = errors
             if Path(file.get('name')).stem == 'JdbcMaterializationRepository':
-                assert len(file.findall('error')) == 2, file.attrib
-                assert {error.get('line') for error in file.findall('error')} == {'7', '8'}
+                assert len(file.findall('error')) == 7, file.attrib
+                assert {error.get('line') for error in file.findall('error')} == {'3', '4', '5', '6', '7', '8'}
             if Path(file.get('name')).stem == 'OtherJdbc':
                 assert len(file.findall('error')) == 2, file.attrib
         assert findings == {name: {check} for name, check in expected.items()}, findings

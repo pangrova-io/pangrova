@@ -156,6 +156,17 @@ final class QueryConnectorAuthority implements ConnectorMetadataScope {
         }
     }
 
+    @Override
+    public Optional<ConnectorMetadataLease> begunMetadata(String catalog) {
+        try (var permit = enterOperation()) {
+            synchronized (this) {
+                var begin = metadata.get(catalog);
+                if (cleaning || begin == null || !begin.completed.isDone()) return Optional.empty();
+                return Optional.of(awaitBegin(begin.completed));
+            }
+        }
+    }
+
     private static ConnectorMetadataLease awaitBegin(CompletableFuture<ConnectorMetadataLease> began) {
         try {
             return began.join();

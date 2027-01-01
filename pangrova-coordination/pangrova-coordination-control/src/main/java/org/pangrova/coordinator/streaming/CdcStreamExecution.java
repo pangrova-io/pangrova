@@ -11,6 +11,7 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence.RangeEvidence;
 import org.pangrova.common.cdc.CdcWatermarkPolicy;
+import org.pangrova.coordinator.query.task.ManagedWriteJournal;
 import org.pangrova.coordinator.query.task.report.CdcEventTimeReceipts;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
@@ -47,13 +48,40 @@ public final class CdcStreamExecution {
 
     private final CdcTaskDispatchPort dispatcher;
     private final CdcTaskCompletionRegistry completions;
-    private final WriteCommitJournal journal;
-    private final CdcWriteCommitCoordinator.Publisher publisher;
-    private final CdcWriteCommitCoordinator.OffsetAcker offsetAcker;
+    private final Completion completion;
+    private final boolean retainJoined;
     private final Duration taskTimeout;
     private final Optional<CdcWatermarkPolicy> enrollment;
     private final LongSupplier currentMillis;
-    private final Optional<Consumer<CdcPreparedExecution>> preparedRecorder;
+
+    @FunctionalInterface
+    private interface Completion {
+        void commit(CdcTaskPlanner.CdcTaskPlan plan, WriteCommitEntry intent,
+                List<CdcPreparedExecution.JoinedTask> joinedTasks);
+    }
+
+    /** Return the managed proposal that published this exact joined Worker execution. */
+    @FunctionalInterface
+    public interface ManagedPublication {
+        ManagedWriteJournal.Prepared publish(CdcPreparedExecution execution);
+    }
+
+    /** The managed table owner atomically advances both the head and stream progress. */
+    public CdcStreamExecution(CdcTaskDispatchPort dispatcher, CdcTaskCompletionRegistry completions,
+            ManagedPublication publication, CdcWriteCommitCoordinator.OffsetAcker offsetAcker,
+            Duration taskTimeout, Optional<CdcWatermarkPolicy> enrollment) {
+        this(dispatcher, completions, taskTimeout, enrollment, System::currentTimeMillis, true,
+                (plan, intent, joinedTasks) -> {
+                    plan.requireCommittedSource(intent.cdcSource());
+                    var published = publication.publish(new CdcPreparedExecution(intent, joinedTasks));
+                    published.requireCommit(intent.commitContext());
+                    published.requireCommitted();
+                    offsetAcker.acknowledge(intent.cdcSource(), intent.commitFingerprint());
+                });
+        Objects.requireNonNull(publication, "publication");
+        Objects.requireNonNull(offsetAcker, "offsetAcker");
+    }
+
 
     /** Creates one bounded execution with explicit publish and offset-ack ports. */
     public CdcStreamExecution(
@@ -89,12 +117,31 @@ public final class CdcStreamExecution {
             CdcWriteCommitCoordinator.OffsetAcker offsetAcker, Duration taskTimeout,
             Optional<CdcWatermarkPolicy> enrollment, LongSupplier currentMillis,
             Optional<Consumer<CdcPreparedExecution>> preparedRecorder) {
-        this.preparedRecorder = Objects.requireNonNull(preparedRecorder, "preparedRecorder");
+        this(dispatcher, completions, taskTimeout, enrollment, currentMillis, preparedRecorder.isPresent(),
+                (plan, intent, joinedTasks) ->
+                    new CdcWriteCommitCoordinator(journal,
+                            admitted -> {
+                                preparedRecorder.ifPresent(recorder ->
+                                        recorder.accept(new CdcPreparedExecution(admitted, joinedTasks)));
+                                publisher.publish(admitted);
+                            },
+                            (actualSource, fingerprint) -> {
+                                plan.requireCommittedSource(actualSource);
+                                offsetAcker.acknowledge(actualSource, fingerprint);
+                            })
+                            .commit(intent));
+        Objects.requireNonNull(journal, "journal");
+        Objects.requireNonNull(publisher, "publisher");
+        Objects.requireNonNull(offsetAcker, "offsetAcker");
+    }
+
+    private CdcStreamExecution(CdcTaskDispatchPort dispatcher, CdcTaskCompletionRegistry completions,
+            Duration taskTimeout, Optional<CdcWatermarkPolicy> enrollment, LongSupplier currentMillis,
+            boolean retainJoined, Completion completion) {
+        this.completion = completion;
+        this.retainJoined = retainJoined;
         this.dispatcher = Objects.requireNonNull(dispatcher, "dispatcher");
         this.completions = Objects.requireNonNull(completions, "completions");
-        this.journal = Objects.requireNonNull(journal, "journal");
-        this.publisher = Objects.requireNonNull(publisher, "publisher");
-        this.offsetAcker = Objects.requireNonNull(offsetAcker, "offsetAcker");
         if (taskTimeout == null || taskTimeout.isNegative() || taskTimeout.isZero()) {
             throw new IllegalArgumentException("CDC task timeout must be positive");
         }
@@ -125,7 +172,7 @@ public final class CdcStreamExecution {
                 && "INSERT".equals(writePlan.outputHandle().writeMode());
         boolean events = writePlan.outputHandle()
                 instanceof org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle;
-        if (events && preparedRecorder.isEmpty()) {
+        if (events && !retainJoined) {
             throw new IllegalStateException("Realtime event publication requires its original durable joined cohort");
         }
         int window = (append || events) && !writePlan.outputHandle().requiresSingleCdcRange()
@@ -140,17 +187,7 @@ public final class CdcStreamExecution {
                 executionId, stream, session,
                 writePlan, source, fragments, baseSnapshotId, timestampMs,
                 ownerId, ownerIncarnation, executionFencingToken);
-        new CdcWriteCommitCoordinator(journal,
-                admitted -> {
-                    preparedRecorder.ifPresent(recorder ->
-                            recorder.accept(new CdcPreparedExecution(admitted, joinedTasks)));
-                    publisher.publish(admitted);
-                },
-                (actualSource, fingerprint) -> {
-                    plan.requireCommittedSource(actualSource);
-                    offsetAcker.acknowledge(actualSource, fingerprint);
-                })
-                .commit(intent);
+        completion.commit(plan, intent, joinedTasks);
         return intent;
     }
 
@@ -340,7 +377,7 @@ public final class CdcStreamExecution {
         }
         var evidence = observed.ranges();
         Optional<CdcPreparedExecution.JoinedTask> joined = Optional.empty();
-        if (preparedRecorder.isPresent()) {
+        if (retainJoined) {
             var compact = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(report.canonicalStatus());
             joined = Optional.of(new CdcPreparedExecution.JoinedTask(taskId,
                     Sha256Digests.sha256Hex(compact.getAttempt().toByteArray()), compact.toByteArray()));

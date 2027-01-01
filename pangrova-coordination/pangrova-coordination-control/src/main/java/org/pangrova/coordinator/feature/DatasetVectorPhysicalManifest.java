@@ -13,7 +13,6 @@ import org.pangrova.coordinator.query.execution.split.RetainedScanEvidence;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
-import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
@@ -64,12 +63,9 @@ final class DatasetVectorPhysicalManifest {
             for (var member : read.members()) {
                 var hold = member.hold();
                 var source = hold.source();
-                var handle = catalogs.getCatalog(TrainingDatasetSourceRetention.name(source).catalog());
-                var descriptor = handle.getDescriptor();
-                if (handle.getState() != CatalogState.ACTIVE || !Sha256Digests.matchesSha256(
-                        CatalogExecutionBindingFactory.from(descriptor).toByteArray(), hold.catalogSha256())) {
-                    throw new IllegalStateException("Physical union member requires its original catalog deployment");
-                }
+                var descriptor = TrainingDatasetSourceRetention.physicalDeployment(
+                        catalogs, version, source, hold.catalogSha256()).orElseThrow(() ->
+                                new IllegalStateException("Physical union requires its original catalog deployment"));
                 var location = route(descriptor, source);
                 var scan = relation.sources().stream().filter(value -> value.qualifiedName().equals(source.id()))
                         .findFirst().orElseThrow();
@@ -134,12 +130,10 @@ final class DatasetVectorPhysicalManifest {
             var hold = member.hold();
             var source = hold.source();
             if (!source.location().startsWith("s3://")) return Optional.empty();
-            var handle = catalogs.getCatalog(TrainingDatasetSourceRetention.name(source).catalog());
-            var descriptor = handle.getDescriptor();
-            if (handle.getState() != CatalogState.ACTIVE || !Sha256Digests.matchesSha256(
-                    CatalogExecutionBindingFactory.from(descriptor).toByteArray(), hold.catalogSha256())) {
-                return Optional.empty();
-            }
+            var selected = TrainingDatasetSourceRetention.physicalDeployment(
+                    catalogs, version, source, hold.catalogSha256());
+            if (selected.isEmpty()) return Optional.empty();
+            var descriptor = selected.orElseThrow();
             try {
                 scopes.put(source.id(), route(descriptor, source).revisionScopeSha256());
             } catch (IllegalArgumentException unsupportedRoute) {

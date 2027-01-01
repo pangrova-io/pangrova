@@ -3,7 +3,7 @@
 
 #include "indexing/text/bm25/Bm25SegmentCache.h"
 
-#include "engine/resource/ParsedArtifactCache.h"
+#include "engine/resource/artifact/cache/ParsedArtifactCache.h"
 
 namespace pangrova::text::bm25 {
 namespace {

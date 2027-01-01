@@ -54,7 +54,10 @@ public final class IcebergWorkerWriteReceipt {
         return allocation;
     }
 
-    public void requireAllocation(IcebergIssuedWrite allocation) { receipt.requireAllocation(allocation); }
+    public void requireAllocation(IcebergIssuedWrite allocation) {
+        if (allocation.identityPartitions().isPresent()) throw new IllegalArgumentException("Incomplete partition winner");
+        receipt.requireAllocation(allocation);
+    }
     public byte[] encode() { return receipt.encode(); }
     public static boolean isEnvelope(byte[] bytes) { return SdkWorkerWriteReceipt.isEnvelope(MAGIC, bytes); }
 

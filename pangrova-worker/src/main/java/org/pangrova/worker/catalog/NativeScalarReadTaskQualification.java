@@ -36,6 +36,15 @@ public final class NativeScalarReadTaskQualification {
                 && split.getFileDetail().hasLanceScalarIndex());
     }
 
+    /** The signed OSS profile and its live Native inventory are mandatory even after Meta approval. */
+    TaskRequest prepareOssBtree(TaskRequest original, WorkerCatalogRuntime catalogs) {
+        if (profile != NativeScalarIndexReadProfile.OSS_SINGLE
+                || !org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.ossBtree(original)) {
+            throw new SecurityException("OSS B-tree read requires the qualified single-segment owner");
+        }
+        return prepare(original, catalogs);
+    }
+
     /** Binds the already authenticated retained query admission, never a new storage authorization. */
     public TaskRequest prepare(TaskRequest original, WorkerCatalogRuntime catalogs) {
         requireTask(original, catalogs);

@@ -5,13 +5,10 @@ import org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrapConfig.Core
 import org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole;
 import org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection;
 import org.pangrova.types.value.TypedRow;
-import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
-import org.pangrova.testing.integration.e2e.SharedTestContainers;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
-import org.pangrova.testing.integration.e2e.fixture.TestLeaseNamespace;
+import org.pangrova.server.coordinator.bootstrap.MetaElectionFixture;
 import org.pangrova.testing.integration.e2e.fixture.TableInvalidationProbe;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.api.AfterEach;
@@ -21,7 +18,6 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
-import javax.sql.DataSource;
 
 import java.util.List;
 
@@ -32,14 +28,14 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * <p>Proves that tasks 5.1 (role deployment) and 5.15 (role-based E2E)
  * work together in a real multi-coordinator setup with role separation,
- * stateless query routing, DDL propagation via invalidation_log, and
+ * stateless query routing, DDL propagation via catalog revision invalidation, and
  * maintenance failover between coordinators.</p>
  *
  * <p>Four scenarios:
  * <ol>
  *   <li>QUERY coordinator serves queries while MAINTENANCE runs background</li>
  *   <li>Same query on different QUERY coordinators yields identical results</li>
- *   <li>DDL on one coordinator visible on another via invalidation_log</li>
+ *   <li>DDL on one coordinator visible on another via catalog revision invalidation</li>
  *   <li>Maintenance failover between coordinators</li>
  * </ol>
  */
@@ -52,7 +48,6 @@ class MultiCoordinatorRoleRoutingE2ETest extends SqlE2ETestBase {
     private static final String FQN_PREFIX = CATALOG + "." + SCHEMA + ".";
     private static final String LEASE_KEY = "maintenance-control";
 
-    private static DataSource stateDs;
     private MaintenanceLeaderElection coordinator1;
     private MaintenanceLeaderElection coordinator2;
 
@@ -64,28 +59,24 @@ class MultiCoordinatorRoleRoutingE2ETest extends SqlE2ETestBase {
 
     @BeforeAll
     static void setupCatalog() throws Exception {
-        stateDs = MigratedPostgres.createOwnedDatabase(SharedTestContainers.POSTGRES, "role_routing");
         registerTestConnectors(List.of(
                 ConnectorTestConfig.icebergLocal(CATALOG, SCHEMA, icebergWarehouse().toString())));
     }
 
+    private MetaElectionFixture election;
+
     @BeforeEach
     void initMultiCoordinatorInfra() throws Exception {
-
-        TestLeaseNamespace leaseNamespace = new TestLeaseNamespace();
-        DistributedLease lease1 = leaseNamespace.jdbc(stateDs);
-        DistributedLease lease2 = leaseNamespace.jdbc(stateDs);
-        coordinator1 = new MaintenanceLeaderElection(lease1, "coordinator-1");
-        coordinator2 = new MaintenanceLeaderElection(lease2, "coordinator-2");
+        election = new MetaElectionFixture(tempDir);
+        coordinator1 = new MaintenanceLeaderElection(election, "coordinator-1");
+        coordinator2 = new MaintenanceLeaderElection(election, "coordinator-2");
     }
 
     @AfterEach
-    void cleanupLeases() {
-        try {
+    void cleanupLeases() throws Exception {
+        try (var authority = election) {
             coordinator1.release();
             coordinator2.release();
-        } catch (Exception ignored) {
-            // Best-effort cleanup
         }
     }
 
@@ -141,8 +132,7 @@ class MultiCoordinatorRoleRoutingE2ETest extends SqlE2ETestBase {
                     CoordinatorBootstrapConfig.FeatureFlags.allDisabled(),
                     CoordinatorBootstrapConfig.QueryConfig.defaults(),
                     CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                    CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(),
-                    null, null, null);
+                    CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null);
 
             assertThat(maintenanceConfig.role().isQuery())
                     .as("MAINTENANCE coordinator must not pass query gate")
@@ -317,18 +307,18 @@ class MultiCoordinatorRoleRoutingE2ETest extends SqlE2ETestBase {
     }
 
     // -----------------------------------------------------------------------
-    // Scenario 3: DDL on one coordinator visible on another via invalidation_log
+    // Scenario 3: DDL on one coordinator visible on another via catalog revision invalidation
     // -----------------------------------------------------------------------
 
     @Nested
-    @DisplayName("Scenario 3 — DDL on one coordinator visible on another via invalidation_log")
+    @DisplayName("Scenario 3 — DDL on one coordinator visible on another via catalog revision invalidation")
     class DdlVisibleAcrossCoordinators {
 
         @Test
         @DisplayName("CREATE TABLE + INSERT on coordinator-1, query on coordinator-2 sees data")
         void createAndInsertVisibleOnOtherCoordinator() {
             // In a real multi-coordinator setup, DDL on coordinator-1 writes to
-            // CatalogDeploymentRepository + invalidation_log. Coordinator-2's JdbcInvalidationPoller
+            // CatalogDeploymentRepository + catalog revision invalidation. Coordinator-2's catalog synchronizer
             // picks up the invalidation and refreshes its local cache.
             //
             // In this E2E test, we use a single test cluster (acting as both
@@ -370,7 +360,7 @@ class MultiCoordinatorRoleRoutingE2ETest extends SqlE2ETestBase {
 
             sqlRunner.executeDdl("CREATE TABLE " + fqn + " (id BIGINT, name VARCHAR)");
 
-            TableInvalidationProbe.verify(stateDs, CATALOG, SCHEMA, tableName);
+            TableInvalidationProbe.verify(metadataBootstrap, CATALOG, SCHEMA, tableName);
             sqlRunner.execute("INSERT INTO " + fqn
                     + " (id, name) VALUES (1, 'test')");
 

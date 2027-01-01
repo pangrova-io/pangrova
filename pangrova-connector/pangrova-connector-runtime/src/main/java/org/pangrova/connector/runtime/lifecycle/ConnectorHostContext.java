@@ -1,6 +1,7 @@
 package org.pangrova.connector.runtime.lifecycle;
 
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
+import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.plugin.ConnectorContext;
@@ -26,6 +27,7 @@ final class ConnectorHostContext implements ConnectorContext {
     private final ConnectorServiceLease.HostContext host;
     private final ClassLoader owner;
     private final Map<Object, ManagedSourceCatalog> sources = new IdentityHashMap<>();
+    private final Map<Object, ManagedTableCatalogAuthority> tableCatalogs = new IdentityHashMap<>();
     private final Map<Object, NativeDatasetControlPlane> nativePorts = new IdentityHashMap<>();
     private final Map<Object, ExternalSourceRegistrationService> externalRegistrations = new IdentityHashMap<>();
 
@@ -36,13 +38,21 @@ final class ConnectorHostContext implements ConnectorContext {
     }
 
     static ConnectorContext capture(ConnectorContext context, ClassLoader owner) {
-        return context == null ? null : new ConnectorHostContext(context, owner);
+        if (context == null) return null;
+        var scoped = new ConnectorHostContext(context, owner);
+        return (ConnectorContext) scoped.port(ConnectorContext.class, context, true);
     }
 
     @Override
     public Optional<ManagedSourceCatalog> managedSourceCatalog() {
         return host.call(context::managedSourceCatalog)
                 .map(source -> rootPort(ManagedSourceCatalog.class, source, sources));
+    }
+
+    @Override
+    public Optional<ManagedTableCatalogAuthority> managedTableCatalogAuthority() {
+        return host.call(context::managedTableCatalogAuthority)
+                .map(port -> rootPort(ManagedTableCatalogAuthority.class, port, tableCatalogs));
     }
 
     @Override
@@ -66,6 +76,12 @@ final class ConnectorHostContext implements ConnectorContext {
         Set<Class<?>> interfaces = new LinkedHashSet<>();
         interfaces.add(contract);
         collectSharedInterfaces(delegate.getClass(), interfaces);
+        if (contract == ConnectorContext.class) {
+            // Preserve only explicit SPI extensions of this context, never unrelated host ports.
+            interfaces.removeIf(type -> type != contract
+                    && (!contract.isAssignableFrom(type) || !executablePort(type)));
+            if (interfaces.size() == 1) return this;
+        }
         return Proxy.newProxyInstance(contract.getClassLoader(), interfaces.toArray(Class<?>[]::new),
                 (proxy, method, arguments) -> {
                     if (method.getDeclaringClass() == Object.class) {
@@ -73,6 +89,9 @@ final class ConnectorHostContext implements ConnectorContext {
                         if (method.getName().equals("hashCode")) return System.identityHashCode(proxy);
                     }
                     try {
+                        if (contract == ConnectorContext.class && method.getDeclaringClass() == contract) {
+                            return invoke(this, method, arguments);
+                        }
                         if (onHost) {
                             Object[] scoped = callbacks(method, arguments);
                             Object value = host.call(() -> invoke(delegate, method, scoped));

@@ -50,26 +50,6 @@ class FeatureAcceptanceTest(unittest.TestCase):
         ET.SubElement(case, "system-out").text = "\n".join(lines)
         ET.ElementTree(root).write(self.path)
 
-    def historical(self, source=None, include_upgrade=True, reuse_current=False):
-        """Independent recorder fixture only; actual role logs must be emitted by the real prior process."""
-        root = ET.parse(self.path)
-        case = root.getroot().find("testcase")
-        output = case.find("system-out")
-        source = source or capture.HISTORICAL_BLOB_SOURCE
-        manifest, native = "a" * 64, "b" * 64
-        lines = [output.text]
-        for pid, role in enumerate(self.roles, 1 if reuse_current else 100):
-            lines.append("12:00:00.012 [main] INFO  o.p.t.i.e.s.IndependentLocalProcesses -- "
-                         f"event=historical_process_spawn sourceCommit={source} role={role} pid={pid} "
-                         f"manifest=/prior/stage manifestSha256={manifest} nativeSha256={native}")
-        if include_upgrade:
-            lines.append("12:00:00.013 [main] INFO  o.p.t.i.e.s.IndependentLocalProcesses -- "
-                         f"event=historical_blob_runtime_upgraded sourceCommit={source} "
-                         f"priorManifestSha256={manifest} priorNativeSha256={native} "
-                         f"currentManifestSha256={self.manifest_sha} currentNativeSha256={self.native_sha}")
-        output.text = "\n".join(lines)
-        root.write(self.path)
-
     def row(self):
         return capture.matrix(self.args)["features"][0]
 
@@ -91,38 +71,6 @@ class FeatureAcceptanceTest(unittest.TestCase):
         self.write(outcome="failure", runtime="2" * 64)
         self.assertEqual(self.row()["status"], "different-runtime")
 
-    def test_extent_first_conversion_requires_its_own_two_worker_case(self):
-        feature = "Lance managed Blob extent migration on S3"
-        _, _, suite, method, _ = next(row for row in capture.FEATURES if row[0] == feature)
-        self.name = capture.PACKAGE + suite
-        self.path = self.root / f"TEST-{self.name}.xml"
-
-        def status():
-            return next(row["status"] for row in capture.matrix(self.args)["features"]
-                        if row["feature"] == feature)
-
-        self.method = "managedBlobSqlPreservesNullAndEmptyAcrossAppend"
-        self.write()
-        self.assertEqual(status(), "not-run")
-        self.method = method
-        self.write(roles=self.roles[:-1])
-        self.assertEqual(status(), "unverified-topology")
-        self.write(outcome="failure")
-        self.assertEqual(status(), "failed")
-        self.write()
-        self.assertEqual(status(), "unverified-assertion")
-        self.historical(include_upgrade=False)
-        self.assertEqual(status(), "unverified-assertion")
-        self.write()
-        self.historical(source="f" * 40)
-        self.assertEqual(status(), "unverified-assertion")
-        self.write()
-        self.historical(reuse_current=True)
-        self.assertEqual(status(), "unverified-assertion")
-        self.write()
-        self.historical()
-        self.assertEqual(status(), "observed-local")
-
     def test_direct_extent_create_requires_its_own_two_worker_case(self):
         feature = "Lance managed Blob direct typed CREATE and successor on S3"
         _, _, suite, method, _ = next(row for row in capture.FEATURES if row[0] == feature)
@@ -133,7 +81,7 @@ class FeatureAcceptanceTest(unittest.TestCase):
             return next(row["status"] for row in capture.matrix(self.args)["features"]
                         if row["feature"] == feature)
 
-        self.method = "ordinaryBlobExtentMigrationPreservesExactVersionAndHistoricalRows"
+        self.method = "managedBlobSqlPreservesNullAndEmptyAcrossAppend"
         self.write()
         self.assertEqual(status(), "not-run")
         self.method = method
@@ -154,7 +102,7 @@ class FeatureAcceptanceTest(unittest.TestCase):
             return next(row["status"] for row in capture.matrix(self.args)["features"]
                         if row["feature"] == feature)
 
-        self.method = "ordinaryBlobExtentMigrationPreservesExactVersionAndHistoricalRows"
+        self.method = "managedBlobSqlPreservesNullAndEmptyAcrossAppend"
         self.write()
         self.assertEqual(status(), "not-run")
         self.method = method
@@ -175,7 +123,7 @@ class FeatureAcceptanceTest(unittest.TestCase):
             return next(row["status"] for row in capture.matrix(self.args)["features"]
                         if row["feature"] == feature)
 
-        self.method = "ordinaryBlobExtentMigrationPreservesExactVersionAndHistoricalRows"
+        self.method = "managedBlobSqlPreservesNullAndEmptyAcrossAppend"
         self.write()
         self.assertEqual(status(), "not-run")
         self.method = method
@@ -184,29 +132,6 @@ class FeatureAcceptanceTest(unittest.TestCase):
         self.write(outcome="failure")
         self.assertEqual(status(), "failed")
         self.write()
-        self.assertEqual(status(), "observed-local")
-
-    def test_oss_extent_requires_its_own_two_worker_case(self):
-        feature = "Lance managed Blob extent migration and successor on OSS"
-        _, _, suite, method, _ = next(row for row in capture.FEATURES if row[0] == feature)
-        self.name = capture.PACKAGE + suite
-        self.path = self.root / f"TEST-{self.name}.xml"
-
-        def status():
-            return next(row["status"] for row in capture.matrix(self.args)["features"]
-                        if row["feature"] == feature)
-
-        self.method = "privateOriginalOssAppendActualNativeProducerObserverAndRetainedHistory"
-        self.write()
-        self.assertEqual(status(), "not-run")
-        self.method = method
-        self.write(roles=self.roles[:-1])
-        self.assertEqual(status(), "unverified-topology")
-        self.write(outcome="failure")
-        self.assertEqual(status(), "failed")
-        self.write()
-        self.assertEqual(status(), "unverified-assertion")
-        self.historical()
         self.assertEqual(status(), "observed-local")
 
     def test_stored_vector_shuffle_requires_its_exact_public_case(self):
@@ -775,19 +700,14 @@ class FeatureAcceptanceTest(unittest.TestCase):
         flight = (marker + "event=retained_dataset_oss_blob_native_flight_observed sourceVersion=2 "
                   + digests + " bytes=32")
 
-        def rows(*events, historical=True, **options):
+        def rows(*events, **options):
             self.write(**options)
-            if historical and self.method == capture.OSS_BLOB_CASE + "(Path)":
-                self.historical()
             tree = ET.parse(self.path)
             tree.find("testcase/system-out").text += "\n" + "\n".join(events)
             tree.write(self.path)
             return {row["feature"]: row for row in capture.matrix(self.args)["features"]}
 
         rest_feature, flight_feature = capture.OSS_BLOB_REST_FEATURE, capture.OSS_BLOB_FLIGHT_FEATURE
-        no_prior = rows(rest, flight, historical=False)
-        self.assertEqual(no_prior[rest_feature]["status"], "unverified-assertion")
-        self.assertEqual(no_prior[flight_feature]["status"], "unverified-assertion")
         actual = rows(rest, flight)
         self.assertEqual(actual[rest_feature]["status"], "observed-local")
         self.assertEqual(actual[flight_feature]["status"], "observed-local")

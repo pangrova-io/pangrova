@@ -95,7 +95,7 @@ final class IcebergDdlOperations {
                 && metadata.statisticsFiles().isEmpty() && metadata.partitionStatisticsFiles().isEmpty();
     }
 
-    /** Drops the table, purging its underlying data. */
+    /** Meta owns the binding only. Other catalogs keep their SDK purge semantics. */
     static void dropTable(Catalog catalog, IcebergTableHandle handle) {
         TableIdentifier id = TableIdentifier.of(handle.schemaName(), handle.tableName());
         try {
@@ -104,11 +104,19 @@ final class IcebergDdlOperations {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_DDL_FAILED,
                     "Iceberg drop outcome could not be established: " + id, failure);
         }
-        purge(catalog, id);
+        if (catalog instanceof MetaIcebergCatalog managed) {
+            requireDropped(id, managed.dropSelectedTable(handle));
+        } else {
+            purge(catalog, id);
+        }
     }
 
     private static void purge(Catalog catalog, TableIdentifier id) {
-        if (!catalog.dropTable(id, true)) {
+        requireDropped(id, catalog.dropTable(id, true));
+    }
+
+    private static void requireDropped(TableIdentifier id, boolean dropped) {
+        if (!dropped) {
             // Hadoop may return false after purging data; JDBC may retry an
             // uncertain delete. A false result is not a no-mutation receipt.
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_DDL_FAILED,
@@ -352,7 +360,7 @@ final class IcebergDdlOperations {
      * Applies property updates and removals to one existing Iceberg namespace.
      *
      * <p>Current metadata is read first so that only removals that exist are sent to the catalog,
-     * and the post-state is verified so the reported keys are the keys that actually changed.</p>
+     * and the result is verified against the managed CAS receipt or external catalog post-state.</p>
      *
      * @param catalog    the Iceberg catalog owning the namespace
      * @param schemaName the namespace to mutate
@@ -365,7 +373,14 @@ final class IcebergDdlOperations {
                                                         Map<String, String> updates, List<String> removals) {
         SupportsNamespaces nsCatalog = requireNamespaceCatalog(catalog, "alterSchemaProperties");
         Namespace namespace = Namespace.of(schemaName);
-        Map<String, String> current = loadNamespaceProperties(nsCatalog, schemaName);
+        MetaIcebergCatalog.NamespaceProperties managed;
+        try {
+            managed = nsCatalog instanceof MetaIcebergCatalog meta ? meta.namespaceProperties(namespace) : null;
+        } catch (NoSuchNamespaceException absent) {
+            throw new SchemaNotFoundException(schemaName, absent);
+        }
+        Map<String, String> current = managed == null
+                ? loadNamespaceProperties(nsCatalog, schemaName) : managed.properties();
         Map<String, String> requestedUpdates = updates == null ? Map.of() : Map.copyOf(updates);
         List<String> requestedRemovals = removals == null ? List.of() : List.copyOf(removals);
 
@@ -379,23 +394,31 @@ final class IcebergDdlOperations {
             }
         }
 
-        if (!requestedUpdates.isEmpty()) {
-            try {
-                nsCatalog.setProperties(namespace, requestedUpdates);
-            } catch (NoSuchNamespaceException absent) {
-                throw new SchemaNotFoundException(schemaName, absent);
+        Set<String> removalKeys = new LinkedHashSet<>(presentRemovals);
+        if (managed != null) {
+            // The managed authority can commit both lists atomically. Its
+            // canonical operation applies removals first, then updates.
+            removalKeys.removeAll(requestedUpdates.keySet());
+            presentRemovals = List.copyOf(removalKeys);
+            if (!requestedUpdates.isEmpty() || !presentRemovals.isEmpty()) {
+                managed.apply(requestedUpdates, presentRemovals);
             }
+            return new SchemaPropertyMutation(List.copyOf(requestedUpdates.keySet()),
+                    presentRemovals, missingRemovals);
         }
-        if (!presentRemovals.isEmpty()) {
-            try {
-                nsCatalog.removeProperties(namespace, new LinkedHashSet<>(presentRemovals));
-            } catch (NoSuchNamespaceException absent) {
-                throw new SchemaNotFoundException(schemaName, absent);
+
+        try {
+            if (!requestedUpdates.isEmpty()) {
+                nsCatalog.setProperties(namespace, requestedUpdates);
             }
+            if (!removalKeys.isEmpty()) {
+                nsCatalog.removeProperties(namespace, removalKeys);
+            }
+        } catch (NoSuchNamespaceException absent) {
+            throw new SchemaNotFoundException(schemaName, absent);
         }
 
         Map<String, String> after = loadNamespaceProperties(nsCatalog, schemaName);
-        Set<String> removalKeys = new LinkedHashSet<>(presentRemovals);
         List<String> updated = new ArrayList<>();
         for (Map.Entry<String, String> entry : requestedUpdates.entrySet()) {
             if (removalKeys.contains(entry.getKey())) {

@@ -2,10 +2,9 @@ package org.pangrova.testing.integration.e2e.coordination;
 
 import org.pangrova.coordinator.coordination.LeaseBackedLeaderElection;
 import org.pangrova.types.value.TypedRow;
-import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
-import org.pangrova.testing.integration.e2e.fixture.TestLeaseNamespace;
+import org.pangrova.server.coordinator.bootstrap.MetaElectionFixture;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -16,7 +15,7 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-@DisplayName("Fenced leadership transfer with PostgreSQL")
+@DisplayName("Fenced leadership transfer with MetaServer")
 class FailoverE2ETest extends SqlE2ETestBase {
 
     private static final String CATALOG = "iceberg_catalog";
@@ -31,16 +30,17 @@ class FailoverE2ETest extends SqlE2ETestBase {
                 CATALOG, SCHEMA, icebergWarehouse().toString()));
     }
 
+    private MetaElectionFixture election;
+
     @BeforeEach
-    void initFailoverInfra() {
-        DistributedLease lease = new TestLeaseNamespace().jdbc(stateStoreDataSource());
-        leaderElection = new FencedLeaderElectionTestDriver(
-                new LeaseBackedLeaderElection(lease));
+    void initFailoverInfra() throws Exception {
+        election = new MetaElectionFixture(tempDir);
+        leaderElection = new FencedLeaderElectionTestDriver(new LeaseBackedLeaderElection(election));
     }
 
     @AfterEach
-    void cleanup() {
-        if (leaderElection != null) {
+    void cleanup() throws Exception {
+        try (var authority = election) {
             leaderElection.release("coordinator-1");
             leaderElection.release("coordinator-2");
         }

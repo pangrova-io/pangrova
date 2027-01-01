@@ -3,6 +3,7 @@ package org.pangrova.testing.integration.e2e.speculation;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.inmemory.InMemoryInputFile;
+import org.apache.iceberg.jdbc.JdbcCatalog;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
@@ -11,6 +12,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.ScanMode;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
+import org.pangrova.worker.function.NativeFunctionConfig;
 import org.pangrova.client.http.CatalogMetadataClient;
 import org.pangrova.client.http.CatalogMetadataCursor;
 import org.pangrova.client.http.CatalogMetadataRow;
@@ -29,6 +31,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.pangrova.common.client.enums.ResultProtocol.GRPC_TLS;
@@ -166,21 +169,27 @@ class IndependentCatalogReferencesE2ETest extends ContainerTestBase {
 
     @Test
     void publicClientsReadExactIcebergReferences() throws Exception {
-        try (var processes = new IndependentLocalProcesses()) {
+        try (var storage = IndependentStageStorage.retainedMedia();
+                var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             try {
+                processes.allowCatalog("spec_catalog", "default");
+                processes.configureStageStorage(storage);
+                processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
-                processes.createSourceCatalog();
                 processes.startSecondWorker();
+                processes.enrollOrdinaryWorkers();
+                ManagedDatasetCatalogFixture.declare(processes, storage, "spec_catalog", storage.sourceBucket(), "warehouse");
+                processes.enrollManagedDatasetSource(storage, "spec_catalog");
                 processes.command("CREATE TABLE " + TABLE + " (id BIGINT)", GRPC_TLS);
                 processes.command("INSERT INTO " + TABLE + " VALUES (1)", GRPC_TLS);
-                long pinned = metadata(processes).currentSnapshot().snapshotId();
+                long pinned = metadata(processes, storage).currentSnapshot().snapshotId();
                 verifyCli(processes, "tags", List.of());
                 processes.command("ALTER TABLE " + TABLE + " CREATE TAG pinned_release", GRPC_TLS);
                 processes.command("INSERT INTO " + TABLE + " VALUES (2)", GRPC_TLS);
                 var created = processes.query("CREATE BRANCH historical ON " + TABLE
                         + " FROM TAG pinned_release", GRPC_TLS);
                 assertThat(created.output()).contains("BRANCH CREATED", TABLE, "historical");
-                var latest = metadata(processes);
+                var latest = metadata(processes, storage);
                 long current = latest.currentSnapshot().snapshotId();
                 assertThat(current).isNotEqualTo(pinned);
                 assertThat(latest.refs().get("historical").snapshotId()).isEqualTo(pinned);
@@ -189,7 +198,7 @@ class IndependentCatalogReferencesE2ETest extends ContainerTestBase {
                 LoggerFactory.getLogger(getClass()).info("Branch query={} pinned={} current={}",
                         created.queryId(), pinned, current);
                 verifyClients(processes, pinned, current);
-                verifySnapshotRetention(processes, latest);
+                verifySnapshotRetention(processes, storage, latest);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Catalog diagnostics at " + processes.retainDiagnostics()));
                 throw failure;
@@ -199,13 +208,11 @@ class IndependentCatalogReferencesE2ETest extends ContainerTestBase {
 
     @Test
     void independentReferenceDdlPreservesObservedAndLinkedIcebergHistory() throws Exception {
-        try (var processes = new IndependentLocalProcesses(); var sdk = new org.apache.iceberg.jdbc.JdbcCatalog()) {
+        try (var processes = new IndependentLocalProcesses(); var sdk = new JdbcCatalog()) {
             processes.enforceExternalOwnership();
             processes.startCoordinatorAndFirstWorker();
             processes.createSourceCatalog();
-            sdk.initialize("spec_catalog", java.util.Map.of("uri", processes.hostJdbcUrl(), "jdbc.user", "pangrova",
-                    "jdbc.password", "pangrova_test", "jdbc.schema-version", "V1",
-                    "warehouse", processes.warehouse().toString()));
+            initializeExternalCatalog(sdk, processes);
             var name = org.apache.iceberg.catalog.TableIdentifier.of("default", "foreign_history");
             var table = sdk.createTable(name, new org.apache.iceberg.Schema(
                     org.apache.iceberg.types.Types.NestedField.optional(1, "id",
@@ -234,7 +241,7 @@ class IndependentCatalogReferencesE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void verifySnapshotRetention(IndependentLocalProcesses processes, TableMetadata before)
+    private static void verifySnapshotRetention(IndependentLocalProcesses processes, IndependentStageStorage storage, TableMetadata before)
             throws Exception {
         try (var jdbc = processes.openJdbc(); var statement = jdbc.createStatement()) {
             long cutoff = System.currentTimeMillis() - Duration.ofDays(30).toMillis();
@@ -249,7 +256,7 @@ class IndependentCatalogReferencesE2ETest extends ContainerTestBase {
                     assertThat(rows.getLong("deleted_file_count")).isZero();
                     assertThat(rows.next()).isFalse();
                 }
-                var after = metadata(processes);
+                var after = metadata(processes, storage);
                 assertThat(after.uuid()).isEqualTo(before.uuid());
                 assertThat(after.refs()).isEqualTo(before.refs());
                 assertThat(after.snapshots()).extracting(org.apache.iceberg.Snapshot::snapshotId)
@@ -259,20 +266,42 @@ class IndependentCatalogReferencesE2ETest extends ContainerTestBase {
         }
     }
 
-    private static TableMetadata metadata(IndependentLocalProcesses processes) throws Exception {
-        try (var db = processes.metadataDataSource().getConnection();
-             var statement = db.createStatement();
-             var rows = statement.executeQuery("SELECT metadata_location FROM iceberg_tables "
-                     + "WHERE table_namespace='default' AND table_name='version_probe'")) {
-            assertThat(rows.next()).isTrue();
-            String location = rows.getString(1);
-            assertThat(rows.next()).isFalse();
-            Path file = location.startsWith("file:") ? Path.of(URI.create(location)) : Path.of(location);
-            assertThat(file.toRealPath().startsWith(processes.warehouse().toRealPath())).isTrue();
-            byte[] bytes = Files.readAllBytes(file);
-            LoggerFactory.getLogger(IndependentCatalogReferencesE2ETest.class)
-                    .info("Iceberg metadata sha256={}", Sha256Digests.sha256Hex(bytes));
-            return TableMetadataParser.read(new InMemoryInputFile(location, bytes));
+    private static void initializeExternalCatalog(JdbcCatalog sdk, IndependentLocalProcesses processes) {
+        sdk.initialize("spec_catalog", Map.of("uri", processes.hostJdbcUrl(), "jdbc.user", "pangrova",
+                "jdbc.password", "pangrova_test", "jdbc.schema-version", "V1",
+                "warehouse", processes.warehouse().toString()));
+    }
+
+    private static TableMetadata metadata(IndependentLocalProcesses processes, IndependentStageStorage storage) throws Exception {
+        var access = processes.stageAuthority();
+        var head = access.meta().iceberg(access.coordinator(), "spec_catalog", "default", "version_probe");
+        assertThat(head.deployment()).isEqualTo(processes.sourceDeclaration("spec_catalog").deployment());
+        var pointer = access.meta().icebergCatalogPointer(access.coordinator(), "spec_catalog", "default", "version_probe");
+        assertThat(pointer.deployment()).isEqualTo(head.deployment());
+        assertThat(pointer.table()).isEqualTo(head.table());
+        assertThat(pointer.root()).isEqualTo(head.root());
+        assertThat(pointer.headRevision()).isEqualTo(head.revision());
+        var receipt = head.metadata();
+        assertThat(pointer.metadataUri()).isEqualTo(receipt.uri());
+        var revision = receipt.revision();
+        assertThat(revision.provider()).isEqualTo(org.pangrova.common.enums.StorageType.S3);
+        var uri = URI.create(receipt.uri());
+        assertThat(uri.getScheme()).isEqualTo("s3");
+        assertThat(uri.getHost()).isEqualTo(storage.sourceBucket());
+        assertThat(head.root()).startsWith("s3://" + storage.sourceBucket() + "/warehouse/");
+        assertThat(receipt.uri()).startsWith(head.root() + "/");
+        assertThat(revision.matchesLocation(receipt.uri(), revision.sizeBytes())).isTrue();
+        assertThat(revision.sizeBytes()).isBetween(1L, 16L << 20);
+        try (var stream = storage.objects().getObject(r -> r.bucket(uri.getHost()).key(revision.objectKey())
+                .versionId(revision.versionId()))) {
+            assertThat(stream.response().versionId()).isEqualTo(revision.versionId());
+            byte[] bytes = stream.readNBytes(Math.toIntExact(revision.sizeBytes()) + 1);
+            assertThat(bytes).hasSize(Math.toIntExact(revision.sizeBytes()));
+            assertThat(Sha256Digests.sha256Hex(bytes)).isEqualTo(receipt.sha256());
+            var metadata = TableMetadataParser.read(new InMemoryInputFile(receipt.uri(), bytes));
+            assertThat(metadata.uuid()).isEqualTo(head.table().toString());
+            assertThat(metadata.currentSnapshot().snapshotId()).isEqualTo(head.snapshot());
+            return metadata;
         }
     }
 

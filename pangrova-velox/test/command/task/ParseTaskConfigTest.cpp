@@ -36,7 +36,6 @@
 #include "engine/split/ExactSourceIdentity.h"
 #include "indexing/index/IndexHintFilter.h"
 #include "command/task/WorkerLocalCopyInput.h"
-#include "lance/LanceDatasetTestFixture.h"
 
 #include "pangrova/protocol/v2/connector.pb.h"
 #include "pangrova/protocol/v2/runtime.pb.h"
@@ -1206,6 +1205,116 @@ void addRetainedIcebergInput(proto::TaskRequest& request) {
   settings->set_secret_key("fixture-secret");
 }
 
+TEST(ParseTaskConfigTest, MaterializationRequiresOriginalSourceAndBoundPrivateSink) {
+  auto request = validRequest();
+  addRetainedIcebergInput(request);
+  request.set_task_kind(proto::TASK_KIND_WRITE);
+  request.mutable_attempt()->set_stage_id(0);
+  request.mutable_attempt()->set_partition_id(0);
+  request.mutable_resource_grant()->set_object_store_read_bytes(resource::test::fixture::kSize);
+  request.mutable_resource_grant()->set_object_store_write_bytes(4096);
+  auto* write = request.mutable_execution_options()->mutable_write();
+  write->set_target_table("lake.__pangrova_materializations.__pangrova_mat_" +
+      toHex(sha256(request.attempt().query_or_job_id())).substr(0, 32));
+  write->set_write_mode("INSERT");
+  write->set_file_format(proto::FILE_FORMAT_PARQUET);
+  addConnectorWriteBinding(write);
+  auto* connector = write->mutable_output_binding()->mutable_connector();
+  *connector->mutable_catalog() = request.splits(0).catalog();
+  connector->mutable_output_handle()->set_type_url("pangrova.io/connector/iceberg/output-handle");
+  connector->mutable_output_handle()->add_write_column_names("id");
+  const auto admission = sha256("original-admission");
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::runtime_error);
+
+  auto* storage = request.mutable_worker_local_storage_bindings(0);
+  auto* proof = storage->mutable_qualified_materialization_read();
+  proof->set_task_sha256(admission);
+  proof->set_approval_sha256(sha256("original-approval"));
+  proof->set_target_metadata_sha256(sha256("target-metadata"));
+  proof->set_source_scope_sha256(request.splits(0).exact_source_revision().scope_sha256());
+  proof->set_source_snapshot_id(1);
+  proof->set_output_binding_sha256(sha256(write->output_binding().SerializeAsString()));
+  const auto config = taskConfigFromRequest(request, admission);
+  ASSERT_EQ(config.splits.size(), 1U);
+  ASSERT_TRUE(config.splits.front().exact_source);
+  EXPECT_EQ(config.splits.front().exact_source->split.SerializeAsString(), request.splits(0).SerializeAsString());
+
+  auto empty = request;
+  empty.clear_splits();
+  auto* emptyProof = empty.mutable_worker_local_storage_bindings(0)->mutable_qualified_materialization_read();
+  emptyProof->clear_source_snapshot_id();
+  emptyProof->clear_source_scope_sha256();
+  emptyProof->set_empty_source_declaration_sha256(sha256("original-empty-declaration"));
+  EXPECT_TRUE(taskConfigFromRequest(empty, admission).splits.empty());
+  emptyProof->set_source_snapshot_id(1);
+  EXPECT_THROW(taskConfigFromRequest(empty, admission), std::invalid_argument);
+
+  auto native = request;
+  auto rosterDigest = [](const proto::TaskRequest& task) {
+    std::string roster("PANGROVA-MATERIALIZATION-NATIVE-ROSTER-V17");
+    roster.push_back('\0');
+    auto append32=[&](uint32_t value) {
+      for(int shift=24;shift>=0;shift-=8) roster.push_back(static_cast<char>((value>>shift)&0xff));
+    };
+    append32(static_cast<uint32_t>(task.splits_size()));
+    for(const auto& split:task.splits()){
+      auto bytes=split.SerializeAsString();
+      append32(static_cast<uint32_t>(bytes.size()));
+      roster.append(bytes);
+    }
+    return sha256(roster);
+  };
+  emptyProof->clear_empty_source_declaration_sha256();
+  emptyProof->set_native_input_roster_sha256(rosterDigest(empty));
+  EXPECT_TRUE(taskConfigFromRequest(empty, admission).splits.empty());
+  emptyProof->set_source_snapshot_id(0);
+  EXPECT_THROW(taskConfigFromRequest(empty, admission), std::invalid_argument);
+  emptyProof->set_source_snapshot_id(1);
+  emptyProof->set_native_input_roster_sha256(rosterDigest(native));
+  EXPECT_THROW(taskConfigFromRequest(empty, admission), std::invalid_argument);
+  emptyProof->set_native_input_roster_sha256(rosterDigest(empty));
+  emptyProof->set_source_scope_sha256(sha256("not-an-admitted-file"));
+  EXPECT_THROW(taskConfigFromRequest(empty, admission), std::invalid_argument);
+  auto* nativeProof = native.mutable_worker_local_storage_bindings(0)->mutable_qualified_materialization_read();
+  nativeProof->set_native_input_roster_sha256(rosterDigest(native));
+  ASSERT_EQ(taskConfigFromRequest(native,admission).splits.size(),1U);
+  nativeProof->set_native_input_roster_sha256(sha256("different-roster"));
+  EXPECT_THROW(taskConfigFromRequest(native,admission),std::invalid_argument);
+  *native.add_splits()=native.splits(0);
+  nativeProof->set_native_input_roster_sha256(rosterDigest(native));
+  EXPECT_THROW(taskConfigFromRequest(native,admission),std::invalid_argument);
+
+  // A private interval cannot reuse the original single-source marker or
+  // infer a second source from a duplicated exact file.
+  auto interval = request;
+  auto* intervalProof = interval.mutable_worker_local_storage_bindings(0)->mutable_qualified_materialization_read();
+  intervalProof->set_interval_input_roster_sha256(sha256("original-interval-roster"));
+  EXPECT_THROW(taskConfigFromRequest(interval, admission), std::invalid_argument);
+  intervalProof->clear_source_snapshot_id();
+  intervalProof->clear_source_scope_sha256();
+  EXPECT_THROW(taskConfigFromRequest(interval, admission), std::invalid_argument);
+  *interval.add_splits() = interval.splits(0);
+  EXPECT_THROW(taskConfigFromRequest(interval, admission), std::invalid_argument);
+  intervalProof->set_native_input_roster_sha256(rosterDigest(interval));
+  EXPECT_THROW(taskConfigFromRequest(interval, admission), std::invalid_argument);
+
+  EXPECT_THROW(taskConfigFromRequest(request, sha256("other-admission")), std::invalid_argument);
+  proof->set_source_snapshot_id(2);
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  proof->set_source_snapshot_id(1);
+  proof->clear_target_metadata_sha256();
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  proof->set_target_metadata_sha256(sha256("target-metadata"));
+  storage->mutable_qualified_lance_scalar_read();
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  storage->clear_qualified_lance_scalar_read();
+  connector->mutable_output_handle()->add_write_column_names("extra");
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  proof->set_output_binding_sha256(sha256(write->output_binding().SerializeAsString()));
+  write->set_target_table("lake.db.another");
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+}
+
 TEST(ParseTaskConfigTest, RetainedIcebergS3ReadPreservesTheTableMemberAndTaskBindingForDwio) {
   auto request = validRequest();
   addRetainedIcebergInput(request);
@@ -1229,11 +1338,11 @@ TEST(ParseTaskConfigTest, RetainedIcebergS3ReadPreservesTheTableMemberAndTaskBin
   EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::invalid_argument);
 }
 
-void addRetainedScalarIndex(proto::DataSplit* input) {
+void addRetainedScalarIndex(proto::DataSplit* input,
+    const std::string& id = "159c876a-84c8-4049-b506-82f38ded608a") {
   const bool oss = input->exact_source_revision().provider() == proto::ExactObjectRevisionRef::PROVIDER_OSS;
   const std::string bucket = oss ? "oss://bucket/" : "s3://bucket/";
   auto* hint = input->mutable_file_detail()->add_index_eval_hints();
-  const std::string id = "159c876a-84c8-4049-b506-82f38ded608a";
   // Retained g1 bytes may still be selected by the published g2 mapping.
   const auto key = "indexes/v3/lake/db/records/" + id +
       "/g1/0b6e6808-2b24-49db-9080-07b1b5458990/" +
@@ -1310,7 +1419,8 @@ TEST(ParseTaskConfigTest, ManagedOssParquetReadRequiresOneSealedSourceAndIndepen
   ASSERT_TRUE(scan.index_hints);
   ASSERT_EQ(scan.index_hints->size(), 1U);
   // Opening the linked session does not issue a GET. Transport starts inside the caller's read lease.
-  EXPECT_TRUE(resource::openScopedScalarIndexReader(*scan.exact_source, 0, request.security().tenant_id()));
+  resource::ScopedScalarIndexReaders readers(*scan.exact_source, request.security().tenant_id());
+  EXPECT_TRUE(readers.open(0));
   binding->mutable_ordinary_oss_write_policy();
   EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
   binding->clear_ordinary_oss_write_policy();
@@ -1361,6 +1471,36 @@ TEST(ParseTaskConfigTest, RetainedSpatialHintUsesOnlyExactClosedBoxAndOriginalRe
   hint->set_generation(2);
   input->mutable_exact_source_revision()->set_version_id("replacement-data");
   EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+}
+
+TEST(ParseTaskConfigTest, ScalarIndexReadersStayWithOneSplitAndOriginalStorageBinding) {
+  auto request = validRequest();
+  addRetainedIcebergInput(request);
+  auto* input = request.mutable_splits(0);
+  addRetainedScalarIndex(input);
+  addRetainedScalarIndex(input, "39f1a370-6f23-40cb-8612-eccc23d891a2");
+  auto* second = input->mutable_file_detail()->mutable_index_eval_hints(1);
+  second->mutable_original_revision()->set_version_id("other-index-version");
+  request.mutable_resource_grant()->set_object_store_read_bytes(resource::test::fixture::kSize + 256);
+  const auto parsed = taskConfigFromRequest(request, std::string(32, 'a'));
+  const auto& scan = parsed.splits.at(0);
+  ASSERT_TRUE(scan.exact_source);
+  ASSERT_TRUE(scan.index_hints);
+  ASSERT_EQ(scan.index_hints->size(), 2U);
+  auto context = *scan.exact_source;
+
+  // Opening a version reader binds the original key but performs no object GET.
+  resource::ScopedScalarIndexReaders readers(context, request.security().tenant_id());
+  EXPECT_TRUE(readers.open(0));
+  EXPECT_TRUE(readers.open(1));
+  EXPECT_THROW(readers.open(2), std::invalid_argument);
+  resource::ScopedScalarIndexReaders wrongTenant(context, "other");
+  EXPECT_THROW(wrongTenant.open(0), std::invalid_argument);
+
+  auto replacement = std::make_shared<proto::ObjectStoreExecutionBinding>(*context.storage);
+  replacement->mutable_s3()->set_security_token("other-task");
+  context.storage = replacement;
+  EXPECT_THROW(readers.open(1), std::invalid_argument);
 }
 
 TEST(ParseTaskConfigTest, RetainedScalarIndexBindsIndependentScopeAndOriginalTaskReadGrant) {
@@ -2801,107 +2941,6 @@ TEST(ParseTaskConfigTest, LanceRejectsCatalogColumnsAndAttemptStagingMutation) {
   request = valid;
   request.mutable_attempt()->set_attempt_id(request.attempt().attempt_id() + 1);
   EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::runtime_error);
-}
-
-class ParseTaskConfigLanceWriteTest : public lance::test::LanceDatasetTestFixture {
- protected:
-  std::vector<uint8_t> writeRows(const lance::LanceWriterConfig& config,
-      const facebook::velox::RowTypePtr& type, const std::vector<int64_t>& values) {
-    auto ids = facebook::velox::BaseVector::create(facebook::velox::BIGINT(), values.size(), pool_.get());
-    for (size_t index = 0; index < values.size(); ++index) {
-      ids->asFlatVector<int64_t>()->set(index, values[index]);
-    }
-    auto rows = std::make_shared<facebook::velox::RowVector>(pool_.get(), type, nullptr,
-        values.size(), std::vector<facebook::velox::VectorPtr>{ids});
-    lance::LanceBatchWriter writer(pool_, type, config);
-    writer.writeBatch(rows);
-    return writer.finish();
-  }
-
-  proto::TaskRequest requestFor(const lance::LanceWriterConfig& config) {
-    auto request = validRequest();
-    if (!request.mutable_attempt()->ParseFromArray(config.taskAttempt.data(), config.taskAttempt.size())) {
-      throw std::runtime_error("Malformed actual PostgreSQL-issued task attempt");
-    }
-    request.set_task_kind(proto::TASK_KIND_WRITE);
-    request.mutable_security()->set_principal("lance-fixture-writer");
-    request.mutable_security()->set_tenant_id(config.tenantId);
-    auto* write = request.mutable_execution_options()->mutable_write();
-    write->set_write_mode("INSERT");
-    write->set_file_format(proto::FILE_FORMAT_LANCE);
-    *write->mutable_output_binding() = pangrova::test::LanceManagedSourceTestAuthority::allocationBinding(config);
-    // The catalog binding is the immutable template; allocation also returns
-    // the exact Java-derived prefix for this already-issued complete attempt.
-    write->mutable_output_binding()->mutable_lance()->set_transaction_staging_prefix(config.transactionStagingPrefix);
-    if (!request.add_worker_local_storage_bindings()->ParseFromString(config.storageBinding)) {
-      throw std::runtime_error("Malformed actual catalog storage binding");
-    }
-    return request;
-  }
-};
-
-TEST_F(ParseTaskConfigLanceWriteTest, PgAcceptedAppendBindingRoundTripsAndWritesExactHistoricalBase) {
-  const auto type = facebook::velox::ROW({"id"}, {facebook::velox::BIGINT()});
-  const auto path = (tmpDir_ / "append.lance").string();
-  const auto create = createConfig(path, "parser-create", type);
-  ASSERT_EQ(commitFragment(create, writeRows(create, type, {71, 72})), 1);
-  const auto accepted = pangrova::test::LanceManagedSourceTestAuthority::reference(path, 1);
-  const auto append = createConfig(path, "parser-append", type, lance::LanceWriteOperation::kAppend, 1);
-  const auto request = requestFor(append);
-  const auto parsed = parseTaskConfig(serializeRaw(request));
-  ASSERT_TRUE(parsed.write_config.lance_output.has_value());
-  const auto& binding = *parsed.write_config.lance_output;
-  EXPECT_EQ(binding.dataset_uri, path);
-  EXPECT_EQ(binding.operation, proto::LANCE_WRITE_OPERATION_APPEND);
-  EXPECT_EQ(binding.expected_read_version, 1);
-  EXPECT_EQ(binding.write_id, append.writeId);
-  EXPECT_EQ(binding.transaction_staging_prefix, append.transactionStagingPrefix);
-  EXPECT_EQ(binding.write_column_names, std::vector<std::string>({"id"}));
-  EXPECT_EQ(binding.generation, append.generation);
-  EXPECT_EQ(binding.schema_fence_sha256, append.schemaFenceSha256);
-  EXPECT_EQ(binding.task_attempt, append.taskAttempt);
-  EXPECT_EQ(binding.storage_binding, append.storageBinding);
-  EXPECT_EQ(binding.accepted_base_snapshot, append.acceptedBaseSnapshot);
-  proto::AcceptedSourceSnapshotRef base;
-  ASSERT_TRUE(base.ParseFromString(binding.accepted_base_snapshot));
-  EXPECT_EQ(base.SerializeAsString(), accepted.SerializeAsString());
-  EXPECT_EQ(base.catalog().SerializeAsString(), request.execution_options().write().output_binding().lance().catalog().SerializeAsString());
-  EXPECT_EQ(base.accepted_origin_catalog_revision(), accepted.accepted_origin_catalog_revision());
-  EXPECT_EQ(base.tenant_id(), append.tenantId);
-  EXPECT_EQ(base.table_id(), accepted.table_id());
-  EXPECT_EQ(base.table_generation(), accepted.table_generation());
-  EXPECT_EQ(base.version(), 1);
-  EXPECT_EQ(base.manifest_sha256().digest(), accepted.manifest_sha256().digest());
-  EXPECT_EQ(base.physical_schema_sha256().digest(), accepted.physical_schema_sha256().digest());
-  EXPECT_EQ(base.manifest_relative_path(), accepted.manifest_relative_path());
-  EXPECT_EQ(base.membership_id(), accepted.membership_id());
-  auto missing = request;
-  missing.mutable_execution_options()->mutable_write()->mutable_output_binding()->mutable_lance()->clear_base_snapshot();
-  EXPECT_THROW(parseTaskConfig(serializeRaw(missing)), std::invalid_argument);
-  auto different = request;
-  different.mutable_execution_options()->mutable_write()->mutable_output_binding()->mutable_lance()->mutable_base_snapshot()->set_version(2);
-  EXPECT_THROW(parseTaskConfig(serializeRaw(different)), std::invalid_argument);
-  auto consumer = append;
-  consumer.outputPath = binding.dataset_uri;
-  consumer.operation = static_cast<lance::LanceWriteOperation>(binding.operation);
-  consumer.expectedReadVersion = binding.expected_read_version;
-  consumer.acceptedBaseSnapshot = binding.accepted_base_snapshot;
-  consumer.schemaFenceSha256 = binding.schema_fence_sha256;
-  consumer.writeId = binding.write_id;
-  consumer.generation = binding.generation;
-  consumer.transactionStagingPrefix = binding.transaction_staging_prefix;
-  consumer.taskAttempt = binding.task_attempt;
-  consumer.storageBinding = binding.storage_binding;
-  ASSERT_EQ(commitFragment(consumer, writeRows(consumer, type, {73})), 2);
-  EXPECT_EQ(pangrova::test::LanceManagedSourceTestAuthority::reference(path, 1).SerializeAsString(), accepted.SerializeAsString());
-  std::vector<int64_t> actual;
-  pangrova::test::PartitionedTestDatasetReader reader(pool_.get(), type, path, 2, {"id"});
-  while (auto rows = reader.next(16)) {
-    auto* ids = rows->childAt(0)->asFlatVector<int64_t>();
-    for (facebook::velox::vector_size_t index = 0; index < rows->size(); ++index) actual.push_back(ids->valueAt(index));
-  }
-  std::sort(actual.begin(), actual.end());
-  EXPECT_EQ(actual, std::vector<int64_t>({71, 72, 73}));
 }
 
 TEST(ParseTaskConfigTest, GenericWriteBindingFailsClosed) {

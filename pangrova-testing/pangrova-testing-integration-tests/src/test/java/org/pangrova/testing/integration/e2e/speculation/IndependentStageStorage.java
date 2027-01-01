@@ -54,6 +54,9 @@ final class IndependentStageStorage implements AutoCloseable {
     private final Path truststore;
     private GenericContainer<?> minio;
     private S3Client objects;
+    private TrustManagerFactory minioTrust;
+    private NativeProofRoles nativeRoles;
+    private boolean nativeProvisioningStarted;
     private URI endpoint;
     private String backend;
     private FrozenStageS3Route exact;
@@ -65,6 +68,24 @@ final class IndependentStageStorage implements AutoCloseable {
 
     static IndependentStageStorage frozenStage() throws Exception {
         return new IndependentStageStorage(true, false, false);
+    }
+
+    /** The original source is retained; the distinct index-output bucket must still permit exact-version GC. */
+    static IndependentStageStorage nativeIndex() throws Exception {
+        var storage=new IndependentStageStorage(false,false,true);
+        try {
+            var store=storage.objects();
+            store.putObjectLockConfiguration(r->r.bucket(storage.managedBucket()).objectLockConfiguration(c->c
+                    .objectLockEnabled(software.amazon.awssdk.services.s3.model.ObjectLockEnabled.ENABLED)
+                    .rule(rule->rule.defaultRetention(v->v.mode(software.amazon.awssdk.services.s3.model.ObjectLockRetentionMode.COMPLIANCE).days(1)))));
+            var installed=store.getObjectLockConfiguration(r->r.bucket(storage.managedBucket())).objectLockConfiguration();
+            if(installed.rule().defaultRetention().mode()!=software.amazon.awssdk.services.s3.model.ObjectLockRetentionMode.COMPLIANCE
+                    ||installed.rule().defaultRetention().days()!=1 || storage.managedBucket().equals(storage.sourceBucket()))
+                throw new IllegalStateException("Original Native index source not independently protected");
+            return storage;
+        } catch(Exception|Error failure) {
+            try {storage.close();}catch(Exception cleanup){failure.addSuppressed(cleanup);}throw failure;
+        }
     }
 
     static IndependentStageStorage retainedMedia() throws Exception {
@@ -112,6 +133,7 @@ final class IndependentStageStorage implements AutoCloseable {
         }
         var managers = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
         managers.init(store);
+        minioTrust = managers;
         minio = MinioContainer.create().withExposedPorts(9000)
                 .withEnv("MINIO_ROOT_USER", ACCESS).withEnv("MINIO_ROOT_PASSWORD", secret)
                 .withEnv("MINIO_KMS_SECRET_KEY", "stage-pilot:" + randomKey())
@@ -181,6 +203,7 @@ final class IndependentStageStorage implements AutoCloseable {
         }
         var managers = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
         managers.init(store);
+        minioTrust = managers;
         var proxy = ProxyConfiguration.builder().endpoint(exact.proxy()).nonProxyHosts(Set.of())
                 .useEnvironmentVariableValues(false).useSystemPropertyValues(false).build();
         try (var client = S3Client.builder().region(Region.US_EAST_1).endpointOverride(FrozenStageS3Route.ENDPOINT)
@@ -302,8 +325,33 @@ final class IndependentStageStorage implements AutoCloseable {
     URI directEndpoint() { return endpoint; }
 
     S3Client objects() { return objects; }
+
+    /** No new allocation after a failed or indeterminate installation on this store. */
+    synchronized NativeProofRoles nativeProofRoles() throws java.io.IOException {
+        if (nativeRoles != null) return nativeRoles;
+        if (nativeProvisioningStarted) throw new java.io.IOException("Original native provisioning did not finish");
+        nativeProvisioningStarted = true;
+        nativeRoles = NativeProofRoles.create(minio, endpoint, minioTrust, objects, certificate);
+        return nativeRoles;
+    }
     String sourceBucket() { return source; }
     String managedBucket() { return managed; }
+
+    org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring retainedStageKeys(
+            org.pangrova.file.api.FileCapabilityKeys deployment) {
+        return org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring.resolve(
+                deployment.activeGeneration(), deployment.generations(), reference -> {
+                    var installed = org.pangrova.security.api.secret.SecretReference.of("ENV", "PANGROVA_E2E_FILE_CAPABILITY_KEY");
+                    if (!installed.equals(reference)) throw new IllegalArgumentException("Foreign Stage key reference");
+                    return key;
+                });
+    }
+
+    org.pangrova.filesystem.api.object.ObjectLocation managedLocation() {
+        var config = new org.pangrova.config.file.FileStorageConfig(workerProperties(directory));
+        return org.pangrova.filesystem.api.blob.BlobStorageFactory.requireExactManagedLocation(config.providerProperties(),
+                java.util.ServiceLoader.load(org.pangrova.filesystem.api.blob.BlobStorageFactory.class));
+    }
 
     private static String randomKey() {
         byte[] bytes = new byte[32];
@@ -315,7 +363,7 @@ final class IndependentStageStorage implements AutoCloseable {
     public void close() throws Exception {
         try (AutoCloseable container = () -> { if (minio != null) minio.stop(); };
                 AutoCloseable sdk = () -> { if (objects != null) objects.close(); };
-                var route = exact; var mediaRoute = retainedMedia) {
+                var roles = nativeRoles; var route = exact; var mediaRoute = retainedMedia) {
             // The entire disposable MinIO volume is owned by this fixture; never delete external keys.
         } finally {
             try (var paths = Files.walk(directory)) {

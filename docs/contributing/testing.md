@@ -60,9 +60,9 @@ dependency cohorts. See [ASan preparation](developer-guide.md#13-matching-addres
 
 Batch related changes locally across contributors. During implementation,
 use compilation and focused checks when they can inform the next edit.
-Before the final commit, one contributor collects the remaining selections
-for the entire candidate, prepares the matching runtime and runs E2E and
-smoke together. Push the verified batch together.
+At integration, collect the remaining selections for the assembled candidate,
+prepare the matching runtime and run E2E and smoke together. Reuse a result
+only when the tested inputs, selection and environment still match.
 
 Use one Maven invocation for compatible ordinary classes that share the same
 fixtures, backend and runtime. Surefire reuses one fork in the integration
@@ -77,8 +77,11 @@ mvn -B -Pnative-runtime,full-regression \
 ```
 
 Daily tests exclude native-required, routing-integration, performance and E2E.
-Full regression includes them but excludes native-runtime-owner selections,
-which run separately in isolated JVMs. For broad changes use the complete
+Production CI captures the Worker capability inventory once and excludes that
+capture, manual latency measurements and isolated runtime owners from the main
+reactor. The owner suites share one Maven invocation per runtime and file
+backend. Each class runs in a fresh JVM with `-Dpangrova.e2e.reuseForks=false`.
+CI checks the current attempt's Surefire reports for each requested selection. For broad changes use the complete
 [build sequence](https://github.com/pangrova-io/pangrova/blob/main/.pangrova/rules/build-pipeline.md#full-chain)
 in place of overlapping focused runs. The reactor includes activation smoke.
 Check the reports for every requested class and method, counts and skips. A
@@ -112,6 +115,10 @@ image ID and `-Dpangrova.e2e.excludedGroups=` as the other E2E suites do. The
 consumer re-verifies the frozen JAR manifest, the ordered role classpaths and
 that every staged JNI entry matches the Release library byte for byte, so a
 stale stage fails instead of testing old code.
+
+CI builds one production image from the candidate. The consumer verifies its
+revision and digest before testing. Retained-data reads, cancellation and
+recovery use the current runtime. No previous release image is required.
 
 Published images and tagged archives use role-local plugins. Production regression
 freezes the Coordinator, Worker and Standalone classpaths and the three private
@@ -167,19 +174,31 @@ results. Full qualification remains separate from the closest regression.
 
 ### Reading a pull request run
 
-Each push to an open PR evaluates the cumulative PR diff. A later push may
-cancel an unfinished run. Start with **Validation result** on the current
-revision. Its dependencies show which checks ran.
+During development, **Draft checks** exercises the scope selector and checks
+shell syntax. Marking a PR ready for review starts
+validation of the complete PR diff, including edits made while it was a draft.
+Each subsequent push to a ready PR refreshes that selection and can cancel
+an unfinished run. Use **Validation result** on the current revision for review.
 Open **Select validation scope** to inspect the inputs. A failed, cancelled,
 missing or skipped required job blocks the result.
 
+Product CI builds a Linux MetaServer for the PR merge revision. Both JDKs and
+the process tests verify its revision and digest before use. The separate
+MetaServer workflow checks the PR head. When storage and authority are both
+selected they share one server build and Maven invocation. Inspect the exact
+JUnit reports for missing, skipped or duplicate cases.
+
+For a failed build, start with the numbered diagnostics in the job summary.
+The step log retains the full output. To inspect a saved log locally, run
+`python3 -B .pangrova/scripts/ci_failure_summary.py "$log"` from the repository root.
+
 | Change or failure | Where to look |
 |---|---|
-| Repository policy, doc references or behaviour | **Repository tooling checks** also runs dead-stub detection for runtime changes. |
+| Protocol compatibility or tooling | **Protocol and tooling tests** checks descriptors on runtime changes and runs tool tests when their inputs change. |
 | Documentation or site changes | **Website publication and links** builds the site and checks TypeScript. Pages deployment uses the same build steps on `main`. |
 | Lance compatibility | The SDK job compares its checkout with the commit that passed both protocol descriptor checks. |
 | Native function catalogue | Open the platform's retained catalogue and capture receipt. CI compares the original export byte for byte with the recorded inventory after binding the reference to the current protocol. The packaged Worker handshake runs separately. |
-| CLI packaging or static analysis | JDK 17 runs the packaged CLI against a local HTTP session. Java static analysis checks positive and negative SpotBugs filter matches. |
+| CLI packaging | JDK 17 runs the packaged CLI against a local HTTP session. |
 | Independent process tests | The production job runs each tagged selection in isolation and installs the tested Python 3.12 wheel for its SQL and Flight probes. |
 
 When adding an isolated test, apply `@Tag("native-runtime-owner")` to the
@@ -187,7 +206,17 @@ specific method or to the entire class if all its tests require a separate
 process. Update the corresponding image or linked OSS selection and run
 `RegressionSelectionTest`. Keep the other methods in the ordinary reactor.
 
-JMH builds the base and candidate on one runner and can start as soon as the
-Iceberg dependency check passes. The TPC transport check waits for the CLI
-artifact. Scheduled measurements use dedicated hardware. For a manual run,
-select the default branch and configure `TPC_BENCHMARK_CONFIG_DIR` first.
+### What runs separately
+
+Use local review tools for source layout, names, Checkstyle, SpotBugs and
+Rust formatting. CI checks results, test execution and compatibility across
+the selected environments. The TPC check verifies workload data, conversion
+and real HTTP and Flight behavior. SQL latency thresholds use the separate
+`latency-baseline` tag. Scheduled scale experiments use dedicated hardware.
+
+Build the JMH harness and check its measurement tools manually when needed.
+
+```bash
+mvn -pl :pangrova-testing-benchmark -am package -DskipTests
+python3 -B -m unittest discover -s pangrova-testing/pangrova-testing-benchmark/scripts/jmh-tests
+```

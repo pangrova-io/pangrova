@@ -9,13 +9,13 @@ import java.util.Objects;
 import java.util.UUID;
 
 /** A rule read is structured data; only the query adapter may parse its expression and construct SQL. */
-public record QualityReadRequest(String catalog, String schema, String table, UUID tableId, String expression,
-                                 QualityQueryType type, Map<String, SourceSnapshot> sources) {
+public record QualityReadRequest(long ruleId, String catalog, String schema, String table, UUID tableId,
+                                 String expression, QualityQueryType type, Map<String, SourceSnapshot> sources) {
     public QualityReadRequest {
-        requireName(catalog, "catalog");
-        requireName(schema, "schema");
-        requireName(table, "table");
-        Objects.requireNonNull(tableId, "Stable table ID is required");
+        if (ruleId <= 0) {
+            throw new IllegalArgumentException("Quality read requires a positive rule ID");
+        }
+        requireTarget(catalog, schema, table, tableId);
         if (expression == null || expression.isBlank()) {
             throw new IllegalArgumentException("Quality expression is required");
         }
@@ -24,6 +24,14 @@ public record QualityReadRequest(String catalog, String schema, String table, UU
         if (type == QualityQueryType.COUNTS && !sources.isEmpty()) {
             throw new IllegalArgumentException("Only a sample read can reuse observed quality sources");
         }
+    }
+
+    /** Validate a target before allocating a rule or submitting a read. */
+    public static void requireTarget(String catalog, String schema, String table, UUID tableId) {
+        requireName(catalog, "catalog");
+        requireName(schema, "schema");
+        requireName(table, "table");
+        Objects.requireNonNull(tableId, "Stable table ID is required");
     }
 
     private static void requireName(String name, String part) {

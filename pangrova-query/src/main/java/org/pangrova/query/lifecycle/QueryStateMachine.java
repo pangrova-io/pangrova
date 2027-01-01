@@ -1,5 +1,6 @@
 package org.pangrova.query.lifecycle;
 
+import org.pangrova.query.profiling.OperatorStatsSource;
 import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.governance.api.enums.LineageEventType;
 import org.pangrova.query.api.audit.QueryAuditRecord;
@@ -31,6 +32,7 @@ import org.pangrova.query.api.error.QueryFailure;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.query.api.journal.QueryStateEvent;
+import org.pangrova.query.api.session.BranchSelection;
 
 /**
  * Single state-transition owner for query lifecycle.
@@ -71,7 +73,7 @@ public class QueryStateMachine {
     private final String auditPrincipal;
     private volatile String sql;
     private volatile QueryAuditRecord terminalAudit;
-    private volatile org.pangrova.query.api.session.BranchSelection branchSelection;
+    private volatile BranchSelection branchSelection;
     private volatile org.pangrova.connector.api.write.CommittedWrite committedWrite;
     private volatile Instant executionStartedAt;
 
@@ -100,11 +102,15 @@ public class QueryStateMachine {
         return committedWrite;
     }
 
-    public void selectBranch(org.pangrova.query.api.session.BranchSelection selection) {
-        this.branchSelection = java.util.Objects.requireNonNull(selection);
+    /** Check the exact journal budget before exposing a branch selection to this query's caller. */
+    public void selectBranch(BranchSelection selection) {
+        java.util.Objects.requireNonNull(selection);
+        var writer = journalPublisher;
+        if (writer != null) writer.terminal().requireBranchCapacity(selection);
+        this.branchSelection = selection;
     }
 
-    public org.pangrova.query.api.session.BranchSelection branchSelection() {
+    public BranchSelection branchSelection() {
         return branchSelection;
     }
     private final CompletableFuture<ResultEndpoint> resultEndpointReady =
@@ -123,10 +129,12 @@ public class QueryStateMachine {
     private long runningObservedAtNanos;
     private final AtomicBoolean retirementCheckInProgress = new AtomicBoolean();
     private volatile boolean physicalCleanupApplied;
+    private boolean retirementConfirmed;
     private final AtomicBoolean journalOwnership = new AtomicBoolean();
     private volatile Runnable admissionRelease;
     @GuardedBy("this")
     private boolean admissionHealthProbe;
+    private volatile boolean lineageStartCommitted;
     private final AtomicReference<org.pangrova.query.api.lineage.QueryLineageFact> lineageStart =
             new AtomicReference<>();
     private final AtomicReference<org.pangrova.query.api.lineage.QueryLineageFact> lineageTerminal =
@@ -187,6 +195,17 @@ public class QueryStateMachine {
     /** Returns the frozen submission fact, or null before the submission owner creates it. */
     public org.pangrova.query.api.lineage.QueryLineageFact lineageStart() { return lineageStart.get(); }
 
+    /** A failed or uncertain append leaves the same frozen START for terminal cleanup.
+     * The outbox enforces idempotence across concurrent submission and cancellation. */
+    public void commitLineageStart(
+            java.util.function.Consumer<org.pangrova.query.api.lineage.QueryLineageFact> append) {
+        if (lineageStartCommitted) return;
+        var start = lineageStart();
+        if (start == null) throw new IllegalStateException("Query has no frozen START lineage fact");
+        append.accept(start);
+        lineageStartCommitted = true;
+    }
+
     /** The frozen terminal fact contains the actual source revisions observed at dispatch. */
     public java.util.Optional<org.pangrova.query.api.lineage.QueryLineageFact> terminalLineage() {
         return java.util.Optional.ofNullable(lineageTerminal.get());
@@ -223,7 +242,7 @@ public class QueryStateMachine {
         StatusChange change = StatusChange.UNOBSERVED;
         synchronized (this) {
             if (physicalCleanupApplied) return false;
-            if (retired) change = publishPhysicalRetirement();
+            if (retired || retirementConfirmed) change = publishPhysicalRetirement();
             if (tenantUsageRegistry != null && tenantId != null) {
                 tenantUsageRegistry.updateTenantUsage(tenantId, -1, status.state() == QueryState.QUEUED ? -1 : 0);
             }
@@ -238,7 +257,13 @@ public class QueryStateMachine {
     public void confirmPhysicalRetirement() {
         StatusChange change;
         synchronized (this) {
-            if (!physicalCleanupApplied || status.drained()) return;
+            if (status.drained()) return;
+            if (!physicalCleanupApplied) {
+                // A confirmed handoff can complete between the local release and registry cleanup.
+                // Retain that proof, but publish drain only when both conditions hold.
+                if (isTerminal()) retirementConfirmed = true;
+                return;
+            }
             change = publishPhysicalRetirement();
         }
         change.notifyWaiters();
@@ -270,9 +295,33 @@ public class QueryStateMachine {
     private volatile ExecutionAnchor journalGrant;
 
     /** Retains the immutable original grant for subsequent lifecycle recording and journal retirement. */
-    public void bindJournalGrant(ExecutionAnchor grant) { journalGrant = grant; }
+    public synchronized void bindJournalGrant(ExecutionAnchor grant) {
+        if (joinedResultCleanup != null) throw new IllegalStateException("Recovered owner is already bound");
+        journalGrant = grant;
+    }
 
     public ExecutionAnchor journalGrant() { return journalGrant; }
+
+    private volatile QueryJournalLifecyclePort.ManualQualityRead manualQualityRead;
+
+    /** A borrowed child owns a local queued fact and a distinct anchor, never its parent's journal publisher. */
+    public synchronized void bindManualQualityRead(QueryJournalLifecyclePort.ManualQualityRead read) {
+        var parent = read.parent();
+        if (manualQualityRead != null || journalPublisher != null || journalGrant == null || !hasJournalOwnership()
+                || admissionJournalFact == null || admissionJournalFact.acceptance() != null
+                || !journalGrant.executionId().equals(admissionJournalFact.queryId())
+                || journalGrant.executionId().equals(parent.executionId())
+                || !journalGrant.ownerId().equals(parent.ownerId())
+                || !journalGrant.ownerIncarnation().equals(parent.ownerIncarnation())
+                || journalGrant.fencingToken() <= parent.fencingToken()) {
+            throw new IllegalStateException("Quality read requires the original borrowed child");
+        }
+        manualQualityRead = read;
+    }
+
+    public java.util.Optional<QueryJournalLifecyclePort.ManualQualityRead> manualQualityRead() {
+        return java.util.Optional.ofNullable(manualQualityRead);
+    }
 
     private volatile LiveReadCheckpointPermit liveReadCheckpointPermit;
 
@@ -312,6 +361,137 @@ public class QueryStateMachine {
     private final List<QueryStateChangeListener> listeners = new CopyOnWriteArrayList<>();
     private volatile Runnable beforeTerminalTransition = () -> { };
     private volatile java.util.function.Supplier<QueryOperation> transitionOperations;
+    private volatile JournalPublisher journalPublisher;
+
+    /** A journal with a bounded event format must admit branch changes before they become visible. */
+    @FunctionalInterface
+    public interface TerminalPublisher extends java.util.function.Consumer<QueryStateEvent> {
+        default void requireBranchCapacity(BranchSelection selection) {}
+
+        default java.util.Optional<QueryJournalLifecyclePort.ScheduledQualityRead> scheduledQualityRead() {
+            return java.util.Optional.empty();
+        }
+
+        default java.util.Optional<QueryJournalLifecyclePort.ScheduledMaterializationRefresh>
+                scheduledMaterializationRefresh() {
+            return java.util.Optional.empty();
+        }
+
+        default String acceptanceSha256() {
+            throw new IllegalStateException("Journal has no original admission commitment");
+        }
+    }
+
+    /** Only the original authority-bound publisher can identify a scheduled parent. */
+    public java.util.Optional<QueryJournalLifecyclePort.ScheduledQualityRead> scheduledQualityRead() {
+        var writer = journalPublisher;
+        return writer == null ? java.util.Optional.empty() : writer.terminal().scheduledQualityRead();
+    }
+
+    /** A scheduled materialization binds its distinct original journal acceptance. */
+    public java.util.Optional<QueryJournalLifecyclePort.ScheduledMaterializationRefresh>
+            scheduledMaterializationRefresh() {
+        var writer = journalPublisher;
+        return writer == null ? java.util.Optional.empty() : writer.terminal().scheduledMaterializationRefresh();
+    }
+
+    private record JournalPublisher(ExecutionAnchor grant, java.util.function.Predicate<ExecutionAnchor> reserve,
+            TerminalPublisher terminal, java.util.function.Consumer<ExecutionAnchor> exit) {}
+
+    /** Bind dispatch, terminal publication and physical exit to the original accepted query. */
+    public synchronized void bindJournalPublisher(QueryStateEvent accepted,
+            java.util.function.Predicate<ExecutionAnchor> reserve,
+            TerminalPublisher terminal, java.util.function.Consumer<ExecutionAnchor> exit) {
+        java.util.Objects.requireNonNull(reserve, "reserve");
+        java.util.Objects.requireNonNull(terminal, "terminal");
+        java.util.Objects.requireNonNull(exit, "exit");
+        if (journalGrant == null || !journalGrant.executionId().equals(accepted.queryId())
+                || !QueryState.QUEUED.name().equals(accepted.state()) || accepted.acceptance() == null
+                || !accepted.queryId().equals(accepted.acceptance().receipt().queryId())
+                || admissionJournalFact != null || terminalJournalFact != null || hasJournalOwnership()) {
+            throw new IllegalStateException("Journal publisher requires a new admission on the exact grant");
+        }
+        admissionJournalFact = accepted;
+        journalPublisher = new JournalPublisher(journalGrant, reserve, terminal, exit);
+        retainJournalOwnership();
+    }
+
+    /** Only the publisher installed for this original live admission can supply its commitment. */
+    public synchronized String journalAcceptanceSha256(QueryStateEvent accepted) {
+        if (journalPublisher == null || admissionJournalFact != accepted || !hasJournalOwnership()
+                || terminalJournalFact != null || journalPublisher.grant() != journalGrant) {
+            throw new IllegalStateException("No active admission for task selection");
+        }
+        return journalPublisher.terminal().acceptanceSha256();
+    }
+
+    public boolean hasJournalPublisher() {
+        return journalPublisher != null;
+    }
+
+    /** A renewed grant cannot replace the admission bound at acceptance. Invoke the owner outside the monitor. */
+    public boolean reserveJournalStatement() {
+        JournalPublisher writer;
+        synchronized (this) {
+            writer = journalPublisher;
+            if (writer == null || writer.grant() != journalGrant || !hasJournalOwnership()
+                    || connectorAdmissionClosed()) {
+                return false;
+            }
+        }
+        return writer.reserve().test(writer.grant());
+    }
+
+    /** The original terminal event is frozen before invoking external IO. */
+    public void publishJournalTerminal(QueryStateEvent terminal) {
+        var writer = journalPublisher;
+        if (writer == null || terminal == null || terminalJournalFact != terminal
+                || !admissionJournalFact.queryId().equals(terminal.queryId())
+                || !isTerminal() || !getState().name().equals(terminal.state())) {
+            throw new IllegalStateException("Terminal event does not belong to the accepted query");
+        }
+        writer.terminal().accept(terminal);
+        journalTerminalPublished = true;
+    }
+
+    private volatile Runnable rejectedWriteCleanup;
+
+    /** One rejected output, owned by the original live statement. Never run on cancellation or an unknown write. */
+    public synchronized void bindRejectedWriteCleanup(ExecutionAnchor original, Runnable cleanup) {
+        if (journalPublisher == null || journalGrant != original || !hasJournalOwnership()
+                || rejectedWriteCleanup != null || isTerminal()) {
+            throw new IllegalStateException("Rejected write requires one live accepted query");
+        }
+        rejectedWriteCleanup = java.util.Objects.requireNonNull(cleanup);
+    }
+
+    /** Called only by the serialized cleanup owner after all task and connector callbacks have exited. */
+    void retireRejectedWrite() {
+        var selected = rejectedWriteCleanup;
+        if (selected == null) return;
+        if (getState() == QueryState.FAILED && journalTerminalPublished && terminalEffectsApplied()) {
+            selected.run();
+        }
+        rejectedWriteCleanup = null;
+    }
+
+    private volatile boolean journalTerminalPublished;
+
+    /** Resident projection of accepted receipts. A frozen terminal awaiting its first receipt is not published. */
+    public java.util.Optional<QueryStateEvent> publishedJournalEvent() {
+        if (!hasJournalOwnership() || journalPublisher == null) return java.util.Optional.empty();
+        return java.util.Optional.of(journalTerminalPublished ? terminalJournalFact : admissionJournalFact);
+    }
+
+    /** Only the terminal cleanup owner may record a joined execution while publication is pending. */
+    void recordJournalExit() {
+        var writer = journalPublisher;
+        if (writer == null || writer.grant() != journalGrant || !isTerminal() || !hasJournalOwnership()) {
+            throw new IllegalStateException("Physical exit requires the original accepted execution");
+        }
+        writer.exit().accept(writer.grant());
+    }
+
     private volatile QueryStateEvent admissionJournalFact;
     private volatile QueryStateEvent terminalJournalFact;
     private final CompletableFuture<Boolean> ownershipReady;
@@ -360,6 +540,101 @@ public class QueryStateMachine {
             throw new IllegalStateException("Original input definition requires its admitted current query owner");
         }
         connectorAuthority.bindOriginalInputDefinition(scope);
+    }
+
+    /** Final bound physical plan retained for one protected source on this live admission. */
+    @org.pangrova.common.api.annotation.Internal
+    public interface SelectedReadPlan {
+        /** The immutable selection authorized by compilation. */
+        org.pangrova.connector.api.metadata.SelectedTableRead selection();
+    }
+
+    /** Only distinct producer stages in one frozen exchange graph may extend their source roster. */
+    @org.pangrova.common.api.annotation.Internal
+    public interface ExchangeReadPlan extends SelectedReadPlan {
+        ExchangeReadPlan include(ExchangeReadPlan producer);
+    }
+
+    private SelectedReadPlan selectedReadPlan;
+
+    /** A Dataset-owned Flight task has no SQL scan split. Do not synthesize a SelectedTableRead. */
+    @org.pangrova.common.api.annotation.Internal
+    public interface DatasetFlightPlan {
+        String execution();
+        String tenant();
+        String principal();
+    }
+
+    private DatasetFlightPlan datasetFlightPlan;
+
+    public synchronized void bindDatasetFlight(org.pangrova.connector.api.query.ConnectorQueryAuthority owner, DatasetFlightPlan plan) {
+        if (connectorAuthority==null || owner!=connectorAuthority || selectedReadPlan!=null || emptyMaterializationPlan!=null
+                || datasetFlightPlan!=null || connectorAdmissionClosed() || !hasJournalOwnership() || journalGrant==null
+                || !owner.queryId().equals(plan.execution()) || !plan.execution().equals(journalGrant.executionId())
+                || !isOwnedBy(plan.principal()) || !getTenantId().equals(plan.tenant()))
+            throw new SecurityException("Dataset Flight plan requires its original Dataset query");
+        datasetFlightPlan=plan;
+    }
+
+    public synchronized DatasetFlightPlan requireDatasetFlight() {
+        if(datasetFlightPlan==null || connectorAdmissionClosed() || !hasJournalOwnership() || journalGrant==null
+                || !datasetFlightPlan.execution().equals(journalGrant.executionId()) || !connectorAuthority.queryId().equals(journalGrant.executionId()))
+            throw new SecurityException("Dataset Flight owner is no longer live");
+        return datasetFlightPlan;
+    }
+
+
+    /** Separate proof type: zero-member private DML has no positive source snapshot. */
+    public interface EmptyMaterializationPlan {
+        org.pangrova.connector.api.metadata.EmptySelectedRead selection();
+    }
+    private EmptyMaterializationPlan emptyMaterializationPlan;
+
+    public synchronized void bindEmptyMaterializationPlan(
+            org.pangrova.connector.api.query.ConnectorQueryAuthority owner,EmptyMaterializationPlan plan) {
+        if (connectorAuthority==null || connectorAuthority!=owner || datasetFlightPlan!=null || selectedReadPlan!=null
+                || emptyMaterializationPlan!=null || !isOwnedBy(plan.selection().principal())
+                || !plan.selection().tenant().equals(getTenantId()) || connectorAdmissionClosed()
+                || journalGrant==null || !hasJournalOwnership()
+                || !connectorAuthority.queryId().equals(journalGrant.executionId())) {
+            throw new SecurityException("Empty materialization requires its original live query owner");
+        }
+        emptyMaterializationPlan=plan;
+    }
+
+    public synchronized EmptyMaterializationPlan requireEmptyMaterializationPlan() {
+        if (emptyMaterializationPlan==null || connectorAdmissionClosed() || !hasJournalOwnership()
+                || journalGrant==null || !connectorAuthority.queryId().equals(journalGrant.executionId())) {
+            throw new SecurityException("Missing original empty materialization plan");
+        }
+        return emptyMaterializationPlan;
+    }
+
+    /** Bind each protected producer once under its original admission, before task approval. */
+    public synchronized void bindSelectedReadPlan(
+            org.pangrova.connector.api.query.ConnectorQueryAuthority owner, SelectedReadPlan plan) {
+        if (connectorAuthority == null || connectorAuthority != owner || datasetFlightPlan!=null || emptyMaterializationPlan!=null
+                || !isOwnedBy(plan.selection().principal()) || !plan.selection().tenant().equals(getTenantId())
+                || connectorAdmissionClosed() || journalGrant == null || !hasJournalOwnership()
+                || !connectorAuthority.queryId().equals(journalGrant.executionId())) {
+            throw new SecurityException("Selected read requires the original live query owner");
+        }
+        if (selectedReadPlan == null) {
+            selectedReadPlan = plan;
+        } else if (selectedReadPlan instanceof ExchangeReadPlan exchange && plan instanceof ExchangeReadPlan producer) {
+            selectedReadPlan = exchange.include(producer);
+        } else {
+            throw new SecurityException("Selected read is already bound");
+        }
+    }
+
+    /** Reacquire the plan only while its original grant is retained by this query. */
+    public synchronized SelectedReadPlan requireSelectedReadPlan() {
+        if (selectedReadPlan == null || connectorAdmissionClosed() || !hasJournalOwnership()
+                || journalGrant == null || !connectorAuthority.queryId().equals(journalGrant.executionId())) {
+            throw new SecurityException("Selected read owner is not live");
+        }
+        return selectedReadPlan;
     }
 
     /** Freezes the authorized compilation's external read bindings on its original live query. */
@@ -443,7 +718,34 @@ public class QueryStateMachine {
     }
 
     /** Freezes the same audit record for local observation and durable persistence. */
-    public synchronized QueryAuditRecord freezeTerminalAudit(String queryId) {
+    public QueryAuditRecord freezeTerminalAudit(String queryId) {
+        return freezeTerminalAudit(queryId, null);
+    }
+
+    /** Capture measured attempt totals once, before any journal publication or observer can release them. */
+    public QueryAuditRecord freezeTerminalAudit(String queryId, OperatorStatsSource stats) {
+        var existing = terminalAudit;
+        if (existing != null) {
+            if (!existing.queryId().equals(queryId)) throw new IllegalArgumentException("Foreign query audit");
+            return existing;
+        }
+        var attempts = stats == null ? java.util.List.<OperatorStatsSource.Attempt>of() : stats.attemptStats(queryId);
+        Long cpuTimeMs = null;
+        Long spilledBytes = null;
+        for (var attempt : attempts) {
+            // Storage and delivery events can arrive before Velox creates any operators.
+            if (attempt.cpuTimeMs() != null) {
+                cpuTimeMs = cpuTimeMs == null ? attempt.cpuTimeMs() : Math.addExact(cpuTimeMs, attempt.cpuTimeMs());
+            }
+            for (var operator : attempt.operators()) {
+                spilledBytes = spilledBytes == null ? operator.spillBytes()
+                        : Math.addExact(spilledBytes, operator.spillBytes());
+            }
+        }
+        return retainTerminalAudit(queryId, attempts.size(), cpuTimeMs, spilledBytes);
+    }
+
+    private synchronized QueryAuditRecord retainTerminalAudit(String queryId, int attempts, Long cpu, Long spilled) {
         if (!isTerminal()) {
             throw new IllegalStateException("Query audit requires a terminal state");
         }
@@ -452,11 +754,13 @@ public class QueryStateMachine {
             var committed = committedWrite();
             // The stage registry is the Coordinator's own count, and a connector commit is the only place
             // an output row count is proven; every other quantity waits for retained Native attempt telemetry.
-            terminalAudit = QueryAuditRecord.terminal(queryId, auditPrincipal, sql, tenantId,
+            var record = QueryAuditRecord.terminal(queryId, auditPrincipal, sql, tenantId,
                     stageStates.size(), committed == null ? null : committed.rowsWritten(),
                     java.time.Duration.between(createdAt, completedAt).toMillis(), completedAt,
                     status.state() == QueryState.FINISHED);
+            terminalAudit = attempts == 0 ? record : record.withNativeTelemetry(attempts, cpu, spilled);
         }
+        if (!terminalAudit.queryId().equals(queryId)) throw new IllegalArgumentException("Foreign query audit");
         return terminalAudit;
     }
 
@@ -601,6 +905,58 @@ public class QueryStateMachine {
     }
 
     private volatile java.util.function.BooleanSupplier joinedResultCleanup;
+    private volatile java.util.function.Consumer<QueryStateEvent> joinedTerminal;
+    private String joinedCommitment;
+
+    /** The successor may finish this accepted read but cannot reserve fresh statement work. */
+    public synchronized void bindJoinedTerminal(String commitment, java.util.function.Consumer<QueryStateEvent> terminal) {
+        if (joinedResultCleanup == null || joinedTerminal != null || journalPublisher != null
+                || status.state() != QueryState.QUEUED || hasJournalOwnership()) {
+            throw new IllegalStateException("Expected an unissued joined result");
+        }
+        org.pangrova.common.crypto.Sha256Digests.requireSha256(commitment, "original acceptance");
+        joinedCommitment = commitment;
+        joinedTerminal = java.util.Objects.requireNonNull(terminal);
+    }
+
+    /** A pending successor can sign only the retained exchange consumer, before its issuance commits. */
+    public synchronized void bindJoinedReadPlan(SelectedReadPlan plan) {
+        if (!hasJoinedTerminal() || hasJournalOwnership() || status.state() != QueryState.SCHEDULING
+                || selectedReadPlan != null || connectorAuthority == null || connectorAdmissionClosed()
+                || connectorAuthority.isClosed() || !connectorAuthority.queryId().equals(journalGrant.executionId())
+                || !isOwnedBy(plan.selection().principal()) || !plan.selection().tenant().equals(getTenantId())) {
+            throw new SecurityException("Recovered read owner or input changed");
+        }
+        selectedReadPlan = plan;
+    }
+
+    public synchronized SelectedReadPlan joinedReadPlan() {
+        if (!hasJoinedTerminal() || selectedReadPlan == null || connectorAdmissionClosed()
+                || connectorAuthority.isClosed() || !connectorAuthority.queryId().equals(journalGrant.executionId())) {
+            throw new SecurityException("Recovered read is no longer live");
+        }
+        return selectedReadPlan;
+    }
+
+    public synchronized String joinedAcceptanceSha256() {
+        joinedReadPlan();
+        return joinedCommitment;
+    }
+
+    public boolean hasJoinedTerminal() {
+        return joinedTerminal != null;
+    }
+
+    public void publishJoinedTerminal(QueryStateEvent event) {
+        var sink = joinedTerminal;
+        if (sink == null || journalGrant == null || !hasJournalOwnership() || journalPublisher != null
+                || !isTerminal() || !getState().name().equals(event.state()) || terminalJournalFact != event
+                || !journalGrant.executionId().equals(event.queryId())) {
+            throw new IllegalStateException("Terminal event does not belong to the recovered result");
+        }
+        sink.accept(event);
+    }
+
 
     /** A recovered read's original journal owns remote cleanup; the fresh-owner seal cannot be reused. */
     public synchronized void bindJoinedResultCleanup(java.util.function.BooleanSupplier cleanup) {
@@ -755,7 +1111,7 @@ public class QueryStateMachine {
     /** Coherent state, result disposition, authority and physical-release evidence for one query owner. */
     public record Status(long version, QueryState state, QueryFailure error,
                          ResultDisposition disposition, ResultEndpoint endpoint, boolean drained,
-                         org.pangrova.query.api.session.BranchSelection branchSelection,
+                         BranchSelection branchSelection,
                          org.pangrova.connector.api.write.CommittedWrite committedWrite) {
         public Status {
             if (disposition == null || disposition == ResultDisposition.UNAVAILABLE) {

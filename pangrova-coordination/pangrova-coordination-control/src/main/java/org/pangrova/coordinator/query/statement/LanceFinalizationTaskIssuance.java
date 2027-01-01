@@ -5,8 +5,6 @@ import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
-import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
-import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.query.api.journal.JournalEventContext;
 import org.pangrova.query.api.journal.TaskIssuance;
 import org.pangrova.query.api.journal.TaskStateEvent;
@@ -28,12 +26,8 @@ final class LanceFinalizationTaskIssuance {
             throw new IllegalArgumentException("Finalization task does not use its durable SDK invocation");
         }
         var command = LanceCompactionFinalCommand.from(lease.role(), issued);
-        var attempt = TaskAttemptId.newBuilder().setQueryOrJobId(owner.executionId()).setTaskId(command.taskId())
-                .setPlanEpoch(1).setFencingToken(1).setControlEpoch(lease.controlEpoch())
-                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(owner.ownerId())
-                        .setOwnerIncarnation(owner.ownerIncarnation()).setFencingToken(owner.fencingToken()))
-                .setWorkerExecutionIdentity(registered.workerExecutionIdentity().toProto()).build();
-        var seal = command.seal(attempt, lease);
+        var seal = command.seal(lease);
+        var attempt = seal.getAttempt();
         var eventId = UUID.nameUUIDFromBytes(("pangrova.lance.finalization-issuance.v1:" + command.taskId())
                 .getBytes(StandardCharsets.UTF_8));
         var context = new JournalEventContext(eventId, owner.acquiredAt().toEpochMilli(), owner.ownerId());

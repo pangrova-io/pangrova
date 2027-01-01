@@ -144,7 +144,8 @@ public final class RetrievalIntentCollector {
                                 : org.pangrova.coordinator.indexing.PhysicalIndexColumnAuthority.supports(
                                         selected, List.of(column))))
                 .flatMap(selected -> selected.physicalOwner().map(owner ->
-                        new NativeSourceIdentity(selected.sourceIdentity(), owner.identity())));
+                        new NativeSourceIdentity(generated ? selected.generatedSourceIdentity() : selected.sourceIdentity(),
+                                owner.identity())));
     }
 
     private static boolean generatedAnnColumn(

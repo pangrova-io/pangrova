@@ -209,7 +209,7 @@ public final class NativeDatasetReadReceiptCodec {
         }
     }
 
-    static LanceReadObjectReceipt encodeObject(String root, ExactReceipt receipt) {
+    public static LanceReadObjectReceipt encodeObject(String root, ExactReceipt receipt) {
         String prefix = root + "/";
         if (!receipt.uri().startsWith(prefix)) {
             throw new IllegalArgumentException("Read receipt lies outside its original source root");

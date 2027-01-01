@@ -5,6 +5,7 @@ import java.util.UUID;
 
 public record BuildFileMapping(
         UUID attemptId,
+        long sequenceNum,
         String indexId,
         String dataFilePath,
         String indexFilePath,
@@ -13,6 +14,9 @@ public record BuildFileMapping(
         String checksum) {
     public BuildFileMapping {
         Objects.requireNonNull(attemptId, "attemptId");
+        if (sequenceNum < 0) {
+            throw new IllegalArgumentException("Negative build mapping sequence");
+        }
         requireText(indexId, "indexId");
         requireText(dataFilePath, "dataFilePath");
         requireText(indexFilePath, "indexFilePath");

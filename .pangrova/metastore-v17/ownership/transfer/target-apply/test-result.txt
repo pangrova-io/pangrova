@@ -1,0 +1,3 @@
+Directed disposable local target tests: 9/9 PASS
+Actual PostgreSQL 16.16 + JDBC 42.7.4 source and local target contract: 10/10 PASS
+No production target or cutover qualified.

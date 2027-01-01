@@ -9,6 +9,8 @@ import org.pangrova.generation.api.dependency.GenerationDependencySet;
 import org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy;
 import org.pangrova.generation.api.enums.GenerationExecutionKind;
 import org.pangrova.generation.api.enums.GenerationJobState;
+import org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException;
+import org.pangrova.generation.api.identity.GenerationJobKey;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.planner.generation.TabularExportPlanBuilder;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
@@ -377,6 +379,7 @@ class DatasetNativePartitionPlanTest {
 
     private void verifyRetainedStage(boolean compute) throws Exception {
         var original = split(7);
+        var execution = new GenerationJobKey("tenant", "original-job").executionId();
         var iceberg = icebergFile();
         var paimon = paimonFile();
         byte[] relational = mixedPlan(iceberg.getSourceId(), paimon.getSourceId());
@@ -392,7 +395,7 @@ class DatasetNativePartitionPlanTest {
         var taskBuilder = TaskRequest.newBuilder()
                 .setTaskKind(compute ? TaskKind.TASK_KIND_SHUFFLE_WRITE : TaskKind.TASK_KIND_BACKGROUND_EXPORT)
                 .setDeadlineEpochMs(now.plusSeconds(60).toEpochMilli())
-                .setAttempt(TaskAttemptId.newBuilder().setTaskId("original-task").setQueryOrJobId("original-job")
+                .setAttempt(TaskAttemptId.newBuilder().setTaskId("original-task").setQueryOrJobId(compute ? "original-job" : execution)
                         .setAttemptId(1).setFencingToken(2).setControlEpoch(3).setPlanEpoch(4)
                         .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId("owner")
                                 .setOwnerIncarnation("owner-incarnation").setFencingToken(5)))
@@ -408,7 +411,9 @@ class DatasetNativePartitionPlanTest {
                                     .setShuffleId("original-shuffle").setPlanEpoch(4)
                                     .setExecutionOwner(taskBuilder.getAttempt().getExecutionOwner()))));
         } else {
-            taskBuilder.addOperatorBindings(binding);
+            taskBuilder.addOperatorBindings(binding.toBuilder().setOutputArtifact(binding.getOutputArtifact()
+                    .toBuilder().setArtifactId("training-dataset/test").setGeneration("generation")
+                    .setPublicationFencingToken(2).setWorkUnitId("source-page")));
         }
         var task = taskBuilder.build();
         var job = new GenerationJob("tenant", "original-job", "training-dataset/test",
@@ -440,6 +445,19 @@ class DatasetNativePartitionPlanTest {
         CanonicalTaskRequests.requireTaskReadersSupported(actual);
         assertThat(preparation.workerSupport(job, restored).test(inventory)).isTrue();
         assertThat(actual.getResourceGrant()).isEqualTo(task.getResourceGrant());
+        if (!compute) {
+            var foreign = task.toBuilder().setAttempt(task.getAttempt().toBuilder()
+                    .setQueryOrJobId(new GenerationJobKey("other", job.jobId()).executionId())).build();
+            var repeated = task.toBuilder().setAttempt(task.getAttempt().toBuilder()
+                    .setTaskId("second-task")).build();
+            var request = SubmitTaskRequest.from(task);
+            assertThatThrownBy(() -> preparation.revalidate(job, List.of(SubmitTaskRequest.from(foreign))))
+                    .isInstanceOf(GenerationSourceUnqualifiedException.class)
+                    .hasMessageContaining("Foreign or repeated");
+            assertThatThrownBy(() -> preparation.revalidate(job, List.of(request, SubmitTaskRequest.from(repeated))))
+                    .isInstanceOf(GenerationSourceUnqualifiedException.class)
+                    .hasMessageContaining("Foreign or repeated");
+        }
     }
 
     private static byte[] mixedPlan(String iceberg, String paimon) throws Exception {

@@ -9,8 +9,6 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.coordinator.metadata.ManagedBlobRetainedQualification;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
-import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
-import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
 import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 import org.pangrova.server.coordinator.bootstrap.ManagedBlobQualificationMain;
 import org.pangrova.testing.testkit.ContainerTestBase;
@@ -23,11 +21,11 @@ import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
 
-import javax.sql.DataSource;
 import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HexFormat;
 import java.util.Map;
@@ -65,7 +63,8 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                     processes.allowCatalog(CATALOG, "default");
                     var directory = processes.enableCoordinatorQualification(ManagedBlobQualificationMain.class,
                             ManagedBlobQualificationMain.DIRECTORY_PROPERTY, "managed-blob",
-                            ManagedBlobRetainedQualification.class);
+                            ManagedBlobRetainedQualification.class,
+                            org.pangrova.server.coordinator.bootstrap.ManagedBlobConfirmationFixture.class);
                     processes.startCoordinatorAndFirstWorker();
                     processes.startSecondWorker();
                     processes.command("CREATE CATALOG " + CATALOG + " WITH ('connector'='lance',"
@@ -78,7 +77,6 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                     processes.command("CREATE SCHEMA IF NOT EXISTS " + CATALOG + ".default", ResultProtocol.GRPC_TLS);
                     var request = new ManagedBlobQualificationMain.Input(processes.authenticatedFixtureActor(),
                             ProcessSecurityAuthority.TENANT);
-                    OriginalBlobAdmissionEvidence.install(processes.metadataDataSource());
                     var staging = directory.resolve("input.staging");
                     JsonMapperFactory.shared().writeValue(staging.toFile(), request);
                     Files.move(staging, directory.resolve("input.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
@@ -101,9 +99,9 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                                 return first;
                             }));
                     assertThat(registered).hasSize(2);
-                    verifyGenerations(processes.metadataDataSource(), generations, s3, registered);
+                    verifyGenerations(processes, directory, generations, s3, registered);
                     assertThat(processes.reports().forwardingFailures()).isEmpty();
-                    verifyPublicDatasetWindowOfOriginalVersion(processes, generations.initial(), reports, gate);
+                    verifyPublicDatasetWindowOfOriginalVersion(processes, generations.initial(),directory, reports, gate);
                 } catch (Exception | Error failure) {
                     failure.addSuppressed(new IllegalStateException(
                             "Managed Blob diagnostics retained at " + processes.retainDiagnostics()));
@@ -114,7 +112,7 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
     }
 
     private static void verifyPublicDatasetWindowOfOriginalVersion(IndependentLocalProcesses processes,
-            ManagedBlobQualificationMain.Receipt initial, java.nio.file.Path reports, VersionedS3ReadGate gate)
+            ManagedBlobQualificationMain.Receipt initial,Path directory, java.nio.file.Path reports, VersionedS3ReadGate gate)
             throws Exception {
         String source = CATALOG + ".default." + TABLE;
         String dataset = "spec_catalog.default.historical_blob";
@@ -127,7 +125,9 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                 + definition.replace("'", "''") + "'", ResultProtocol.GRPC_TLS);
         processes.query("ALTER TRAINING DATASET " + dataset + " PUBLISH VERSION 1", ResultProtocol.GRPC_TLS);
 
-        String historicalSource = acceptedManifestSha256(processes.metadataDataSource(), initial.fingerprint(), 1);
+        var original = processes.stageAuthority().acceptedBlob(CATALOG, TABLE, 1, initial.executionId(), initial.fingerprint());
+        assertThat(original.manifest().revision().provider()).isEqualTo(org.pangrova.common.enums.StorageType.S3);
+        String historicalSource = original.manifest().sha256();
         var id = new DatasetVersionId("spec_catalog", "default", "historical_blob", 1);
         var pageReport = reports.resolve("published-singleton-fixture.json");
         String originalManifest;
@@ -174,13 +174,13 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                 "sourceManifestSha256", historicalSource, "datasetManifestSha256", originalManifest));
         var worker = processes.restartWithPublicLanceBlobFlightFixture(pageReport, blobReport, report);
         verifyNativeHistoricalBlobFlight(processes, id, originalManifest, historicalSource, initial.fingerprint(),
-                worker, gate);
+                worker, gate,OriginalBlobStageWitness.read(directory,processes,CATALOG,TABLE,initial.executionId(),initial.fingerprint(),1));
     }
 
     /** A separately named real Flight witness; JSON Blob bytes cannot satisfy these assertions. */
     private static void verifyNativeHistoricalBlobFlight(IndependentLocalProcesses processes, DatasetVersionId id,
             String datasetManifest, String sourceManifest, String fingerprint,
-            org.pangrova.protocol.v2.WorkerExecutionIdentity worker, VersionedS3ReadGate gate) throws Exception {
+            org.pangrova.protocol.v2.WorkerExecutionIdentity worker, VersionedS3ReadGate gate,OriginalBlobStageWitness source) throws Exception {
         var data = ManagedBlobQualificationMain.mediaBytes(0);
         try (var http = processes.coordinatorClientBuilder().build()) {
             var client = http.trainingDatasets();
@@ -207,7 +207,7 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                     assertThat(cursor.next()).isFalse();
                     assertThat(cursor.completion()).isPresent();
                     awaitBlobFlightTerminal(processes, cursor.readId(), worker, true);
-                    assertBlobReadRoot(processes.metadataDataSource(), cursor.readId(), fingerprint);
+                    assertBlobReadRoot(processes,id,cursor.readId(),fingerprint);
                 }
             }
         }
@@ -226,10 +226,10 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
         String readId = JsonMapperFactory.shared().readTree(unopened.body()).get("readId").asText();
         assertThat(api.request("DELETE", "/v1/training-datasets/reads/" + readId, null).statusCode()).isEqualTo(204);
         awaitBlobFlightTerminal(processes, readId, worker, false);
-        assertBlobReadRoot(processes.metadataDataSource(), readId, fingerprint);
+        assertBlobReadRoot(processes,id,readId,fingerprint);
         await("abandoned Blob Flight read releases its original Dataset lease").atMost(Duration.ofSeconds(35))
-                .until(() -> drainedBlobRead(processes.metadataDataSource(), readId));
-        verifyCancellationDuringVersionedMediaRead(processes, id, fingerprint, worker, gate);
+                .until(() -> datasetRead(processes,id,fingerprint,readId).map(ProcessMetaAuthority.BlobDatasetRead::drained).orElse(false));
+        verifyCancellationDuringVersionedMediaRead(processes, id, fingerprint, worker, gate,source);
         org.slf4j.LoggerFactory.getLogger(IndependentManagedBlobPublicationE2ETest.class)
                 .info("event=retained_dataset_blob_native_flight_observed sourceVersion=1 "
                         + "datasetManifestSha256={} sourceManifestSha256={} bytes=32",
@@ -238,22 +238,11 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
 
     private static void verifyCancellationDuringVersionedMediaRead(IndependentLocalProcesses processes,
             DatasetVersionId id, String fingerprint, org.pangrova.protocol.v2.WorkerExecutionIdentity worker,
-            VersionedS3ReadGate gate) throws Exception {
-        var db = processes.metadataDataSource();
-        String objectPath;
-        String versionId;
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT object_key,version_id FROM managed_lance_blob_stage_members
-                WHERE fingerprint=? AND role='MEDIA' AND state='VERIFIED'
-                """)) {
-            query.setString(1, fingerprint);
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                objectPath = "/" + BUCKET + "/" + rows.getString(1);
-                versionId = rows.getString(2);
-                assertThat(rows.next()).isFalse();
-            }
-        }
+            VersionedS3ReadGate gate,OriginalBlobStageWitness original) throws Exception {
+        assertThat(original.kept().acceptance().fingerprint()).isEqualTo(fingerprint);
+        var payload=original.media(ManagedBlobQualificationMain.mediaBytes(0));
+        assertThat(payload.provider()).isEqualTo(org.pangrova.common.enums.StorageType.S3);
+        String objectPath="/"+BUCKET+"/"+payload.objectKey();String versionId=payload.versionId();
         var held = gate.hold(objectPath, versionId);
         verifyCancellationDuringVersionedMediaRead(processes, id, fingerprint, worker,
                 held, held::requireProviderResponse);
@@ -267,11 +256,11 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
     static void verifyCancellationDuringVersionedMediaRead(IndependentLocalProcesses processes,
             DatasetVersionId id, String fingerprint, org.pangrova.protocol.v2.WorkerExecutionIdentity worker,
             AutoCloseable held, AwaitProviderResponse providerResponse) throws Exception {
-        var db = processes.metadataDataSource();
         var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
         var executor = java.util.concurrent.Executors.newFixedThreadPool(2);
         try {
             String readId;
+            ProcessMetaAuthority.BlobFlightSlot entered;
             java.util.concurrent.Future<?> reader;
             java.util.concurrent.Future<Integer> closing;
             try (held) {
@@ -287,71 +276,48 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                     }
                 });
                 providerResponse.await(Duration.ofSeconds(15));
-                readId = outstandingBlobRead(db, id);
-                assertBlobReadRoot(db, readId, fingerprint);
+                readId = datasetRead(processes,id,fingerprint,"").orElseThrow().read();
+                assertBlobReadRoot(processes,id,readId,fingerprint);
+                entered=flightSlot(processes,id,fingerprint,readId).orElseThrow();
+                assertThat(entered.released()).isFalse();
+                assertThat(entered.worker()).isEqualTo(org.pangrova.common.crypto.Sha256Digests.sha256Hex(worker.toByteArray()));
                 assertThat(reader.isDone()).isFalse();
                 closing = executor.submit(() -> api.request(
                         "DELETE", "/v1/training-datasets/reads/" + readId, null).statusCode());
                 await("cancellation entered while the immutable provider response is withheld")
-                        .atMost(Duration.ofSeconds(10)).until(() -> blobReadState(db, readId).equals("CLOSING"));
-                assertThat(drainedBlobRead(db, readId)).isFalse();
-                assertThat(originalBlobReadRootDrained(db, readId, fingerprint)).isFalse();
+                        .atMost(Duration.ofSeconds(10)).until(() -> datasetRead(processes,id,fingerprint,readId).filter(value->value.phase()==2 && !value.drained()).isPresent());
+                var heldSource=datasetRead(processes,id,fingerprint,readId).orElseThrow();
+                assertThat(heldSource.phase()).isEqualTo(2);assertThat(heldSource.drained()).isFalse();
+                var draining=flightSlot(processes,id,fingerprint,readId).orElseThrow();sameFlight(entered,draining);assertThat(draining.released()).isFalse();
             }
             assertThat(closing.get(20, java.util.concurrent.TimeUnit.SECONDS)).isEqualTo(204);
             reader.get(25, java.util.concurrent.TimeUnit.SECONDS);
             awaitBlobFlightTerminal(processes, readId, worker, false);
+            await("same original dispatched Flight attempt released after actual immutable response").atMost(Duration.ofSeconds(35)).until(()->{
+                var slot=flightSlot(processes,id,fingerprint,readId).orElseThrow();sameFlight(entered,slot);
+                if(!slot.released()||!slot.retired())return false;
+                return processes.reports().deliveries().stream().filter(d->readId.equals(d.report().queryId())&&d.response().get()!=null
+                        && d.response().get().statusCode()==200 && d.report().terminalEvidence()!=null)
+                        .map(d->d.report().terminalEvidence().report()).anyMatch(report->report.getAttempt().getTaskId().equals(slot.task())
+                                && report.getAttempt().getWorkerExecutionIdentity().equals(worker) && report.getExecutionDrainState()
+                                ==org.pangrova.protocol.v2.ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED
+                                && org.pangrova.common.crypto.Sha256Digests.sha256Hex(report.getAttempt().toByteArray()).substring(0,32).equals(slot.attempt()));
+            });
             await("cancelled immutable range drained the original Dataset read")
-                    .atMost(Duration.ofSeconds(35)).until(() -> drainedBlobRead(db, readId));
+                    .atMost(Duration.ofSeconds(35)).until(() -> datasetRead(processes,id,fingerprint,readId).filter(value->value.phase()==3 && value.drained()).isPresent());
         } finally {
             executor.shutdownNow();
         }
     }
 
-    private static boolean originalBlobReadRootDrained(DataSource db, String readId, String fingerprint)
-            throws Exception {
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT drained_at IS NOT NULL FROM managed_source_task_read_roots
-                WHERE execution_id=? AND source_format='LANCE' AND fingerprint=?
-                """)) {
-            query.setString(1, readId);
-            query.setString(2, fingerprint);
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                boolean drained = rows.getBoolean(1);
-                assertThat(rows.next()).isFalse();
-                return drained;
-            }
-        }
+    static java.util.Optional<ProcessMetaAuthority.BlobFlightSlot> flightSlot(IndependentLocalProcesses processes,DatasetVersionId id,
+            String fingerprint,String read)throws java.io.IOException{
+        var a=processes.stageAuthority();return a.meta().blobFlightSlot(a.coordinator(),id,CATALOG,"default",TABLE,fingerprint,read);
     }
-
-    private static String outstandingBlobRead(DataSource db, DatasetVersionId id) throws Exception {
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT read_id FROM training_dataset_read_leases
-                WHERE catalog_name=? AND schema_name=? AND dataset_name=? AND version=?
-                  AND state IN ('PREPARING','ACTIVE')
-                """)) {
-            query.setString(1, id.catalog());
-            query.setString(2, id.schema());
-            query.setString(3, id.name());
-            query.setLong(4, id.version());
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                String readId = rows.getString(1);
-                assertThat(rows.next()).isFalse();
-                return readId;
-            }
-        }
-    }
-
-    private static String blobReadState(DataSource db, String readId) throws Exception {
-        try (var connection = db.getConnection(); var query = connection.prepareStatement(
-                "SELECT state FROM training_dataset_read_leases WHERE read_id=?")) {
-            query.setString(1, readId);
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                return rows.getString(1);
-            }
-        }
+    private static void sameFlight(ProcessMetaAuthority.BlobFlightSlot before,ProcessMetaAuthority.BlobFlightSlot after){
+        assertThat(after.opened()).isEqualTo(before.opened());assertThat(after.task()).isEqualTo(before.task());
+        assertThat(after.attempt()).isEqualTo(before.attempt());assertThat(after.worker()).isEqualTo(before.worker());
+        assertThat(after.checksum()).isEqualTo(before.checksum());
     }
 
     static void awaitBlobFlightTerminal(IndependentLocalProcesses processes, String readId,
@@ -373,49 +339,15 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                                         : !report.hasNativeResultDelivery())));
     }
 
-    static void assertBlobReadRoot(DataSource db, String readId, String fingerprint) throws Exception {
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT source_format,fingerprint FROM managed_source_task_read_roots WHERE execution_id=?
-                """)) {
-            query.setString(1, readId);
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getString(1)).isEqualTo("LANCE");
-                assertThat(rows.getString(2)).isEqualTo(fingerprint);
-                assertThat(rows.next()).isFalse();
-            }
-        }
+    static java.util.Optional<ProcessMetaAuthority.BlobDatasetRead> datasetRead(IndependentLocalProcesses processes,
+            DatasetVersionId id,String fingerprint,String read)throws java.io.IOException {
+        var a=processes.stageAuthority();return a.meta().blobDatasetRead(a.coordinator(),id,CATALOG,"default",TABLE,fingerprint,read);
+    }
+    static void assertBlobReadRoot(IndependentLocalProcesses processes,DatasetVersionId id,String read,String fingerprint)throws Exception {
+        assertThat(datasetRead(processes,id,fingerprint,read).orElseThrow().read()).isEqualTo(read);
     }
 
-    private static boolean drainedBlobRead(DataSource db, String readId) throws Exception {
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT state,drained_at FROM training_dataset_read_leases WHERE read_id=?
-                """)) {
-            query.setString(1, readId);
-            try (var rows = query.executeQuery()) {
-                return rows.next() && "DRAINED".equals(rows.getString(1)) && rows.getTimestamp(2) != null && !rows.next();
-            }
-        }
-    }
-
-    private static String acceptedManifestSha256(DataSource db, String fingerprint, long version) throws Exception {
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT manifest_sha256 FROM managed_source_publications
-                WHERE fingerprint=? AND published_version=? AND state='ACCEPTED'
-                """)) {
-            query.setString(1, fingerprint);
-            query.setLong(2, version);
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                byte[] sha = rows.getBytes(1);
-                assertThat(sha).hasSize(32);
-                assertThat(rows.next()).isFalse();
-                return HexFormat.of().formatHex(sha);
-            }
-        }
-    }
-
-    private static void verifyGenerations(DataSource db, ManagedBlobQualificationMain.Generations generations,
+    private static void verifyGenerations(IndependentLocalProcesses processes, Path directory, ManagedBlobQualificationMain.Generations generations,
             S3Client s3, Map<String, WorkerExecutionIdentity> workers) throws Exception {
         var initial = generations.initial();
         var appended = generations.appended();
@@ -425,122 +357,83 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
         assertThat(inherited.fingerprint()).isEqualTo(appended.fingerprint());
         assertThat(inherited.executionId()).isEqualTo(appended.executionId());
         assertThat(Set.of(initial.readOwner(), appended.readOwner(), inherited.readOwner())).hasSize(3);
-        verifyRead(db, initial, 0);
-        verifyRead(db, inherited, 0);
-        verifyRead(db, appended, 1);
+        verifyRead(processes, initial, 0);
+        verifyRead(processes, inherited, 0);
+        verifyRead(processes, appended, 1);
         var referenced = generations.referenced();
         assertThat(referenced.executionId()).isNotEqualTo(appended.executionId());
         assertThat(referenced.fingerprint()).isNotEqualTo(appended.fingerprint());
-        verifyRead(db, referenced, 1);
-        long originalData = verifyPublication(db, initial, s3, workers, 1, 0, null);
-        long currentData = verifyPublication(db, appended, s3, workers, 2, originalData, initial.fingerprint());
+        verifyRead(processes, referenced, 1);
+        var cohort = new OriginalBlobExtentCohort();
+        long originalData = verifyPublication(cohort, processes, directory, initial, s3, workers, 1, 0, null);
+        long currentData = verifyPublication(cohort, processes, directory, appended, s3, workers, 2, originalData, initial.fingerprint());
         assertThat(currentData).isGreaterThan(originalData);
-        long copiedData = verifyPublication(db, referenced, s3, workers, 3, currentData, appended.fingerprint());
+        long copiedData = verifyPublication(cohort, processes, directory, referenced, s3, workers, 3, currentData, appended.fingerprint());
         assertThat(copiedData).isGreaterThan(currentData);
-        verifyInheritedMembers(db, initial.fingerprint(), appended.fingerprint(), originalData);
-        verifyInheritedMembers(db, appended.fingerprint(), referenced.fingerprint(), currentData);
-        PublishedLanceSchemaOracle.verifyOriginalMediaHold(db, appended.fingerprint(), referenced.executionId());
+        PublishedLanceSchemaOracle.verifyOriginalMediaHold(processes,CATALOG,"default",TABLE,appended.fingerprint(),referenced.executionId());
     }
 
-    private static long verifyPublication(DataSource db, ManagedBlobQualificationMain.Receipt receipt, S3Client s3,
+    private static long verifyPublication(OriginalBlobExtentCohort cohort, IndependentLocalProcesses processes, Path directory,
+            ManagedBlobQualificationMain.Receipt receipt, S3Client s3,
             Map<String, WorkerExecutionIdentity> registeredWorkers, int version, long priorData, String inherited)
             throws Exception {
-        var entry = new JdbcWriteCommitJournal(db).getReceipt(receipt.executionId()).orElseThrow();
+        var admission = OriginalBlobAdmissionEvidence.read(processes, receipt.executionId());
+        var entry = admission.receipt();
         assertThat(entry.state()).isEqualTo(WriteCommitState.COMMITTED);
-        assertThat(entry.commitFingerprint()).isEqualTo(receipt.fingerprint());
-        assertThat(entry.publication().publishedVersion()).isEqualTo(version);
-        assertThat(entry.baseSnapshotId()).isEqualTo(version - 1);
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT h.visible_version,h.row_count AS current_rows,p.state,p.published_version,p.row_count,
-                       p.inherited_membership,b.member_count,b.candidate_observation_bytes,
-                       b.retirement_bytes,s.candidate_observation_sha256,s.data_count,
-                       b.candidate_observer_endpoint,i.worker_endpoint,i.invocation_id AS producer_invocation,
-                       i.state AS producer_state,o.invocation_id AS observer_invocation,
-                       o.state AS observer_state,o.worker_endpoint AS observer_worker,
-                       o.execution_id AS observer_execution,o.request_sha256 AS observer_request,
-                       o.response_sha256 AS observer_response
-                FROM managed_source_heads h JOIN managed_source_publications p
-                    ON p.catalog_name=h.catalog_name AND p.table_id=h.table_id
-                JOIN managed_lance_blob_stages b USING(fingerprint)
-                JOIN managed_source_prepare_invocations i ON i.invocation_id=b.invocation_id
-                JOIN managed_source_prepare_invocations o ON o.invocation_id=b.candidate_observer_invocation_id
-                JOIN managed_source_exact_closure_seals s ON s.fingerprint=p.fingerprint
-                WHERE p.fingerprint=? AND h.catalog_name=? AND h.table_name=?
-                """)) {
-            query.setString(1, receipt.fingerprint());
-            query.setString(2, CATALOG);
-            query.setString(3, TABLE);
-            try (var row = query.executeQuery()) {
-                assertThat(row.next()).isTrue();
-                assertThat(row.getLong("visible_version")).isEqualTo(3);
-                assertThat(row.getLong("current_rows")).isEqualTo(3);
-                assertThat(row.getLong("published_version")).isEqualTo(version);
-                assertThat(row.getLong("row_count")).isEqualTo(version);
-                assertThat(row.getString("inherited_membership")).isEqualTo(inherited);
-                assertThat(row.getString("state")).isEqualTo("ACCEPTED");
-                long dataCount = row.getLong("data_count");
-                assertThat(dataCount).isEqualTo(priorData + row.getInt("member_count") - 2);
-                assertThat(row.getBytes("retirement_bytes")).isNotEmpty();
-                String producer = row.getString("worker_endpoint");
-                String observer = row.getString("candidate_observer_endpoint");
-                assertThat(producer).isNotBlank();
-                assertThat(observer).isNotBlank().isNotEqualTo(producer);
-                assertThat(Set.of(producer, observer)).isEqualTo(registeredWorkers.keySet());
-                byte[] observationBytes = row.getBytes("candidate_observation_bytes");
-                assertThat(row.getBytes("candidate_observation_sha256"))
-                        .isEqualTo(Sha256Digests.sha256().digest(observationBytes));
-                var observed = LanceBlobCandidateObserveResult.parseFrom(observationBytes);
-                assertThat(observed.getSdkJoined()).isTrue();
-                verifyIndependentObserver(row, receipt, registeredWorkers.get(observer), observed, observationBytes);
-                assertThat(observed.getRows()).isEqualTo(version);
-                assertThat(observed.getFieldRowsCount()).isEqualTo(1);
-                assertThat(observed.getFieldRows(0).hasFieldId()).isTrue();
-                assertThat(observed.getFieldRows(0).getRowsSha256().toByteArray())
-                        .isEqualTo(expectedMediaRows(version));
-                int members = row.getInt("member_count");
-                assertThat(verifyExactMembers(db, receipt.fingerprint(), s3)).isEqualTo(members);
-                assertThat(row.next()).isFalse();
-                return dataCount;
+        assertThat(entry.sourceKind())
+                .isEqualTo(org.pangrova.protocol.meta.v1.SourceIntentKind.SOURCE_INTENT_KIND_ACCEPT);
+        assertThat(entry.fingerprint()).isEqualTo(receipt.fingerprint());
+        assertThat(entry.expectedHead()).isEqualTo(version);
+        assertThat(entry.committedHead()).isEqualTo(version + 1L);
+        assertThat(admission.base()).isEqualTo(version - 1L);
+        assertThat(entry.table()).isEqualTo(processes.lance(CATALOG, "default", TABLE).table());
+        var exact = processes.stageAuthority().acceptedBlob(CATALOG, TABLE, version, receipt.executionId(), receipt.fingerprint());
+        assertThat(exact.rows()).isEqualTo(version);
+        assertThat(exact.currentHead()).isEqualTo(version == 3);
+        var stage=OriginalBlobStageWitness.read(directory,processes,CATALOG,TABLE,receipt.executionId(),receipt.fingerprint(),version);
+        assertThat(stage.captured().parentFingerprint()).isEqualTo(inherited==null?"":inherited);
+        assertThat(Set.of(stage.captured().producerEndpoint(),stage.captured().observerEndpoint())).isEqualTo(registeredWorkers.keySet());
+        assertThat(WorkerExecutionIdentity.parseFrom(stage.captured().producer())).isEqualTo(registeredWorkers.get(stage.captured().producerEndpoint()));
+        assertThat(WorkerExecutionIdentity.parseFrom(stage.captured().observer())).isEqualTo(registeredWorkers.get(stage.captured().observerEndpoint()));
+        var roster=stage.captured().originalInventory().getMembersList();
+        long added=roster.stream().filter(m->m.getRoleValue()==3 || m.getRoleValue()==4).count();
+        assertThat(stage.root().getDataObjects()).isEqualTo(priorData+added);
+        assertThat(roster.stream().anyMatch(m->m.getRoleValue()==4)).isTrue();
+        for(var item:stage.members()) {
+            var r=org.pangrova.protocol.storage.ObjectRevisionCodec.decode(item.getRevision());
+            assertThat(r.provider()).isEqualTo(org.pangrova.common.enums.StorageType.S3);
+            try(var object=s3.getObject(req->req.bucket(BUCKET).key(r.objectKey()).versionId(r.versionId()))) {
+                assertThat(object.response().versionId()).isEqualTo(r.versionId());
+                var digest=Sha256Digests.sha256();byte[] buffer=new byte[64*1024];long length=0;
+                for(int n=object.read(buffer);n>=0;n=object.read(buffer)){digest.update(buffer,0,n);length+=n;}
+                assertThat(length).isEqualTo(r.sizeBytes());
+                assertThat(digest.digest()).isEqualTo(item.getContentSha256().getDigest().toByteArray());
             }
         }
-    }
-
-    private static void verifyIndependentObserver(java.sql.ResultSet row,
-            ManagedBlobQualificationMain.Receipt receipt, WorkerExecutionIdentity registered,
-            LanceBlobCandidateObserveResult observed, byte[] observationBytes) throws Exception {
-        assertThat(row.getString("producer_state")).isEqualTo("DRAINED");
-        assertThat(row.getString("observer_state")).isEqualTo("DRAINED");
-        assertThat(row.getString("observer_worker")).isEqualTo(row.getString("candidate_observer_endpoint"));
-        assertThat(row.getString("observer_execution")).isEqualTo(receipt.executionId());
-        assertThat(row.getString("observer_invocation")).isNotEqualTo(row.getString("producer_invocation"));
-        assertThat(observed.hasOriginalObserver()).isTrue();
-        var proof = observed.getOriginalObserver();
-        assertThat(proof.getInvocationId()).isEqualTo(row.getString("observer_invocation"));
-        assertThat(proof.getRequestSha256().toByteArray()).isEqualTo(row.getBytes("observer_request"));
-        assertThat(proof.getTargetWorker()).isEqualTo(registered);
-        assertThat(row.getBytes("observer_response")).isEqualTo(Sha256Digests.sha256().digest(observationBytes));
-    }
-
-    private static void verifyInheritedMembers(DataSource db, String initial, String next, long expected)
-            throws Exception {
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT count(*) FROM managed_source_exact_closure_members old_member
-                JOIN managed_source_exact_closure_members new_member
-                  ON new_member.relative_path=old_member.relative_path
-                  AND new_member.receipt_fingerprint=old_member.receipt_fingerprint
-                WHERE old_member.fingerprint=? AND new_member.fingerprint=?
-                """)) {
-            query.setString(1, initial);
-            query.setString(2, next);
-            try (var row = query.executeQuery()) {
-                assertThat(row.next()).isTrue();
-                assertThat(row.getLong(1)).isEqualTo(expected);
-                assertThat(row.next()).isFalse();
+        // Extents have a sparse row root, not the old flat row digest. Independently re-read every
+        // row through the public historical API and reconstruct that original end-to-end assertion.
+        var actual=Sha256Digests.sha256();actual.update("pangrova.lance.managed-blob.rows.v1\0".getBytes(StandardCharsets.UTF_8));
+        actual.update(ByteBuffer.allocate(Long.BYTES).putLong(version).array());
+        try(var jdbc=processes.openJdbc()) {
+            var client=jdbc.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class);
+            for(int row=0;row<version;row++) {
+                var ref=client.mediaRef(CATALOG,"default",TABLE,"payload",version,row).orElseThrow();
+                assertThat(ref.manifestSha256()).isEqualTo(exact.manifest().sha256());
+                assertThat(ref.size()).isEqualTo(ManagedBlobQualificationMain.MEDIA_BYTES);
+                var body=Sha256Digests.sha256();
+                for(long at=0;at<ref.size();at+=32*1024) {
+                    int n=(int)Math.min(32*1024,ref.size()-at);byte[] bytes=ref.readAt(at,n);
+                    assertThat(bytes.length).isEqualTo(n);body.update(bytes);
+                }
+                actual.update((byte)1);actual.update(ByteBuffer.allocate(Long.BYTES).putLong(ref.size()).array());actual.update(body.digest());
             }
         }
+        assertThat(actual.digest()).isEqualTo(expectedMediaRows(version));
+        cohort.include(stage);
+        return stage.root().getDataObjects();
     }
 
-    private static void verifyRead(DataSource db, ManagedBlobQualificationMain.Receipt receipt, int row)
+    private static void verifyRead(IndependentLocalProcesses processes, ManagedBlobQualificationMain.Receipt receipt, int row)
             throws Exception {
         assertThat(receipt.readBytes()).isEqualTo(ManagedBlobQualificationMain.MEDIA_BYTES);
         byte[] expected = ManagedBlobQualificationMain.mediaBytes(row);
@@ -551,58 +444,17 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                 range(expected, expected.length - window - 17, window + 17),
                 range(expected, window - 13, 2 * window + 31),
                 range(expected, 2 * window + 11, window / 2 + 7));
-        verifyReleasedRead(db, receipt);
+        verifyReleasedRead(processes,receipt);
     }
 
-    private static void verifyReleasedRead(DataSource db, ManagedBlobQualificationMain.Receipt receipt)
-            throws Exception {
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT released_at FROM managed_source_retained_snapshot_pins
-                WHERE fingerprint=? AND owner_namespace=? AND owner_generation=0 AND owner_attempt='read'
-                """)) {
-            query.setString(1, receipt.fingerprint());
-            query.setString(2, receipt.readOwner());
-            try (var row = query.executeQuery()) {
-                assertThat(row.next()).isTrue();
-                assertThat(row.getTimestamp("released_at")).isNotNull();
-                assertThat(row.next()).isFalse();
-            }
-        }
-    }
-
-    private static int verifyExactMembers(DataSource db, String fingerprint, S3Client s3) throws Exception {
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT role,object_key,bytes,sha256,version_id,state FROM managed_lance_blob_stage_members
-                WHERE fingerprint=? ORDER BY ordinal
-                """)) {
-            query.setString(1, fingerprint);
-            try (var rows = query.executeQuery()) {
-                int count = 0;
-                boolean media = false;
-                while (rows.next()) {
-                    media |= "MEDIA".equals(rows.getString("role"));
-                    assertThat(rows.getString("state")).isEqualTo("VERIFIED");
-                    String version = rows.getString("version_id");
-                    assertThat(version).isNotBlank();
-                    String key = rows.getString("object_key");
-                    try (var object = s3.getObject(request -> request.bucket(BUCKET).key(key).versionId(version))) {
-                        assertThat(object.response().versionId()).isEqualTo(version);
-                        byte[] buffer = new byte[64 * 1024];
-                        var digest = Sha256Digests.sha256();
-                        long length = 0;
-                        for (int bytes = object.read(buffer); bytes >= 0; bytes = object.read(buffer)) {
-                            digest.update(buffer, 0, bytes);
-                            length += bytes;
-                        }
-                        assertThat(length).isEqualTo(rows.getLong("bytes"));
-                        assertThat(HexFormat.of().formatHex(digest.digest())).isEqualTo(rows.getString("sha256"));
-                    }
-                    count++;
-                }
-                assertThat(media).isTrue();
-                return count;
-            }
-        }
+    private static void verifyReleasedRead(IndependentLocalProcesses processes,ManagedBlobQualificationMain.Receipt receipt)throws Exception {
+        // Independently read the same original finishing query. The precise positive .101 acquisition
+        // and deletion under its retirement CAS were verified by .21, not inferred from a missing pin.
+        var query=processes.history(receipt.readOwner());
+        assertThat(query.admission().queryId()).isEqualTo(receipt.readOwner());
+        assertThat(query.state()).isEqualTo("FINISHED");assertThat(query.retired()).contains(true);
+        assertThat(query.completed()).isEqualTo(receipt.terminalMillis());assertThat(receipt.acquiredRevision()).isPositive();
+        assertThat(receipt.retiredRevision()).isGreaterThan(receipt.acquiredRevision());
     }
 
     private static ManagedBlobRetainedQualification.RangeRead range(byte[] media, int offset, int length) {

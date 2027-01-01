@@ -171,49 +171,37 @@ It checks that the host still supplies both the FILE and object-store services
 for S3 and OSS. Worker and Standalone also require the local filesystem.
 These checks use service discovery and configuration without contacting a bucket.
 
-The separate test executable
-`org.pangrova.testing.integration.catalog.PaimonScopedServiceQualification`
-extends this qualification to the authoritative catalog's actual private
-format-service callbacks. Launch it in the candidate Coordinator role with
-the original bundled Paimon provider artifact removed, the compiled
-integration-test support on the host classpath, and the complete independently
-resolved Paimon plugin runtime directory (including the official
-`paimon-core` and its `paimon-codegen-loader` dependency of the pinned release).
-The qualification requires the original official core to load from that
-private directory, not from the host or a substitute assembly.
-
-For a disposable local PostgreSQL endpoint, configure
-`PANGROVA_TEST_PG_URL`, `PANGROVA_TEST_PG_USER`, and
-`PANGROVA_TEST_PG_PASSWORD`. The qualification creates and migrates a new
-isolated test schema. Without an endpoint it uses the existing Testcontainers
-PostgreSQL fixture. Never provide production database or cloud credentials.
+The standalone `org.pangrova.testing.integration.catalog.PaimonScopedServiceQualification`
+exercises the installed Coordinator and Worker against an independent Rust MetaServer.
+It requires JDK 17, the normal independent-process object-store/test fixtures, and a
+same-source staged release with the Native, role/plugin and Meta interop artifacts.
+The driver checks the manifest and rejects both a bundled Paimon implementation on a
+role's classpath and an SDK whose CatalogFactory does not come uniquely from the
+private `paimon-core-2.1.1.jar`. The optional third argument must match the Worker
+plugin root in the staged release; omitting it does not substitute an in-process Worker.
 
 ```sh
 java --add-opens=java.base/java.nio=ALL-UNNAMED \
-  -cp "$QUALIFIED_COORDINATOR_TEST_CLASSPATH" \
+  -Dpangrova.e2e.local.isolated-connector-candidate=true \
+  -Dpangrova.e2e.dataset.test-source="$SOURCE_COMMIT" \
+  -Dpangrova.e2e.local.lib-dir="$RELEASE_LIB" \
+  -Dpangrova.e2e.local.native-lib="$NATIVE_LIBRARY" \
+  -Dpangrova.e2e.local.jar-manifest="$JAR_MANIFEST" \
+  -Dpangrova.meta.server.bin="$META_SERVER_BINARY" \
+  -Dpangrova.meta.fixture.classpath="$META_CLIENT_JAVA_ARGFILE" \
+  -cp "$QUALIFIED_INTEGRATION_TEST_CLASSPATH" \
   org.pangrova.testing.integration.catalog.PaimonScopedServiceQualification \
-  "$QUALIFIED_PLUGIN_ROOT" /tmp/pangrova-new-qualification-directory
+  "$RELEASE_LIB/coordinator/plugins" /tmp/pangrova-new-qualification-directory \
+  "$RELEASE_LIB/worker/plugins"
 ```
 
-The test uses a real official OSS client against the isolated versioned TLS
-fixture, the actual PostgreSQL journal/registration transactions and two
-independent plugin inventories. It creates a table and publishes an append,
-reopens the original retained data, closes the loader, restores the persisted
-publication with a new loader, publishes a second append, and proves both
-historical and current values and retained file metadata. The narrow shared
-contract includes the public `PaimonAcceptedRequestKind` enum used in the
-retained request signature; the Paimon implementation and its SDK stay
-private. This probe checks SDK publication independently of Native execution.
-
-To qualify the original issued Worker append adapter in the same controlled
-local test JVM, supply the installed Worker plugin root as the third argument.
-Use a **separate fresh disposable PostgreSQL database** for this invocation;
-the original two-argument qualification remains independent. Neither host
-classpath may contain the Paimon implementation or its SDK. This exercises
-the existing durable task issuance, real catalog deployment endpoint, scoped
-Worker and Coordinator loaders, JVM Arrow batches, SDK-written object receipts,
-two original append publications and historical replay. It does not execute
-the full Native engine or change the ordinary Worker admission.
+The directory argument must not already exist. Use only isolated fixtures, never
+production credentials. SQL creates the managed table and appends two generations
+through actual Worker processes. Between appends the Coordinator restarts and must
+reopen the first accepted publication. After the object at the first data key is
+replaced, the independent SDK must still read the original rows by immutable OSS
+version. The driver also checks the compaction output and its original receipts.
+Passing this local scenario is not cross-host or production qualification.
 
 `ConnectorQueryAuthority` owns operation admission and drain evidence without
 depending on metadata. `.api.metadata.ConnectorMetadataScope` adds retained metadata
@@ -224,8 +212,8 @@ continues to require closed admission and physical operation drain.
 
 External commit receipts and declarations belong to `.api.commit`. Query-owned
 `WriteCommitJournal`, `WriteCommitOutbox`, `WriteCommitEntry`, `WriteCommitFingerprint`
-and `JournalWriteException` belong to `persistence-query-api`. The same-connection
-`ExecutionTransactionFence` is in `persistence-jdbc-api`, not the Connector API.
+and `JournalWriteException` belong to `persistence-query-api`. The durable execution
+transaction fence belongs to the Meta authority, not the Connector API.
 `SourceCatalogDeployment`, `SourceTableKey`, `SourceTableState` and `SourceSnapshot`
 are standalone API values; the `ManagedSourceCatalog` extension consumes them.
 This split preserves the original validation, authority checks and SQL transaction owners.
@@ -288,7 +276,15 @@ lifecycle. `PluginClassLoader` delegates public contract packages and selected
 signature types to the host. `SharedPackagePolicy` in
 `org.pangrova.connector.runtime.enums` lists these boundaries. The same
 `ConnectorFactoryRegistry` validates providers for the Coordinator and Worker.
-Factory API version 3 requires an immutable `ConnectorStorageContract` declaration
+Factory API version 4 requires the mandatory `publicQuerySettings` declaration of typed, nonsecret settings
+from the installed connector role. Old API 3 plugins must be rebuilt; there is no implicit arbitrary-property or
+empty declaration fallback. Iceberg and Paimon can explicitly declare the real native DWIO eager first-stripe
+threshold when the selected qualified operator bound covers its original 1 MiB default. Lance declares no such
+setting. Each current catalog records its own complete declaration commitment; session requests may select only
+exactly authorized, declared rules through their structured catalog setting key. The former unscoped
+`connector.eager_first_stripe_threshold_bytes` user key is rejected. A scoped value of `0` disables eager loading.
+
+Factory API version 4 also retains the immutable `ConnectorStorageContract` declaration
 before catalog creation. Its route matrix describes validation and binding requirements,
 not Native backend availability; the current dispatch and persistent catalog identity
 remain unchanged until the deployment-level contract integration is qualified.
@@ -385,7 +381,7 @@ retain the existing explicit drain semantics.
 
 
 
-> **Authoritative definition**: The full `CatalogRegistry` implementation (PostgreSQL persistence, ZooKeeper synchronization, health monitoring, dynamic catalog lifecycle management) is defined in [metadata.md §3.2](./metadata.md). This section describes only the Connector-side integration points.
+> **Authoritative definition**: The full `CatalogRegistry` implementation (health monitoring, dynamic catalog lifecycle management) is defined in [metadata.md §3.2](./metadata.md). This section describes only the Connector-side integration points.
 
 Note: Catalog registration and lifecycle management are handled uniformly by `MetadataService`/`CatalogRegistry` (see [metadata.md §3.2](./metadata.md)). This section describes the target-state implementation of the Connector-side Catalog registration, table-reference resolution, and plugin loading.
 
@@ -404,7 +400,7 @@ still pins its own immutable metadata and source identity through the query life
  * - Iceberg Catalog: org.apache.iceberg.catalog.Catalog, used for Iceberg table management
  *
  * The authoritative CatalogRegistry (07 §3.2) manages:
- *   - Catalog persistence (PostgreSQL) and cross-Coordinator sync (ZooKeeper Watch)
+ *   - Catalog lifecycle and invalidation
  *   - Catalog lifecycle (CREATING → ACTIVE → DEGRADED → SUSPENDED → DROPPING)
  *   - Health monitoring and dynamic load/unload
  *
@@ -514,6 +510,10 @@ The conversion from PangrovaReadExtension (Planner layer) → SplitInfo (executi
 ```java
 public class IcebergConnectorFactory implements ConnectorFactory {
     @Override public int apiVersion() { return ConnectorFactoryContract.CURRENT_API_VERSION; }
+    @Override public Map<String, PublicQuerySettingSchema.Rule> publicQuerySettings(
+            PublicQuerySettingSchema.CatalogResourceBounds selectedOperatorBounds) {
+        return selectedOperatorBounds.eagerFirstStripeDeclaration();
+    }
     @Override public Set<ConnectorRole> roles() { return Set.of(ConnectorRole.COORDINATOR, ConnectorRole.WORKER); }
     @Override public ConnectorStorageContract storageContract() {
         return new ConnectorStorageContract(getName(), 1, Map.of(

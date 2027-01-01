@@ -1,0 +1,469 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "urn:pangrova:meta:operator-config:v1",
+  "title": "Pangrova MetaServer operator configuration",
+  "description": "Exact bounded operator JSON accepted by meta-server. Unknown keys, including legacy PostgreSQL, ZooKeeper, etcd, JDBC or recovery-daemon settings, are rejected. Paths in a deployed configuration are absolute canonical paths with owner-only permissions for private keys.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "cluster_incarnation_hex",
+    "storage_root",
+    "peer_bind",
+    "tls",
+    "authority",
+    "host",
+    "groups"
+  ],
+  "properties": {
+    "cluster_incarnation_hex": { "$ref": "#/definitions/identity_hex" },
+    "storage_root": { "$ref": "#/definitions/absolute_path" },
+    "peer_bind": { "$ref": "#/definitions/socket_addr" },
+    "tls": { "$ref": "#/definitions/tls_files" },
+    "authority": {
+      "oneOf": [
+        { "$ref": "#/definitions/root_authority" },
+        { "$ref": "#/definitions/remote_authority" }
+      ]
+    },
+    "host": { "$ref": "#/definitions/host_config" },
+    "groups": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/definitions/group_config" }
+    }
+  },
+  "definitions": {
+    "identity_hex": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{2}){1,128}$"
+    },
+    "sha256_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "absolute_path": {
+      "type": "string",
+      "pattern": "^/[^\\u0000-\\u001f]{1,4095}$"
+    },
+    "socket_addr": {
+      "type": "string",
+      "pattern": "^(?:[0-9]{1,3}(?:\\.[0-9]{1,3}){3}|\\[[0-9a-fA-F:]+\\]):[0-9]{1,5}$"
+    },
+    "positive_integer": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "tls_files": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ca_pem", "certificate_pem", "private_key_pem"],
+      "properties": {
+        "ca_pem": { "$ref": "#/definitions/absolute_path" },
+        "certificate_pem": { "$ref": "#/definitions/absolute_path" },
+        "private_key_pem": { "$ref": "#/definitions/absolute_path" }
+      }
+    },
+    "root_authority": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "user_listener", "backup_provider"],
+      "properties": {
+        "kind": { "const": "root" },
+        "user_listener": { "$ref": "#/definitions/user_listener" },
+        "backup_provider": { "$ref": "#/definitions/backup_provider" }
+      }
+    },
+    "remote_authority": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "root_seeds", "operator_signer_sha256_hex"],
+      "properties": {
+        "kind": { "const": "remote" },
+        "root_seeds": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 5,
+          "items": { "$ref": "#/definitions/root_seed" }
+        },
+        "operator_signer_sha256_hex": { "$ref": "#/definitions/sha256_hex" }
+      }
+    },
+    "root_seed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "group_id_hex",
+        "node_id",
+        "storage_generation",
+        "process_incarnation_hex",
+        "certificate_sha256_hex",
+        "https_uri",
+        "dns_name"
+      ],
+      "properties": {
+        "group_id_hex": { "$ref": "#/definitions/identity_hex" },
+        "node_id": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "storage_generation": { "$ref": "#/definitions/positive_integer" },
+        "process_incarnation_hex": { "$ref": "#/definitions/identity_hex" },
+        "certificate_sha256_hex": { "$ref": "#/definitions/sha256_hex" },
+        "https_uri": {
+          "type": "string",
+          "pattern": "^https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?$"
+        },
+        "dns_name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$"
+        }
+      }
+    },
+    "user_listener": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bind",
+        "tls",
+        "requests",
+        "per_connection",
+        "admin_requests",
+        "provider_control_requests",
+        "admission"
+      ],
+      "properties": {
+        "bind": { "$ref": "#/definitions/socket_addr" },
+        "tls": { "$ref": "#/definitions/tls_files" },
+        "requests": { "$ref": "#/definitions/positive_integer" },
+        "per_connection": { "$ref": "#/definitions/positive_integer" },
+        "admin_requests": { "$ref": "#/definitions/positive_integer" },
+        "provider_control_requests": { "$ref": "#/definitions/positive_integer" },
+        "admission": { "$ref": "#/definitions/user_admission" }
+      }
+    },
+    "user_admission": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_connections",
+        "worker_list_sessions",
+        "worker_scan_bytes",
+        "catalog_sessions",
+        "catalog_capture_records",
+        "catalog_capture_bytes",
+        "catalog_total_bytes",
+        "catalog_workflow_millis",
+        "source_requests",
+        "source_bootstrap_requests",
+        "group_provision_requests",
+        "query_journal_requests",
+        "task_window_requests"
+      ],
+      "properties": {
+        "max_connections": { "$ref": "#/definitions/positive_integer" },
+        "worker_list_sessions": { "$ref": "#/definitions/positive_integer" },
+        "worker_scan_bytes": { "$ref": "#/definitions/positive_integer" },
+        "catalog_sessions": { "$ref": "#/definitions/positive_integer" },
+        "catalog_capture_records": { "$ref": "#/definitions/positive_integer" },
+        "catalog_capture_bytes": { "$ref": "#/definitions/positive_integer" },
+        "catalog_total_bytes": { "$ref": "#/definitions/positive_integer" },
+        "catalog_workflow_millis": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60000
+        },
+        "source_requests": { "$ref": "#/definitions/positive_integer" },
+        "source_bootstrap_requests": { "$ref": "#/definitions/positive_integer" },
+        "group_provision_requests": { "$ref": "#/definitions/positive_integer" },
+        "query_journal_requests": { "$ref": "#/definitions/positive_integer" },
+        "task_window_requests": { "$ref": "#/definitions/positive_integer" }
+      }
+    },
+    "backup_provider": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "https_uri",
+        "dns_name",
+        "certificate_sha256_hex",
+        "ca_pem",
+        "admin_certificate_pem",
+        "admin_private_key_pem",
+        "max_captured_witness_bytes",
+        "captured_witness_spool_bytes",
+        "captured_witness_scope_bytes"
+      ],
+      "properties": {
+        "https_uri": {
+          "type": "string",
+          "pattern": "^https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?$"
+        },
+        "dns_name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$"
+        },
+        "certificate_sha256_hex": { "$ref": "#/definitions/sha256_hex" },
+        "ca_pem": { "$ref": "#/definitions/absolute_path" },
+        "admin_certificate_pem": { "$ref": "#/definitions/absolute_path" },
+        "admin_private_key_pem": { "$ref": "#/definitions/absolute_path" },
+        "max_captured_witness_bytes": { "$ref": "#/definitions/positive_integer" },
+        "captured_witness_spool_bytes": { "$ref": "#/definitions/positive_integer" },
+        "captured_witness_scope_bytes": { "$ref": "#/definitions/positive_integer" }
+      }
+    },
+    "host_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_groups",
+        "blocking_workers",
+        "peer_requests",
+        "max_per_connection",
+        "max_raft_queue_slots",
+        "max_buffered_payload_bytes",
+        "connect_ms",
+        "peer_rpc_ms",
+        "startup_ms",
+        "shutdown_ms",
+        "peer_recovery_requests",
+        "peer_role_requests",
+        "root_directory_requests",
+        "provider_io_workers",
+        "recovery_operation_ms",
+        "ack_persistence_ms"
+      ],
+      "properties": {
+        "max_groups": { "$ref": "#/definitions/positive_integer" },
+        "blocking_workers": { "$ref": "#/definitions/positive_integer" },
+        "peer_requests": { "$ref": "#/definitions/positive_integer" },
+        "max_per_connection": { "$ref": "#/definitions/positive_integer" },
+        "max_raft_queue_slots": { "$ref": "#/definitions/positive_integer" },
+        "max_buffered_payload_bytes": { "$ref": "#/definitions/positive_integer" },
+        "connect_ms": { "$ref": "#/definitions/positive_integer" },
+        "peer_rpc_ms": { "$ref": "#/definitions/positive_integer" },
+        "startup_ms": { "$ref": "#/definitions/positive_integer" },
+        "shutdown_ms": { "$ref": "#/definitions/positive_integer" },
+        "peer_recovery_requests": { "$ref": "#/definitions/positive_integer" },
+        "peer_role_requests": { "$ref": "#/definitions/positive_integer" },
+        "root_directory_requests": { "$ref": "#/definitions/positive_integer" },
+        "provider_io_workers": { "$ref": "#/definitions/positive_integer" },
+        "recovery_operation_ms": { "$ref": "#/definitions/positive_integer" },
+        "ack_persistence_ms": { "$ref": "#/definitions/positive_integer" }
+      }
+    },
+    "group_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "group_id_hex",
+        "node_id",
+        "storage_generation",
+        "directory_component",
+        "storage",
+        "raft"
+      ],
+      "properties": {
+        "group_id_hex": { "$ref": "#/definitions/identity_hex" },
+        "node_id": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "storage_generation": { "$ref": "#/definitions/positive_integer" },
+        "directory_component": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$"
+        },
+        "storage": { "$ref": "#/definitions/storage_config" },
+        "raft": { "$ref": "#/definitions/raft_config" }
+      }
+    },
+    "storage_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "batch_entries",
+        "batch_key_bytes",
+        "batch_value_bytes",
+        "batch_total_bytes",
+        "log_entries",
+        "log_bytes",
+        "log_page_entries",
+        "log_page_bytes",
+        "recovery_ms",
+        "max_live_index",
+        "max_live_term",
+        "max_entry_payload_bytes",
+        "max_command_bytes",
+        "supported_features",
+        "membership",
+        "apply",
+        "snapshot",
+        "artifact"
+      ],
+      "properties": {
+        "batch_entries": { "$ref": "#/definitions/positive_integer" },
+        "batch_key_bytes": { "$ref": "#/definitions/positive_integer" },
+        "batch_value_bytes": { "$ref": "#/definitions/positive_integer" },
+        "batch_total_bytes": { "$ref": "#/definitions/positive_integer" },
+        "log_entries": { "$ref": "#/definitions/positive_integer" },
+        "log_bytes": { "$ref": "#/definitions/positive_integer" },
+        "log_page_entries": { "$ref": "#/definitions/positive_integer" },
+        "log_page_bytes": { "$ref": "#/definitions/positive_integer" },
+        "recovery_ms": { "$ref": "#/definitions/positive_integer" },
+        "max_live_index": { "$ref": "#/definitions/positive_integer" },
+        "max_live_term": { "$ref": "#/definitions/positive_integer" },
+        "max_entry_payload_bytes": { "$ref": "#/definitions/positive_integer" },
+        "max_command_bytes": { "$ref": "#/definitions/positive_integer" },
+        "supported_features": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "membership": { "$ref": "#/definitions/membership_config" },
+        "apply": { "$ref": "#/definitions/apply_config" },
+        "snapshot": { "$ref": "#/definitions/snapshot_config" },
+        "artifact": { "$ref": "#/definitions/artifact_config" }
+      }
+    },
+    "membership_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_configs",
+        "max_voters_per_config",
+        "max_nodes",
+        "max_endpoint_bytes",
+        "max_payload_bytes"
+      ],
+      "properties": {
+        "max_configs": { "$ref": "#/definitions/positive_integer" },
+        "max_voters_per_config": { "$ref": "#/definitions/positive_integer" },
+        "max_nodes": { "$ref": "#/definitions/positive_integer" },
+        "max_endpoint_bytes": { "$ref": "#/definitions/positive_integer" },
+        "max_payload_bytes": { "$ref": "#/definitions/positive_integer" }
+      }
+    },
+    "apply_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_anchors", "max_receipt_bytes", "scan_records", "scan_bytes"],
+      "properties": {
+        "max_anchors": { "$ref": "#/definitions/positive_integer" },
+        "max_receipt_bytes": { "$ref": "#/definitions/positive_integer" },
+        "scan_records": { "$ref": "#/definitions/positive_integer" },
+        "scan_bytes": { "$ref": "#/definitions/positive_integer" }
+      }
+    },
+    "snapshot_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_manifest_bytes",
+        "max_records",
+        "max_stream_bytes",
+        "max_key_bytes",
+        "max_value_bytes"
+      ],
+      "properties": {
+        "max_manifest_bytes": { "$ref": "#/definitions/positive_integer" },
+        "max_records": { "$ref": "#/definitions/positive_integer" },
+        "max_stream_bytes": { "$ref": "#/definitions/positive_integer" },
+        "max_key_bytes": { "$ref": "#/definitions/positive_integer" },
+        "max_value_bytes": { "$ref": "#/definitions/positive_integer" }
+      }
+    },
+    "artifact_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stage_records",
+        "stage_bytes",
+        "artifact_files",
+        "artifact_bytes",
+        "max_inactive_records",
+        "max_inactive_bytes",
+        "gc_records",
+        "gc_bytes",
+        "uniqueness_records",
+        "uniqueness_bytes"
+      ],
+      "properties": {
+        "stage_records": { "$ref": "#/definitions/positive_integer" },
+        "stage_bytes": { "$ref": "#/definitions/positive_integer" },
+        "artifact_files": { "$ref": "#/definitions/positive_integer" },
+        "artifact_bytes": { "$ref": "#/definitions/positive_integer" },
+        "max_inactive_records": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "max_inactive_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "gc_records": { "$ref": "#/definitions/positive_integer" },
+        "gc_bytes": { "$ref": "#/definitions/positive_integer" },
+        "uniqueness_records": { "$ref": "#/definitions/positive_integer" },
+        "uniqueness_bytes": { "$ref": "#/definitions/positive_integer" }
+      }
+    },
+    "raft_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "election_min_ms",
+        "election_max_ms",
+        "heartbeat_ms",
+        "heartbeat_min_ms",
+        "install_snapshot_timeout_ms",
+        "max_payload_entries",
+        "max_append_entries",
+        "replication_lag_threshold",
+        "snapshot_logs_since_last",
+        "snapshot_max_chunk_size",
+        "max_in_snapshot_log_to_keep",
+        "purge_batch_size",
+        "api_channel_size",
+        "api_batch_capacity",
+        "api_batch_linger_ms",
+        "notification_channel_size",
+        "state_machine_channel_size"
+      ],
+      "properties": {
+        "election_min_ms": { "$ref": "#/definitions/positive_integer" },
+        "election_max_ms": { "$ref": "#/definitions/positive_integer" },
+        "heartbeat_ms": { "$ref": "#/definitions/positive_integer" },
+        "heartbeat_min_ms": { "$ref": "#/definitions/positive_integer" },
+        "install_snapshot_timeout_ms": { "$ref": "#/definitions/positive_integer" },
+        "max_payload_entries": { "$ref": "#/definitions/positive_integer" },
+        "max_append_entries": { "$ref": "#/definitions/positive_integer" },
+        "replication_lag_threshold": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "snapshot_logs_since_last": { "$ref": "#/definitions/positive_integer" },
+        "snapshot_max_chunk_size": { "$ref": "#/definitions/positive_integer" },
+        "max_in_snapshot_log_to_keep": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "purge_batch_size": { "$ref": "#/definitions/positive_integer" },
+        "api_channel_size": { "$ref": "#/definitions/positive_integer" },
+        "api_batch_capacity": { "$ref": "#/definitions/positive_integer" },
+        "api_batch_linger_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "notification_channel_size": { "$ref": "#/definitions/positive_integer" },
+        "state_machine_channel_size": { "$ref": "#/definitions/positive_integer" }
+      }
+    }
+  }
+}

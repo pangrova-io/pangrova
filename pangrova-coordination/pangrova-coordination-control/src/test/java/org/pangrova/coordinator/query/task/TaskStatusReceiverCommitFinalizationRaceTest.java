@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.task;
 
+import org.pangrova.coordinator.testinfra.TestCatalogDeployments;
+
 import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
 
 import org.pangrova.coordinator.testinfra.QueryManagerTestContexts;
@@ -292,7 +294,7 @@ class TaskStatusReceiverCommitFinalizationRaceTest {
                 descriptor, new TaskStatusReceiverWriteCommitTest.TestConnector(metadata));
         ConnectorHandleFactory factory = desc -> handle;
         return new CatalogRegistry(memoryTableStores(),
-                new TaskWriteCatalogDeployments(
+                new TestCatalogDeployments(
                         List.of(descriptor)),
                 factory, null, null);
     }

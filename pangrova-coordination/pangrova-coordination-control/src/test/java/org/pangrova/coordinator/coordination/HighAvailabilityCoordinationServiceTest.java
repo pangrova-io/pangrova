@@ -1,6 +1,8 @@
 package org.pangrova.coordinator.coordination;
 
 import org.pangrova.coordination.api.enums.CoordinatorRole;
+import org.pangrova.coordination.api.membership.CoordinatorSnapshot;
+import org.pangrova.execution.api.ownership.ExecutionProcess;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -10,9 +12,11 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
+import org.pangrova.persistence.coordination.memory.membership.InMemoryCoordinatorRegistry;
 import org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -37,6 +41,192 @@ class HighAvailabilityCoordinationServiceTest {
     @AfterEach
     void tearDown() {
         haService.close();
+    }
+
+    @Test
+    void registryObservationRequiresTheSameEndpointAndTermAfterConfirmation() {
+        var registry = new InMemoryCoordinatorRegistry();
+        var reader = new CoordinatorRegistryClient(registry, "local", 8080);
+        long now = System.currentTimeMillis();
+        var original = new CoordinatorSnapshot("peer", "origin", 8081, "LEADER", 2, now, now, -1, "first");
+        registry.register(original);
+        var proof = reader.observe("peer", 2).orElseThrow();
+        assertThat(proof.confirm(2)).contains(original);
+        assertThat(proof.confirm(3)).isEmpty();
+        assertThat(registry.heartbeat("peer", "first")).isTrue();
+        assertThat(registry.updateLastProcessedInvalidationId("peer", "first", 5)).isTrue();
+        assertThat(proof.confirm(2).orElseThrow().lastProcessedInvalidationId()).isEqualTo(5);
+        for (var changed : java.util.List.of(
+                new CoordinatorSnapshot("peer", "moved", 8081, "LEADER", 2, now, now, -1, "first"),
+                new CoordinatorSnapshot("peer", "origin", 8082, "LEADER", 2, now, now, -1, "first"),
+                new CoordinatorSnapshot("peer", "origin", 8081, "LEADER", 2, now, now, -1, "next"),
+                new CoordinatorSnapshot("peer", "origin", 8081, "LEADER", 2, now, now + 1, -1, "first"),
+                new CoordinatorSnapshot("peer", "origin", 8081, "LEADER", 2, now - 30_000, now, -1, "first"))) {
+            registry.register(changed);
+            assertThat(proof.confirm(2)).isEmpty();
+        }
+        assertThat(reader.observe("peer", 2)).isEmpty();
+    }
+
+    @Test
+    void staleRoleClaimsCannotHideTheExactControlHolder() {
+        var registry = new InMemoryCoordinatorRegistry();
+        haService.setCoordinatorRegistry(registry, "active", 8080);
+        long now = System.currentTimeMillis();
+        registry.register(new CoordinatorSnapshot("a", "prior", 8081, "LEADER", 1, now, now, -1, "earlier"));
+        haService.start("z");
+        var selected = haService.currentLeaderRegistration().orElseThrow();
+        assertThat(selected.coordinatorId()).isEqualTo("z");
+        assertThat(selected.host()).isEqualTo("active");
+        assertThat(selected.epoch()).isEqualTo(haService.getActiveLeaderEpoch());
+        assertThat(registry.getCoordinator("a").orElseThrow().role()).isEqualTo("LEADER");
+        registry.updateRole("z", selected.incarnation(), CoordinatorRole.LEADER, selected.epoch() + 1);
+        assertThat(haService.currentLeaderRegistration()).isEmpty();
+    }
+
+    @Test
+    void queryOnlyPeersShareExecutionFencesWithoutInventingAControlTerm() {
+        var shared = new InMemoryExecutionAnchorStore();
+        try (var a = new CoordinatorExecutionAuthority(shared, "a", "a1", Duration.ofSeconds(30));
+                var b = new CoordinatorExecutionAuthority(shared, "b", "b1", Duration.ofSeconds(30));
+                var first = HighAvailabilityCoordinationService.withExternalMembership(a, Optional.empty(), null);
+                var second = HighAvailabilityCoordinationService.withExternalMembership(b, Optional.empty(), null)) {
+            assertThatThrownBy(() -> first.start("b")).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> first.setCoordinatorRegistry(new InMemoryCoordinatorRegistry(), "a", 8080))
+                    .isInstanceOf(IllegalStateException.class);
+            first.start("a");
+            second.start("b");
+            assertThat(first.getRole()).isEqualTo(CoordinatorRole.STANDBY);
+            assertThat(first.tryBecomeLeader("a")).isFalse();
+            assertThat(first.renewLease("a")).isFalse();
+            assertThat(first.hasActiveLeader()).isFalse();
+            assertThat(first.getLeaderId()).isNull();
+            assertThat(first.isLeader("a")).isFalse();
+            assertThat(first.isCurrentControlTerm()).isFalse();
+            assertThat(first.getActiveLeaderEpoch()).isZero();
+            assertThat(first.acquireQueryOwnership("x", "b")).isFalse();
+            assertThat(first.acquireQueryOwnership("x", "a")).isTrue();
+            assertThat(second.acquireQueryOwnership("x", "b")).isFalse();
+            assertThat(second.acquireQueryOwnership("y", "b")).isTrue();
+            assertThat(second.releaseQueryOwnership("x", "b")).isFalse();
+            assertThat(first.releaseQueryOwnership("x", "a")).isTrue();
+            assertThat(second.releaseQueryOwnership("y", "b")).isTrue();
+        }
+    }
+
+    @Test
+    void externalMembershipCanFenceRecoveryWithoutRegisteringInTheControlBackend() {
+        var lease = new InMemoryDistributedLease();
+        var unused = new InMemoryCoordinatorRegistry();
+        try (var authority = new CoordinatorExecutionAuthority(new InMemoryExecutionAnchorStore(),
+                     "node", "incarnation", Duration.ofSeconds(30));
+                var control = HighAvailabilityCoordinationService.withExternalMembership(
+                        authority, Optional.of(lease), null)) {
+            assertThatThrownBy(() -> control.setCoordinatorRegistry(unused, "host", 8080))
+                    .isInstanceOf(IllegalStateException.class);
+            control.start("node");
+            assertThat(control.isLeader("node")).isTrue();
+            assertThat(control.getActiveLeaderEpoch()).isPositive();
+            assertThat(control.currentLeaderRegistration()).isEmpty();
+            assertThat(control.renewLease("node")).isTrue();
+            assertThat(control.acquireQueryOwnership("query", "node")).isTrue();
+            long issued = control.getActiveLeaderEpoch();
+            control.stopExternalControl();
+            assertThat(lease.currentHolder("coordinator_leader")).isEmpty();
+            assertThat(control.isLeader("node")).isFalse();
+            assertThat(control.tryBecomeLeader("node")).isFalse();
+            assertThat(control.renewLease("node")).isFalse();
+            assertThatThrownBy(() -> control.start("node")).isInstanceOf(IllegalStateException.class);
+            var successor = lease.tryAcquire("coordinator_leader", "next", Duration.ofSeconds(30)).orElseThrow();
+            assertThat(successor.epoch()).isGreaterThan(issued);
+            control.stopExternalControl();
+            assertThat(lease.currentHolder("coordinator_leader")).contains(successor);
+            assertThat(lease.release("coordinator_leader", "next", successor.epoch())).isTrue();
+            assertThat(control.releaseQueryOwnership("query", "node")).isTrue();
+            assertThat(unused.coordinatorCount()).isZero();
+        }
+        assertThat(lease.currentHolder("coordinator_leader")).isEmpty();
+    }
+
+    @Test
+    void externalEndpointRequiresTheSameProcessAndLeaseEpochAcrossLookup() {
+        var key = "coordinator_leader";
+        var duration = Duration.ofSeconds(30);
+        var lease = new InMemoryDistributedLease();
+        var peer = new ExecutionProcess("peer", "peer-process");
+        var holder = peer.leaseHolderId();
+        var term = lease.tryAcquire(key, holder, duration).orElseThrow();
+        var duringRead = new AtomicReference<Runnable>();
+        var incarnation = new AtomicReference<>(peer.incarnation());
+        try (var authority = new CoordinatorExecutionAuthority(new InMemoryExecutionAnchorStore(),
+                     "local", "local-process", duration);
+                var service = HighAvailabilityCoordinationService.withExternalMembership(
+                        authority, Optional.of(lease), null)) {
+            service.setExternalLeaderLookup(target -> {
+                assertThat(target).isEqualTo(peer);
+                var action = duringRead.getAndSet(null);
+                if (action != null) action.run();
+                return Optional.of(epoch -> Optional.of(new CoordinatorSnapshot(
+                        target.ownerId(), "peer.example", 8080, CoordinatorRole.LEADER.name(),
+                        epoch, 2000, 1000, -1, incarnation.get())));
+            });
+            service.start("local");
+            assertThatThrownBy(() -> service.setExternalLeaderLookup(ignored -> Optional.empty()))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(service.isLeader("local")).isFalse();
+            var endpoint = service.currentLeaderRegistration().orElseThrow();
+            assertThat(endpoint.host()).isEqualTo("peer.example");
+            assertThat(endpoint.epoch()).isEqualTo(term.epoch());
+            incarnation.set("previous");
+            assertThat(service.currentLeaderRegistration()).isEmpty();
+            incarnation.set(peer.incarnation());
+            duringRead.set(() -> {
+                assertThat(lease.release(key, holder, term.epoch())).isTrue();
+                assertThat(lease.tryAcquire(key, holder, duration).orElseThrow().epoch()).isGreaterThan(term.epoch());
+            });
+            assertThat(service.currentLeaderRegistration()).isEmpty();
+            var next = service.currentLeaderRegistration().orElseThrow();
+            assertThat(next.epoch()).isGreaterThan(term.epoch());
+            assertThat(lease.release(key, holder, next.epoch())).isTrue();
+            lease.tryAcquire(key, peer.ownerId(), duration).orElseThrow();
+            assertThat(service.currentLeaderRegistration()).isEmpty();
+        }
+    }
+
+    @Test
+    void supersededProcessCannotDemoteOrUnregisterTheReplacement() {
+        var registry = new InMemoryCoordinatorRegistry();
+        haService.setCoordinatorRegistry(registry, "host", 8080);
+        haService.start("node");
+        var original = registry.getCoordinator("node").orElseThrow();
+        long now = System.currentTimeMillis();
+        var replacement = new org.pangrova.coordination.api.membership.CoordinatorSnapshot(
+                "node", "replacement", 9090, "LEADER", original.epoch() + 1, now, now, -1, "replacement");
+        registry.register(replacement);
+        haService.stepDown("node");
+        assertThat(registry.getCoordinator("node")).contains(replacement);
+        haService.close();
+        assertThat(registry.getCoordinator("node")).contains(replacement);
+    }
+
+    @Test
+    void registrationPublishesTheAcquiredTermAndPreservesTheInvalidationWatermark() {
+        var registry = new InMemoryCoordinatorRegistry();
+        haService.setCoordinatorRegistry(registry, "host", 8080);
+        assertThatThrownBy(() -> haService.setCoordinatorRegistry(new InMemoryCoordinatorRegistry(), "other", 9000))
+                .isInstanceOf(IllegalStateException.class);
+        haService.start("node");
+        var leader = haService.currentLeaderRegistration().orElseThrow();
+        assertThat(leader.epoch()).isEqualTo(haService.getActiveLeaderEpoch());
+        assertThat(leader.host()).isEqualTo("host");
+        registry.updateLastProcessedInvalidationId("node", leader.incarnation(), 72);
+        haService.stepDown("node");
+        assertThat(haService.currentLeaderRegistration()).isEmpty();
+        assertThat(haService.tryBecomeLeader("node")).isTrue();
+        var promoted = haService.currentLeaderRegistration().orElseThrow();
+        assertThat(promoted.epoch()).isEqualTo(haService.getActiveLeaderEpoch()).isGreaterThan(leader.epoch());
+        assertThat(promoted.incarnation()).isEqualTo(leader.incarnation());
+        assertThat(promoted.lastProcessedInvalidationId()).isEqualTo(72);
     }
 
     @Test

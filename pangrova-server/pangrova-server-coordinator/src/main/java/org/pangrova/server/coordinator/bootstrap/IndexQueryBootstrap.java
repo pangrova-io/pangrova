@@ -5,7 +5,7 @@ import org.pangrova.indexing.pruning.IndexEvalConfig;
 import org.pangrova.indexing.pruning.IndexSplitFilter;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
-import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
+import org.pangrova.persistence.indexing.api.metadata.IndexQueryMetadata;
 import org.pangrova.observability.api.metrics.MetricsProvider;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -27,11 +27,11 @@ public final class IndexQueryBootstrap implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(IndexQueryBootstrap.class);
 
     private final IndexSplitFilter splitFilter;
-    private final IndexMetadataStore metadataStore;
+    private final IndexQueryMetadata metadataStore;
     private final Consumer<GenerationJob> snapshotValidator;
     private final Runnable closeSnapshotCompilation;
 
-    IndexQueryBootstrap(IndexMetadataStore metadataStore,
+    IndexQueryBootstrap(IndexQueryMetadata metadataStore,
                         MetricsProvider metricsProvider,
                         long evalTimeoutMs,
                         int evalParallelism,
@@ -61,7 +61,7 @@ public final class IndexQueryBootstrap implements AutoCloseable {
     }
 
     /** Read-side index metadata for planner statistics on a query-only deployment. */
-    public IndexMetadataStore getMetadataStore() {
+    public IndexQueryMetadata getMetadataStore() {
         return metadataStore;
     }
 

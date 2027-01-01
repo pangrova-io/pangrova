@@ -214,7 +214,7 @@ class PaimonStagedFileIOTest {
                                 new SchemaTableName("db", "events")),
                         "maintainer", run, accepted, seed,
                         new SourceCatalogDeclaration(deploy, "paimon",
-                                Map.of("metastore", "pangrova"), Set.of(root.tenant())));
+                                Map.of("type", "meta"), Set.of(root.tenant())));
                 var recorded = new PaimonCompactionAuthority.Recorded(admission,
                         Instant.now());
                 var authority = new OriginalCompactionOwner(recorded, second.receipts());

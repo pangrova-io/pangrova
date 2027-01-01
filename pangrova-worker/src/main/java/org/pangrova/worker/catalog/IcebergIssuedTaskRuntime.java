@@ -68,6 +68,22 @@ final class IcebergIssuedTaskRuntime implements AutoCloseable {
         }
     }
 
+    java.util.Optional<org.pangrova.protocol.catalog.IcebergIdentityAppendRoster>
+            managedIdentityAppend(TaskRequest original) {
+        return format.call(sdk -> sdk.managedIdentityAppend(original));
+    }
+
+    void requireManagedParent(org.pangrova.protocol.catalog.IcebergIssuedWrite allocation,
+            org.pangrova.protocol.catalog.IcebergWriteTaskContract.Head selected) {
+        var original = authority.originalParent(new OriginalSdkWriteAdmission.Iceberg(allocation));
+        original.requireAllocation(allocation);
+        var metadata = original.metadata();
+        if (!selected.metadataLocation().equals(metadata.uri()) || !selected.metadata().equals(metadata.revision())
+                || !selected.metadataSha256().equals(metadata.sha256())) {
+            throw new SecurityException("Private Iceberg parent differs from the approved Meta selection");
+        }
+    }
+
     boolean recognizes(TaskRequest request) {
         return format.call(service -> service.recognizes(request) || cdcQualified && service.recognizesCdc(request));
     }

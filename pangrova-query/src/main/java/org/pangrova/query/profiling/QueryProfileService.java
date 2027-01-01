@@ -3,6 +3,7 @@ package org.pangrova.query.profiling;
 import org.pangrova.query.api.audit.QueryAuditRecord;
 import org.pangrova.query.audit.QueryAuditService;
 import org.pangrova.query.lifecycle.QueryStateMachine;
+import org.pangrova.query.lifecycle.TenantAdmissionPort.QueryAccess;
 
 import java.util.List;
 import java.util.Optional;
@@ -10,7 +11,14 @@ import java.util.Optional;
 /** Publishes query audit totals and measured Native task-attempt profiles. */
 public final class QueryProfileService {
 
-    private final QueryAuditService auditService;
+    /** History sources receive the exact authenticated tenant scope, including its expiry check. */
+    @FunctionalInterface
+    public interface History {
+        /** Select a retained terminal record under the same caller that requested this profile. */
+        Optional<QueryAuditRecord> find(String queryId, QueryAccess access);
+    }
+
+    private final History historyReader;
     private final OperatorStatsSource operatorStats;
 
     public QueryProfileService(QueryAuditService auditService) {
@@ -19,26 +27,34 @@ public final class QueryProfileService {
 
     /** Creates a profile service backed by real Coordinator operator telemetry. */
     public QueryProfileService(QueryAuditService auditService, OperatorStatsSource operatorStats) {
-        this.auditService = auditService;
+        this((id, access) -> auditService.findByQueryId(id, access.principal()), operatorStats);
+    }
+
+    /** Read a journal-backed profile without consulting a process-local audit cache. */
+    public QueryProfileService(History historyReader, OperatorStatsSource operatorStats) {
+        this.historyReader = java.util.Objects.requireNonNull(historyReader);
         this.operatorStats = operatorStats;
     }
 
     /** Retrieves a durable profile for the exact submitting principal. */
     public Optional<QueryProfile> getProfile(String queryId, String principal) {
         if (principal == null || principal.isBlank()) return Optional.empty();
-        return auditService.findByQueryId(queryId, principal).map(this::buildProfile);
+        return getVisibleProfile(queryId, QueryAccess.byPrincipal(principal), null, true);
     }
 
     /** Observes the local query, or reads durable audit history when explicitly requested. */
-    public Optional<QueryProfile> getVisibleProfile(String queryId, String principal, QueryStateMachine owner,
+    public Optional<QueryProfile> getVisibleProfile(String queryId, QueryAccess access, QueryStateMachine owner,
             boolean history) {
-        if (owner != null && !owner.isOwnedBy(principal)) {
-            return Optional.empty();
-        }
-        if (history) {
-            return getProfile(queryId, principal);
-        }
-        return owner == null ? Optional.empty() : owner.terminalAudit().map(this::buildProfile);
+        if (owner != null && !access.permits(owner)) return Optional.empty();
+        access.requireCurrent();
+        var record = history ? historyReader.find(queryId, access)
+                : Optional.ofNullable(owner).flatMap(QueryStateMachine::terminalAudit);
+        var visible = record.filter(row -> queryId.equals(row.queryId())
+                && access.permits(row.userId(), row.tenantId()));
+        access.requireCurrent();
+        var profile = visible.map(this::buildProfile);
+        access.requireCurrent();
+        return profile;
     }
 
     private QueryProfile buildProfile(QueryAuditRecord record) {

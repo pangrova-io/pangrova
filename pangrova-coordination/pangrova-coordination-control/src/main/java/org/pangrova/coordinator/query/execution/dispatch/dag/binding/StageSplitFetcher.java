@@ -44,7 +44,12 @@ public final class StageSplitFetcher {
     }
 
     /** The enumerated splits and the exact compilation observations that admitted them. */
-    public record FetchedSplits(List<QuerySplit> splits, PreparedSources sources, boolean acceptsLateFilter) {
+    public record FetchedSplits(List<QuerySplit> splits, PreparedSources sources, boolean acceptsLateFilter,
+            Optional<StageSplitSource.SelectedSplit> selected) {
+        public FetchedSplits(List<QuerySplit> splits, PreparedSources sources, boolean acceptsLateFilter) {
+            this(splits, sources, acceptsLateFilter, Optional.empty());
+        }
+
         public FetchedSplits {
             splits = List.copyOf(splits);
             java.util.Objects.requireNonNull(sources, "Fetched stage splits require exact source observations");
@@ -71,6 +76,15 @@ public final class StageSplitFetcher {
     public FetchedSplits fetch(StageNode plan, QuerySession session, Map<String, Long> snapshotOverrides,
             String writeMode, BuildFilterGate filter, FileGranularity fileGranularity,
             Optional<MaterializationScanScope> materialization) {
+        return fetch(plan, session, snapshotOverrides, writeMode, filter, fileGranularity,
+                materialization, Optional.empty());
+    }
+
+    /** Selected remote producers enumerate full objects even for single-partition probe stages. */
+    public FetchedSplits fetch(StageNode plan, QuerySession session, Map<String, Long> snapshotOverrides,
+            String writeMode, BuildFilterGate filter, FileGranularity fileGranularity,
+            Optional<MaterializationScanScope> materialization,
+            Optional<org.pangrova.coordinator.query.stage.StageDAG> remote) {
         if (session == null) {
             throw new IllegalStateException("Query session is required for authenticated split lookup");
         }
@@ -93,6 +107,82 @@ public final class StageSplitFetcher {
         var fragment = plan.stagePlan().requireLiveFragment();
         var sourcePlan = fragment.prepareSplitSources();
         var sources = sourcePlan.descriptors();
+        if (sources.stream().anyMatch(source -> source.relationAuthority().empty().isPresent())) {
+            if (sources.size() != 1 || materialization.isPresent()
+                    || writeMode != null && !"INSERT".equals(writeMode) || filter != null
+                    || !overrides.isEmpty() || !session.sourceSnapshots().isEmpty()
+                    || fileGranularity == null) {
+                throw new SecurityException("Selected empty reads require one original unversioned input");
+            }
+            if ("INSERT".equals(writeMode)) {
+                var prepared=splitSource.prepareEmptyMaterialization(sources.get(0),session);
+                if (!prepared.verifiedEmpty() || !prepared.splits().isEmpty()) {
+                    throw new SecurityException("Changed original empty materialization scope");
+                }
+                sourcePlan.requireCurrent();
+                return new FetchedSplits(List.of(),sourcePlan,false,Optional.of(prepared));
+            }
+            splitSource.requireSelectedEmpty(sources.get(0),session);
+            sourcePlan.requireCurrent();
+            return new FetchedSplits(List.of(), sourcePlan, false);
+        }
+        if (sources.stream().anyMatch(source -> source.relationAuthority().selected().isPresent())) {
+            if(sources.size()==2 && sources.stream().allMatch(source->source.relationAuthority().selected().isPresent())
+                    && "INSERT".equals(writeMode) && materialization.isEmpty() && filter==null
+                    && overrides.isEmpty() && session.sourceSnapshots().isEmpty() && fileGranularity==FileGranularity.WHOLE_OBJECT){
+                var interval=splitSource.prepareIntervalMaterialization(sources,session);
+                if(interval.verifiedEmpty())throw new SecurityException("Missing two original positive interval roles");
+                sourcePlan.requireCurrent();
+                return new FetchedSplits(interval.splits(),sourcePlan,false,Optional.of(interval));
+            }
+            if (sources.size()==1 && ("DELETE".equals(writeMode) || "MERGE".equals(writeMode)) && materialization.isEmpty() && filter==null
+                    && overrides.isEmpty() && session.sourceSnapshots().isEmpty() && fileGranularity==FileGranularity.WHOLE_OBJECT
+                    && "PAIMON".equals(sources.get(0).relationAuthority().selected().orElseThrow().identity().format())) {
+                var admitted=splitSource.preparePaimonDelete(sources.get(0),session);
+                if (admitted.verifiedEmpty() || admitted.splits().isEmpty()) throw new SecurityException("Missing pinned Paimon inputs");
+                sourcePlan.requireCurrent();
+                return new FetchedSplits(admitted.splits(),sourcePlan,false,Optional.of(admitted));
+            }
+            if (sources.size() != 1 || materialization.isPresent()
+                    || writeMode != null && !"INSERT".equals(writeMode) || filter != null
+                    || !overrides.equals(session.sourceSnapshots()) || fileGranularity == null) {
+                throw new SecurityException("Selected table reads require one exact whole-file source");
+            }
+            StageSplitSource.SelectedSplit prepared;
+            if (remote.isPresent()) {
+                prepared = splitSource.prepareRemoteExchange(sources.get(0), session, fragment.singleScanPredicates(),
+                        StageSplitSource.ExchangeStage.from(plan.stageId(), remote.orElseThrow()));
+            } else if ("INSERT".equals(writeMode)) {
+                prepared = splitSource.prepareSelectedMaterialization(sources.get(0), session);
+            } else if (fileGranularity == FileGranularity.BYTE_RANGES) {
+                prepared = splitSource.prepareExchange(sources.get(0), session, fragment.singleScanPredicates());
+            } else {
+                prepared = splitSource.prepareSelected(sources.get(0), session, fragment.singleScanPredicates());
+            }
+            // BYTE_RANGES denotes consumer capability. A selected Iceberg file remains one whole object
+            // even when the exchange has several physical producers.
+            if (remote.isPresent() || fileGranularity == FileGranularity.BYTE_RANGES) {
+                if (prepared.splits().isEmpty() || prepared.splits().size() > 512) {
+                    throw new SecurityException("Missing bounded Iceberg exchange roster");
+                }
+                var locations = new java.util.HashSet<String>();
+                var first = prepared.splits().get(0).data();
+                for (var entry : prepared.splits()) {
+                    var split = entry.data();
+                    if (!split.hasIcebergExactTableRoot() || split.getStartOffset() != 0
+                            || !locations.add(split.getOpaqueLocation()) || !split.getCatalog().equals(first.getCatalog())
+                            || !split.getSourceId().equals(first.getSourceId())
+                            || !split.getIcebergExactTableRoot().equals(first.getIcebergExactTableRoot())
+                            || split.getFileDetail().getIceberg().getSnapshotId() != first.getFileDetail().getIceberg().getSnapshotId()
+                            || split.getLength() != org.pangrova.protocol.source.ExactSourceReadContract
+                                    .require(split).sizeBytes()) {
+                        throw new SecurityException("Selected exchange scan lost the complete Iceberg object");
+                    }
+                }
+            }
+            sourcePlan.requireCurrent();
+            return new FetchedSplits(prepared.splits(), sourcePlan, false, Optional.of(prepared));
+        }
         if (materialization.isPresent()) {
             if (!"INSERT".equals(writeMode)) {
                 throw new IllegalStateException("Materialization scan scope belongs only to its admitted INSERT");

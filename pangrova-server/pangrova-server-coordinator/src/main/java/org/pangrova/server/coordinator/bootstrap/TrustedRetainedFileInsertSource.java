@@ -21,5 +21,36 @@ record TrustedRetainedFileInsertSource(QualifiedTableName table, long version, S
         }
     }
 
+    /** Bind the typed input omitted from SQL to the same request without storing the FILE locator in the journal. */
+    org.pangrova.query.api.journal.QueryAcceptanceRequest bind(
+            org.pangrova.security.api.authentication.ForegroundAuthenticationProof proof,
+            org.pangrova.common.client.query.QueryOwnerEndpoint endpoint, String id, String tenant, String sql,
+            QualifiedTableName target, org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits limits) {
+        var principal = proof.identity().principal();
+        if (target.equals(table) || limits.maximumRows() != 1
+                || !file.object().tenantScope().equals(Sha256Digests.sha256Hex(tenant))) {
+            throw new SecurityException("Retained FILE requires a separate target and its original tenant");
+        }
+        var digest = Sha256Digests.sha256();
+        digest.update((byte) 0xfe);
+        for (var value : java.util.List.of("retained-file-insert-v1", tenant, principal, sql,
+                target.catalog(), target.schema(), target.table(), destinationColumn,
+                table.catalog(), table.schema(), table.table(), Long.toString(version), membershipId, field,
+                Sha256Digests.sha256Hex(file.uri()), file.object().checksum(), Long.toString(file.object().size()),
+                file.mimeType(), Long.toString(limits.maximumRows()), Long.toString(limits.maximumObjectBytes()),
+                Long.toString(limits.maximumTotalBytes()), Integer.toString(limits.maximumObjects()))) {
+            Sha256Digests.updateUtf8Frame(digest, value);
+        }
+        var fingerprint = java.util.HexFormat.of().formatHex(digest.digest());
+        proof.bindRequest(new org.pangrova.security.api.authentication.ForegroundAuthenticationProof.ForegroundQueryRequest(
+                id, principal, java.util.Optional.empty(), fingerprint));
+        digest.reset();
+        digest.update((byte) 0xfe);
+        Sha256Digests.updateUtf8Frame(digest, "retained-file-insert-execution-v1");
+        Sha256Digests.updateUtf8Frame(digest, id);
+        return new org.pangrova.query.api.journal.QueryAcceptanceRequest(principal,
+                java.util.HexFormat.of().formatHex(digest.digest()), fingerprint, endpoint, false);
+    }
+
     @Override public String toString() { return "TrustedRetainedFileInsertSource[identity=REDACTED]"; }
 }

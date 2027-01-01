@@ -14,9 +14,8 @@ class QueryPlacementBootstrapTest extends SignedOidcCoordinatorTestBase {
     void securedQueryBootstrapStartsWithoutTheRetiredDispatcher() {
         assertThat(CoordinatorBootstrap.class.getClassLoader().getResource(
                 "org/pangrova/scheduler/resource/WeightedFairScheduler.class")).isNull();
-        var running = new CoordinatorBootstrap(tenantConfig(CoordinatorBootstrapConfig.QueryConfig.defaults()));
+        var running = startAuthorizedCoordinator(tenantConfig(CoordinatorBootstrapConfig.QueryConfig.defaults()));
         try {
-            running.start();
             assertThat(running.isStarted()).isTrue();
         } finally {
             running.shutdown();
@@ -39,9 +38,9 @@ class QueryPlacementBootstrapTest extends SignedOidcCoordinatorTestBase {
     private CoordinatorBootstrapConfig tenantConfig(CoordinatorBootstrapConfig.QueryConfig query) {
         return withControlAuthentication(new CoordinatorBootstrapConfig(
                 new CoordinatorBootstrapConfig.CoreConfig(
-                        "tenant-placement-lifecycle", 0, 30_000, CoordinatorDeploymentRole.COMBINED, "0.0.0.0"),
-                new CoordinatorBootstrapConfig.FeatureFlags(false, true, false, false, false, false, true, false),
+                        "tenant-placement-lifecycle", 0, 30_000, CoordinatorDeploymentRole.QUERY, "0.0.0.0"),
+                new CoordinatorBootstrapConfig.FeatureFlags(false, true, false, false, false, true, false),
                 query, CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null, null));
+                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, null));
     }
 }

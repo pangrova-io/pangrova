@@ -1,0 +1,27 @@
+[package]
+name = "meta-qualification"
+description = "Non-published MetaServer qualification scenarios and shared fixtures"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+recovery-test-ledger = ["meta-raft/recovery-test-ledger"]
+
+[dependencies]
+meta-common = { path = "../meta-common" }
+meta-protocol = { path = "../meta-protocol", features = ["rpc", "bootstrap-signature"] }
+meta-storage = { path = "../meta-storage" }
+meta-state-machine = { path = "../meta-state-machine" }
+meta-raft = { path = "../meta-raft" }
+meta-service = { path = "../meta-service" }
+meta-server = { path = "../meta-server" }
+rustls.workspace = true
+tonic = { workspace = true, features = ["tls-aws-lc"] }
+aws-lc-rs.workspace = true
+sha2.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+openraft.workspace = true

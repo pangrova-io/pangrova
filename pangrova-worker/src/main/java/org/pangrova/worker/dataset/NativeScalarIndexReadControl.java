@@ -13,6 +13,7 @@ import org.pangrova.protocol.v2.LanceScalarIndexReadPlanResult;
 import org.pangrova.protocol.v2.QualifiedLanceScalarRead;
 import org.pangrova.protocol.v2.RuntimeCommand;
 import org.pangrova.protocol.v2.RuntimeCommandResponse;
+import org.pangrova.protocol.v2.RuntimeCommandType;
 import org.pangrova.worker.catalog.CatalogControlLease;
 import org.pangrova.worker.catalog.WorkerCatalogRuntime;
 import org.pangrova.worker.catalog.WorkerStorageRevisionScope;
@@ -35,11 +36,13 @@ public final class NativeScalarIndexReadControl implements AutoCloseable {
     private final WorkerCatalogRuntime catalogs;
     private final AllocationListener allocation;
     private final NativeScalarIndexReadProfile profile;
+    private final Optional<NativeScalarIndexControl.OriginalProof> original;
     private CatalogControlLease unconfirmed;
 
     /** Must be installed only by the independent scalar retained-read qualification host. */
     public NativeScalarIndexReadControl(String workerId, TaskManager tasks, WorkerCatalogRuntime catalogs,
-            AllocationListener allocation, LanceScalarIndexReadQualification qualification,
+            AllocationListener allocation, Optional<NativeScalarIndexControl.OriginalProof> original,
+            LanceScalarIndexReadQualification qualification,
             org.pangrova.protocol.v2.CapabilityInventory actual) {
         Objects.requireNonNull(qualification).requireInventory(actual);
         if (workerId == null || workerId.isBlank()) throw new IllegalArgumentException("Actual Worker ID required");
@@ -48,6 +51,10 @@ public final class NativeScalarIndexReadControl implements AutoCloseable {
         this.catalogs = Objects.requireNonNull(catalogs);
         this.allocation = Objects.requireNonNull(allocation);
         this.profile = qualification.profile();
+        this.original = Objects.requireNonNull(original);
+        if (profile == NativeScalarIndexReadProfile.OSS_SINGLE && original.isEmpty()) {
+            throw new IllegalArgumentException("OSS scalar planning requires the original command authority");
+        }
     }
 
     synchronized byte[] plan(RuntimeCommand command) throws InvalidProtocolBufferException {
@@ -55,8 +62,13 @@ public final class NativeScalarIndexReadControl implements AutoCloseable {
         var request = requireRequest(command);
         var plan = request.getPlan();
         var source = NativeScalarIndexReadCodec.requirePlan(plan, request.getCatalog(), profile);
-        requireCurrent(request);
         boolean oss = profile == NativeScalarIndexReadProfile.OSS_SINGLE;
+        if (oss) {
+            long deadline = plan.getDeadlineEpochMs();
+            taskAuthority.confirmOriginalCommand(() -> original.orElseThrow().requireOriginal(command, deadline),
+                    deadline, request.getControlEpoch());
+        }
+        requireCurrent(request);
         var lease = oss
                 ? catalogs.leaseQualifiedOssScalar(plan.getAcceptedSnapshot(), request.getSecurity(),
                         QualifiedLanceScalarRead.newBuilder().setExactContributors(profile.contributors())
@@ -117,7 +129,9 @@ public final class NativeScalarIndexReadControl implements AutoCloseable {
     private LanceScalarIndexReadControlRequest requireRequest(RuntimeCommand command)
             throws InvalidProtocolBufferException {
         if (!CanonicalProtocolIdentity.current().equals(command.getProtocol()) || command.hasAttempt()
-                || command.getWorkerLocalStorageBindingsCount() != 0
+                || command.getCommandType() != RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_SCALAR_INDEX_READ_PLAN
+                || command.getWorkerLocalStorageBindingsCount() != 0 || command.hasOriginalBlobReadControlSha256()
+                || !command.getPayload().getUnknownFields().asMap().isEmpty()
                 || !command.getUnknownFields().asMap().isEmpty()
                 || !command.getPayload().getTypeUrl().equals("type.googleapis.com/"
                         + LanceScalarIndexReadControlRequest.getDescriptor().getFullName())) {
@@ -127,6 +141,7 @@ public final class NativeScalarIndexReadControl implements AutoCloseable {
         var plan = request.getPlan();
         var source = NativeScalarIndexReadCodec.requirePlan(plan, request.getCatalog(), profile);
         if (!request.getUnknownFields().asMap().isEmpty() || !request.hasTargetWorker()
+                || request.getExecutionId().isBlank() || !request.hasExecutionOwner()
                 || !workerId.equals(request.getTargetWorkerId())
                 || !taskAuthority.workerExecutionIdentity().toProto().equals(request.getTargetWorker())
                 || !request.getSecurity().getTenantId().equals(source.tenant())

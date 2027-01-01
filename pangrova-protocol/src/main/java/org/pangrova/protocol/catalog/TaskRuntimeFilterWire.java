@@ -1,6 +1,7 @@
 package org.pangrova.protocol.catalog;
 
 import com.google.protobuf.InvalidProtocolBufferException;
+import org.pangrova.protocol.execution.identity.TaskAttemptIdentity;
 import org.pangrova.protocol.http.TaskRuntimeFilterDelivery;
 import org.pangrova.protocol.v2.RuntimeFilterBinding;
 import org.pangrova.protocol.v2.RuntimeFilter;
@@ -37,7 +38,7 @@ public final class TaskRuntimeFilterWire {
                 || !delivery.getUnknownFields().asMap().isEmpty()) {
             throw new IllegalArgumentException("Runtime filter requires a bounded exact Worker delivery");
         }
-        CanonicalTaskRequests.validateAttempt(delivery.getAttempt());
+        TaskAttemptIdentity.requireValid(delivery.getAttempt());
         var update = delivery.getUpdate();
         if (!hasScanTarget(update) || update.getFiltersCount() == 0
                 || update.getFiltersCount() > CanonicalTaskRequests.MAX_BUILD_KEY_COLUMNS

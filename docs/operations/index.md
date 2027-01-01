@@ -14,6 +14,7 @@ sidebar_position: 1
 | Docker Compose | Dev/test clusters | [Docker](../deployment/docker.md) |
 | Kubernetes (Helm) | Production, HA | [Helm / Kubernetes](../deployment/helm-kubernetes.md) |
 | Bare-metal distributed | Production with S3/OSS/MinIO | [Distributed](../deployment/distributed.md) |
+| Rust MetaServer | Zero-PostgreSQL metadata authority candidate | [Rust MetaServer on bare metal](../deployment/meta-server-bare-metal.md), [release verification](../deployment/meta-server-release.md), [Kubernetes](../deployment/meta-server-kubernetes.md) |
 
 ## Configuration
 
@@ -35,6 +36,7 @@ sidebar_position: 1
 | Resource Management | [Resource Management](../architecture/resource-management.md) |
 | Resilience & SOPs | [Resilience](../architecture/resilience.md) |
 | Failure recovery | [Operational resilience and runbooks](game-day/index.md) |
+| MetaServer day-2 | [MetaServer operations runbook](meta-server-runbook.md) |
 
 ## Release Verification
 
@@ -95,13 +97,14 @@ bin/pangrova-worker.sh --config /etc/pangrova/worker.yml --daemon
 # Stop all
 bin/pangrova-stop.sh --all
 
-# Docker
-cd deploy/docker && docker compose up -d
+# Docker (after preparing verified images and issued bundles; see Docker deployment)
+cd deploy/docker && docker compose config --quiet && docker compose up -d
 
-# Kubernetes
+# Kubernetes (after preparing verified images and issued deployment inputs)
+helm dependency build deploy/helm/pangrova
 helm install pangrova deploy/helm/pangrova \
-  --namespace pangrova --create-namespace \
-  --set developmentMode=true
+  --namespace pangrova -f deployment-values.yaml
 ```
-`developmentMode=true` selects the embedded NOOP profile for local evaluation.
-Configure OAUTH2 or LDAP and remove it for production.
+See [Helm / Kubernetes](../deployment/helm-kubernetes.md) for the actual Meta,
+Coordinator and Worker deployment prerequisites. Rendering is not production
+qualification.

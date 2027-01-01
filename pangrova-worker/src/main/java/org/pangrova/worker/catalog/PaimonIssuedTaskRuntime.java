@@ -9,6 +9,7 @@ import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.catalog.PaimonTaskReadAccess;
+import org.pangrova.protocol.catalog.PaimonWriteTaskContract;
 import org.pangrova.protocol.v2.TaskRequest;
 
 import java.nio.file.Path;
@@ -68,9 +69,24 @@ final class PaimonIssuedTaskRuntime implements AutoCloseable {
 
     boolean recognizes(TaskRequest request) { return format.call(service -> service.isIssuedWorkerAppend(request)); }
 
+    /** Verify the signed Meta parent and original assigned Worker before resolving role-local credentials. */
+    void requirePrivateOriginal(TaskRequest task, org.pangrova.connector.api.metadata.SourceCatalogDeclaration source,
+            PaimonWriteTaskContract.Target target) {
+        format.call(service -> {
+            var admission = service.reopenWorkerAdmission(task, source);
+            target.requireOriginal(task, admission);
+            admission.requireOriginal(authority);
+            return null;
+        });
+    }
+
     CatalogResourceResolver.CatalogResources resources(TaskRequest request,
-            WorkerCatalogRegistry.ResolvedDeclaration selected, ConnectorSession session) {
+            WorkerCatalogRegistry.ResolvedDeclaration selected, ConnectorSession session,
+            PaimonWriteTaskContract.Target target) {
         return format.call(service -> {
+            if (target != null) {
+                target.requireOriginal(request, service.reopenWorkerAdmission(request, selected.declaration()));
+            }
             var resources = service.workerAppendResources(request, selected.declaration(), selected.resolved(),
                     session, authority, drafts, spoolLimit);
             return new CatalogResourceResolver.CatalogResources(

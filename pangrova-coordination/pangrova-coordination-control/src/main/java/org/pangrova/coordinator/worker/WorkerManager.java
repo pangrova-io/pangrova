@@ -4,8 +4,11 @@ import org.pangrova.coordination.api.enums.WorkerHeartbeatStatus;
 import org.pangrova.scheduler.api.enums.HealthState;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -35,6 +38,14 @@ import org.slf4j.LoggerFactory;
  */
 @ThreadSafe
 public final class WorkerManager {
+
+    /** Registry whose Worker membership is owned outside Coordinator HTTP registration. */
+    public interface ExternalWorkerRegistry extends WorkerRegistry {}
+
+    /** Live, local placement view. Reading it must never perform network or storage I/O. */
+    public interface LivePlacement extends ExternalWorkerRegistry {
+        List<WorkerInfo> activeWorkerInfos();
+    }
 
     private static final Logger LOG = LoggerFactory.getLogger(WorkerManager.class);
 
@@ -255,7 +266,17 @@ public final class WorkerManager {
         return result.get();
     }
 
+    /** Returns active placement candidates with live load observations for their installed identities. */
     public List<WorkerInfo> getActiveWorkers() {
+        if (registry instanceof LivePlacement live) {
+            return live.activeWorkerInfos().stream()
+                    .filter(worker -> {
+                        var installed = workers.get(worker.workerId());
+                        return installed != null && installed.healthState() == HealthState.ACTIVE
+                                && sameTopology(installed, worker);
+                    })
+                    .toList();
+        }
         return workers.values().stream()
                 .filter(w -> w.healthState() == HealthState.ACTIVE)
                 .toList();
@@ -461,6 +482,78 @@ public final class WorkerManager {
         }
         fireTopologyChanged();
         LOG.info("event=registry_loaded workerCount={}", workers.size());
+    }
+
+    /**
+     * Replaces the local topology from one complete authoritative observation.
+     *
+     * <p>Unlike {@link #loadFromRegistry()}, this publishes the exact supplied
+     * active set without writing to the persistence registry and removes every
+     * worker absent from the observation. Callers must pass only currently
+     * authoritative active workers; fail-closed callers pass an empty list when
+     * the authoritative view is unavailable or stale.</p>
+     */
+    public void synchronizeAuthoritativeTopology(List<WorkerInfo> observedActiveWorkers) {
+        checkNotNull(observedActiveWorkers, "observedActiveWorkers must not be null");
+        Map<String, WorkerInfo> next = new LinkedHashMap<>();
+        for (WorkerInfo worker : observedActiveWorkers) {
+            checkNotNull(worker, "observed worker must not be null");
+            if (!supportsShuffle(worker.shuffleDeployment())) {
+                continue;
+            }
+            WorkerInfo shared = inventoryPool.share(worker);
+            if (next.putIfAbsent(shared.workerId(), shared) != null) {
+                throw new IllegalArgumentException(
+                        "Authoritative Worker observation repeats logical ID: " + shared.workerId());
+            }
+        }
+        AtomicBoolean topologyChanged = new AtomicBoolean();
+        for (Map.Entry<String, WorkerInfo> entry : next.entrySet()) {
+            WorkerInfo observed = entry.getValue();
+            workers.compute(entry.getKey(), (id, existing) -> {
+                if (existing != null
+                        && !existing.workerExecutionIdentity().equals(observed.workerExecutionIdentity())) {
+                    dropTenantUsage(id);
+                }
+                if (existing == null || !sameTopology(existing, observed)) {
+                    topologyChanged.set(true);
+                }
+                return observed;
+            });
+        }
+        Set<String> retained = new HashSet<>(next.keySet());
+        for (String workerId : workers.keySet()) {
+            if (retained.contains(workerId)) {
+                continue;
+            }
+            workers.computeIfPresent(workerId, (id, existing) -> {
+                dropTenantUsage(id);
+                topologyChanged.set(true);
+                return null;
+            });
+        }
+        if (topologyChanged.get()) {
+            fireTopologyChanged();
+        }
+    }
+
+    /** Public capability fields that affect placement and private callback routing, never telemetry or time. */
+    private static boolean sameTopology(WorkerInfo left, WorkerInfo right) {
+        return left.workerId().equals(right.workerId())
+                && left.host().equals(right.host())
+                && left.httpPort() == right.httpPort()
+                && left.transportPort() == right.transportPort()
+                && left.resultServerPort() == right.resultServerPort()
+                && left.healthState() == right.healthState()
+                && left.protocolVersion() == right.protocolVersion()
+                && java.util.Objects.equals(left.rackId(), right.rackId())
+                && left.dataLocality().equals(right.dataLocality())
+                && left.capabilityInventory().equals(right.capabilityInventory())
+                && left.copyTaskTlsPort() == right.copyTaskTlsPort()
+                && left.workerExecutionIdentity().equals(right.workerExecutionIdentity())
+                && java.util.Objects.equals(left.shuffleDeployment(), right.shuffleDeployment())
+                && left.cdcIngestSupported() == right.cdcIngestSupported()
+                && java.util.Objects.equals(left.stagePreparation(), right.stagePreparation());
     }
 
     /**

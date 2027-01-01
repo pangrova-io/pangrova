@@ -22,7 +22,7 @@ final class ReadBlobProcedure {
     private ReadBlobProcedure() {}
 
     static StatementResult execute(TableProcedureCall call, StatementExecutionContext context,
-            CatalogRegistry catalogs, QueryDispatcher dispatcher) {
+            CatalogRegistry catalogs, QueryDispatcher dispatcher,CallProcedureTask.ManagedBlobRead managed) {
         var session = context.session();
         var query = session.queryAuthority().orElseThrow();
         if (!call.isBlobRead() || !query.queryId().equals(context.queryId())
@@ -37,11 +37,13 @@ final class ReadBlobProcedure {
         var table = new SchemaTableName(target.schema(), target.table());
         var connector = SessionContextConverter.toConnectorSession(session, target.catalog(), target.schema());
         try (var operation = query.enterOperation()) {
-            var catalog = catalogs.queryCatalog(target.catalog(), connector);
-            var metadata = catalog.metadata();
             context.stateMachine().bindOriginalInputDefinition(
                     new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope(
                             query.queryId(), session.tenantId(), target));
+            var originalManaged=managed.read(target,version,window,context,connector,dispatcher);
+            if(originalManaged.isPresent())return result(originalManaged.orElseThrow());
+            var catalog = catalogs.queryCatalog(target.catalog(), connector);
+            var metadata = catalog.metadata();
             var handle = metadata.getTableHandle(connector, table);
             var original = metadata.originalRetainedBlobReadSelection(connector, handle, version);
             var selected = original.isPresent() ? original.orElseThrow().selection()
@@ -62,6 +64,11 @@ final class ReadBlobProcedure {
             var page = RetainedBlobReads.readOriginalSelected(port, metadata, connector, target, key, snapshot,
                     window, identity, original.isPresent());
             var joined = window.response(java.util.HexFormat.of().formatHex(snapshot.manifestSha256()), page);
+            return result(joined);
+        }
+    }
+
+    private static StatementResult result(org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.JoinedBlobWindow joined) {
             var result = TypedRow.builder().putRaw("is_null", joined.isNull())
                     .putRaw("size_bytes", joined.sizeBytes().orElse(null))
                     .putString("data_base64", joined.bytes().map(bytes -> java.util.Base64.getEncoder()
@@ -73,6 +80,5 @@ final class ReadBlobProcedure {
                     null, StatementCategory.SHOW, Map.of("is_null", PangrovaType.BOOLEAN,
                             "size_bytes", PangrovaType.BIGINT, "data_base64", PangrovaType.VARCHAR,
                             "manifest_sha256", PangrovaType.VARCHAR));
-        }
     }
 }

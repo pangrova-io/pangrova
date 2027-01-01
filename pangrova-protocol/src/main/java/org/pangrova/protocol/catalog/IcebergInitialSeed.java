@@ -17,6 +17,37 @@ public record IcebergInitialSeed(TableIdentity identity, StorageType provider, C
         String metadataUri, byte[] wire, String sha256) {
     public static final int MAX_BYTES = 4 * 1024 * 1024;
 
+    /** Exact source-issued table-root identity, distinct from the SDK table UUID.
+     * The selected Meta receipt remains with the host; this planning value authorizes no I/O.
+     */
+    @Internal
+    public record RootAllocation(UUID rootId, String qualifiedWarehouse) {
+        private static final long ROOT_NAMESPACE_MASK = 0xffffffffffffff00L;
+        private static final long ROOT_NAMESPACE_PREFIX = 0x50414e4754528000L;
+        private static final long HIGH_SEQUENCE_BYTE_MASK = 0xffL;
+        private static final long HIGH_SEQUENCE_BITS = 3L;
+        private static final int VARIANT_SHIFT = 62;
+        private static final long STANDARD_UUID_VARIANT = 2L;
+        private static final long LOW_SEQUENCE_MASK = 0x3fffffffffffffffL;
+
+        public RootAllocation {
+            Objects.requireNonNull(rootId);
+            Objects.requireNonNull(qualifiedWarehouse);
+            long high = rootId.getMostSignificantBits();
+            long low = rootId.getLeastSignificantBits();
+            if ((high & ROOT_NAMESPACE_MASK) != ROOT_NAMESPACE_PREFIX
+                    || (high & HIGH_SEQUENCE_BYTE_MASK) > HIGH_SEQUENCE_BITS
+                    || (low >>> VARIANT_SHIFT) != STANDARD_UUID_VARIANT
+                    || ((high & HIGH_SEQUENCE_BITS) == 0 && (low & LOW_SEQUENCE_MASK) == 0)
+                    || qualifiedWarehouse.endsWith("/")) {
+                throw new IllegalArgumentException("Invalid original source-issued native table root");
+            }
+            String scheme = qualifiedWarehouse.startsWith("s3://") ? "s3" : "oss";
+            StorageObjectScope.canonical(scheme, qualifiedWarehouse);
+        }
+        public String tableRoot() { return qualifiedWarehouse + "/pg-" + rootId; }
+    }
+
     public IcebergInitialSeed {
         Objects.requireNonNull(identity);
         Objects.requireNonNull(scope);

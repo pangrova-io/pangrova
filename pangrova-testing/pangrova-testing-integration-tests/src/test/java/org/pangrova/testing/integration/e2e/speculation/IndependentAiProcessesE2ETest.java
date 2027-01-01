@@ -4,12 +4,9 @@ import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Tag;
 import org.pangrova.common.client.enums.ResultProtocol;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskState;
-import org.pangrova.security.api.enums.Privilege;
-import org.pangrova.security.api.policy.PrivilegeGrant;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.testing.integration.e2e.ai.SharedAiProvider;
@@ -31,12 +28,14 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
 
     @Test
     void bothNativeWorkersInvokeTheRealModelBeforeAndAfterWorkerRestart() throws Exception {
-        try (var provider = new SharedAiProvider()) {
+        try (var provider = new SharedAiProvider(); var storage = IndependentStageStorage.retainedMedia()) {
             var deployment = provider.prepare();
             try (var processes = new IndependentLocalProcesses(deployment)) {
                 try {
+                    processes.configureStageStorage(storage);
+                    processes.enableOrdinaryWriteReceipts();
                     processes.startCoordinatorAndFirstWorker();
-                    processes.createSourceCatalog();
+                    declareManagedModelSource(processes, storage);
                     String table = "spec_catalog.default.ai_process_"
                             + UUID.randomUUID().toString().replace("-", "");
                     processes.command("CREATE TABLE " + table + " (id BIGINT, prompt VARCHAR)",
@@ -48,19 +47,15 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
                     requireUsageDenied(processes, provider, table);
                     // The provider deployment permits inference. The SQL principal must independently
                     // acquire usage on this model, without embedding registration or management rights.
-                    var grants = new JdbcGrantStore(processes.metadataDataSource());
-                    String role = "spec_process_operator";
-                    grants.addGrant(PrivilegeGrant.of(role, Privilege.USAGE_MODEL, "MODEL",
-                            SharedAiProvider.LOGICAL_MODEL, null, null, null));
-                    var models = grants.listGrantsForRoles(Set.of(role)).stream()
-                            .filter(grant -> "MODEL".equals(grant.objectType())).toList();
-                    assertThat(models).singleElement().satisfies(grant -> {
-                        assertThat(grant.privilege()).isEqualTo(Privilege.USAGE_MODEL);
-                        assertThat(grant.catalog()).isEqualTo(SharedAiProvider.LOGICAL_MODEL);
-                        assertThat(grant.withGrantOption()).isFalse();
-                    });
+                    String model = "\"" + SharedAiProvider.LOGICAL_MODEL + "\"";
+                    String grant = "USAGE_MODEL ON MODEL " + model;
+                    assertThat(processes.modelGrants()).isEmpty();
+                    processes.stagePrivilege("GRANT " + grant + " TO ROLE spec_process_operator");
+                    assertThat(processes.modelGrants()).containsExactly(new ProcessMetaAuthority.ModelGrant(
+                            SharedAiProvider.LOGICAL_MODEL, "USAGE_MODEL", false));
                     verifySingleWorkerModelCalls(processes, provider, table, "local-worker-1");
                     processes.startSecondWorker();
+                    processes.enrollOrdinaryWorkers();
                     assertThat(Set.of(processes.coordinatorPid(), processes.pid("local-worker-1"),
                             processes.pid("local-worker-2"), ProcessHandle.current().pid())).hasSize(4);
                     verifyArithmetic(processes, table);
@@ -71,7 +66,8 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
                             verifySingleWorkerModelCalls(processes, provider, table, "local-worker-2"));
                     assertThat(processes.pid("local-worker-1")).isNotEqualTo(previous);
                     executeAndVerify(processes, provider, table);
-                    assertThat(grants.revokeGrant(models.get(0).id())).isTrue();
+                    processes.stagePrivilege("REVOKE " + grant + " FROM ROLE spec_process_operator CASCADE");
+                    assertThat(processes.modelGrants()).isEmpty();
                     requireUsageDenied(processes, provider, table);
                     Awaitility.await("AI task owners released their tenant reservation")
                             .atMost(Duration.ofSeconds(60))
@@ -88,16 +84,17 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
 
     @Test
     void generatedBatchesAreReusedAcrossSnapshotsOnIndependentWorkers() throws Exception {
-        try (var provider = new SharedAiProvider();
+        try (var provider = new SharedAiProvider(); var storage = IndependentStageStorage.retainedMedia();
                 var processes = IndependentLocalProcesses.indexed(provider.prepare())) {
             try {
-                startGeneratedTables(processes, provider);
+                startGeneratedTables(processes, provider, storage);
                 String table = createGeneratedTable(processes);
                 String qualified = "spec_catalog.default." + table;
                 long before = provider.requestCount("/v1/embeddings");
                 var first = appendAndAwaitPublication(processes, table, 1);
                 assertThat(first.workerIncarnations()).hasSize(1);
                 processes.startSecondWorker();
+                processes.enrollOrdinaryWorkers();
                 long firstPid = processes.pid("local-worker-1");
                 assertThat(Set.of(firstPid, processes.pid("local-worker-2"), processes.coordinatorPid(),
                         ProcessHandle.current().pid())).hasSize(4);
@@ -127,17 +124,29 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
         }
     }
 
-    static void startGeneratedTables(IndependentLocalProcesses processes, SharedAiProvider provider)
+    static void startGeneratedTables(IndependentLocalProcesses processes, SharedAiProvider provider, IndependentStageStorage storage)
             throws Exception {
+        processes.configureStageStorage(storage);
+        processes.enableOrdinaryWriteReceipts();
         processes.configureLocalMaterializedArtifactRoot();
-        startGeneratedTablesWithConfiguredArtifactRoot(processes, provider);
+        startGeneratedTablesWithConfiguredArtifactRoot(processes, provider, storage);
     }
 
     static void startGeneratedTablesWithConfiguredArtifactRoot(
-            IndependentLocalProcesses processes, SharedAiProvider provider) throws Exception {
+            IndependentLocalProcesses processes, SharedAiProvider provider, IndependentStageStorage storage) throws Exception {
+        startGeneratedModel(processes, provider);
+        declareManagedModelSource(processes, storage);
+    }
+
+    private static void declareManagedModelSource(IndependentLocalProcesses processes, IndependentStageStorage storage)
+            throws Exception {
+        ManagedDatasetCatalogFixture.declare(processes, storage, "spec_catalog", storage.sourceBucket(), "warehouse");
+        processes.enrollManagedDatasetSource(storage, "spec_catalog");
+    }
+
+    static void startGeneratedModel(IndependentLocalProcesses processes, SharedAiProvider provider) throws Exception {
         processes.allowModel(SharedAiProvider.EMBEDDING_LOGICAL_MODEL);
         processes.startCoordinatorAndFirstWorker();
-        processes.createSourceCatalog();
         var created = processes.query("CREATE EMBEDDING MODEL \"" + SharedAiProvider.EMBEDDING_LOGICAL_MODEL
                 + "\" (provider = 'openai-compatible', endpoint = '" + provider.endpoint("/v1/embeddings")
                 + "', dimension = " + SharedAiProvider.EMBEDDING_DIMENSION + ", authentication = 'none', "
@@ -160,12 +169,12 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
 
     @Test
     void tenantCeilingEvictsColdGeneratedValuesWhileWorkerHasFreeSpace() throws Exception {
-        try (var provider = new SharedAiProvider();
+        try (var provider = new SharedAiProvider(); var storage = IndependentStageStorage.retainedMedia();
                 var processes = IndependentLocalProcesses.indexed(provider.prepare())) {
             try {
                 long ceiling = 2048;
                 processes.limitTenantArtifactBytes(ceiling);
-                startGeneratedTables(processes, provider);
+                startGeneratedTables(processes, provider, storage);
                 var first = createGeneratedTable(processes);
                 var second = createGeneratedTable(processes);
                 var firstReceipt = appendAndAwaitPublication(processes, first, 1);
@@ -224,14 +233,12 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
 
     private static GeneratedSqlPublicationAssertions.PublicationReceipt appendAndAwaitPublication(
             IndependentLocalProcesses processes, String table, int id) throws Exception {
-        processes.command("INSERT INTO spec_catalog.default." + table + " (id, content) VALUES ("
+        var append = processes.command("INSERT INTO spec_catalog.default." + table + " (id, content) VALUES ("
                 + id + ", 'generated document " + id + "')", ResultProtocol.GRPC_TLS);
-        Awaitility.await("committed generated snapshot " + id).atMost(Duration.ofMinutes(2))
-                .pollInterval(Duration.ofMillis(250)).untilAsserted(() ->
-                        GeneratedSqlPublicationAssertions.requireColumnPublished(processes.metadataDataSource(),
-                                "spec_catalog", table, "embedding", id));
-        var receipt = GeneratedSqlPublicationAssertions.requireColumnPublished(processes.metadataDataSource(),
-                "spec_catalog", table, "embedding", id);
+        var receipt = Awaitility.await("original INSERT " + append.queryId()).atMost(Duration.ofMinutes(2))
+                .pollInterval(Duration.ofMillis(250)).ignoreException(AssertionError.class).until(() ->
+                        IndependentGeneratedAppend.observe(processes, append.queryId(), "spec_catalog", "default",
+                                table, "embedding", id).receipt(), java.util.Objects::nonNull);
         org.slf4j.LoggerFactory.getLogger(IndependentAiProcessesE2ETest.class)
                 .info("event=verified_generated_publication rows={} receipt={}", id, receipt);
         return receipt;

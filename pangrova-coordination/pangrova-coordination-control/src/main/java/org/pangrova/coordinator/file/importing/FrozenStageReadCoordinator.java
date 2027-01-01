@@ -3,6 +3,7 @@ package org.pangrova.coordinator.file.importing;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
+import org.pangrova.persistence.file.api.importing.StageFrozenReads;
 import org.pangrova.protocol.stage.FrozenStageReadAssignment;
 import org.pangrova.protocol.stage.FrozenStageReadCommand;
 import org.pangrova.query.api.journal.TaskStateEvent;
@@ -20,11 +21,11 @@ public final class FrozenStageReadCoordinator {
         FrozenStageReadCommand.Observation read(TaskStateEvent issued, FrozenStageReadAssignment assignment);
     }
 
-    private final StageImportStore imports;
+    private final StageFrozenReads imports;
     private final Transport transport;
 
     /** Binds the fenced store and the existing private physical transport. */
-    public FrozenStageReadCoordinator(StageImportStore imports, Transport transport) {
+    public FrozenStageReadCoordinator(StageFrozenReads imports, Transport transport) {
         this.imports = Objects.requireNonNull(imports);
         this.transport = Objects.requireNonNull(transport);
     }

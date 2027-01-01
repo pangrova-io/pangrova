@@ -7,6 +7,7 @@ import org.pangrova.security.api.audit.AuditEventQuery;
 import org.pangrova.security.api.audit.AuditEventWriter;
 
 import java.util.List;
+import java.util.stream.Collector;
 
 /**
  * An {@link AuditEventWriter} whose persisted events can be read back.
@@ -31,4 +32,12 @@ public interface QueryableAuditEventWriter extends AuditEventWriter {
      * @return matching events, newest first, bounded by {@link AuditEventQuery#limit()}
      */
     List<AuditEvent> query(AuditEventQuery query);
+
+    /**
+     * Reduce one ordered query. Keep the accumulator private until all pages have been
+     * verified. A failed read must not expose a partial result through the collector.
+     */
+    default <A, R> R collect(AuditEventQuery query, Collector<AuditEvent, A, R> collector) {
+        return query(query).stream().collect(collector);
+    }
 }

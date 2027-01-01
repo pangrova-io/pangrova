@@ -31,11 +31,11 @@ class MaterializedDatasetQualificationHandoffTest {
         MaterializedDatasetQualificationMain.write(request, input);
         assertThat(JsonMapperFactory.shared().readValue(request.toFile(),
                 MaterializedDatasetQualificationMain.Input.class)).isEqualTo(input);
-        var publication = new MaterializedDatasetQualificationMain.Publication("b".repeat(64), 4);
+        var publication = new MaterializedDatasetQualificationMain.MixedPublication("b".repeat(64), 4, "job", "generation");
         Path receipt = directory.resolve("published.json");
         MaterializedDatasetQualificationMain.write(receipt, publication);
         assertThat(JsonMapperFactory.shared().readValue(receipt.toFile(),
-                MaterializedDatasetQualificationMain.Publication.class)).isEqualTo(publication);
+                MaterializedDatasetQualificationMain.MixedPublication.class)).isEqualTo(publication);
     }
 
     @Test

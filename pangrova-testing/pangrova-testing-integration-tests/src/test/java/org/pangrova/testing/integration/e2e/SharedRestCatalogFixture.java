@@ -16,7 +16,7 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.UUID;
 
-/** Real REST service retained alongside the shared PostgreSQL authority for the JVM lifetime. */
+/** Real REST service retained alongside the external Iceberg catalog database for the JVM lifetime. */
 public final class SharedRestCatalogFixture extends ContainerTestBase {
     private static GenericContainer<?> server;
     private static URI endpoint;
@@ -38,7 +38,7 @@ public final class SharedRestCatalogFixture extends ContainerTestBase {
             if (Files.getFileStore(warehouse).supportsFileAttributeView("posix")) {
                 Files.setPosixFilePermissions(warehouse, PosixFilePermissions.fromString("rwxrwxrwx"));
             }
-            var postgres = SharedTestContainers.POSTGRES;
+            var postgres = SharedTestContainers.externalCatalog();
             String schema = "rest_fixture_" + UUID.randomUUID().toString().replace("-", "");
             try (var connection = DriverManager.getConnection(
                     postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());

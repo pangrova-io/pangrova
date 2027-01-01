@@ -31,6 +31,9 @@ public interface ConnectorMetadataScope extends ConnectorQueryAuthority {
     /** Retains the winning catalog lease once, regardless of which query path resolves it first. */
     ConnectorMetadataLease acquireMetadata(String resolvedCatalog, Supplier<ConnectorMetadataLease> lookup);
 
+    /** Observe an already begun lease under the caller's live operation, without creating or replacing one. */
+    default Optional<ConnectorMetadataLease> begunMetadata(String resolvedCatalog) { return Optional.empty(); }
+
     /** Only the actual trusted original input Query may select its private version-zero definition. */
     default Optional<OriginalInputDefinitionScope> originalInputDefinition() { return Optional.empty(); }
 

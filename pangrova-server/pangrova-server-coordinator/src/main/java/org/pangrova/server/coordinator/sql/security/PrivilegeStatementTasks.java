@@ -26,14 +26,16 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /** SQL boundary only: resolves names and delegates current authorization and atomicity to the injected port. */
 public final class PrivilegeStatementTasks {
-    private final Optional<PrivilegeMutationRepository> repository;
+    private final Optional<Function<StatementExecutionContext, PrivilegeMutationRepository>> repository;
 
     /** Empty means explicitly unavailable, never an unsecured or in-memory fallback. */
-    public PrivilegeStatementTasks(Optional<PrivilegeMutationRepository> repository) {
+    public PrivilegeStatementTasks(
+            Optional<Function<StatementExecutionContext, PrivilegeMutationRepository>> repository) {
         this.repository = Objects.requireNonNull(repository, "repository");
     }
 
@@ -49,7 +51,8 @@ public final class PrivilegeStatementTasks {
         if (session == null || session.userIdentity() == null || repository.isEmpty()) {
             throw new AuthorizationDeniedException("Authenticated privilege receipt reader is required");
         }
-        var receipt = repository.orElseThrow().findReceipt(session.userIdentity(), statement.requestId());
+        var receipt = repository.orElseThrow().apply(context).findReceipt(
+                session.userIdentity(), statement.requestId());
         var row = TypedRow.builder().putString("request_id", statement.requestId().toString())
                 .putString("status", receipt.isPresent() ? "CONFIRMED" : "UNCONFIRMED");
         if (receipt.isPresent()) {
@@ -81,7 +84,7 @@ public final class PrivilegeStatementTasks {
         QuerySession session = context.session();
         if (session == null || session.userIdentity() == null || repository.isEmpty()) {
             throw new AuthorizationDeniedException(
-                    "SQL privileges require authenticated security and PostgreSQL authority");
+                    "SQL privileges require authenticated security and privilege authority");
         }
         if (session.internalMaterializationExecution()) {
             throw new AuthorizationDeniedException("Internal materialization cannot administer privileges");
@@ -91,7 +94,7 @@ public final class PrivilegeStatementTasks {
         var mutation = new PrivilegeMutation(UUID.fromString(context.queryId()), operation, privileges,
                 scope(kind, target, session), Set.copyOf(recipients), option,
                 cascade ? RevokeBehavior.CASCADE : RevokeBehavior.RESTRICT);
-        var receipt = repository.orElseThrow().apply(session.userIdentity(), mutation);
+        var receipt = repository.orElseThrow().apply(context).apply(session.userIdentity(), mutation);
         var row = TypedRow.builder().putString("request_id", receipt.requestId().toString())
                 .putLong("authorization_revision", receipt.authorizationRevision())
                 .putInt("changed_grants", receipt.changedGrants())

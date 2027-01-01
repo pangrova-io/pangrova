@@ -1,0 +1,312 @@
+{
+  "original_design_sha256": "2aefac4aa51aa1301a719cee5dbb971211892e39de1fa05f073004a797582828",
+  "rows": [
+    {
+      "id": "A01",
+      "capability": "单机和3/5 voter共识、成员扩缩",
+      "owner": "Meta raft/store/admin",
+      "minimum_acceptance": "真实不同进程、重启、无多数派拒绝、learner追平/正式成员切换",
+      "phase": "R0/R3",
+      "native_partial_tests": [
+        "replica::read::tests::actual_three_replica_readindex_same_state_and_partition",
+        "qualification::cluster::actual_signed_three_root_voters_ready_restart_before_release"
+      ]
+    },
+    {
+      "id": "A02",
+      "capability": "耐久日志、原子状态Apply、snapshot",
+      "owner": "Meta store",
+      "minimum_acceptance": "本地磁盘和真实故障注入；OpenRaft store tests+独立历史一致性，lastApplied与原回执原子",
+      "phase": "R3",
+      "native_partial_tests": [
+        "group::tests::sync_atomic_cas_snapshot_and_failed_prefix",
+        "group::tests::corrupt_or_missing_initial_wal_rejects_reopen_after_process_crash",
+        "log_store::tests::suite::concrete::actual_unmodified_official_openraft_storage_suite",
+        "log_store::tests::suite::fixture::actual_explicit_fixture_openraft_storage_suite_all_47",
+        "log_store::tests::suite::generic_contract::actual_direct_generic_openraft_storage_contract_27"
+      ]
+    },
+    {
+      "id": "A03",
+      "capability": "线性读/CAS/事务/有界幂等",
+      "owner": "Meta domain transaction",
+      "minimum_acceptance": "compare+mutate多键原子，冲突/超时/重复请求，PG原语义oracle",
+      "phase": "R1/R3/R4",
+      "native_partial_tests": [
+        "replica::execution::tests::actual_root_and_ordinary_global_tokens_and_authenticated_bulk_renewal",
+        "replica::snapshot::tests::unobserved_committed_receipt_reopens_and_exact_replay_does_not_extend"
+      ]
+    },
+    {
+      "id": "A04",
+      "capability": "身份/租户/角色/权限、catalog policy",
+      "owner": "Meta Auth",
+      "minimum_acceptance": "原合法/反例权限、rev/fence/授权窗口，独立管理面、TLS；不迁移业务历史",
+      "phase": "R1/R4",
+      "native_partial_tests": [
+        "replica::archive::tests::scope::actual_colocated_root_admin_issue_grant_and_revoke_prior_authority",
+        "replica::worker::tests::watch::actual_root_revocation_fences_worker_transport_without_retiring_lease"
+      ]
+    },
+    {
+      "id": "A05",
+      "capability": "目录/namespace/表/FILE/Dataset逻辑ID",
+      "owner": "Meta Catalog+原connector",
+      "minimum_acceptance": "唯一binding，create/rename/drop/ACL/ref，迁移前后identity相同",
+      "phase": "R4/R6/R7",
+      "native_partial_tests": [
+        "root::actor::tests::root_actor_change_scope_digest_and_receipt_are_single_contract"
+      ]
+    },
+    {
+      "id": "A06",
+      "capability": "Worker/Coord注册、实例代际、Ready",
+      "owner": "Registry/限定client",
+      "minimum_acceptance": "2+Coord可见相同Worker，正常注册重启/脱离/重复/角色限制",
+      "phase": "R4/R5",
+      "native_partial_tests": [
+        "replica::worker::tests::actual_worker_lifecycle_common_receipt_conflicts_snapshot_reopen"
+      ]
+    },
+    {
+      "id": "A07",
+      "capability": "heartbeat轻量lease、soft metrics分离",
+      "owner": "Meta Lease+调度/遥测",
+      "minimum_acceptance": "true持久续租、指标不增log历史，批量/慢watch/峰值演练，过期≠drain",
+      "phase": "R4/R5/R11",
+      "native_partial_tests": [
+        "replica::worker::tests::actual_worker_shared_receipt_full_preserves_current_lease_across_reopen"
+      ]
+    },
+    {
+      "id": "A08",
+      "capability": "revision List+Watch/compaction",
+      "owner": "Meta Watch/client cache",
+      "minimum_acceptance": "同revision分页、断续和压缩后重建，无漏拓扑/原授权仍以权威查验",
+      "phase": "R4",
+      "native_partial_tests": [
+        "replica::worker::tests::watch::actual_watch_complete_list_dense_pages_and_compaction_resync",
+        "replica::worker::tests::watch::actual_watch_replay_and_receipt_full_only_advance_applied_progress"
+      ]
+    },
+    {
+      "id": "A09",
+      "capability": "Active-Active入口与会话路由",
+      "owner": "Coordinator ingress/session",
+      "minimum_acceptance": "2+真实Coordinator同时查询，任一退出仍可接新请求，ticket/fetch/cancel正确owner",
+      "phase": "R5",
+      "native_partial_tests": []
+    },
+    {
+      "id": "A10",
+      "capability": "每query/job owner、租约与接管",
+      "owner": "Scoped Owner/ExecutionAnchor",
+      "minimum_acceptance": "原执行scope有且只有一个有效fence；原可恢复阶段接续，不可恢复明确失败",
+      "phase": "R5",
+      "native_partial_tests": [
+        "replica::execution::tests::actual_root_and_ordinary_global_tokens_and_authenticated_bulk_renewal"
+      ]
+    },
+    {
+      "id": "A11",
+      "capability": "全局/租户聚合配额及本地资源准入",
+      "owner": "Meta Admission/C/W runtime",
+      "minimum_acceptance": "2+Coord同时申请，聚合bound、背压、未drain不归还，精确资源与测试证据",
+      "phase": "R5/R7",
+      "native_partial_tests": []
+    },
+    {
+      "id": "A12",
+      "capability": "Worker实际task调度、窗口与自适应",
+      "owner": "Coordinator/Worker",
+      "minimum_acceptance": "原计划和有界roster、纯计算重试，未派发重规划，实际多Worker执行",
+      "phase": "R5/R7",
+      "native_partial_tests": []
+    },
+    {
+      "id": "A13",
+      "capability": "Shuffle/Spill/Flight result spooling",
+      "owner": "Worker/data plane",
+      "minimum_acceptance": "物理分片、原版receipt、exact result/取消/失败恢复；payload不进入Meta",
+      "phase": "R7",
+      "native_partial_tests": []
+    },
+    {
+      "id": "A14",
+      "capability": "Iceberg原Catalog/SDK写读及版本",
+      "owner": "Iceberg Connector",
+      "minimum_acceptance": "同一原native pointer、schema evolution、历史、并发提交+失效/恢复真SDK",
+      "phase": "R6",
+      "native_partial_tests": []
+    },
+    {
+      "id": "A15",
+      "capability": "Paimon原Catalog/原子提交",
+      "owner": "Paimon Connector",
+      "minimum_acceptance": "实际native snapshot、bucket/changelog/compaction、历史、多writer实测",
+      "phase": "R6",
+      "native_partial_tests": []
+    },
+    {
+      "id": "A16",
+      "capability": "Lance Namespace/manifest/index原生接入",
+      "owner": "Lance Connector / Native",
+      "minimum_acceptance": "Directory及已资格REST模式，真实manifest/版本/ANN、历史保留、冲突",
+      "phase": "R6",
+      "native_partial_tests": []
+    },
+    {
+      "id": "A17",
+      "capability": "外部原生提交 UNKNOWN/对账",
+      "owner": "Connector+Operation owner",
+      "minimum_acceptance": "PREPARE/原commit/回执/再查，真实ACK失踪不盲重试，不伪造跨store ACID",
+      "phase": "R6/R7",
+      "native_partial_tests": [
+        "replica::archive::tests::actual_archive_higher_fence_rebind_holds_unknown_until_exact_ack",
+        "replica::root::recovery::tests::actual_root_backup_selected_original_role_grants_and_one_shot_stage"
+      ]
+    },
+    {
+      "id": "A18",
+      "capability": "多格式复合root/版本保留与发布",
+      "owner": "Domain root/原source owners",
+      "minimum_acceptance": "只更新稳定当前root，跨源准确version+hash+权限；历史读取验证，固定资产多发布不膨胀",
+      "phase": "R7",
+      "native_partial_tests": [
+        "replica::root::recovery::tests::actual_root_backup_three_physical_voters_and_exact_log_prefix"
+      ]
+    },
+    {
+      "id": "A19",
+      "capability": "FILE/Stage/Blob/media/multipart/派生",
+      "owner": "原Worker+文件存储+root",
+      "minimum_acceptance": "完整原授权、range、multipart deadline、回执/roster/历史/撤回与清理贯通",
+      "phase": "R7",
+      "native_partial_tests": []
+    },
+    {
+      "id": "A20",
+      "capability": "Dataset/Tensor/时空/向量读写检索",
+      "owner": "Native data plane + Connector + SDK",
+      "minimum_acceptance": "原SQL/Flight/REST/SDK，类型、精确源、索引、原时间版本，全链回归，不移除现有功能",
+      "phase": "R7",
+      "native_partial_tests": []
+    },
+    {
+      "id": "A21",
+      "capability": "Native索引/生成/compaction/CDC",
+      "owner": "原格式+scoped job",
+      "minimum_acceptance": "实际原版本更新、CDC offset、一个active commit根，历史映射归数据面",
+      "phase": "R7",
+      "native_partial_tests": []
+    },
+    {
+      "id": "A22",
+      "capability": "Retention/取消/GC/物理drain",
+      "owner": "原格式/worker/original custody",
+      "minimum_acceptance": "当前hold/unknown不删除，真实取消退出；过期/历史快照不同语义，alias fail-closed",
+      "phase": "R7",
+      "native_partial_tests": [
+        "replica::root::recovery::tests::actual_invalidated_recovery_floor_reopens_prior_purged_prefix_without_new_purge",
+        "log_store::retention::qualification::actual_released_root_log_ceiling_and_legacy_overcap_reopen"
+      ]
+    },
+    {
+      "id": "A23",
+      "capability": "保留原receipt、业务审计归档",
+      "owner": "Meta小root+immutable archive",
+      "minimum_acceptance": "idem回放与政策保留明确，真实归档失败会背压，长期历史不再膨胀",
+      "phase": "R2/R7",
+      "native_partial_tests": [
+        "replica::archive::tests::actual_archive_control_root_cas_and_hot_miss_fail_closed",
+        "replica::archive::tests::actual_archive_higher_fence_rebind_holds_unknown_until_exact_ack"
+      ]
+    },
+    {
+      "id": "A24",
+      "capability": "外部可选App与AI生态",
+      "owner": "Python/Ray/Daft/Torch adapters",
+      "minimum_acceptance": "无强制依赖，固定官方客户端真实受控输入、checkpoint和权限合同不变，既有生态回归",
+      "phase": "R7/R8",
+      "native_partial_tests": []
+    },
+    {
+      "id": "A25",
+      "capability": "JuiceFS/Alluxio/本地缓存",
+      "owner": "Filesystem/storage layer",
+      "minimum_acceptance": "仅原版本证明有效的副本、路径和缓存生命周期；真实部署另有验收，不绕云IAM或原对象存储",
+      "phase": "R7/R8",
+      "native_partial_tests": []
+    },
+    {
+      "id": "A26",
+      "capability": "业务过程与历史数据剥离",
+      "owner": "上层普通湖表/应用",
+      "minimum_acceptance": "业务独立可选，不写通用Meta；保留基座实际数据管理能力；断开业务依赖仍能SQL/FILE/ANN",
+      "phase": "R2/R8",
+      "native_partial_tests": []
+    },
+    {
+      "id": "A27",
+      "capability": "typed协议/Java client/Native接口边界",
+      "owner": "protocol/API / Rust server",
+      "minimum_acceptance": "固定schema兼容、原错误映射/超时/stream限制、跨语言真实验证；Worker Registry scoped",
+      "phase": "R1/R4/R8",
+      "native_partial_tests": [
+        "peer::tests::actual_peer_frame_bound_identity_and_original_response_variants",
+        "registry::worker::transport::tests::original_generated_server_rejects_large_ordinary_before_handler"
+      ]
+    },
+    {
+      "id": "A28",
+      "capability": "Standalone/裸机/Compose/Helm/发布",
+      "owner": "deployment tooling",
+      "minimum_acceptance": "同一权威默认无PG/ZK/外部etcd，真正单机与3节点、持久卷、升级、安全配置",
+      "phase": "R8",
+      "native_partial_tests": [
+        "qualification::cluster::actual_signed_three_root_voters_ready_restart_before_release",
+        "config::tests::actual_host_config_validates_group_roster_limits_without_creating_storage"
+      ]
+    },
+    {
+      "id": "A29",
+      "capability": "审计、指标、故障诊断/可观察性",
+      "owner": "OTel/日志/外部历史",
+      "minimum_acceptance": "log/metrics不强制入Meta；查询/owner/route/raft/retention关键指标完整，配额与告警",
+      "phase": "R8/R11",
+      "native_partial_tests": [
+        "replica::worker::tests::watch::actual_watch_complete_list_dense_pages_and_compaction_resync"
+      ]
+    },
+    {
+      "id": "A30",
+      "capability": "import/export、一次切换与退出旧实现",
+      "owner": "offline migration + admin",
+      "minimum_acceptance": "原PG数据和native roots精确核对，单一epoch、未决操作不丢、旧写入停止，无生产双后端",
+      "phase": "R9/R10",
+      "native_partial_tests": []
+    },
+    {
+      "id": "A31",
+      "capability": "高级备份/灾备/升级/兼容",
+      "owner": "Meta admin + deploy",
+      "minimum_acceptance": "备份恢复完整、rollback策略有边界、新epoch、角色证书、实际恢复RPO/RTO；旧reader受控",
+      "phase": "R10/R11",
+      "native_partial_tests": [
+        "replica::root::recovery::tests::actual_prior_floor_cold_restart_near_expiry_preserves_original_horizon",
+        "log_store::tests::suite::concrete::actual_streamed_snapshot_exact_bytes_and_original_local_selection"
+      ]
+    },
+    {
+      "id": "A32",
+      "capability": "容量、性能、稳定性、测试门禁",
+      "owner": "真实集群与独立oracle",
+      "minimum_acceptance": "固定资产扩至亿样本/十万版本、多个Worker压力、multi-AZ/故障与真实存储组合；不减覆盖",
+      "phase": "R11",
+      "native_partial_tests": [
+        "log_store::retention::tests::exact_hard_cap_and_reserved_half",
+        "transport::listener::tests::actual_socket_capacity_before_tls_decode"
+      ]
+    }
+  ]
+}

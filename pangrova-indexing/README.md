@@ -66,37 +66,21 @@ creation and published-file readability are verified independently; Native BTree
 pruning remains unwired. See the current `CompositeIndexKey` implementation and
 tests for details.
 
-Persistence has moved out of Indexing Core into two real artifacts:
+## Index metadata and build ownership
 
-- `pangrova-metastore-indexing-api`: existing storage ports, mappings,
-  generation manifests, publication requests, and event values.
-- `pangrova-metastore-indexing-postgresql`: existing descriptor, state,
-  mapping, publication, queue, statistics, and GC SQL.
+The `pangrova-metastore-indexing-api` module defines build claims, file
+mappings, generation manifests, publication requests and events. The
+Coordinator resolves the authorized table and submits typed requests to
+MetaServer. A declaration records the selected source and build generation.
+Only the published generation bound to the current declaration can be ready.
 
-Server explicitly passes the JDBC API's `CurrentTableAuthorization`, and the
-PostgreSQL publication transaction invokes the current authority check in place;
-participants cannot commit, roll back, or close the caller's connection. Providers
-no longer depend on production classes from Metadata Core or Indexing Core.
-Initialization still belongs exclusively to Schema Migrations, and no Memory
-backend was added. The existing wide ports and optional default methods remain as
-follow-up P5 work; this isolation does not claim that capability port subdivision
-is complete. See the current persistence artifact implementation and tests for
-details.
+Each submission has its own attempt ID. A replacement cannot clear a previous
+attempt's cancellation or inherit its claim. A failed release must remain
+visible even if the build was cancelled or the generation changed. File
+positions remain consecutive across batch flushes within the same attempt.
 
-PostgreSQL batch selection uses fixed `ANY (?)`/`jsonb_exists_any` SQL and JDBC
-text arrays. `JdbcTextSelection` is a backend-private resource owner that releases
-resources for the current operation in the order ResultSet, Statement, Array,
-Connection; the DataSource still belongs to the assembly layer. The
-generation/snapshot, pre-publication invisibility, and 1,000-path batch boundary
-remain unchanged. Implementation and failure validation are covered by the current
-PostgreSQL Provider tests.
-
-Cancellation intent for a Scalar build belongs to each individual submission, and
-CANCELLED cannot authorize a generation publication. A new submission does not
-clear the cancellation state of an older request; cancellation is checked before
-reads, row iteration, encoding, and new file writes. In-flight calls still exit
-through cooperative cancellation, and PostgreSQL isolates late mapping writes
-using the current claim and generation. Recovery from a crash after an object
-write succeeds but before the mapping commits remains to be verified. The
-cancellation boundary is described by the current submission and evaluation
-implementations.
+The managed Iceberg scalar publication command accepts local mappings.
+Remote artifact versions require an exact custody receipt. End-to-end
+publication from the SQL build path and recovery after an interrupted upload
+still need qualification. See [Indexing architecture](../docs/architecture/indexing.md)
+for the authority checks and lifecycle requirements.

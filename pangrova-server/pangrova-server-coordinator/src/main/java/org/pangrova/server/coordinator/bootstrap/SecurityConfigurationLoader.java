@@ -58,7 +58,7 @@ final class SecurityConfigurationLoader {
                 .filter(key -> key.equals("security.grants") || key.startsWith("security.grants."))
                 .findFirst().ifPresent(key -> {
                     throw invalid("Unsupported security configuration: " + key
-                            + "; provision roles and grants in the authoritative PostgreSQL store");
+                            + "; provision roles and grants through MetaServer");
                 });
     }
 

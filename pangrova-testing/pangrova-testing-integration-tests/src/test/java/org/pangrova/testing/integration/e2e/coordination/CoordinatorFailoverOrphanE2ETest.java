@@ -2,35 +2,23 @@ package org.pangrova.testing.integration.e2e.coordination;
 
 import org.pangrova.coordinator.coordination.LeaseBackedLeaderElection;
 import org.pangrova.types.value.TypedRow;
-import org.pangrova.persistence.coordination.api.lease.DistributedLease;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
-import org.pangrova.testing.integration.e2e.fixture.TestLeaseNamespace;
-import org.pangrova.testing.integration.e2e.fixture.schema.MetadataSchemaInitializer;
+import org.pangrova.server.coordinator.bootstrap.MetaElectionFixture;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
-import javax.sql.DataSource;
-import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.sql.Statement;
+import java.time.Duration;
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/**
- * E2E test for coordinator failover and orphaned query reclamation.
- *
- * <p>Validates that when a coordinator dies mid-query, the new coordinator
- * detects orphaned queries and either completes or fails them with an
- * explicit error. No query should be silently lost.
- *
- * <p>Covers: T-0.9.1 orphaned queries table + reclaim logic,
- * T-0.9.2 transferOwnership writes to orphaned_queries.
- */
+/** Recover yielded execution owners through a different signed Coordinator, then retire exactly once. */
 @DisplayName("Coordinator Failover Orphan Query E2E")
 class CoordinatorFailoverOrphanE2ETest extends SqlE2ETestBase {
 
@@ -38,7 +26,10 @@ class CoordinatorFailoverOrphanE2ETest extends SqlE2ETestBase {
     private static final String SCHEMA = "default";
     private static final long LEASE_MS = 5000;
 
-    private DataSource dataSource;
+    private static final String ORIGINAL = "coordinator-1";
+    private static final String SUCCESSOR = "coordinator-2";
+    private static final Duration LEASE = Duration.ofSeconds(30);
+    private MetaElectionFixture election;
     private FencedLeaderElectionTestDriver backend;
 
     @Override
@@ -49,74 +40,68 @@ class CoordinatorFailoverOrphanE2ETest extends SqlE2ETestBase {
 
     @BeforeEach
     void initInfrastructure() throws Exception {
-        dataSource = MetadataSchemaInitializer.createDataSource(
-                mysqlJdbcUrl(), mysqlUsername(), mysqlPassword());
-        ensureOrphanedQueriesTable(dataSource);
-        MetadataSchemaInitializer.createSchema(dataSource);
-        truncateTable(dataSource, "orphaned_queries");
-        DistributedLease lease = new TestLeaseNamespace().jdbc(dataSource);
-        backend = new FencedLeaderElectionTestDriver(
-                new LeaseBackedLeaderElection(lease));
+        election = new MetaElectionFixture(tempDir);
+        backend = new FencedLeaderElectionTestDriver(new LeaseBackedLeaderElection(election));
     }
 
     @AfterEach
-    void cleanup() {
-        if (backend != null) {
-            backend.release("coordinator-1");
-            backend.release("coordinator-2");
+    void cleanup() throws Exception {
+        try (var authority = election) {
+            backend.release(ORIGINAL);
+            backend.release(SUCCESSOR);
         }
     }
 
-    @Test
-    @DisplayName("Orphaned query is recorded when coordinator shuts down")
-    void orphanedQuery_recordedOnShutdown() throws Exception {
-        backend.tryAcquire("coordinator-1", LEASE_MS);
+    private Map<String, ExecutionAnchor> relinquish(String... ids) {
+        assertThat(backend.tryAcquire(ORIGINAL, LEASE_MS)).isTrue();
+        var previous = election.anchors(ORIGINAL);
+        var selected = java.util.Arrays.stream(ids).collect(Collectors.toMap(id -> id,
+                id -> previous.tryAcquire(id, ORIGINAL, "incarnation-1", LEASE).orElseThrow()));
+        selected.forEach((id, grant) -> assertThat(election.anchors(SUCCESSOR).current(id)).contains(grant));
+        assertThat(previous.yieldOwned(ORIGINAL, "incarnation-1")).isEqualTo(ids.length);
+        assertThat(backend.release(ORIGINAL)).isTrue();
+        selected.forEach((id, initial) -> {
+            assertThat(election.anchors(SUCCESSOR).current(id)).isEmpty();
+            var persisted = election.persisted(SUCCESSOR, id).orElseThrow();
+            assertThat(persisted.ownerId()).isEqualTo(initial.ownerId());
+            assertThat(persisted.fencingToken()).isEqualTo(initial.fencingToken());
+            assertThat(previous.isQueryRetired(id)).isFalse();
+        });
+        return selected;
+    }
 
-        // Simulate coordinator-1 writing an orphaned query before shutdown
-        insertOrphanedQuery(dataSource, "query-001", "coordinator-1", "RUNNING");
-
-        // Coordinator-1 releases leadership (simulates graceful shutdown)
-        backend.release("coordinator-1");
-
-        // Verify orphaned query is in the table
-        int count = countOrphanedQueries(dataSource, "coordinator-1");
-        assertThat(count).isEqualTo(1);
+    private void reclaim(Map<String, ExecutionAnchor> orphaned) {
+        assertThat(backend.tryAcquire(SUCCESSOR, LEASE_MS)).isTrue();
+        var next = election.anchors(SUCCESSOR);
+        var claimed = next.claimExpired(SUCCESSOR, "incarnation-2", LEASE, 8);
+        assertThat(claimed).extracting(ExecutionAnchor::executionId)
+                .containsExactlyInAnyOrderElementsOf(orphaned.keySet());
+        for (var grant : claimed) {
+            String id = grant.executionId();
+            var old = orphaned.get(id);
+            assertThat(grant.ownerId()).isEqualTo(SUCCESSOR);
+            assertThat(grant.fencingToken()).isGreaterThan(old.fencingToken());
+            assertThat(election.anchors(ORIGINAL).release(old)).isFalse();
+            assertThat(next.releaseDrainedQuery(grant, false)).isTrue();
+            assertThat(election.anchors(ORIGINAL).isQueryRetired(id)).isTrue();
+            assertThat(election.anchors(ORIGINAL).current(id)).isEmpty();
+        }
+        assertThat(next.claimExpired(SUCCESSOR, "incarnation-2", LEASE, 8)).isEmpty();
     }
 
     @Test
-    @DisplayName("New coordinator reclaims orphaned queries after failover")
-    void newCoordinator_reclaimsOrphanedQueries() throws Exception {
-        backend.tryAcquire("coordinator-1", LEASE_MS);
-
-        // Coordinator-1 had running queries
-        insertOrphanedQuery(dataSource, "query-001", "coordinator-1", "RUNNING");
-        insertOrphanedQuery(dataSource, "query-002", "coordinator-1", "RUNNING");
-
-        // Coordinator-1 dies, coordinator-2 takes over
-        backend.release("coordinator-1");
-        boolean acquired = backend.tryAcquire("coordinator-2", LEASE_MS);
-        assertThat(acquired).isTrue();
-
-        // Coordinator-2 reclaims orphaned queries by marking them FAILED
-        reclaimOrphanedQueries(dataSource, "coordinator-2");
-
-        // Verify all orphaned queries are now FAILED
-        int runningCount = countOrphanedQueriesByStatus(dataSource, "RUNNING");
-        assertThat(runningCount).isZero();
-
-        int failedCount = countOrphanedQueriesByStatus(dataSource, "FAILED");
-        assertThat(failedCount).isEqualTo(2);
+    void orphanedQueryRecordedOnShutdown() {
+        assertThat(relinquish("query-001")).containsOnlyKeys("query-001");
     }
 
     @Test
-    @DisplayName("Query execution succeeds after orphan reclamation")
-    void queryExecution_succeedsAfterOrphanReclamation() throws Exception {
-        backend.tryAcquire("coordinator-1", LEASE_MS);
-        insertOrphanedQuery(dataSource, "query-old", "coordinator-1", "RUNNING");
-        backend.release("coordinator-1");
+    void newCoordinatorReclaimsOrphanedQueries() {
+        reclaim(relinquish("query-001", "query-002"));
+    }
 
-        backend.tryAcquire("coordinator-2", LEASE_MS);
-        reclaimOrphanedQueries(dataSource, "coordinator-2");
+    @Test
+    void queryExecutionSucceedsAfterOrphanReclamation() {
+        reclaim(relinquish("query-old"));
 
         // New queries should execute normally
         String tableName = "orphan_test_" + Long.toHexString(System.nanoTime());
@@ -133,93 +118,5 @@ class CoordinatorFailoverOrphanE2ETest extends SqlE2ETestBase {
         assertThat(rows).hasSize(1);
         long total = ((Number) rows.get(0).getRaw("total")).longValue();
         assertThat(total).isEqualTo(300L);
-    }
-
-    // -----------------------------------------------------------------------
-    // Schema and data helpers
-    // -----------------------------------------------------------------------
-
-    private static void ensureOrphanedQueriesTable(DataSource ds) throws Exception {
-        try (Connection conn = ds.getConnection();
-             Statement stmt = conn.createStatement()) {
-            // C-HA-06: Schema aligned with OrphanQueryReclaimer production SQL.
-            // Production uses: query_id, original_coordinator, sql_text, session_json,
-            // released_at, claimed_by, claimed_at.
-            stmt.execute("""
-                    CREATE TABLE IF NOT EXISTS orphaned_queries (
-                        query_id             VARCHAR(255) PRIMARY KEY,
-                        original_coordinator VARCHAR(255) NOT NULL,
-                        sql_text             TEXT,
-                        session_json         TEXT,
-                        released_at          BIGINT       NOT NULL DEFAULT 0,
-                        claimed_by           VARCHAR(255),
-                        claimed_at           BIGINT
-                    )""");
-        }
-    }
-
-    private static void truncateTable(DataSource ds, String table) throws Exception {
-        try (Connection conn = ds.getConnection();
-             Statement stmt = conn.createStatement()) {
-            stmt.execute("DELETE FROM " + table);
-        }
-    }
-
-    private static void insertOrphanedQuery(DataSource ds, String queryId,
-                                            String coordinatorId, String status) throws Exception {
-        // C-HA-06: Use production-aligned schema (original_coordinator, released_at).
-        // The 'status' param is kept for test readability but stored as sql_text
-        // since the production schema has no status column — OrphanQueryReclaimer
-        // uses claimed_by IS NULL to distinguish unclaimed from claimed.
-        long now = System.currentTimeMillis();
-        try (Connection conn = ds.getConnection();
-             PreparedStatement ps = conn.prepareStatement(
-                     "INSERT INTO orphaned_queries (query_id, original_coordinator, sql_text, released_at) "
-                     + "VALUES (?, ?, ?, ?)")) {
-            ps.setString(1, queryId);
-            ps.setString(2, coordinatorId);
-            ps.setString(3, "SELECT 1 /* " + status + " */");
-            ps.setLong(4, now);
-            ps.executeUpdate();
-        }
-    }
-
-    private static int countOrphanedQueries(DataSource ds, String coordinatorId) throws Exception {
-        try (Connection conn = ds.getConnection();
-             PreparedStatement ps = conn.prepareStatement(
-                     "SELECT COUNT(*) FROM orphaned_queries WHERE original_coordinator = ?")) {
-            ps.setString(1, coordinatorId);
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? rs.getInt(1) : 0;
-            }
-        }
-    }
-
-    private static int countOrphanedQueriesByStatus(DataSource ds, String status) throws Exception {
-        // Production schema uses claimed_by to track reclamation.
-        // "RUNNING" = unclaimed (claimed_by IS NULL), "FAILED" = claimed (claimed_by IS NOT NULL).
-        String sql = "RUNNING".equals(status)
-                ? "SELECT COUNT(*) FROM orphaned_queries WHERE claimed_by IS NULL"
-                : "SELECT COUNT(*) FROM orphaned_queries WHERE claimed_by IS NOT NULL";
-        try (Connection conn = ds.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? rs.getInt(1) : 0;
-            }
-        }
-    }
-
-    private static void reclaimOrphanedQueries(DataSource ds, String newCoordinatorId) throws Exception {
-        // C-HA-06: Aligned with OrphanQueryReclaimer.claimOrphanedQueries() logic:
-        // atomically claim unclaimed queries via conditional UPDATE.
-        long now = System.currentTimeMillis();
-        try (Connection conn = ds.getConnection();
-             PreparedStatement ps = conn.prepareStatement(
-                     "UPDATE orphaned_queries SET claimed_by = ?, claimed_at = ? "
-                     + "WHERE claimed_by IS NULL")) {
-            ps.setString(1, newCoordinatorId);
-            ps.setLong(2, now);
-            ps.executeUpdate();
-        }
     }
 }

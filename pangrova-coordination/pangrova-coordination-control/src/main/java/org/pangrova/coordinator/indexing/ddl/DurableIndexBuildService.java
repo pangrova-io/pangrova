@@ -65,10 +65,10 @@ public final class DurableIndexBuildService implements AutoCloseable {
     private static final int MAX_REDUCTION_FAN_IN = 64;
     // Leave headroom for the Worker system pool and concurrent service leases.
     // The grant is a task limit, not the Worker's total process memory budget.
-    private static final long DEFAULT_MEMORY_BYTES = 1L * 1024 * 1024 * 1024;
-    private static final long DEFAULT_SPILL_BYTES = 2L * 1024 * 1024 * 1024;
+    static final long DEFAULT_MEMORY_BYTES = 1L * 1024 * 1024 * 1024;
+    static final long DEFAULT_SPILL_BYTES = 2L * 1024 * 1024 * 1024;
     private static final int TASK_TIMEOUT_MINUTES = 30;
-    private static final long DEFAULT_TASK_TIMEOUT_MILLIS = Duration.ofMinutes(TASK_TIMEOUT_MINUTES).toMillis();
+    static final long DEFAULT_TASK_TIMEOUT_MILLIS = Duration.ofMinutes(TASK_TIMEOUT_MINUTES).toMillis();
     private static final int MAX_SEARCH_LIST = 100_000;
     private static final double DEFAULT_DISKANN_ALPHA = 1.2;
     private static final int DEFAULT_HNSW_EF_CONSTRUCTION = 200;
@@ -402,7 +402,7 @@ public final class DurableIndexBuildService implements AutoCloseable {
         return List.copyOf(pages);
     }
 
-    private NativeBuildSpec prepareBuild(
+    static NativeBuildSpec prepareBuild(
             IndexDescriptor descriptor, QualifiedTableName table, ConnectorReadSelection selected, boolean generated) {
         String column = requireSingleColumn(descriptor);
         var sourceColumn = NativeIndexBuildSource.resolveColumn(descriptor, column, selected, generated);
@@ -801,14 +801,14 @@ public final class DurableIndexBuildService implements AutoCloseable {
         return tenantId;
     }
 
-    private static int boundedInt(
+    static int boundedInt(
             Map<String, String> properties, String key,
             int defaultValue, int minimum, int maximum) {
         long value = boundedLong(properties, key, defaultValue, minimum, maximum);
         return Math.toIntExact(value);
     }
 
-    private static long boundedLong(
+    static long boundedLong(
             Map<String, String> properties, String key,
             long defaultValue, long minimum, long maximum) {
         String raw = properties.get(key);
@@ -865,7 +865,7 @@ public final class DurableIndexBuildService implements AutoCloseable {
 
     private record VectorShape(int dimension, VectorElementType elementType) {}
 
-    private record NativeBuildSpec(
+    record NativeBuildSpec(
             GenerationPlan plan,
             String artifactType,
             List<NamedValue> properties) {}

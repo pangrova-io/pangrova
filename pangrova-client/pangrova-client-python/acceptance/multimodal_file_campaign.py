@@ -13,7 +13,7 @@ import tempfile
 
 from compare_multimodal_file_benchmarks import _verify, _MAX_REPORT_BYTES
 from multimodal_file_read_benchmark import (
-    _MAX_MANIFEST_BYTES, _MAX_WINDOW_BYTES, _parse_request_items, strict_object,
+    _MAX_MANIFEST_BYTES, _MAX_WINDOW_BYTES, parse_manifest, source_unchanged_digest, strict_object,
 )
 
 _TIERS = {"initial": (10**12, 10**6, 8), "expansion": (10**13, 10**7, 32),
@@ -331,7 +331,10 @@ def aggregate(index, *, build_reference, cache_observation, tier, scratch, obser
                     raise ValueError("Each campaign index row requires two relative shard paths")
                 manifest, manifest_hash = _load(_shard_path(index, entry["manifest"]), _MAX_MANIFEST_BYTES)
                 report, report_hash = _load(_shard_path(index, entry["report"]), _MAX_REPORT_BYTES)
-                jobs = _parse_request_items(manifest)
+                jobs, manifest_metadata = parse_manifest(manifest)
+                declared = manifest_metadata.get("source_unchanged_sha256")
+                if declared is not None and declared != source_unchanged_digest(jobs):
+                    raise ValueError("Campaign manifest source-unchanged digest differs from its exact source roster")
                 verified = _verify(jobs, report, cache_observation)
                 if report["build_reference"] != build_reference:
                     raise ValueError("Campaign source revisions differ")

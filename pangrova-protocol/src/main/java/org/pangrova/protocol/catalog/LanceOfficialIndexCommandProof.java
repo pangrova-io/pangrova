@@ -1,5 +1,8 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceTableState;
+import java.util.List;
 import org.pangrova.protocol.catalog.enums.LanceIndexCommandOperation;
 import com.google.protobuf.Any;
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -110,6 +113,13 @@ public final class LanceOfficialIndexCommandProof {
     public String fingerprint() { return original.getProposalFingerprint(); }
     public String principal() { return original.getSecurity().getPrincipal(); }
     public LanceOfficialIndexSpec spec() { return original.getSpec(); }
+
+    public LanceOfficialIndexProposal proposal(SourceSnapshot source, SourceTableState target,
+            AcceptedSourceClosure closure, List<CatalogObjectMembership.ExactReceipt> members, int fieldId,
+            String fieldName, String indexName) {
+        return new LanceOfficialIndexProposal(executionId(), principal(), source, target, closure, members,
+                fieldId, fieldName, indexName, spec(), budget());
+    }
     public AcceptedSourceSnapshot source() {
         return SourceSnapshotCodec.decode(original.getAcceptedSource(), original.getCatalog());
     }

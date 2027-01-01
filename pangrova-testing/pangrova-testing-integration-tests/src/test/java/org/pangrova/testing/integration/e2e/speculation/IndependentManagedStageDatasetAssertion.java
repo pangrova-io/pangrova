@@ -13,14 +13,8 @@ import org.pangrova.ai.control.feature.DatasetMediaPageDeclaration;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.config.file.FileStorageConfig;
-import org.pangrova.file.api.enums.FileSpaceType;
 import org.pangrova.filesystem.api.blob.BlobStorageFactory;
 import org.pangrova.filesystem.api.blob.ExactManagedFileReference;
-import org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry;
-import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.security.api.enums.Privilege;
-import org.pangrova.security.api.policy.PrivilegeGrant;
 import org.pangrova.testing.integration.control.file.FrozenStagePublicationAssertions;
 
 import java.nio.file.Path;
@@ -46,30 +40,14 @@ final class IndependentManagedStageDatasetAssertion {
         var source = original.sources().get(0);
         assertThat(source.scopeSha256()).isEqualTo(location.revisionScopeSha256());
         var profile = location.profile();
-        var db = processes.metadataDataSource();
-        var profiles = new JdbcStorageProfileRegistry(db);
-        assertThat(profiles.createIfAbsent(profile)).isTrue();
-        var grants = new JdbcGrantStore(db);
-        grants.addGrant(PrivilegeGrant.of("spec_target_insert", Privilege.ALL,
-                "CATALOG", "spec_catalog", "*", "*", null));
-        grants.addGrant(PrivilegeGrant.of("spec_target_insert", Privilege.SELECT,
-                "TABLE", catalog, "default", table, null));
-        for (String role : List.of("spec_process_operator", "spec_target_insert")) {
-            for (Privilege privilege : List.of(Privilege.READ_STORAGE_PROFILE, Privilege.VIEW_STORAGE_PROFILE)) {
-                grants.addGrant(PrivilegeGrant.of(role, privilege, "STORAGE_PROFILE",
-                        profile.name(), null, null, null));
-            }
-        }
+        var files = processes.stageAuthority();
+        files.reviewerCatalog();
+        files.reviewerTable(catalog, table);
+        var revision = files.profile(profile, "spec_process_operator", "spec_target_insert");
         processes.command("CREATE EXTERNAL STAGE spec_catalog.default.managed_dataset_media URL = 's3://"
                 + profile.bucket() + "/" + location.baseKey() + "' STORAGE_PROFILE = '" + profile.name() + "'",
                 ResultProtocol.GRPC_TLS);
-        for (String role : List.of("spec_process_operator", "spec_target_insert")) {
-            grants.addGrant(PrivilegeGrant.of(role, Privilege.USAGE_STAGE, "STAGE",
-                    "spec_catalog", "default", "managed_dataset_media", null));
-        }
-        var stage = new JdbcFileSpaceRegistry(db).find(FileSpaceType.STAGE, "spec_catalog", "default",
-                "managed_dataset_media").orElseThrow();
-        var revision = profiles.getCurrentRevision(profile.name()).orElseThrow();
+        var stage = files.stage("managed_dataset_media", "spec_process_operator", "spec_target_insert");
         var horizon = Instant.now().plus(Duration.ofMinutes(15));
         storage.objects().putObjectRetention(r -> r.bucket(storage.managedBucket()).key(source.key())
                 .versionId(source.version()).retention(lock -> lock.mode("COMPLIANCE")
@@ -92,17 +70,9 @@ final class IndependentManagedStageDatasetAssertion {
         var denied = processes.executeSql("ALTER TRAINING DATASET spec_catalog.default.wrong_managed_ref"
                 + " PUBLISH VERSION 1", ResultProtocol.GRPC_TLS);
         assertThat(denied.exitCode()).isNotZero();
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT count(*) FROM training_dataset_external_media_roots
-                WHERE tenant_id=? AND catalog_name='spec_catalog' AND schema_name='default'
-                  AND dataset_name='wrong_managed_ref' AND version=1
-                """)) {
-            query.setString(1, ProcessSecurityAuthority.TENANT);
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getLong(1)).isZero();
-            }
-        }
+        var unavailable = new IndependentDatasetSnapshotE2ETest.Api(processes).request("GET",
+                "/v1/training-datasets/spec_catalog/default/wrong_managed_ref/versions/1", null);
+        assertThat(unavailable.statusCode()).as(unavailable.body()).isEqualTo(404);
         create(processes, "managed_stage_dataset", definition(name, original.version(), horizon, member,
                 reference.publicationId()));
         processes.query("ALTER TRAINING DATASET spec_catalog.default.managed_stage_dataset PUBLISH VERSION 1",

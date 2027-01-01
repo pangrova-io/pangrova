@@ -33,7 +33,7 @@ record InternalQueryWrite(String tenant, QueryJournalLifecyclePort journal,
         if (!state.tryTransition(QueryState.PLANNING)) {
             throw new IllegalStateException("Internal write cannot start planning from " + state.getState());
         }
-        if (!journal.reserveCoordinatorStatement(state.journalGrant())) {
+        if (!journal.reserveCoordinatorStatement(state)) {
             throw new IllegalStateException("Internal write could not reserve its Coordinator statement");
         }
         write.accept(new StatementExecutionContext(state, session.queryId(), session));

@@ -17,12 +17,10 @@ import org.pangrova.coordinator.testinfra.QueryControlPlaneFixture;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
-import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal;
 import org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore;
 import org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal;
 import org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal;
 import org.pangrova.persistence.table.memory.maintenance.InMemoryTableControlMaintenanceStore;
-import org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAuthority;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.table.api.enums.MaintenanceOperation;
@@ -67,8 +65,8 @@ class WorkerCompactionRunHostTest {
             coordination.start("coordinator");
             var receiver = new TaskStatusReceiver(TaskStatusReceiverContext.withoutSpeculation(
                     control.queries(), control.tracker(), control.workers(), new InMemoryWriteCommitJournal()));
-            var coordinator = new WorkerCompactionCoordinator(unused(TaskDispatcher.class), journal,
-                    unused(RecoveredTaskDrainJournal.class), unused(CompactionWorkerTaskAuthority.class),
+            var coordinator = new WorkerCompactionCoordinator(unused(TaskDispatcher.class),
+                    unused(CompactionStageJournal.class),
                     pages, control.tracker(), receiver, unused(WorkerSelector.class),
                     (worker, security, work) -> { throw new AssertionError("No group needs a Worker"); },
                     coordination::getCurrentEpoch, Clock.systemUTC());
@@ -454,8 +452,8 @@ class WorkerCompactionRunHostTest {
             coordination.start("coordinator");
             var receiver = new TaskStatusReceiver(TaskStatusReceiverContext.withoutSpeculation(
                     control.queries(), control.tracker(), control.workers(), new InMemoryWriteCommitJournal()));
-            var coordinator = new WorkerCompactionCoordinator(unused(TaskDispatcher.class), journal,
-                    unused(RecoveredTaskDrainJournal.class), unused(CompactionWorkerTaskAuthority.class),
+            var coordinator = new WorkerCompactionCoordinator(unused(TaskDispatcher.class),
+                    unused(CompactionStageJournal.class),
                     new EmptyPageAuthority(), control.tracker(), receiver, unused(WorkerSelector.class),
                     (worker, security, work) -> { throw new AssertionError("No group needs a Worker"); },
                     coordination::getCurrentEpoch, Clock.systemUTC());

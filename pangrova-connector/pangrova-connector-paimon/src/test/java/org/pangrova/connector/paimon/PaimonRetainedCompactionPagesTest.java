@@ -119,7 +119,7 @@ class PaimonRetainedCompactionPagesTest {
                             PaimonAcceptedRequestKind.APPEND),
                     new PaimonInitialSchema(root.schemaFingerprint(), uri + "/schema/schema-0",
                             json, Sha256Digests.sha256Hex(json)),
-                    new SourceCatalogDeclaration(deploy, "paimon", Map.of("metastore", "pangrova"),
+                    new SourceCatalogDeclaration(deploy, "paimon", Map.of("type", "meta"),
                             Set.of(root.tenant())));
             verifyServingStatistics(new PaimonAcceptedRequest(firstPublished, first.proposal(),
                     PaimonAcceptedRequestKind.APPEND), admission.source(),
@@ -204,7 +204,11 @@ class PaimonRetainedCompactionPagesTest {
             }
         };
         var host = (PaimonServingCatalog) Proxy.newProxyInstance(PaimonServingCatalog.class.getClassLoader(),
-                new Class<?>[] {PaimonServingCatalog.class}, (ignored, method, args) -> switch (method.getName()) {
+                new Class<?>[] {PaimonServingCatalog.class}, (ignored, method, original) -> {
+                    final Object[] args = original != null && original.length > 0
+                            && original[0] instanceof ConnectorSession
+                            ? java.util.Arrays.copyOfRange(original, 1, original.length) : original;
+                    return switch (method.getName()) {
                     case "select" -> {
                         var version = (OptionalLong) args[1];
                         var request = version.orElse(onlyFirstPublished.get() ? 1 : 2) == 1 ? first : current;
@@ -244,6 +248,7 @@ class PaimonRetainedCompactionPagesTest {
                         yield !wrongReceipt.get() && first.accepted().equals(args[0]) ? first : current;
                     }
                     default -> throw new AssertionError(method);
+                    };
                 });
         var session = new ConnectorSession() {
             @Override public String getUser() { return "reader"; }
@@ -266,7 +271,7 @@ class PaimonRetainedCompactionPagesTest {
                 .isEqualTo(physicalStats(inventory.get(first.accepted()), 512));
         assertThat(opened.get()).isEqualTo(2);
         assertThat(pins).containsOnlyKeys(first.accepted(), current.accepted());
-        verifyHistorySplits(host, authority, pins, first, current, servingSeed, snapshotCatalog);
+        verifyHistorySplits(session, host, authority, pins, first, current, servingSeed, snapshotCatalog);
         var base = new SchemaTableName("db", "events");
         assertThat(reads.getMetadataListing(session, MetadataTableKind.SNAPSHOTS))
                 .contains(new org.pangrova.connector.api.metadata.MetadataTableListing(
@@ -341,8 +346,9 @@ class PaimonRetainedCompactionPagesTest {
         assertThat(permits.get()).isZero();
     }
 
-    private static void verifyHistorySplits(PaimonServingCatalog host, ConnectorQueryAuthority authority,
-            Map<PaimonRetainedPublication, SnapshotPinOwner> pins, PaimonAcceptedRequest first,
+    private static void verifyHistorySplits(ConnectorSession session, PaimonServingCatalog host,
+            ConnectorQueryAuthority authority, Map<PaimonRetainedPublication, SnapshotPinOwner> pins,
+            PaimonAcceptedRequest first,
             PaimonAcceptedRequest current, PaimonInitialSchema seed, SourceCatalogDeclaration catalog) {
         var key = new SourceTableKey("tenant", new SchemaTableName("db", "events"));
         var upper = new PaimonServingCatalog.Selected(current.accepted(), seed, catalog);
@@ -366,7 +372,7 @@ class PaimonRetainedCompactionPagesTest {
         assertThat(qualification.supports(scope, "native-worker", worker, inventory.toBuilder()
                 .setNativeEngineVersion("different-release").build())).isFalse();
 
-        var source = new PaimonSnapshotHistorySplitSource(host, key, upper, authority, pins::get,
+        var source = new PaimonSnapshotHistorySplitSource(session, host, key, upper, authority, pins::get,
                 SplitPlanningBudget.standard());
         assertThat(source.isFinished()).isFalse();
         var firstSplit = CanonicalConnectorSplit.from(source.getNextBatch(1).get(0));
@@ -377,13 +383,13 @@ class PaimonRetainedCompactionPagesTest {
         assertThat(source.isFinished()).isTrue();
 
         var original = new PaimonServingCatalog.Selected(first.accepted(), seed, catalog);
-        var frozen = new PaimonSnapshotHistorySplitSource(host, key, original, authority, pins::get,
+        var frozen = new PaimonSnapshotHistorySplitSource(session, host, key, original, authority, pins::get,
                 SplitPlanningBudget.standard());
         assertThat(frozen.getNextBatch(2)).hasSize(1);
         assertThat(frozen.isFinished()).isTrue();
 
         var bytes = new SplitPlanningBudget.EncodedMetadataBudget(1);
-        var limited = new PaimonSnapshotHistorySplitSource(host, key, upper, authority, pins::get,
+        var limited = new PaimonSnapshotHistorySplitSource(session, host, key, upper, authority, pins::get,
                 new SplitPlanningBudget(SplitPlanningBudget.standard().deadlineNanos(),
                         2, FileGranularity.WHOLE_OBJECT, bytes));
         assertThatThrownBy(() -> limited.getNextBatch(2)).isInstanceOf(IllegalStateException.class)
@@ -420,7 +426,7 @@ class PaimonRetainedCompactionPagesTest {
         long bytes = files.stream().mapToLong(CatalogObjectMembership.Receipt::bytes).sum();
         var receipts = captured.receipts();
         var declaration = new SourceCatalogDeclaration(publication.root().deployment(), "paimon",
-                Map.of("metastore", "pangrova", "warehouse", "s3://bucket/root"), Set.of(publication.root().tenant()));
+                Map.of("type", "meta", "warehouse", "s3://bucket/root"), Set.of(publication.root().tenant()));
         var expected = new java.util.ArrayList<PaimonRetainedFileRead.Candidate>();
         var members = publication.sdkMembers(start -> receipts.subList(start, Math.min(start + 5, receipts.size())),
                 () -> {});
@@ -436,6 +442,16 @@ class PaimonRetainedCompactionPagesTest {
             var scalar = scan.scalarFiles(() -> {});
             assertThat(PaimonRetainedScalarIndex.delta(scalar, scalar).added()).isEmpty();
             var item = scalar.get(0);
+            assertThatThrownBy(() -> PaimonRetainedScalarIndex.delta(List.of(item, item), scalar))
+                    .hasMessageContaining("Duplicate Paimon scalar path in the original inventory");
+            assertThatThrownBy(() -> PaimonRetainedScalarIndex.delta(scalar, List.of(item, item)))
+                    .hasMessageContaining("Duplicate Paimon scalar path in the target inventory");
+            var file = item.file();
+            var inflated = new org.pangrova.connector.api.index.SnapshotDataFile(
+                    file.path(), file.rowCount() + 1, file.sizeBytes(), file.format());
+            var inconsistent = new PaimonRetainedFileScan.ScalarFile(inflated, item.split(), item.original());
+            assertThatThrownBy(() -> PaimonRetainedScalarIndex.delta(scalar, List.of(inconsistent)))
+                    .hasMessageContaining("Physical statistics changed");
             var original = item.original();
             var rev = original.revision();
             var changed = new org.pangrova.common.file.ExactObjectRevision(rev.provider(), rev.scopeSha256(),

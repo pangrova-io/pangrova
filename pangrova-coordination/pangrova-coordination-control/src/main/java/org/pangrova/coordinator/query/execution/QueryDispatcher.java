@@ -287,6 +287,31 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                 : compileSelectedAuthorizedRelation(sql, session, selections, metadataOnlyDeployments);
     }
 
+    /** Read-only compilation for one authenticated retained event Dataset declaration. */
+    public org.pangrova.planner.analysis.AuthorizedRelation compileAuthorizedEventHistory(
+            String sql, QuerySession actor, org.pangrova.connector.api.metadata.table.QualifiedTableName name,
+            org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata.RealtimeHistoryBase base) {
+        return pipelineExecutor.compileEventHistory(sql, actor, name, base);
+    }
+
+    /**
+     * Compiles one export source with the exact retrieval intents frozen by the same planner.
+     * Plain/exact sources carry no retrieval intent and remain unchanged.
+     */
+    public AuthorizedSourceCompilation compileAuthorizedExportSource(String sql, QuerySession session,
+            java.util.Map<org.pangrova.connector.api.metadata.table.QualifiedTableName,
+                    org.pangrova.connector.api.metadata.table.ConnectorReadSelection> selections,
+            java.util.Map<org.pangrova.connector.api.metadata.table.QualifiedTableName,
+                    org.pangrova.connector.api.metadata.SourceCatalogDeployment> metadataOnlyDeployments) {
+        checkNotNull(sql, "sql must not be null");
+        if (selections.isEmpty() && !metadataOnlyDeployments.isEmpty()) {
+            throw new IllegalArgumentException("Exact metadata-only source requires selected physical sources");
+        }
+        return pipelineExecutor.compileExportSource(sql, session,
+                selections == null ? java.util.Map.of() : selections,
+                metadataOnlyDeployments == null ? java.util.Map.of() : metadataOnlyDeployments);
+    }
+
     /** Internal retained-source compilation; no public dispatch admission is created. */
     public AuthorizedRelation compileSelectedAuthorizedRelation(String sql, QuerySession session,
             java.util.Map<org.pangrova.connector.api.metadata.table.QualifiedTableName,
@@ -443,6 +468,14 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
             String coordinatorId) {
         ownershipTracker.setOwnershipTracking(haService, coordinatorId);
     }
+
+    @FunctionalInterface
+    public interface PhysicalIndexLookup {
+        java.util.List<org.pangrova.indexing.api.descriptor.IndexDescriptor> candidates(String queryId,String tenant,
+                String principal,String table,String column,java.util.List<org.pangrova.planner.analysis.SplitSourceDescriptor> sources,
+                java.util.Map<String,Long> snapshots);
+    }
+    public void installPhysicalIndexLookup(PhysicalIndexLookup lookup){schedulingEngine.installPhysicalIndexLookup(lookup);}
 
     public void setWriteCommitTracker(
             org.pangrova.coordinator.query.task.write
@@ -618,6 +651,12 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
         pipelineExecutor.authorizeRetainedStageFile(session, source, selected, file);
     }
 
+    /** Independent private read role. Enrollment cannot authorize ordinary dataset reads. */
+    public Optional<org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority.ReadPlanner> realtimeHistory(
+            org.pangrova.metadata.api.catalog.CatalogDescriptor catalog) {
+        return nativeReadReceipts == null ? Optional.empty() : nativeReadReceipts.realtimeHistoryForCatalog(catalog);
+    }
+
     /** Borrows the same exact Native receipt authority as ordinary dispatched reads. */
     public Optional<org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort> nativeReadReceipts(
             org.pangrova.metadata.api.catalog.CatalogDescriptor catalog) {
@@ -633,7 +672,8 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                 deps.workerManager(), deps.taskScheduler(), deps.cacheAffinityAssigner(),
                 deps.spillBudget() != null
                         ? deps.spillBudget() : new SpillBudget(0),
-                deps.embeddingModelRegistry(), modelAuthority(deps), deps.taskTracker()::placementLoad,
+                deps.embeddingModelRegistry(), deps.aiModelRegistry(), modelAuthority(deps),
+                deps.taskTracker()::placementLoad,
                 deps.taskTracker()::preparedWorkerGrants, deps.taskTracker()::retainsWorkerGrant);
     }
 
@@ -659,7 +699,7 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                 deps.nativeReadReceiptPorts(),
                 lineageCapture),
                 buildStageHandlers(deps),
-                deps.indexAwareSplitFetcher(), deps.artifactBindingResolver(),
+                deps.stageSplitSource(), deps.artifactBindingResolver(),
                 deps.generatedValueReadResolver(), cancelTask);
     }
 

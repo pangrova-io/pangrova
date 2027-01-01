@@ -3,7 +3,7 @@ package org.pangrova.coordinator.query;
 import org.pangrova.persistence.query.api.enums.JournalAdmissionOutcome;
 import org.pangrova.query.api.enums.QueryState;
 
-import java.sql.SQLException;
+import java.nio.channels.NonWritableChannelException;
 import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -15,7 +15,7 @@ import org.pangrova.persistence.query.api.exception.JournalWriteException;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Real journal permission/transaction locks; no fake journal or Native exit evidence. */
+/** Uses read-only file handles and the journal commit and purge locks. */
 @Tag("integration")
 class QueryTerminalJournalIntegrationTest {
     @Test
@@ -28,10 +28,8 @@ class QueryTerminalJournalIntegrationTest {
                     .isInstanceOf(JournalWriteException.class)
                     .satisfies(error -> assertThat(((JournalWriteException) error).admissionOutcome())
                             .isEqualTo(JournalAdmissionOutcome.ACCEPTED_UNESTABLISHED))
-                    .hasRootCauseInstanceOf(SQLException.class)
-                    .rootCause()
-                    .satisfies(error -> assertThat(((SQLException) error).getSQLState()).isEqualTo("42501"))
-                    .hasMessageContaining("permission denied for table query_state_journal");
+                    .hasRootCauseInstanceOf(NonWritableChannelException.class)
+                    .hasMessageContaining("Journal commit failed for FINISHED");
             assertThat(control.manager.getQueryState(id)).contains(QueryState.FINISHED);
             assertThat(control.manager.getActiveQueryCount()).isEqualTo(1);
             assertThat(store.terminalWrites(id, "FINISHED")).isZero();
@@ -66,12 +64,12 @@ class QueryTerminalJournalIntegrationTest {
                     timer.schedule(tick::countDown, 0, TimeUnit.MILLISECONDS);
                     assertThat(tick.await(1, TimeUnit.SECONDS)).isTrue();
                     assertThat(control.manager.getActiveQueryCount()).isEqualTo(1);
-                    blocker.rollback();
+                    blocker.close();
                     org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5))
                             .untilAsserted(() -> assertThat(control.manager.getActiveQueryCount()).isZero());
                     assertThat(store.terminalWrites(id, "FINISHED")).isEqualTo(1);
                 } finally {
-                    blocker.rollback();
+                    blocker.close();
                     control.manager.stopPeriodicCleanup();
                     timer.shutdownNow();
                     cleanup.shutdown();

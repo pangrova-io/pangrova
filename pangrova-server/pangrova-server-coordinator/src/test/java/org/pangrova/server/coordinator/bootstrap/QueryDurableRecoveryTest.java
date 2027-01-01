@@ -1,8 +1,9 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import java.util.List;
+import java.util.Optional;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.config.enums.ShuffleMode;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
 import org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore;
@@ -14,22 +15,28 @@ class QueryDurableRecoveryTest {
 
     @Test
     void unclaimedExecutionDoesNotEnterWriteOrShuffleRecovery() {
-        var config = CoordinatorBootstrapConfig.withDefaults("coordinator-1", 0);
-        try (var wiring = new QueryDurableRecovery(config, null, null)) {
-            assertThat(wiring.recover(List.of(), null)).isEmpty();
-            assertThatThrownBy(() -> wiring.resolveShuffleOwner("query-1"))
-                    .isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("not initialized");
-        }
+        var wiring = new QueryDurableRecovery(ShuffleMode.NATIVE, Optional.empty(), null);
+        assertThatThrownBy(() -> wiring.cleanupJoinedResult(null, null))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("governed remote Shuffle");
+        assertThatThrownBy(() -> wiring.resolveShuffleOwner("query-1"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("not initialized");
+    }
+
+    @Test
+    void remoteShuffleCannotStartWithoutDurableCleanupAuthority() {
+        assertThatThrownBy(() -> new QueryDurableRecovery(ShuffleMode.REMOTE, Optional.empty(), null))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Meta cleanup authority");
     }
 
     @Test
     void resolvesTheExactCurrentProcessGrantWithoutAShuffleScan() {
         String coordinatorId = "coordinator-1";
-        var config = CoordinatorBootstrapConfig.withDefaults(coordinatorId, 0);
         try (var service = new HighAvailabilityCoordinationService(
-                new InMemoryDistributedLease(), new InMemoryExecutionAnchorStore());
-                var wiring = new QueryDurableRecovery(config, null, service)) {
+                new InMemoryDistributedLease(), new InMemoryExecutionAnchorStore())) {
+            var wiring = new QueryDurableRecovery(ShuffleMode.NATIVE, Optional.empty(), service);
             assertThat(service.acquireQueryOwnership("query-1", coordinatorId)).isTrue();
             var grant = service.requireExecutionAnchor("query-1");
 

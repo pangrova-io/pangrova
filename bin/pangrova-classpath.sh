@@ -3,6 +3,17 @@
 # All three role launchers resolve this home before sourcing the helper. Make it
 # available to their packaged YAML's existing environment placeholder resolver.
 export PANGROVA_HOME
+# Role launchers load only the declared host closure. A connector's private
+# driver belongs to the separately loaded plugin directory.
+pangrova_require_role_dependency() {
+    local name="${2##*/}"
+    case "$name" in
+        pangrova-metastore-*-postgresql-*.jar|pangrova-metastore-*-jdbc-*.jar|pangrova-metastore-jdbc-*.jar|pangrova-metastore-migrations-*.jar|pangrova-persistence-*.jar|postgresql-*.jar|pgjdbc-*.jar|HikariCP-*.jar|flyway-*.jar)
+            echo "ERROR: Retired internal storage dependency in $1 runtime: $name. Rebuild the role package." >&2
+            return 1 ;;
+    esac
+}
+
 pangrova_runtime_classpath() {
     local role="$1" module artifact target properties version dependencies entry result=""
     local lib_dir="$PANGROVA_HOME/lib" jar
@@ -19,6 +30,7 @@ pangrova_runtime_classpath() {
                 echo "ERROR: Invalid $role runtime classpath entry: $entry" >&2
                 return 1
             fi
+            pangrova_require_role_dependency "$role" "$entry" || return 1
             result="${result:+$result:}$lib_dir/$entry"
         done < "$lib_dir/classpath.list"
         [[ -n "$result" ]] || { echo "ERROR: Empty $role runtime classpath." >&2; return 1; }
@@ -49,6 +61,7 @@ pangrova_runtime_classpath() {
     local -a entries
     IFS=: read -r -a entries <<< "$dependencies"
     for entry in "${entries[@]}"; do
+        pangrova_require_role_dependency "$role" "$entry" || return 1
         if [[ ! -f "$entry" ]]; then
             echo "ERROR: A packaged runtime dependency is missing; rebuild its package." >&2
             return 1

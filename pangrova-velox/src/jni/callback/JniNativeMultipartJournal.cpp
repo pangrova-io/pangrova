@@ -82,8 +82,8 @@ jbyteArray bytes(JNIEnv* env, std::string_view input, size_t maximum) {
   return value;
 }
 
-std::string readBytes(JNIEnv* env, jobject object, jclass type, const char* name, size_t maximum) {
-  auto value = static_cast<jbyteArray>(env->CallObjectMethod(object, method(env, type, name, "()[B")));
+std::string readBytes(JNIEnv* env, jobject object, jmethodID getter, size_t maximum) {
+  auto value = static_cast<jbyteArray>(env->CallObjectMethod(object, getter));
   check(env);
   if (!value) throw std::runtime_error("Native multipart callback returned no bounded value");
   jsize length = env->GetArrayLength(value);
@@ -100,15 +100,19 @@ std::string readBytes(JNIEnv* env, jobject object, jclass type, const char* name
   return result;
 }
 
-uint64_t readSize(JNIEnv* env, jobject object, jclass type, const char* name) {
-  auto value = env->CallLongMethod(object, method(env, type, name, "()J"));
+std::string readBytes(JNIEnv* env, jobject object, jclass type, const char* name, size_t maximum) {
+  return readBytes(env, object, method(env, type, name, "()[B"), maximum);
+}
+
+uint64_t readSize(JNIEnv* env, jobject object, jmethodID getter) {
+  auto value = env->CallLongMethod(object, getter);
   check(env);
   if (value <= 0) throw std::runtime_error("Native multipart callback returned invalid size");
   return static_cast<uint64_t>(value);
 }
 
-uint32_t readCount(JNIEnv* env, jobject object, jclass type, const char* name) {
-  auto value = env->CallIntMethod(object, method(env, type, name, "()I"));
+uint32_t readCount(JNIEnv* env, jobject object, jmethodID getter) {
+  auto value = env->CallIntMethod(object, getter);
   check(env);
   if (value < 0) throw std::runtime_error("Native multipart callback returned invalid count");
   return static_cast<uint32_t>(value);
@@ -187,7 +191,7 @@ NativeMultipartState JniNativeMultipartJournal::snapshot(JNIEnv* env, jobject st
   auto type = env->GetObjectClass(state);
   check(env);
   NativeMultipartTarget target{readBytes(env, state, type, "target", kMaximumTargetBytes),
-      readSize(env, state, type, "size")};
+      readSize(env, state, method(env, type, "size", "()J"))};
   auto digest = readBytes(env, state, type, "sha256", 32);
   auto storedPhase = phase(readBytes(env, state, type, "phase", 32));
   auto upload = readBytes(env, state, type, "upload", kMaximumReceiptBytes);
@@ -196,7 +200,7 @@ NativeMultipartState JniNativeMultipartJournal::snapshot(JNIEnv* env, jobject st
   auto verifiedProvider = readBytes(env, state, type, "verifiedProvider", 16);
   auto verifiedDigest = readBytes(env, state, type, "verifiedSha256", 32);
   NativeMultipartState out{target, std::move(digest), storedPhase, {},
-      readCount(env, state, type, "acknowledgedParts"), {}};
+      readCount(env, state, method(env, type, "acknowledgedParts", "()I")), {}};
   if (!upload.empty()) out.upload = NativeMultipartUploadReceipt{target, upload};
   if (!version.empty() || !etag.empty()) {
     if (!out.upload || version.empty() || etag.empty()) throw std::logic_error("Original completion is incomplete");
@@ -278,15 +282,30 @@ std::vector<NativeMultipartPartReceipt> JniNativeMultipartJournal::partsAfter(ui
   if (count < 0 || count > kMaximumPartsPage) throw std::logic_error("Native multipart part page exceeds its bound");
   std::vector<NativeMultipartPartReceipt> out;
   out.reserve(static_cast<size_t>(count));
+  // PartReceipt is a final Java record. Keep its declaring class live in this
+  // call's local frame only, even when a later page has a different loader.
+  jclass type = nullptr;
+  jmethodID number = nullptr;
+  jmethodID size = nullptr;
+  jmethodID etag = nullptr;
   for (jsize i = 0; i < count; ++i) {
     auto item = env->GetObjectArrayElement(result, i);
     check(env);
     if (!item) throw std::logic_error("Original multipart part receipt missing");
-    auto type = env->GetObjectClass(item);
-    check(env);
-    out.push_back({uploadId_, readCount(env, item, type, "number"), readSize(env, item, type, "size"),
-        readBytes(env, item, type, "etag", kMaximumReceiptBytes)});
-    env->DeleteLocalRef(type);
+    if (!type) {
+      type = env->GetObjectClass(item);
+      check(env);
+      if (!type) throw std::runtime_error("Original multipart receipt class unavailable");
+      number = method(env, type, "number", "()I");
+      size = method(env, type, "size", "()J");
+      etag = method(env, type, "etag", "()[B");
+    } else {
+      const auto compatible = env->IsInstanceOf(item, type);
+      check(env);
+      if (!compatible) throw std::logic_error("Original multipart part receipt type changed");
+    }
+    out.push_back({uploadId_, readCount(env, item, number), readSize(env, item, size),
+        readBytes(env, item, etag, kMaximumReceiptBytes)});
     env->DeleteLocalRef(item);
   }
   return out;

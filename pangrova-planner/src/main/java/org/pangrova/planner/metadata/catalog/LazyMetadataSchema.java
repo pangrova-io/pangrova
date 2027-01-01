@@ -39,6 +39,7 @@ public final class LazyMetadataSchema extends AbstractSchema {
     private final String catalog;
     private final String schema;
     private final PlanningReadBindingResolver readBindings;
+    private final PlanningTableResolver selected;
     private Set<String> cachedTableNames;
     private long namesTimestamp;
     private long namesGeneration;
@@ -86,6 +87,16 @@ public final class LazyMetadataSchema extends AbstractSchema {
     }
 
     LazyMetadataSchema(String catalog, String schema, PlanningReadBindingResolver readBindings) {
+        this(catalog, schema, readBindings, null);
+    }
+
+    static LazyMetadataSchema selected(String catalog, String schema, PlanningTableResolver selected) {
+        return new LazyMetadataSchema(catalog, schema, null, selected);
+    }
+
+    private LazyMetadataSchema(String catalog, String schema, PlanningReadBindingResolver readBindings,
+            PlanningTableResolver selected) {
+        this.selected = selected;
         this.catalog = catalog;
         this.schema = schema;
         this.readBindings = readBindings;
@@ -175,6 +186,9 @@ public final class LazyMetadataSchema extends AbstractSchema {
     }
 
     private Set<String> tableNames(boolean refresh, String requestedName) {
+        if (selected != null) {
+            return Collections.unmodifiableSet(new LinkedHashSet<>(selected.tables(catalog, schema)));
+        }
         if (readBindings == null) {
             return Set.of();
         }
@@ -235,6 +249,9 @@ public final class LazyMetadataSchema extends AbstractSchema {
     }
 
     private Table resolveTableDirect(String name, boolean requireExactSpelling) {
+        if (selected != null) {
+            return selected.resolve(new QualifiedTableName(catalog, schema, name));
+        }
         if (readBindings == null) {
             return null;
         }

@@ -13,13 +13,56 @@ use crate::{
         original_ordinary_object, OriginalOrdinaryObject},
     write::mutation_source::{candidate_evidence, complete_mutation, digest32, validate_intent, AcceptedMutationSource},
     table::snapshot::{ReadMembership, SnapshotReadInput, SnapshotReadSession, MAX_DECODED_BYTES,
-        realtime_event_initialization::{observe_initialization, EventInitializationGrant}},
+        realtime_event_initialization::{observe_initialization, prepare_empty_event_table, EventInitializationGrant}},
     ffi::reader::ffi,
     ffi::storage::{into_c_buffer, LanceCBuffer},
     write::write_identity::parse_required_string,
 };
 
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+
+/// Borrows the original event schema and fixed-size identities synchronously.
+/// Only a fully frozen pair transfers ownership to the Native caller.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_realtime_event_initial_prepare(
+    schema: *const arrow_schema::ffi::FFI_ArrowSchema,
+    schema_sha256: *const u8,
+    intent_sha256: *const u8,
+    timestamp_millis: u64,
+    transaction_uuid: *const u8,
+    metadata_budget: u64,
+    out_transaction: *mut LanceCBuffer,
+    out_manifest: *mut LanceCBuffer,
+) -> i32 {
+    ffi(-1, || {
+        if schema.is_null() || schema_sha256.is_null() || intent_sha256.is_null()
+            || transaction_uuid.is_null() || out_transaction.is_null() || out_manifest.is_null()
+            || out_transaction == out_manifest
+        {
+            return Err("Empty event table requires complete inputs and two distinct outputs".into());
+        }
+        for slot in [out_transaction, out_manifest] {
+            let buffer = unsafe { &*slot };
+            if !buffer.data.is_null() || buffer.len != 0 || buffer.capacity != 0 {
+                return Err("Empty event table requires empty output slots".into());
+            }
+        }
+        let schema = arrow_schema::Schema::try_from(unsafe { &*schema }).map_err(|e| e.to_string())?;
+        let frozen = crate::ffi::reader::runtime()?.block_on(prepare_empty_event_table(
+            &schema,
+            unsafe { schema_sha256.cast::<[u8; 32]>().read() },
+            unsafe { intent_sha256.cast::<[u8; 32]>().read() },
+            timestamp_millis,
+            uuid::Uuid::from_bytes(unsafe { transaction_uuid.cast::<[u8; 16]>().read() }),
+            metadata_budget,
+        )).map_err(|e| e.to_string())?;
+        unsafe {
+            out_transaction.write(into_c_buffer(frozen.transaction_bytes));
+            out_manifest.write(into_c_buffer(frozen.manifest_bytes));
+        }
+        Ok(0)
+    })
+}
 
 fn canonical_request<T: Message + Default>(bytes: &[u8]) -> Result<T, String> {
     let request = T::decode(bytes).map_err(|error| error.to_string())?;
@@ -256,8 +299,7 @@ pub(crate) mod tests {
         storage::joined_owner::native_owner::LanceCObjectStat,
         ffi::storage::lance_ffi_buffer_free,
     };
-    use lance_table::io::commit::write_manifest_file_to_path;
-    use object_store::{memory::InMemory, path::Path, ObjectStore, ObjectStoreExt};
+    use arrow_schema::ffi::FFI_ArrowSchema;
     use sha2::{Digest, Sha256};
     use std::{ffi::{c_void, CString}, sync::atomic::{AtomicUsize, Ordering}, time::{SystemTime, UNIX_EPOCH}};
 
@@ -330,31 +372,85 @@ pub(crate) mod tests {
         decoded
     }
 
+    fn event_schema() -> (FFI_ArrowSchema, [u8; 32]) {
+        let fields = crate::realtime::event_memwal::event_fields().into_iter()
+            .map(|(name, kind, _)| arrow_schema::Field::new(name, kind, true)).collect::<Vec<_>>();
+        let input = FFI_ArrowSchema::try_from(&arrow_schema::Schema::new(fields)).unwrap();
+        let mut output = FFI_ArrowSchema::empty();
+        let mut digest = [0; 32];
+        assert_eq!(unsafe {
+            crate::ffi::realtime_memwal::lance_ffi_realtime_event_table_schema(
+                &input, &mut output, digest.as_mut_ptr(), digest.len())
+        }, 0);
+        (output, digest)
+    }
+
+    const EPOCH_MS: u64 = 1_800_000_000_000;
+    const INTENT: [u8; 32] = [0xaa; 32];
+
+    fn initial(schema: &FFI_ArrowSchema, digest: &[u8; 32], intent: &[u8; 32],
+        timestamp: u64, uuid: uuid::Uuid, budget: u64) -> Option<(Vec<u8>, Vec<u8>)> {
+        let mut transaction = LanceCBuffer::empty();
+        let mut manifest = LanceCBuffer::empty();
+        let code = unsafe {
+            lance_ffi_realtime_event_initial_prepare(schema, digest.as_ptr(), intent.as_ptr(),
+                timestamp, uuid.as_bytes().as_ptr(), budget, &mut transaction, &mut manifest)
+        };
+        if code != 0 {
+            assert_eq!(code, -1);
+            assert!(transaction.data.is_null() && manifest.data.is_null());
+            return None;
+        }
+        let take = |buffer: LanceCBuffer| {
+            assert!(!buffer.data.is_null() && buffer.len > 0);
+            let bytes = unsafe { slice::from_raw_parts(buffer.data, buffer.len) }.to_vec();
+            unsafe { lance_ffi_buffer_free(buffer); }
+            bytes
+        };
+        Some((take(transaction), take(manifest)))
+    }
+
+    #[test]
+    fn empty_event_table_binds_the_key_intent_and_shared_budget() {
+        let (schema, fence) = event_schema();
+        let uuid = uuid::Uuid::new_v4();
+        let pair = initial(&schema, &fence, &INTENT, EPOCH_MS, uuid, MAX_METADATA_BYTES).unwrap();
+        let exact = (pair.0.len() + pair.1.len()) as u64;
+        assert_eq!(initial(&schema, &fence, &INTENT, EPOCH_MS, uuid, exact), Some(pair));
+        for budget in [0, exact - 1, MAX_METADATA_BYTES + 1] {
+            assert!(initial(&schema, &fence, &INTENT, EPOCH_MS, uuid, budget).is_none());
+        }
+        assert!(initial(&schema, &[0; 32], &INTENT, EPOCH_MS, uuid, exact).is_none());
+        assert!(initial(&schema, &fence, &[0; 32], EPOCH_MS, uuid, exact).is_none());
+        assert!(initial(&schema, &fence, &INTENT, EPOCH_MS, uuid::Uuid::nil(), exact).is_none());
+        for ms in [0, i64::MAX as u64 / 1_000_000 + 1] {
+            assert!(initial(&schema, &fence, &INTENT, ms, uuid, exact).is_none());
+        }
+        // Field metadata is deliberately excluded from the physical digest.
+        let keyless = arrow_schema::Schema::new(crate::realtime::event_memwal::event_fields().into_iter()
+            .map(|(name, kind, nullable)| arrow_schema::Field::new(name, kind, nullable)).collect::<Vec<_>>());
+        assert_eq!(crate::schema::physical_schema_identity::try_fingerprint(&keyless).unwrap(), fence);
+        let keyless = FFI_ArrowSchema::try_from(&keyless).unwrap();
+        assert!(initial(&keyless, &fence, &INTENT, EPOCH_MS, uuid, exact).is_none());
+        let mut slot = LanceCBuffer::empty();
+        let output = std::ptr::addr_of_mut!(slot);
+        assert_eq!(unsafe {
+            lance_ffi_realtime_event_initial_prepare(&schema, fence.as_ptr(), INTENT.as_ptr(),
+                EPOCH_MS, uuid.as_bytes().as_ptr(), exact, output, output)
+        }, -1);
+        assert!(slot.data.is_null());
+    }
+
     #[test]
     fn official_empty_v1_initialization_uses_joined_original_metadata_owners() {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let original_id = "a".repeat(64);
-        let root = Path::from("warehouse/original-event");
+        let root = "warehouse/original-event";
         let manifest_path = format!("_pangrova/prepared/{original_id}.manifest");
-        let (manifest_bytes, transaction_bytes, transaction_path, fence) = runtime.block_on(async {
-            let schema = arrow_schema::Schema::new(crate::realtime::event_memwal::event_fields().into_iter()
-                .map(|(name, kind, _)| arrow_schema::Field::new(name, kind, true)).collect::<Vec<_>>());
-            let schema = crate::realtime::event_memwal::event_table_schema(&schema).unwrap();
-            let fence = crate::schema::physical_schema_identity::try_fingerprint(&schema).unwrap();
-            let schema = lance_core::datatypes::Schema::try_from(&schema).unwrap();
-            let (transaction, transaction_bytes, mut manifest) = crate::write::snapshot_change::build_initial_snapshot(
-                schema, vec![], 0, lance_file::version::ConcreteFileVersion::V2_0, &original_id,
-                uuid::Uuid::new_v4(), 1_800_000_000_000_000_000, MAX_METADATA_BYTES).unwrap();
-            let transaction_path = format!("_transactions/{}", manifest.transaction_file.as_ref().unwrap());
-            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-            let sdk = crate::storage::sdk::scoped_lance_store(store.clone());
-            let path = Path::from(format!("{root}/{manifest_path}"));
-            write_manifest_file_to_path(&sdk, &mut manifest, None, &path,
-                Some(lance_table::format::Transaction::try_from(&transaction).unwrap())).await.unwrap();
-            let manifest_bytes = store.get(&path).await.unwrap().bytes().await.unwrap().to_vec();
-            (manifest_bytes, transaction_bytes, transaction_path, fence)
-        });
-        drop(runtime);
+        let (schema, fence) = event_schema();
+        let uuid = uuid::Uuid::new_v4();
+        let transaction_path = format!("_transactions/0-{uuid}.txn");
+        let (transaction_bytes, manifest_bytes) = initial(
+            &schema, &fence, &INTENT, EPOCH_MS, uuid, MAX_METADATA_BYTES).unwrap();
         let spill = CString::new(std::env::temp_dir().to_string_lossy().as_bytes()).unwrap();
         for (scheme, provider) in [("s3", Provider::S3), ("oss", Provider::Oss)] {
             let uri = format!("{scheme}://bucket/{root}");

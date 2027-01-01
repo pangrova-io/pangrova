@@ -1,7 +1,7 @@
 package org.pangrova.server.bootstrap;
 
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.protocol.catalog.GeneratedInputWitnessVersionedRole;
+import org.pangrova.protocol.task.admission.GeneratedInputWitnessVersionedRole;
 
 import java.util.HexFormat;
 

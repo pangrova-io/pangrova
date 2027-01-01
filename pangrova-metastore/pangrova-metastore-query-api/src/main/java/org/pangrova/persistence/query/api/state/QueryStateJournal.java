@@ -22,9 +22,6 @@ import org.pangrova.common.api.annotation.Stable;
  */
 @Stable(since = "1.0")
 public interface QueryStateJournal extends QueryStateJournalReader, AutoCloseable {
-    /** Whether a committed query event also publishes its lineage to the durable outbox. */
-    default boolean commitsLineageFacts() { return false; }
-
     /** Admits a query event or throws without accepting it; accepted failures remain owned. */
     void appendQueryEvent(QueryStateEvent event);
     /** Commits the exact frozen query event or reports an unestablished outcome for retry. */
@@ -55,26 +52,6 @@ public interface QueryStateJournal extends QueryStateJournalReader, AutoCloseabl
     /** Commits an initial unkeyed admission under the exact execution grant. */
     void appendFencedAdmissionSync(QueryStateEvent event, ExecutionAnchor anchor);
 
-    /**
-     * Immutable expected holder and term for the existing maintenance-control lease.
-     * This value is a condition to check in the durable owner, not a grant by itself.
-     */
-    @org.pangrova.common.api.annotation.Internal
-    record MaintenanceAdmissionTerm(String holderId, long epoch) {
-        public MaintenanceAdmissionTerm {
-            if (holderId == null || holderId.isBlank() || epoch <= 0) {
-                throw new IllegalArgumentException("Maintenance query requires its original holder and positive epoch");
-            }
-        }
-    }
-
-    /** Adds the original maintenance lease fence to an internal unkeyed QUEUED admission. */
-    @org.pangrova.common.api.annotation.Internal
-    default void appendMaintenanceFencedAdmissionSync(QueryStateEvent event, ExecutionAnchor anchor,
-            MaintenanceAdmissionTerm term) {
-        throw new UnsupportedOperationException("No same-database maintenance query admission");
-    }
-
     /** Commits or replays an initial keyed admission under the exact execution grant. */
     QueryAcceptanceAdmission acceptFencedQuerySync(QueryStateEvent event, ExecutionAnchor anchor);
     /** Reads one retained principal-scoped receipt for explicit replay or uncertain-outcome reconciliation. */
@@ -85,6 +62,12 @@ public interface QueryStateJournal extends QueryStateJournalReader, AutoCloseabl
     void appendTaskEvent(TaskStateEvent event);
     /** Commits the exact frozen task event or reports an unestablished outcome for retry. */
     void appendTaskEventSync(TaskStateEvent event);
+
+    /**
+     * Accepts a validated logical outcome during report publication. A physical owner
+     * may still be executing. Only its subsequent joined receipt can release the slot.
+     */
+    default void observeTaskTerminal(TaskStateEvent event) { appendTaskEventSync(event); }
     /** Upper bound on one dispatch cohort of exact issuance facts. */
     int MAX_TASK_ISSUANCE_BATCH = 16;
 

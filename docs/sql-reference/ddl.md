@@ -96,6 +96,19 @@ SHOW SCHEMAS;
 SHOW SCHEMAS IN prod;
 ```
 
+The dedicated Meta QUERY endpoint lists schemas in active Meta-managed
+Iceberg, Lance and Paimon catalogs. A newly created Lance schema appears
+before its first table. A dropped schema stays hidden until a new creation
+is committed. Use `IN` or `FROM` to select the catalog. An unqualified
+request uses `default`. The result has one column, `schema_name`, in ascending
+UTF-8 byte order.
+
+The caller needs `SHOW_SCHEMAS` on the catalog. Each returned schema must
+also be allowed for the tenant and covered by a `SELECT` grant for the
+schema or a broader scope. A grant on a single table does not qualify.
+A permitted request can return zero names. Missing authorization or an
+unavailable metadata service fails the request.
+
 ---
 
 ## Table DDL
@@ -296,6 +309,18 @@ SHOW TABLES;
 SHOW TABLES IN prod.analytics;
 ```
 
+On the dedicated Meta QUERY endpoint, use `SHOW TABLES FROM lake.sales`
+or `SHOW TABLES IN lake.sales` for a Meta-managed Iceberg, Lance or Paimon namespace.
+The result has one column, `table_name`, sorted by UTF-8 bytes. The
+caller needs `SHOW_TABLES` for the namespace. Only names covered by
+tenant access and a `SELECT` policy for all tables in that namespace
+are visible. An old grant tied only to a table name cannot establish
+access to a newly created table with that name.
+
+An existing namespace can return zero visible rows. A missing namespace,
+a changed authorization revision or a failed read stops the query.
+The listing grants no access to table data.
+
 ### DESCRIBE TABLE
 
 ```sql
@@ -305,6 +330,13 @@ DESCRIBE prod.analytics.orders;
 
 DESCRIBE TABLE prod.analytics.events EXTENDED;
 ```
+
+The Meta QUERY endpoint supports ordinary `DESCRIBE` on managed Iceberg,
+Lance and Paimon tables. It checks the live SQL owner, tenant, schema access
+and `SHOW_COLUMNS` privilege before resolving the declaration. Lance returns
+only its typed columns. Iceberg uses the exact authorized metadata object,
+and Paimon uses the selected SDK schema. The endpoint rejects `EXTENDED`
+and metadata relations when it cannot prove their additional fields.
 
 The original `DESCRIBE` returns the same two columns, `column_name` and
 `data_type`. `data_type` is the declared SQL type of the column including the
@@ -391,10 +423,9 @@ SHOW VIEWS FROM prod.analytics;
 
 ### Semantic Views
 
-A Semantic View definition is immutable and explicitly versioned. It is stored as
-governed metadata; the Coordinator does not scan or combine source-table data while
-executing these statements. Every `logicalTables[].source` value must use the
-fully-qualified `catalog.schema.table` form.
+A Semantic View stores immutable, explicitly versioned definitions as governed
+metadata. These statements do not scan or combine source data. Each
+`logicalTables[].source` must use the `catalog.schema.table` form.
 
 ```sql
 CREATE SEMANTIC VIEW [IF NOT EXISTS] [catalog.][schema.]view_name
@@ -403,18 +434,49 @@ AS '<definition-json>';
 
 ALTER SEMANTIC VIEW [catalog.][schema.]view_name
 PUBLISH VERSION positive_integer
-[EXPECTING VERSION current_active_version];
+[EXPECTING EPOCH current_publication_epoch];
 
-SHOW SEMANTIC VIEWS [FROM | IN [catalog.]schema];
+SHOW SEMANTIC VIEWS [FROM [catalog.]schema | IN [catalog.]schema];
 ```
 
-The first publication omits `EXPECTING VERSION` and succeeds only when no active
-version exists. Later publications must name the current active version; a stale
-fence fails without changing the active pointer. `IF NOT EXISTS` is idempotent only
-when the requested version already contains the same canonical definition.
-`SHOW SEMANTIC VIEWS` is control-plane bounded and fails when a schema contains
-more than 10,000 stored versions; use narrower schemas rather than treating it as
-a data export interface.
+`IF NOT EXISTS` succeeds for an existing version only if its canonical definition
+matches. Only a validated version can be published. Creation requires
+`CREATE_TABLE` on the target and publication requires `ALTER`. The Coordinator
+checks `SELECT` on every source at creation and again at publication. Listing
+requires schema access and `SHOW_TABLES`.
+
+Each Meta statement uses a single grant revision for the authenticated
+principal and tenant. The target and all references use that revision.
+These checks grant no access to table data.
+
+Send `CREATE` and `ALTER ... PUBLISH` through an authenticated SQL session.
+The Coordinator binds the operation to the accepted query, session owner
+and execution lease. Creating a version requires a dedicated
+[SemanticDefinitionProvider](../configuration/coordinator.md) and a
+versioned object storage route. The Coordinator verifies the original
+object version, canonical JSON, checksum and source tables before
+publication. A missing version or a changed definition blocks publication.
+`SHOW` reads only the Meta status projection. An unavailable authority
+returns an error, so an empty listing means there are no stored versions
+in that schema.
+
+`SHOW SEMANTIC VIEWS` returns one row per stored version. The `version`,
+`active_version`, and `publication_epoch` columns are BIGINT; `active` is
+BOOLEAN. These types also apply to empty results. Before publication, `active`
+is false, `active_version` is null and `publication_epoch` is 0.
+Omit `EXPECTING EPOCH` for the first publication. It sets the epoch to 1, even if
+the first published version is 7. Every row for the view then reports the same
+`active_version` and `publication_epoch`. Only the active version has `active` set
+to true.
+
+For later publications, supply the current `publication_epoch` from
+`SHOW SEMANTIC VIEWS`. Each successful publication increments the epoch.
+Publishing versions 1, 2 and then 1 again leaves version 1 active at epoch 3.
+A writer that still expects epoch 1 cannot overwrite that publication. A missing
+or stale epoch leaves the active version and epoch unchanged.
+
+`SHOW SEMANTIC VIEWS` fails when a schema contains more than 10,000 stored
+versions.
 
 ---
 
@@ -504,9 +566,9 @@ so a principal without `USAGE_MODEL` receives no model binding, and a Coordinato
 without a configured access-control authority denies model invocation rather than
 allowing it. Revocation takes effect on the next query, because the grant is read
 from the principal's current roles at that point; it does not cancel a query already
-admitted. `CREATE/ALTER/DROP EMBEDDING MODEL` and model inspection are authorized by
-the same `MODEL` grants—`MANAGE_MODEL` to change an entry and `USAGE_MODEL` to read or
-invoke it—so there is one grant set to audit rather than a role name baked into the
+admitted. `CREATE/ALTER/DROP EMBEDDING MODEL`, `CREATE/ALTER AI MODEL` and model
+inspection are authorized by the same `MODEL` grants—`MANAGE_MODEL` to change an
+entry and `USAGE_MODEL` to read or invoke it—so there is one grant set to audit rather than a role name baked into the
 catalog row. The model DDL statements are documented in
 [AI Functions](functions/ai-functions.md); grant mutation semantics are in
 [SQL privilege administration](../architecture/security.md#sql-privilege-administration).
@@ -666,7 +728,7 @@ The tenant identifier is its exact ID, not its display name or a catalog/schema 
 Both names are single identifiers; quote dots or other punctuation. A statement changes
 one principal. GRANT adds MEMBER access; an existing membership in the same tenant is
 preserved. REVOKE removes MEMBER access only. Both return `tenant_id`, `principal` and
-`changed`; a successful authorized replay returns `changed=false`.
+`changed`. A new statement requesting the existing membership state returns `changed=false`.
 
 The authenticated actor must currently be OWNER or ADMIN of that exact ACTIVE tenant.
 Checks and mutations are atomic. Caller group claims and a previously resolved session
@@ -674,8 +736,9 @@ role do not establish authority. Cross-tenant transfer and removal of OWNER/ADMI
 rejected; tenant bootstrap/ownership administration remains a separate trusted operation.
 Namespace restrictions, quotas and tenant properties are unchanged.
 
-Production SQL administration requires authentication and configured PostgreSQL persistence.
-Disabled security, NOOP authentication and an absent database do not select a memory fallback.
-A lost commit acknowledgement is reported as an unknown outcome: confirm current membership
-before another action. Unlike privilege mutation receipts, membership operations do not expose
-a historical per-request receipt; current membership is not proof of a particular request.
+The Coordinator requires authenticated SQL admission for the selected tenant.
+MetaServer verifies the original DDL, current administrator and authorization
+revision together. The membership change and its authorization revision commit
+atomically. On a lost reply, the client looks up the receipt for that exact
+operation within the original deadline. An unresolved outcome remains unknown.
+Submitting a new statement creates a separate operation.

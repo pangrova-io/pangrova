@@ -189,8 +189,12 @@ final class QueryOwnershipRegistry {
         return localAnchor(executionId).filter(anchor -> anchor.fencingToken() == fencingToken).isPresent();
     }
 
+    Optional<ExecutionAnchor> currentDurableAnchor(String executionId) {
+        return store.current(executionId);
+    }
+
     boolean isDurablyCurrent(String executionId, long fencingToken) {
-        return store.current(executionId).filter(anchor -> anchor.fencingToken() == fencingToken).isPresent();
+        return currentDurableAnchor(executionId).filter(anchor -> anchor.fencingToken() == fencingToken).isPresent();
     }
 
     List<ExecutionAnchor> renewalSnapshot(String ownerId, String incarnation) {
@@ -236,6 +240,29 @@ final class QueryOwnershipRegistry {
         return lost.get() == 0;
     }
 
+    Optional<ExecutionAnchor> claimOriginalRead(ExecutionAnchorStore.OriginalRead original, String ownerId,
+            String incarnation) {
+        if (!(store instanceof ExecutionAnchorStore.OriginalReadRecovery recovery)) {
+            throw new IllegalStateException("Original SQL recovery requires its durable execution authority");
+        }
+        String id = original.queryId();
+        if (ownership.size() >= maxEntries) return Optional.empty();
+        Ownership reserved = new Ownership(null, false);
+        if (ownership.putIfAbsent(id, reserved) != null) return Optional.empty();
+        try {
+            var selected = recovery.claimOriginalRead(original, ownerId, incarnation, leaseDuration);
+            if (selected.isEmpty()) return Optional.empty();
+            var claim = selected.orElseThrow();
+            if (!claim.executionId().equals(id) || !ownedBy(claim, ownerId, incarnation)
+                    || claim.fencingToken() <= original.token()) {
+                throw new IllegalStateException("Recovery did not replace the selected original SQL execution");
+            }
+            return ownership.replace(id, reserved, new Ownership(claim, false)) ? selected : Optional.empty();
+        } finally {
+            ownership.remove(id, reserved);
+        }
+    }
+
     List<ExecutionAnchor> claimExpired(String newOwnerId, String newOwnerIncarnation, int maxBatchSize) {
         int available = Math.max(0, maxEntries - ownership.size());
         if (available == 0) {
@@ -258,7 +285,7 @@ final class QueryOwnershipRegistry {
         Predicate<ExecutionAnchor> retirement = durableRetirement.isPresent()
                 ? durableRetirement.orElseThrow() : store::releaseLocallyDrainedQuery;
         var retiring = claimRetirement(anchor.executionId(), current -> sameOwner(current, anchor));
-        // Renewal may already have evicted the stale grant. Its exact drain proof can still reach PostgreSQL.
+        // Renewal may already have evicted the stale grant. Its exact drain proof can still reach MetaServer.
         return retiring == null ? retirement.test(anchor) : finishRetirement(retiring, retirement);
     }
 
@@ -268,10 +295,11 @@ final class QueryOwnershipRegistry {
 
     boolean releaseDrainedQuery(ExecutionAnchor anchor, boolean remoteShuffle) {
         // A remote scope or commit can still be pending. Keep the local grant renewable while it is live.
-        Ownership retiring = claimRetirement(anchor.executionId(), current -> sameOwner(current, anchor));
+        Ownership retiring = claimRetirement(anchor.executionId(), current ->
+                sameOwner(current, anchor) && current.acquiredAt().equals(anchor.acquiredAt()));
         if (retiring == null) return false;
         try {
-            if (store.releaseDrainedQuery(anchor, remoteShuffle)) {
+            if (store.releaseDrainedQuery(retiring.anchor(), remoteShuffle)) {
                 ownership.remove(anchor.executionId(), retiring);
                 return true;
             }

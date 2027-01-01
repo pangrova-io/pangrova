@@ -1,5 +1,6 @@
 package org.pangrova.connector.runtime.lifecycle;
 
+import org.pangrova.common.client.query.PublicQuerySettingSchema;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.concurrency.GuardedBy;
 import org.pangrova.common.enums.PangrovaErrorCode;
@@ -127,6 +128,12 @@ public final class ConnectorPluginInventory implements ConnectorServiceAccess, A
         @Override public Set<ConnectorRole> roles() { return installation.invoke(delegate::roles); }
         @Override public ConnectorStorageContract storageContract() {
             return installation.invoke(delegate::storageContract);
+        }
+        @Override
+        public Map<String, PublicQuerySettingSchema.Rule> publicQuerySettings(
+                PublicQuerySettingSchema.CatalogResourceBounds bounds) {
+            return installation.invoke(() ->
+                    PublicQuerySettingSchema.copyCatalogRules(delegate.publicQuerySettings(bounds)));
         }
 
         @Override

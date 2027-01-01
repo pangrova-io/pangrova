@@ -24,6 +24,8 @@ final class IcebergDeclarationCommit {
         // The exact SDK JDBC catalog creates its own pointer-CAS operations;
         // accepting a caller-supplied TableOperations implementation is unsafe.
         if (catalog.getClass() == JdbcCatalog.class) return;
+        if (catalog.getClass() == MetaIcebergCatalog.class
+                && sdkTable.operations().getClass() == MetaIcebergTableOperations.class) return;
         if (catalog.getClass() == HadoopCatalog.class
                 && sdkTable.operations().getClass() == HadoopTableOperations.class
                 && local(table.location())) return;

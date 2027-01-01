@@ -219,8 +219,180 @@ Worker-wide limit; it cannot borrow ordinary stage or Shuffle capacity.
 | `worker.port` | int | `8081` | Listen port for the worker HTTP server |
 | `worker.advertised-host` | string | — | Hostname advertised to the coordinator for control and result fetching. Set explicitly when auto-detection fails (e.g. behind NAT) |
 | `worker.id` | string | `"worker-1"` | Unique identifier for this worker instance |
-| `worker.coordinator-url` | string | — | URL of the coordinator to register with. Required for registration |
-| `worker.heartbeat-interval` | duration | `"10s"` | Interval between heartbeat reports to the coordinator. Must be smaller than `coordinator.worker.heartbeat-timeout` |
+| `worker.coordinator-url` | string | — | Coordinator endpoint for status reports and result delivery. Membership is handled by MetaServer |
+| `worker.heartbeat-interval` | duration | `"10s"` | Publication interval for the Worker soft telemetry sample in MetaServer |
+
+## Meta hard membership
+
+Standalone and embedded Workers require the MetaServer route, trust roots
+and enrollment settings. A missing or incomplete selection stops startup.
+Use `EmbeddedWorker.start(PangrovaConfiguration, int)` to supply these
+settings to an embedded Worker.
+
+Enroll the Worker separately and set `meta.client.worker.certificate-chain`
+and `meta.client.worker.private-key` in every topology. Move any existing
+Worker credentials from the unqualified certificate and key settings to
+these two keys. In a combined configuration, keep the Coordinator credentials
+at `meta.client.certificate-chain` and `meta.client.private-key` and supply
+`meta.client.coordinator.enrollment-ready-directory` along with the
+[Coordinator's SQL roles and journal storage](coordinator.md#meta-mode).
+Confirm the Coordinator and Worker enrollments separately using each
+process's own UUID and leaf digest.
+The Worker shares the endpoint, CA, server pin and initial route with the Coordinator.
+It requires a distinct leaf key pair from the Coordinator, AuthenticationIssuer
+and QueryJournalProvider. Copying a certificate to another path still fails
+the public key check.
+
+### Synchronize each Worker start
+
+1. Provision a fresh Worker leaf certificate and key pair. Preserve
+   `worker.admission.state-directory` across restarts. Set
+   `meta.client.worker.enrollment-ready-directory` to an existing local
+   directory using its canonical path. The directory and marker must deny
+   writes from the group and other users.
+2. Start the Worker. It locks the admission directory and durably publishes
+   a fresh incarnation. Read `admissionDomainId` and `incarnationId` from
+   the `meta_enrollment_wait` log event. Confirm that `leafSha256` matches
+   the intended Worker certificate before enrolling this process.
+3. Have the root administrator enroll this leaf for the exact `worker.id`,
+   admission domain UUID and incarnation UUID with the Worker role, current
+   registry authority epoch and only the `system/worker-registry/v1` scope.
+   An earlier process's leaf or enrollment cannot be reused. Use the
+   [administrator enrollment command](coordinator.md#meta-enrollment-and-readiness)
+   with `inspect-role worker` and then the following arguments. Retain the
+   original arguments for `resolve-enrollment` if the response is lost.
+
+   ```bash
+   java -cp "$SERVER_CP" org.pangrova.server.bootstrap.MetaEnrollmentCommand \
+     admin.yml "$ADMIN_REVISION" enroll worker "$OPERATION_UUID" "$DEADLINE" \
+     "$REGISTRY_EPOCH" "$LEAF_SHA256" "$WORKER_ID" "$PROCESS_UUID" "$DOMAIN_UUID"
+   ```
+
+4. After confirming the current enrollment, create an empty regular file
+   named `<admission-domain-uuid>.<incarnation-uuid>.<leaf-sha256>.ready` in
+   the readiness directory with the same owner as the directory. Use the
+   lowercase hexadecimal SHA-256 of the DER-encoded Worker leaf certificate.
+
+The Worker waits up to ten minutes before its first authenticated root
+route request. A stale marker cannot release the new process. An invalid
+marker for the current process, a timeout or an interruption stops startup.
+The marker only signals readiness. MetaServer still authorizes each operation.
+If the channel's actual certificate differs from the selected leaf, the Worker
+closes the channel before sending any request. Restart with a fresh enrollment
+to rotate the certificate. A shutdown during the wait cancels startup, releases
+the process lock and closes an already running Standalone Coordinator.
+
+### Registration and task admission
+
+Register, MarkReady, Renew, BeginDrain and Unregister use the typed mTLS
+`WorkerRegistryService` channel described in
+[Rust MetaServer on bare metal](../deployment/meta-server-bare-metal.md).
+The Worker still uses `worker.coordinator-url` and
+`worker.internal-auth-secret` for task status reporting and result delivery.
+The Worker requires `meta.client.host` and a shared secret of at least 32 UTF-8 bytes.
+An embedded Worker can derive the URL from the local Coordinator port.
+
+The Worker selects the exact `system/worker-registry/v1` route from the
+configured root on startup and derives its Meta identity from the durable local
+process incarnation. A fresh process registers directly. A restarted process
+whose durable admission directory already contains retired incarnations reads
+its exact current Meta member fence through `GetWorker` on the same selected
+channel and supplies that fence as the `ReplaceWorker` predecessor. Known
+absence permits an initial registration; an unauthorized, unavailable, malformed,
+fenced or non-local predecessor fails startup closed. Drain fences local task
+admission, keeps the hard lease alive while physical tasks drain, then
+unregisters the exact incarnation. If enrollment or TLS verification fails,
+the Worker fails startup without attempting HTTP registration.
+
+A task selection that overlaps a hard lease renewal waits for that renewal
+before taking or confirming its Ready lease. Both checks and the single
+authority read share the original task deadline and five-second call budget.
+The returned authority expiry can further shorten the wait. An unresolved
+renewal, lost lease or local drain prevents admission. Health checks remain
+nonblocking during renewal.
+
+If a membership receipt is missing or contradicts the previous grant, the
+Worker stops admitting tasks and checks the original operation on the same
+channel. Renewal preserves the current lifecycle and cannot shorten the
+lease. Marking the Worker ready, starting drain or unregistering preserves
+the expiry. Only registration, replacement and renewal can grant a new lease.
+
+If the process exits with registration, drain or retirement still unresolved,
+the Worker reports the failure and retains its admission identity. It does
+not claim a successful unregister or release the incarnation for reuse.
+After the local task owners, backends and writers have stopped, the Worker
+shuts down Native and finalizes the process SDK even if the remote outcome
+remains unknown. A failed local drain blocks that finalization. On restart,
+use the same admission directory to reconcile the original membership.
+
+`WorkerHeartbeatBootstrap` schedules one bounded soft telemetry sender at
+`worker.heartbeat-interval` on the same selected mTLS channel while the exact
+current hard lease is Ready and live. Each report carries one monotonic sample
+sequence bound to the exact current Ready fence and includes memory pressure,
+finite CPU utilization,
+non-negative in-flight task count, available memory bytes, bounded cached file
+paths and bounded tenant usage (at most 256 paths and tenants, 1,024
+characters per text value and a 64 KiB retained sample bound). Reports are
+advisory: a rejected, unavailable or malformed report never fences the hard
+lease, degrades task admission or falls back to HTTP. The sender stops with the
+Meta membership cleanup path, and fails closed without sending when no exact
+Ready lease is exposed.
+
+Soft telemetry has no durable history: the Meta service keeps one bounded
+current entry per Worker only in memory, replaces it for a newer sequence or
+current fence/static/lease revision, and removes it on expiry, retirement,
+replacement or process restart/failover. The Worker's own `GetWorker` self-read
+is authorized only for its exact active enrolled logical Worker, certificate,
+route, scope and authority epochs; it grants no access to another Worker or to
+List, Watch or peer verification. A Coordinator using Meta Worker discovery
+reads the current sample through `ReadWorkerSoftTelemetry`; absence remains a
+fail-closed empty sample for placement that requires a positive memory
+estimate.
+
+For a deployment with Meta Worker discovery and the private task mTLS
+listener, a Worker also sends the accepted sample to the Coordinator at
+`/v1/task/worker-telemetry`. It uses the host from `worker.coordinator-url`
+and the existing `worker.task.file-custody.coordinator-tls-port`. The
+private transport certificate must be the Worker leaf enrolled with Meta.
+The Coordinator checks the internal service token and verifies the TLS peer
+through `VerifyWorkerTelemetryPeer`. A FILE binding alone grants no
+telemetry access. The public HTTP port does not accept the sample.
+
+This shortens the time before placement observes a change in available
+memory, pressure or load. A direct report must match the current process
+fence and advance its sample sequence. A newer observation from Meta
+supersedes an older direct report. If the direct observation expires,
+placement cannot reuse an earlier memory estimate. A missing listener
+or rejected delivery does not interrupt Meta publication, renew membership
+or change task authorization.
+
+With Meta hard membership installed, the Worker verifies each original canonical task
+through the selected Meta task-selection authority on the same channel using its
+current Ready lease before any admission side effect. The control-epoch fence
+remains armed: only the exact original control epoch returned by that verified proof
+is bound, so retained and maintenance paths sharing the fence stay closed until then
+and afterwards require the exact bound epoch. Unavailable, deadline, expired or
+malformed authority responses reject submission as service unavailable; denied,
+foreign-lease or control-epoch proofs reject as conflict; malformed canonical tasks
+remain bad requests. The Worker obtains membership and its control epoch through MetaServer.
+Missing MetaServer settings stop startup before registration.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `meta.client.host` | string | — | Required MetaServer dial address |
+| `meta.client.port` | int | — | Selected Meta TLS port |
+| `meta.client.tls-server-name` | string | — | Required TLS authority for certificate verification and SNI. For example, dial `10.0.0.8` with the certificate name `meta.example.org`. Set it explicitly even when it matches the dial address. The CA and leaf pin are also required. |
+| `meta.client.cluster-incarnation` | hex | — | Exact opaque cluster incarnation |
+| `meta.client.group-id` | hex | — | Exact selected physical group |
+| `meta.client.scope-id` | hex | — | Exact current root scope, `system/root-directory/v1` encoded as bytes |
+| `meta.client.owner-epoch` | decimal | — | Exact nonzero route owner epoch |
+| `meta.client.directory-revision` | decimal | — | Exact nonzero route directory revision |
+| `meta.client.authority-epoch` | decimal | — | Exact nonzero scope authority epoch |
+| `meta.client.root-ca` | path | — | Operator PEM CA |
+| `meta.client.worker.certificate-chain` | path | — | Enrolled Worker PEM leaf and certificate chain |
+| `meta.client.worker.private-key` | path | — | Dedicated Worker PEM private key |
+| `meta.client.worker.enrollment-ready-directory` | path | — | Protected local directory for exact process enrollment signals |
+| `meta.client.peer-certificate-sha256` | hex | — | Pinned Meta server leaf SHA-256 |
 
 ## worker.transport
 
@@ -232,7 +404,7 @@ Worker-wide limit; it cannot borrow ordinary stage or Shuffle capacity.
 | `worker.transport.tls.private-key-path` | string | `""` | Mounted PEM private key for the worker certificate |
 | `worker.transport.tls.root-ca-path` | string | `""` | Mounted PEM root CA used to verify both server and client peers |
 | `worker.transport.tls.identity` | string | `""` | Certificate DNS identity advertised to peer workers |
-| `worker.copy.task-tls-port` | int | `0` | Dedicated mTLS COPY task-control listen port; `0` disables it, and a fixed nonzero port enables it for distributed firewall and Service routing |
+| `worker.copy.task-tls-port` | int | `0` | Private mTLS task-control port for COPY and remote Shuffle. `0` disables it, and a fixed nonzero port enables it for distributed firewall and Service routing |
 
 When TLS is enabled, all four TLS values are mandatory. Partial configuration,
 unreadable PEM files, a TLS endpoint received by a plaintext worker, or a
@@ -241,11 +413,14 @@ is no plaintext fallback.
 
 With transport TLS enabled, `worker.internal-auth-secret` configured, and
 `worker.copy.task-tls-port` set to a nonzero value, the Worker binds a dedicated
-HTTPS task-control port for private COPY admission. It advertises this actual port in its Coordinator registration;
-the Coordinator stores it in the JDBC worker registry for leader recovery.
+HTTPS task-control port for COPY and remote Shuffle admission. MetaServer stores
+the bound port with the registered Worker identity. For a remote Shuffle task, the
+Worker compares the incoming client certificate with the transport leaf bound
+by the issuing Coordinator. MetaServer checks the port against the current
+Worker incarnation and checks the original stage, partition and execution fence.
 This port requires a client certificate trusted by
 `worker.transport.tls.root-ca-path` and the normal `X-Internal-Auth` service
-secret. A COPY ticket on the ordinary HTTP task port receives HTTP 403. The
+secret. COPY and remote Shuffle submissions on the ordinary HTTP task port receive HTTP 403. The
 Worker certificate must include `worker.advertised-host` in its DNS/IP SAN,
 because the Coordinator verifies the HTTPS hostname when it connects. Network
 policy must allow Coordinator nodes to reach the advertised private port.
@@ -451,6 +626,10 @@ For [verified multipart training exports](security.md#verified-multipart-trainin
 the private transport rejects the task before it opens a provider upload.
 
 ## FileSpace storage credentials
+
+The Worker requires no PostgreSQL driver or database credentials for
+directory paging. The PostgreSQL snapshot reader used to verify directory
+publication runs only in the integration tests.
 
 Volume/Stage file access uses the Worker's `ObjectStoreAccessorFactory`, separately
 from the governed FILE-column settings below. FileSpace currently supports LOCAL

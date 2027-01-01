@@ -73,6 +73,23 @@ public final class DAGStagePlanBinder {
                     splits.stream().map(QuerySplit::data).toList(), sources.descriptors());
         }
         boolean outputStage = input.outputStage();
+        // A raw Blob is not an input capability of a protected scalar SELECT. Use
+        // the existing relational liveness pass before the original dispatch,
+        // journal/template, plan hash and Worker admission seal are produced.
+        if (input.fetched().selected().isPresent() && !splits.isEmpty()) {
+            var first = splits.get(0).data().getFileDetail().getScanPartition().getProtectedLanceSqlPin();
+            if (!first.isEmpty() && org.pangrova.protocol.catalog.ProtectedLanceTaskContract.Pin.decode(first).mode() == 2) {
+                if (!outputStage || plan.stageId() != 0 || queryContext == null || queryContext.writeConfig() != null
+                        || !generated.operatorBindings().isEmpty() || !compiled.retrievalTopKHints().isEmpty()
+                        || !compiled.aiInvocationHints().isEmpty() || !queryContext.retrievalArtifacts().isEmpty()
+                        || queryContext.retrievalMerge().isPresent() || queryContext.rerank().isPresent()
+                        || splits.stream().anyMatch(s -> !s.data().getFileDetail().getScanPartition().getProtectedLanceSqlPin().equals(first))) {
+                    throw new SecurityException("Protected scalar input requires its single original logical output stage");
+                }
+                input.fetched().sources().requireCurrent();
+                generated = ProtectedScalarStageProjection.narrow(generated);
+            }
+        }
         if (compiled.retrievalTopKHints().isEmpty() && compiled.aiInvocationHints().isEmpty()) {
             List<ResultColumnLogicalType> resultTypes = outputStage
                     ? bindResultColumnTypes(plan.stagePlan(), Map.of())

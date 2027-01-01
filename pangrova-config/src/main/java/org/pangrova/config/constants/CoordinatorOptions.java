@@ -139,7 +139,7 @@ public final class CoordinatorOptions {
                             "NATIVE uses Arrow Flight shuffle; LOCAL pins disk-backed exchanges to one Worker; "
                             + "REMOTE delegates to the "
                             + "external shuffle service so a dead Worker's output can be re-read instead of "
-                            + "recomputed. REMOTE requires endpoints, shared PostgreSQL execution authority "
+                            + "recomputed. REMOTE requires endpoints, MetaServer execution authority "
                             + "and mutual TLS.")
                     .build();
 
@@ -156,12 +156,6 @@ public final class CoordinatorOptions {
                     .build();
 
     // ---- Feature Flags (all default true except security) ----
-
-    public static final ConfigOption<Boolean> METADATA_ENABLED = ConfigOptions.key("metadata.enabled")
-            .booleanType()
-            .defaultValue(true)
-            .withDescription("Enable the metadata module")
-            .build();
 
     public static final ConfigOption<Boolean> GOVERNANCE_ENABLED = ConfigOptions.key("governance.enabled")
             .booleanType()
@@ -340,27 +334,6 @@ public final class CoordinatorOptions {
             .build();
 
     // ---- Metadata ----
-
-    public static final ConfigOption<String> METADATA_CATALOG_SEED_DIRECTORY =
-            ConfigOptions.key("metadata.catalog-seed-directory").stringType()
-                    .withDescription("Optional directory of operator-selected, one-time catalog declarations").build();
-
-    public static final ConfigOption<String> METADATA_JDBC_URL = ConfigOptions.key("metadata.jdbc-url")
-            .stringType()
-            .withDescription("JDBC URL for the metadata catalog store")
-            .build();
-
-    public static final ConfigOption<String> METADATA_JDBC_USERNAME = ConfigOptions.key("metadata.jdbc-username")
-            .stringType()
-            .defaultValue("")
-            .withDescription("Metadata database username, supplied separately from the JDBC URL")
-            .build();
-
-    public static final ConfigOption<String> METADATA_JDBC_PASSWORD = ConfigOptions.key("metadata.jdbc-password")
-            .stringType()
-            .defaultValue("")
-            .withDescription("Metadata database password, supplied separately from the JDBC URL")
-            .build();
 
     public static final ConfigOption<String> METADATA_CACHE_L2_PROVIDER = ConfigOptions.key(
             "metadata.cache.l2.provider")

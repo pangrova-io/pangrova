@@ -36,13 +36,14 @@ final class QueryJournalLifecycle
     private final org.pangrova.query.lifecycle.QueryAuditPort audit;
 
     QueryJournalLifecycle(QueryStateJournal journal) { this(journal, null); }
+
     QueryJournalLifecycle(QueryStateJournal journal, org.pangrova.query.lifecycle.QueryAuditPort audit) {
         this.journal = journal;
         this.audit = audit;
     }
     QueryStateJournal journal() { return journal; }
-    @Override public boolean reserveCoordinatorStatement(ExecutionAnchor anchor) {
-        return journal.reserveCoordinatorStatement(anchor);
+    @Override public boolean reserveCoordinatorStatement(QueryStateMachine state) {
+        return journal.reserveCoordinatorStatement(state.journalGrant());
     }
     @Override public void setOwner(String owner) { coordinatorId = owner; }
     @Override public Optional<Predicate<ExecutionAnchor>> durableRetirement() {
@@ -57,6 +58,7 @@ final class QueryJournalLifecycle
     @Override public void appendQueryEventSync(QueryStateEvent event) { journal.appendQueryEventSync(event); }
     @Override public void appendTaskEvent(TaskStateEvent event) { journal.appendTaskEvent(event); }
     @Override public void appendTaskEventSync(TaskStateEvent event) { journal.appendTaskEventSync(event); }
+    @Override public void observeTaskTerminal(TaskStateEvent event) { journal.observeTaskTerminal(event); }
     @Override public void purgeQuery(String queryId) { journal.purgeQuery(queryId); }
     @Override public void close() { journal.close(); }
     @Override public boolean isDrained() { return journal.isDrained(); }
@@ -73,29 +75,13 @@ final class QueryJournalLifecycle
     @Override
     public void queued(String queryId, String sql, QuerySession session, QueryStateMachine state,
             ExecutionAnchor anchor) {
-        queued(queryId, sql, session, state, anchor, null);
-    }
-
-    @Override
-    public void queuedScheduledQuality(String queryId, String sql, QuerySession session, QueryStateMachine state,
-            ExecutionAnchor anchor, ScheduledQualityTerm term) {
-        java.util.Objects.requireNonNull(term, "term");
-        java.util.Objects.requireNonNull(anchor, "anchor");
-        queued(queryId, sql, session, state, anchor, term);
-    }
-
-    private void queued(String queryId, String sql, QuerySession session, QueryStateMachine state,
-            ExecutionAnchor anchor, ScheduledQualityTerm term) {
         QueryStateEvent fact = state.journalEvent(QueryState.QUEUED,
                 () -> new QueryStateEvent(org.pangrova.query.api.journal.JournalEventContext.create(
                         System.currentTimeMillis(), coordinatorId), queryId, sql,
                         org.pangrova.query.api.session.JournalSessionPayload.encode(session),
                         QueryState.QUEUED.name(), state.lineageStart()));
         record(state, () -> {
-            if (term != null) {
-                journal.appendMaintenanceFencedAdmissionSync(fact, anchor,
-                        new QueryStateJournal.MaintenanceAdmissionTerm(term.holder(), term.epoch()));
-            } else if (anchor == null) {
+            if (anchor == null) {
                 journal.appendQueryEventSync(fact);
             } else {
                 journal.appendFencedAdmissionSync(fact, anchor);
@@ -219,8 +205,17 @@ final class QueryJournalLifecycle
                         context.queryId(), null, null, terminal.name(), audit == null ? null
                                 : audit.terminalFact(context.queryId(), state, terminal),
                         null, grant == null ? null : terminalOutcome(state.status())));
-        if (grant == null) journal.appendQueryEventSync(fact);
-        else journal.appendOwnedTerminalSync(fact, grant);
+        if (state.hasJournalPublisher() || state.hasJoinedTerminal()) {
+            if (state.hasJoinedTerminal()) state.publishJoinedTerminal(fact);
+            else state.publishJournalTerminal(fact);
+            // Publish before the one-shot observability effects. A failed outbox append
+            // retains the terminal cleanup owner and its original immutable events.
+            if (audit != null) audit.persistTerminalLineage(context.queryId(), state);
+        } else if (grant == null) {
+            journal.appendQueryEventSync(fact);
+        } else {
+            journal.appendOwnedTerminalSync(fact, grant);
+        }
     }
 
     private static QueryTerminalOutcome terminalOutcome(QueryStateMachine.Status status) {
@@ -256,7 +251,7 @@ final class QueryJournalLifecycle
     }
 
     @Override
-    public Optional<QueryState> lookupForPrincipal(String queryId, String principal) {
+    public Optional<QueryState> lookupForPrincipal(String queryId, String principal, String tenantClaim) {
         return latestQueryStateForPrincipal(queryId, principal).flatMap(state -> readState(queryId, state));
     }
 

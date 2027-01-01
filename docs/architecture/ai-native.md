@@ -188,28 +188,94 @@ still produces a stable binding.
 
 ## Generated values and embeddings
 
-Generated embedding columns use a durable artifact workflow. `ASYNC` is the only
-accepted mode until Native can compute a generated value inside the same atomic
-table-write transaction; unsupported `SYNC` DDL is rejected instead of creating
-an unwritable table.
+MetaServer owns the model registry. Each tenant and logical model name selects
+one current revision in a shared namespace: legacy embedding revisions keep
+their original `EmbeddingModelRevision` record and digest unchanged, while
+AI_COMPLETE and MULTIMODAL revisions use a newer versioned record carrying the
+exact kind, immutable incarnation, provider and upstream model identity,
+capability set, output-token and media-byte limits, endpoint, optional
+credential reference, serving limits and the exact Worker deployment fence.
+A logical name cannot be registered under two kinds. Each text field is
+bounded to 1,024 UTF-8 bytes. Credential references use `scheme://key` syntax.
+The registry never resolves the credential value. A new model starts at
+revision zero. ALTER checks the previous revision digest, incarnation, kind,
+provider, model contract and capabilities, allowing only serving endpoint,
+credential-reference and rate-limit changes, then commits the next revision
+and receipt together. A repeated original command returns its receipt without
+another update. Governed feature/dataset exports resolve the exact registered
+kind from the same original tenant, principal and deadline before freezing a
+model snapshot; an absent or wrong-kind registration fails closed.
 
-**`DROP EMBEDDING MODEL` currently fails closed with `AI-0007` for both RESTRICT and
-CASCADE.** A model row and generated-column definitions live in different transaction
-authorities, and `has_dependents` is an advisory legacy bit that `CREATE TABLE` does
-not update, so absence of dependents cannot be proven from it. Before DROP is enabled,
-the metadata PostgreSQL authority needs a `model_dependency` reservation keyed by
-model incarnation plus table/target-column identity, with an immutable DDL operation
-ID, expected table metadata revision, definition checksum, state, fencing token,
-lease, and timestamps. `CREATE TABLE` with generated columns must lock the exact model
-rows, check versions and `ACTIVE` state, and insert reservations in one transaction
-before the connector table commit; ambiguous connector outcomes stay `RESERVED` and
-block DROP until a fenced reconciler verifies the table. CASCADE cannot be advertised
-as one atomic cross-connector transaction with the current SPI: a safe implementation
-is a durable resumable DDL job that marks the model `DROPPING`, fences new
-reservations and inference, applies idempotent per-table compare-and-set updates,
-persists each verified outcome, and completes only after all dependencies and
-ambiguous operations reconcile. A crash leaves `DROPPING`, retains the model record,
-blocks new use, and resumes from durable progress; it never publishes a false success.
+Authorization is checked before revealing a name and again at commit
+using the selected tenant membership and MODEL grants. `MANAGE_MODEL`
+covers management and `USAGE_MODEL` covers lookup and invocation. An
+unrelated catalog grant cannot authorize a model with the same name.
+The Coordinator checks the Worker advertisement before publishing a model
+and the scheduler verifies the deployment fence before dispatch.
+
+For a foreground text embedding, the Coordinator binds one literal call to
+its accepted SQL, Worker identity, plan, model digest and serving contract.
+Its signed approval and dispatch window use an independent embedding purpose.
+The Worker reconstructs the permitted plan from the wire values before
+presenting the seal to MetaServer. MetaServer verifies the original admission,
+live dispatch, tenant grant and model digest together in one read view.
+A revoked grant or changed revision invalidates the pending approval.
+
+### Managed Iceberg generated columns
+
+For an authenticated SQL `CREATE TABLE`, the Coordinator compiles the entire
+declaration and resolves each distinct model with the principal’s
+`USAGE_MODEL` grant before opening the SDK writer. Each target must be nullable
+and have the model’s exact vector dimension. Only `ASYNC` declarations qualify.
+The SDK stores the declaration in native metadata. Before signing, the
+Coordinator reads the new S3 object by its exact provider version and verifies
+the table UUID, root and generated declaration using the Iceberg SDK. A fresh
+table has no snapshot, sequence advance, reference or metadata history. The
+signed CREATE binds this empty state, the original SQL owner, metadata URI,
+scope, object key, immutable version, size, content digest, declaration checksum
+and each model’s incarnation, version, dimension and digest. The empty head
+does not authorize a snapshot read.
+
+At apply, MetaServer checks the schema grant and every model against the same
+committed view. A stale model or revoked grant prevents publication. One batch
+installs the live name, UUID, storage root and tenant-scoped reverse model
+references. Renaming a table preserves its references by UUID. Dropping the
+live table removes its references while retaining the native UUID and root.
+Recovery checks both directions and rejects a missing or replaced model.
+Ordinary pointer commits, quality proofs and CDC permits cannot replace
+a generated table’s metadata. A replacement must bind its own declaration
+and model dependencies. The SDK file upload remains an external effect. An uploaded file alone cannot
+publish a table or authorize a generated write.
+
+A managed generated `INSERT` requires a separate administrator-signed write
+policy. The policy names the deployment, database and table, declaration
+checksum, principal, role list, authorization revision and every field. The
+first successful CREATE consumes the slot for its UUID in the same atomic
+batch. A later table at that name cannot reuse the grant. The writer also
+needs current `INSERT`, `ALTER`, `SELECT` and model usage grants. Hidden
+columns, masks, row filters or a changed authority block publication.
+
+The initial write selects the original empty metadata without a snapshot ID.
+The Worker checks the exact metadata and emptiness again before opening the
+sink. The next head must be a direct SDK append with unchanged model bindings,
+schema, generated declaration and object scope. The query journal binds its
+original signed proposal and the quality decision to this same commit.
+
+Before allocation, the selected Worker inventory must contain a single
+Worker that can execute both the exact model version and the generated-value
+artifact writer. Each committed generated append records an ordered work
+index by tenant, table UUID and head revision in the same batch. The index
+identifies the original query owner and proposal digest. Recovery checks both
+directions against the journal and receipt. The index grants no execution
+rights. Generating and publishing the deferred values requires separate
+execution evidence.
+
+An exact `MANAGE_MODEL` read can check for a managed Iceberg reference without
+exposing table names or counts. Directory and inference reads omit this field.
+Both forms of `DROP EMBEDDING MODEL` fail with `AI-0007` for an existing model.
+An empty Iceberg index cannot certify that every other connector is clear.
+CASCADE also requires a recoverable operation to coordinate edits to all
+affected native definitions before the model can be removed.
 
 ```text
 DDL metadata

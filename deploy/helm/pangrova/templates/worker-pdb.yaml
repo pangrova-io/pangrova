@@ -3,10 +3,11 @@ apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
   name: pangrova-worker
-  namespace: {{ .Values.namespace }}
+  namespace: {{ .Release.Namespace }}
   labels:
     app: pangrova
     component: worker
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
 spec:
   # Node drains and cluster upgrades must not evict enough workers at once to
   # lose the shuffle output of a running stage.
@@ -15,4 +16,5 @@ spec:
     matchLabels:
       app: pangrova
       component: worker
+      app.kubernetes.io/instance: {{ .Release.Name | quote }}
 {{- end }}

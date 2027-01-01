@@ -161,7 +161,9 @@ For an explicit large source list, use the same import ID for these requests:
    can use `StageSourceSelection.intakeSha256()`.
 3. Send `PUT /v1/stage-imports/{importId}/intake/{ordinal}`, starting at ordinal 0. Each request has
    `stageId`, `destinationTableId`, `sourceCount`, `selectionSha256`, and that page's typed `selection`. The body
-   must not exceed 512 KiB. Retries of identical pages are idempotent. Existing page content cannot be replaced.
+   must not exceed 512 KiB. Meta also limits the complete encoded submission to 48 KiB, including all paths
+   and version identifiers. An oversize page leaves the previous prefix intact. Retries of identical pages are
+   idempotent. Existing page content cannot be replaced.
 4. Send `POST /v1/stage-imports/{importId}/seal-intake` with no body. Only a complete, ordered, authorized selection
    matching the commitment enters the original import queue. Continue with the ordinary metadata progress endpoint.
 

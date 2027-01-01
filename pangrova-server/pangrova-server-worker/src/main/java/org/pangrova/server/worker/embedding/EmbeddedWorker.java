@@ -156,14 +156,6 @@ public final class EmbeddedWorker implements AutoCloseable {
         return new EmbeddedWorker(config, bootstrap);
     }
 
-    /** Starts a worker from an already-built bootstrap configuration. */
-    public static EmbeddedWorker start(WorkerBootstrapConfig config) {
-        WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
-        bootstrap.installProductionCatalogRuntime();
-        bootstrap.start();
-        return new EmbeddedWorker(config, bootstrap);
-    }
-
     /** Validator for worker-side configuration in embedded/standalone mode. */
     public static ConfigValidator validator() {
         return new ConfigValidator()

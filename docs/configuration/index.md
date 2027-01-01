@@ -32,12 +32,10 @@ unambiguous.
 All YAML values support environment variable substitution:
 
 ```yaml
-# Required variable — startup fails if not set
-metadata:
-  jdbc-url: "jdbc:postgresql://${PANGROVA_DB_HOST}:5432/pangrova_meta"
-
-# Optional variable with fallback default
 coordinator:
+  # Required variable — startup fails if not set
+  internal-auth-secret: "${PANGROVA_INTERNAL_AUTH_SECRET}"
+  # Optional variable with fallback default
   id: "${HOSTNAME:-coordinator-0}"
 ```
 

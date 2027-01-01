@@ -22,6 +22,14 @@ import java.util.Objects;
 public final class RealtimeEventInitializationEvidence {
     private RealtimeEventInitializationEvidence() {}
 
+    /** Verify the original empty CREATE and return both immutable object receipts. */
+    public static Verified emptyCreate(PrepareRealtimeEventInitializationRequest request) {
+        var source = NativeRealtimeEventInitializationCodec.requireRequest(request);
+        return new Verified(NativeDatasetReadReceiptCodec.decodeObject(source.datasetUri(),
+                request.getSource().getExactReceipts().getManifest()),
+                NativeDatasetReadReceiptCodec.decodeObject(source.datasetUri(), request.getBaseTransaction()));
+    }
+
     /** Authenticated registered-worker projection used only by the existing catalog owner. */
     public static final class CommandProof {
         private final RealtimeInitializationOperation operation;
@@ -52,6 +60,12 @@ public final class RealtimeEventInitializationEvidence {
         private ExecutionOwnerIdentity owner() {
             return observation == null ? original.getExecutionOwner() : observation.getExecutionOwner();
         }
+        public void requirePreparation(PrepareRealtimeEventInitializationRequest issued) {
+            if (observation != null || !original.equals(issued)) {
+                throw new IllegalArgumentException("Realtime command differs from the active preparation");
+            }
+        }
+
         public void requirePreparation(Issuance issued) {
             if (!java.util.Arrays.equals(original.toByteArray(), issued.request().bytes())) {
                 throw new IllegalArgumentException("Realtime command differs from original issued bytes");
@@ -132,6 +146,7 @@ public final class RealtimeEventInitializationEvidence {
             this.outputs = outputs;
         }
 
+        public ObserveRealtimeEventInitializationRequest request() { return wire; }
         public byte[] bytes() { return wire.toByteArray(); }
         public byte[] digest() { return Sha256Digests.sha256().digest(bytes()); }
         public String ownerId() { return wire.getExecutionOwner().getOwnerId(); }
@@ -155,12 +170,21 @@ public final class RealtimeEventInitializationEvidence {
         try {
             var preparation = PrepareRealtimeEventInitializationRequest.parseFrom(original.request().bytes());
             var joined = PrepareRealtimeEventInitializationResult.parseFrom(original.joined().orElseThrow().bytes());
-            return new Observation(NativeRealtimeEventInitializationCodec.observe(original.reservation(),
-                    preparation, joined, outputs.manifest(), outputs.transaction(), owner, epoch, deadline,
-                    targetWorkerId, targetWorker), outputs);
+            return observe(original.reservation(), preparation, joined, outputs, owner, epoch, deadline,
+                    targetWorkerId, targetWorker);
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Original realtime preparation is malformed", malformed);
         }
+    }
+
+    /** Verify both original slots against the SDK candidate before asking a separate process to read them. */
+    public static Observation observe(org.pangrova.connector.api.metadata.SourcePublicationReservation reservation,
+            PrepareRealtimeEventInitializationRequest preparation, PrepareRealtimeEventInitializationResult joined,
+            Verified outputs, ExecutionOwnerIdentity owner, long epoch, long deadline,
+            String targetWorkerId, WorkerExecutionIdentity targetWorker) {
+        return new Observation(NativeRealtimeEventInitializationCodec.observe(reservation,
+                preparation, joined, outputs.manifest(), outputs.transaction(), owner, epoch, deadline,
+                targetWorkerId, targetWorker), outputs);
     }
 
     /** Reopen the same durable observation request and exact verified output pair. */

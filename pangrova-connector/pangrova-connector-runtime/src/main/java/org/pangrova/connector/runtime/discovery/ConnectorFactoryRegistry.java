@@ -1,5 +1,6 @@
 package org.pangrova.connector.runtime.discovery;
 
+import org.pangrova.common.client.query.PublicQuerySettingSchema;
 import org.pangrova.common.exception.ConfigurationException;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
@@ -129,6 +130,21 @@ public final class ConnectorFactoryRegistry {
     public ConnectorStorageContract storageContract(String name) {
         require(name);
         return storageContracts.get(name);
+    }
+
+    /** Selects the installed role's complete declaration for one actual catalog before provider I/O. */
+    public Map<String, PublicQuerySettingSchema.Rule> publicQuerySettings(String provider, String catalog,
+            PublicQuerySettingSchema.CatalogResourceBounds bounds) {
+        Map<String, PublicQuerySettingSchema.Rule> selected;
+        try {
+            selected = PublicQuerySettingSchema.copyCatalogRules(
+                    require(provider).publicQuerySettings(Objects.requireNonNull(bounds)));
+            PublicQuerySettingSchema.catalogDeclarationSha256(catalog, selected);
+        } catch (RuntimeException | AbstractMethodError malformed) {
+            throw new ConfigurationException(PangrovaErrorCode.CONFIG_INVALID_VALUE,
+                    "Connector public query settings declaration is unavailable or invalid", malformed);
+        }
+        return selected;
     }
 
     /** Returns the discovered factories keyed by connector name. */

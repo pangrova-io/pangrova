@@ -3,21 +3,19 @@ package org.pangrova.coordinator.materialization;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import org.pangrova.query.api.enums.StatementCategory;
 import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.query.dispatch.StatementResult;
 import org.pangrova.materialization.api.domain.Dependency;
 import org.pangrova.materialization.api.domain.MaterializationId;
-import org.pangrova.materialization.api.domain.RefreshAttempt;
 import org.pangrova.materialization.api.domain.TenantId;
 import org.pangrova.materialization.api.port.GcHistoryEntry;
+import org.pangrova.materialization.api.port.RefreshHistoryEntry;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.statement.ShowMaterializationDependenciesStatement;
 import org.pangrova.parser.api.ast.statement.ShowMaterializationGcHistoryStatement;
 import org.pangrova.parser.api.ast.statement.ShowMaterializationRefreshHistoryStatement;
 import org.pangrova.parser.api.ast.statement.ShowMaterializationsStatement;
-import org.pangrova.types.value.TypedRow;
 import org.pangrova.security.api.authorization.AccessControl;
 
 /**
@@ -29,17 +27,6 @@ import org.pangrova.security.api.authorization.AccessControl;
 public final class KernelMaterializationObservabilityService {
 
     private static final int HISTORY_LIMIT = 1000;
-
-    private static final List<String> ATTEMPT_COLUMNS = List.of(
-            "attempt_id", "object", "refresh_kind", "trigger", "state", "error_code",
-            "definition_revision", "requesting", "definer", "created_at", "updated_at");
-
-    private static final List<String> DEPENDENCY_COLUMNS = List.of(
-            "downstream", "downstream_definition_revision", "upstream", "kind");
-
-    private static final List<String> GC_COLUMNS = List.of(
-            "object", "generation", "decision", "state", "evidence",
-            "created_at", "updated_at");
 
     private final MaterializationRepository repository;
     private final AccessControl accessControl;
@@ -79,12 +66,12 @@ public final class KernelMaterializationObservabilityService {
             ShowMaterializationRefreshHistoryStatement statement,
             StatementExecutionContext context) {
         var authorizer = new CoordinatorMaterializationAuthorizer(context.session(), accessControl);
-        List<TypedRow> rows = repository.findAttempts(tenant(context),
+        List<RefreshHistoryEntry> rows = repository.findAttempts(tenant(context),
                         scoped(statement.object(), context, authorizer), HISTORY_LIMIT).stream()
                 .filter(attempt -> authorizer.mayRead(attempt.object()))
-                .map(KernelMaterializationObservabilityService::attemptRow)
+                .map(RefreshHistoryEntry::from)
                 .toList();
-        return new StatementResult(rows, ATTEMPT_COLUMNS, null, StatementCategory.SHOW);
+        return MaterializationHistoryRows.attempts(rows);
     }
 
     /**
@@ -98,12 +85,11 @@ public final class KernelMaterializationObservabilityService {
             ShowMaterializationDependenciesStatement statement,
             StatementExecutionContext context) {
         var authorizer = new CoordinatorMaterializationAuthorizer(context.session(), accessControl);
-        List<TypedRow> rows = repository.findDependencies(tenant(context),
+        List<Dependency> rows = repository.findDependencies(tenant(context),
                         scoped(statement.object(), context, authorizer)).stream()
                 .filter(edge -> authorizer.mayRead(edge.downstream()) && authorizer.mayRead(edge.upstream()))
-                .map(KernelMaterializationObservabilityService::dependencyRow)
                 .toList();
-        return new StatementResult(rows, DEPENDENCY_COLUMNS, null, StatementCategory.SHOW);
+        return MaterializationHistoryRows.dependencies(rows);
     }
 
     /**
@@ -116,12 +102,11 @@ public final class KernelMaterializationObservabilityService {
     public StatementResult listGcHistory(ShowMaterializationGcHistoryStatement statement,
             StatementExecutionContext context) {
         var authorizer = new CoordinatorMaterializationAuthorizer(context.session(), accessControl);
-        List<TypedRow> rows = repository.findGcHistory(tenant(context),
+        List<GcHistoryEntry> rows = repository.findGcHistory(tenant(context),
                         scoped(statement.object(), context, authorizer), HISTORY_LIMIT).stream()
                 .filter(entry -> authorizer.mayRead(entry.object()))
-                .map(KernelMaterializationObservabilityService::gcRow)
                 .toList();
-        return new StatementResult(rows, GC_COLUMNS, null, StatementCategory.SHOW);
+        return MaterializationHistoryRows.gcHistory(rows);
     }
 
     private static TenantId tenant(StatementExecutionContext context) {
@@ -137,41 +122,4 @@ public final class KernelMaterializationObservabilityService {
         });
     }
 
-    private static TypedRow attemptRow(RefreshAttempt attempt) {
-        return TypedRow.builder()
-                .putString("attempt_id", attempt.id().value().toString())
-                .putString("object", attempt.object().name().toString())
-                .putString("refresh_kind", attempt.refreshKind().strategyId().value())
-                .putString("trigger", attempt.trigger().name())
-                .putString("state", attempt.state().stateName())
-                .putString("error_code", attempt.errorCode().orElse(""))
-                .putLong("definition_revision", attempt.definitionRevision())
-                .putString("requesting", attempt.requesting().name())
-                .putString("definer", attempt.definer().name())
-                .putString("created_at", attempt.createdAt().toString())
-                .putString("updated_at", attempt.updatedAt().toString())
-                .build();
-    }
-
-    private static TypedRow dependencyRow(Dependency dependency) {
-        return TypedRow.builder()
-                .putString("downstream", dependency.downstream().name().toString())
-                .putLong("downstream_definition_revision",
-                        dependency.downstreamDefinitionRevision())
-                .putString("upstream", dependency.upstream().name().toString())
-                .putString("kind", dependency.kind().name())
-                .build();
-    }
-
-    private static TypedRow gcRow(GcHistoryEntry entry) {
-        return TypedRow.builder()
-                .putString("object", entry.object().name().toString())
-                .putString("generation", entry.generation().value().toString())
-                .putString("decision", entry.decision().name())
-                .putString("state", entry.state().name())
-                .putString("evidence", entry.evidence())
-                .putString("created_at", entry.createdAt().toString())
-                .putString("updated_at", entry.updatedAt().toString())
-                .build();
-    }
 }

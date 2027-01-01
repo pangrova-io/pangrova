@@ -276,6 +276,30 @@ message DatasetScanPartitionsRequest {
   LanceOssBlobLocationRequest original_oss_blob_location = 17;
   // Current same-table SELECT and ALTER requirements for original OSS field observation.
   bytes original_schema_authorization_scope = 18;
+  LanceQualityManifestInput quality_manifest = 21; // Dedicated borrowed rule input, metadata only.
+  LanceScalarManifestInput ordinary_scalar_manifest = 20; // Metadata-only; cannot open any DATA object.
+  LanceProtectedManifestInput protected_manifest_input = 19; // Strictly private original metadata-only scan.
+}
+message LanceQualityManifestInput {
+  string original_child_id = 1;
+  bytes original_parent_acceptance_sha256 = 2;
+  bytes original_quality_pin = 3;
+  bytes manifest_document = 4;
+  bytes coordinator_approval = 5;
+}
+message LanceScalarManifestInput {
+  string original_query_id = 1;
+  bytes original_acceptance_sha256 = 2;
+  bytes original_scalar_pin = 3;
+  bytes manifest_document = 4;
+  bytes coordinator_approval = 5;
+}
+message LanceProtectedManifestInput {
+  string original_query_id = 1;
+  bytes original_acceptance_sha256 = 2;
+  bytes original_policy_pin = 3;
+  bytes manifest_document = 4; // Exact bounded immutable manifest; never native data bytes.
+  bytes coordinator_approval = 5;
 }
 
 message DatasetScanPartitionsResult {
@@ -461,6 +485,21 @@ message DatasetSchemaFingerprintRequest {
   // Explicit top-level fields, in this exact schema's order. Not permission to publish.
   repeated string managed_blob_columns = 8;
   LanceDatasetSchemaProfile schema_profile = 9;
+  // Prepare only. The Worker has no authority to install these objects.
+  LanceEventGenesisRequest event_genesis = 10;
+}
+
+message LanceEventGenesisRequest {
+  bytes intent_sha256 = 1;
+  string transaction_uuid = 2;
+  uint64 timestamp_millis = 3;
+  uint64 metadata_budget_bytes = 4;
+  bytes schema_sha256 = 5;
+  string execution_id = 6;
+  ExecutionOwnerIdentity execution_owner = 7;
+  uint64 control_epoch = 8;
+  string target_worker_id = 9;
+  WorkerExecutionIdentity target_worker = 10;
 }
 
 message DatasetSchemaFingerprintResult {
@@ -470,6 +509,13 @@ message DatasetSchemaFingerprintResult {
   // Only the explicit managed Blob schema observation can establish this
   // target digest. The ordinary Native input fingerprint above is unchanged.
   Checksum managed_blob_target_schema_sha256 = 4;
+  LanceEventGenesisResult event_genesis = 5;
+}
+
+// The exact pair is retained and verified before atomic publication in MetaServer.
+message LanceEventGenesisResult {
+  bytes manifest_bytes = 1;
+  bytes transaction_bytes = 2;
 }
 
 // Each winner is exact task-attempt evidence, not a row payload. sha256 covers
@@ -676,6 +722,7 @@ message RuntimeCommand {
   google.protobuf.Any payload = 4;
   // Worker -> JNI only. HTTP control admission rejects client-supplied values.
   repeated ObjectStoreExecutionBinding worker_local_storage_bindings = 5;
+  optional bytes original_blob_read_control_sha256 = 6; // Only the already-admitted exact Blob read-control command.
 }
 
 message RuntimeCommandResponse {
@@ -1218,6 +1265,8 @@ message LanceBlobStageMemberRequest {
   LanceBlobStageInventory.Member member = 3;
   bytes inventory_sha256 = 4;
   ExactObjectRevisionRef acknowledged_revision = 5;
+  // Marker for the original independently nominated GENESIS member verifier; not an authorization itself.
+  WorkerExecutionIdentity original_meta_verifier = 6;
 }
 message LanceBlobStageMemberResult {
   enum State {

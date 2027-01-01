@@ -1,8 +1,9 @@
 package org.pangrova.testing.integration.e2e.index;
 
 import org.pangrova.types.value.TypedRow;
-import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
+import org.pangrova.metastore.client.IndexAuthorityClient;
+import org.pangrova.server.coordinator.bootstrap.MetaIndexHistoryFixture;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
 import org.junit.jupiter.api.BeforeAll;
@@ -35,6 +36,9 @@ class IndexSchemaEvolutionE2ETest extends SqlE2ETestBase {
     }
 
     private String tableName;
+    private final java.util.Map<String, IndexAuthorityClient.Row> created = new java.util.HashMap<>();
+
+    private record ObservedIndex(IndexState state, List<String> columnNames) {}
 
     @BeforeAll
     static void setupCatalog() {
@@ -53,16 +57,33 @@ class IndexSchemaEvolutionE2ETest extends SqlE2ETestBase {
 
     private String fqn() { return FQN_PREFIX + tableName; }
 
+    /** MetaServer is the sole index directory; reading it observes the committed schema-evolution state. */
     private void applyPendingSchemaChanges() {
-        e2eIndexingBootstrap().getSchemaEvolutionHandler().recoverPending();
+        history().directory();
     }
 
-    private IndexDescriptor indexDescriptor(String indexName) {
-        return e2eIndexingBootstrap().getMetadataStore()
-                .findIndexesByTable(e2eTenantId(), CATALOG, SCHEMA, tableName).stream()
-                .filter(index -> indexName.equals(index.indexName()))
-                .findFirst()
-                .orElseThrow();
+    private MetaIndexHistoryFixture history() {
+        return new MetaIndexHistoryFixture(fileAuthorityFixture(), authenticatedCatalogSession(CATALOG),
+                CATALOG, SCHEMA, tableName);
+    }
+
+    private ObservedIndex indexDescriptor(String indexName) {
+        var visible = sqlRunner.execute("SHOW INDEXES FROM " + fqn()).stream()
+                .filter(row -> indexName.equals(row.getRaw("index_name").toString()))
+                .findFirst();
+        if (visible.isPresent()) {
+            var row = visible.get();
+            var columns = java.util.Arrays.stream(row.getRaw("columns").toString().split(","))
+                    .map(String::trim).filter(value -> !value.isEmpty()).toList();
+            return new ObservedIndex(IndexState.valueOf(row.getRaw("state").toString()), columns);
+        }
+        var retained = created.get(indexName);
+        if (retained == null) throw new AssertionError("Index was never created: " + indexName);
+        var original = history().retained(retained.id(), retained.generation());
+        if (!original.dropped()) {
+            throw new AssertionError("Index is neither visible nor dropped: " + indexName);
+        }
+        return new ObservedIndex(IndexState.DROPPED, original.declaration().definition().columns());
     }
 
     /** These cases mutate an already built index, not a concurrently submitted build. */
@@ -84,7 +105,15 @@ class IndexSchemaEvolutionE2ETest extends SqlE2ETestBase {
                             throw new IllegalStateException(
                                     "Index setup failed: " + indexName + " state=" + state);
                         }
-                        return "READY".equals(state);
+                        if ("READY".equals(state)) {
+                            var meta = history().directory().rows().stream()
+                                    .filter(entry -> entry.definition().name().equals(indexName))
+                                    .findFirst().orElseThrow();
+                            if (meta.activeRevision().isEmpty()) return false;
+                            created.put(indexName, meta);
+                            return true;
+                        }
+                        return false;
                     }
                     return false;
                 });
@@ -117,7 +146,7 @@ class IndexSchemaEvolutionE2ETest extends SqlE2ETestBase {
                     + " RENAME COLUMN col_b TO col_b_new");
             applyPendingSchemaChanges();
 
-            IndexDescriptor rebound = indexDescriptor("idx_b");
+            ObservedIndex rebound = indexDescriptor("idx_b");
             assertThat(rebound.state()).isEqualTo(IndexState.STALE);
             assertThat(rebound.columnNames()).containsExactly("col_b_new");
         }

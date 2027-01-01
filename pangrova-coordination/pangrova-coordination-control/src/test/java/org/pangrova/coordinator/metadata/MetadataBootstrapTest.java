@@ -10,7 +10,6 @@ import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.persistence.catalog.api.catalog.CatalogDeploymentRepository;
-import org.pangrova.metadata.outbox.MetadataSyncService;
 import org.apache.calcite.jdbc.CalciteSchema;
 import org.junit.jupiter.api.Test;
 
@@ -30,10 +29,10 @@ class MetadataBootstrapTest {
     @Test
     void initializeCreatesRegistryAndService() {
         InMemoryCatalogDeployments store = new InMemoryCatalogDeployments();
-        MetadataBootstrap bootstrap = MetadataBootstrap.initialize(memoryTableStores(), store, new org.pangrova.coordinator.metadata.UnsupportedTableProjectionRepository(), new org.pangrova.coordinator.metadata.UnsupportedMetadataProjectionTransactions(), new org.pangrova.coordinator.metadata.UnsupportedMetadataSyncRepository());
+        MetadataBootstrap bootstrap = TestMetadataBootstrap.connector(memoryTableStores(), store, null);
 
         assertThat(bootstrap.catalogRegistry()).isNotNull();
-        assertThat(bootstrap.metadataService()).isNotNull();
+        assertThat(TestMetadataBootstrap.metadataService(bootstrap)).isNotNull();
 
         bootstrap.shutdown();
     }
@@ -43,7 +42,7 @@ class MetadataBootstrapTest {
         InMemoryCatalogDeployments store = new InMemoryCatalogDeployments();
         store.saveCatalogDescriptor(internalCatalog("system"));
 
-        MetadataBootstrap bootstrap = MetadataBootstrap.initialize(memoryTableStores(), store, new org.pangrova.coordinator.metadata.UnsupportedTableProjectionRepository(), new org.pangrova.coordinator.metadata.UnsupportedMetadataProjectionTransactions(), new org.pangrova.coordinator.metadata.UnsupportedMetadataSyncRepository());
+        MetadataBootstrap bootstrap = TestMetadataBootstrap.connector(memoryTableStores(), store, null);
 
         assertThat(bootstrap.catalogRegistry().listCatalogNames()).contains("system");
         bootstrap.shutdown();
@@ -52,10 +51,10 @@ class MetadataBootstrapTest {
     @Test
     void metadataServicesSupplyThePlannerCatalogSchema() {
         InMemoryCatalogDeployments store = new InMemoryCatalogDeployments();
-        MetadataBootstrap bootstrap = MetadataBootstrap.initialize(memoryTableStores(), store, new org.pangrova.coordinator.metadata.UnsupportedTableProjectionRepository(), new org.pangrova.coordinator.metadata.UnsupportedMetadataProjectionTransactions(), new org.pangrova.coordinator.metadata.UnsupportedMetadataSyncRepository());
+        MetadataBootstrap bootstrap = TestMetadataBootstrap.connector(memoryTableStores(), store, null);
 
         CalciteSchema schema = new MetadataSchemaBuilder(
-                bootstrap.metadataService(), bootstrap.catalogRegistry())
+                TestMetadataBootstrap.metadataService(bootstrap), bootstrap.catalogRegistry())
                 .buildRootSchema(MetadataPlanningTestSessions.session());
 
         assertThat(schema).isNotNull();
@@ -65,7 +64,7 @@ class MetadataBootstrapTest {
     @Test
     void shutdownIsIdempotent() {
         InMemoryCatalogDeployments store = new InMemoryCatalogDeployments();
-        MetadataBootstrap bootstrap = MetadataBootstrap.initialize(memoryTableStores(), store, new org.pangrova.coordinator.metadata.UnsupportedTableProjectionRepository(), new org.pangrova.coordinator.metadata.UnsupportedMetadataProjectionTransactions(), new org.pangrova.coordinator.metadata.UnsupportedMetadataSyncRepository());
+        MetadataBootstrap bootstrap = TestMetadataBootstrap.connector(memoryTableStores(), store, null);
 
         bootstrap.shutdown();
         // Second shutdown should not throw
@@ -73,14 +72,22 @@ class MetadataBootstrapTest {
     }
 
     @Test
-    void initializeWiresSyncService() {
-        InMemoryCatalogDeployments store = new InMemoryCatalogDeployments();
-        MetadataBootstrap bootstrap = MetadataBootstrap.initialize(memoryTableStores(), store, new org.pangrova.coordinator.metadata.UnsupportedTableProjectionRepository(), new org.pangrova.coordinator.metadata.UnsupportedMetadataProjectionTransactions(), new org.pangrova.coordinator.metadata.UnsupportedMetadataSyncRepository());
-
-        MetadataSyncService syncService = bootstrap.syncService();
-        assertThat(syncService).isNotNull();
-
-        bootstrap.shutdown();
+    void verifiedRegistryReceivesOnlyItsOwnDeploymentStream() {
+        var store = new InMemoryCatalogDeployments();
+        var bootstrap = MetadataBootstrap.verified(store, descriptor -> {
+            throw new AssertionError("Empty deployment stream cannot load connectors");
+        }, memoryTableStores().maintenance(),
+                Optional.empty(), new org.pangrova.metadata.cache.TieredMetadataCache());
+        try {
+            var registry = bootstrap.catalogRegistry();
+            registry.requireDeploymentOwner(store);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    registry.requireDeploymentOwner(new InMemoryCatalogDeployments()))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("another deployment authority");
+        } finally {
+            bootstrap.shutdown();
+        }
     }
 
     private static CatalogDescriptor internalCatalog(String name) {

@@ -1,0 +1,2 @@
+postgresql_version	platform	database_kind	main_schema	shuffle_schema	main_version	shuffle_version	main_migrations	shuffle_migrations	shuffle_schema_markers	repeat_main	repeat_shuffle
+16.16	Linux x86_64	fresh-isolated-synthetic	public	shuffle	433	17	412	17	1	0	0

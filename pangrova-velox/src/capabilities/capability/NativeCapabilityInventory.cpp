@@ -3,10 +3,10 @@
 #include <map>
 #include <string>
 
-#include "engine/resource/ImmutableArtifactCache.h"
+#include "engine/resource/artifact/cache/ImmutableArtifactCache.h"
 #include "capabilities/capability/FunctionContractEncoding.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
-#include "engine/resource/ParsedArtifactCache.h"
+#include "engine/resource/artifact/cache/ParsedArtifactCache.h"
 #include "google/protobuf/descriptor.pb.h"
 #include "pangrova/protocol/v2/runtime.pb.h"
 

@@ -113,9 +113,14 @@ final class OssHttpFixture implements AutoCloseable {
     volatile Runnable onVersioning;
     volatile PutEvidence lastPut;
     volatile BodyBlock bodyBlock;
+    volatile BodyBlock rangeBodyBlock;
     volatile BodyBlock headerBlock;
     volatile String headerBlockPath;
     volatile BodyBlock controlBlock;
+    volatile BodyBlock retentionHeadBlock;
+    volatile BodyBlock retentionBodyBlock;
+    volatile BodyBlock putAckBlock;
+    volatile long retentionHeadDelayMillis;
     private TestTlsAuthority authority;
     private HttpsServer server;
     private final ExecutorService executor = ManagedExecutorFactory.newFixedThreadPool("oss-http-fixture", 2);
@@ -148,8 +153,12 @@ final class OssHttpFixture implements AutoCloseable {
 
     void reset() {
         if (bodyBlock != null) bodyBlock.close();
+        if (rangeBodyBlock != null) rangeBodyBlock.close();
         if (headerBlock != null) headerBlock.close();
         if (controlBlock != null) controlBlock.close();
+        if (retentionHeadBlock != null) retentionHeadBlock.close();
+        if (retentionBodyBlock != null) retentionBodyBlock.close();
+        if (putAckBlock != null) putAckBlock.close();
         objects.clear();
         immutableVersions.clear();
         deletes.set(0);
@@ -216,9 +225,14 @@ final class OssHttpFixture implements AutoCloseable {
         onVersioning = null;
         lastPut = null;
         bodyBlock = null;
+        rangeBodyBlock = null;
         headerBlock = null;
         headerBlockPath = null;
         controlBlock = null;
+        retentionHeadBlock = null;
+        retentionBodyBlock = null;
+        putAckBlock = null;
+        retentionHeadDelayMillis = 0;
     }
 
     OssStorageSettings settings(OssStorageSettings.Encryption encryption) {
@@ -296,6 +310,16 @@ final class OssHttpFixture implements AutoCloseable {
             heads.incrementAndGet();
             lastHeadVersion = version;
             lastHeadAuthorization = exchange.getRequestHeaders().getFirst("Authorization");
+            var retentionHeader = retentionHeadBlock;
+            if (retentionHeader != null) retentionHeader.awaitRelease();
+            if (retentionHeadDelayMillis > 0) {
+                try {
+                    TimeUnit.MILLISECONDS.sleep(retentionHeadDelayMillis);
+                } catch (InterruptedException failure) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(failure);
+                }
+            }
             if (headErrorStatus != 0) {
                 exchange.sendResponseHeaders(headErrorStatus, -1);
                 return;
@@ -305,6 +329,10 @@ final class OssHttpFixture implements AutoCloseable {
         } else {
             setStoredHeaders(exchange, object);
             gets.incrementAndGet();
+            var beforeHeaders = headerBlock;
+            if (beforeHeaders != null && exchange.getRequestURI().getPath().equals(headerBlockPath)) {
+                beforeHeaders.awaitRelease();
+            }
             String range = exchange.getRequestHeaders().getFirst("Range");
             if (filePlaneMode && range != null) {
                 if (!"standard".equals(exchange.getRequestHeaders().getFirst("x-oss-range-behavior"))) {
@@ -318,12 +346,10 @@ final class OssHttpFixture implements AutoCloseable {
                 exchange.getResponseHeaders().set("Content-Range",
                         "bytes " + start + "-" + end + "/" + object.length());
                 exchange.sendResponseHeaders(forgedRangeStatus ? 200 : 206, slice.length);
+                BodyBlock blockedRange = rangeBodyBlock;
+                if (blockedRange != null) blockedRange.awaitRelease();
                 exchange.getResponseBody().write(slice);
                 return;
-            }
-            var beforeHeaders = headerBlock;
-            if (beforeHeaders != null && exchange.getRequestURI().getPath().equals(headerBlockPath)) {
-                beforeHeaders.awaitRelease();
             }
             exchange.sendResponseHeaders(200, object.length() == 0 ? -1 : object.length());
             BodyBlock block = bodyBlock;
@@ -420,6 +446,7 @@ final class OssHttpFixture implements AutoCloseable {
     }
 
     private void sendPutAcknowledgement(HttpExchange exchange, String etag, CRC64 crc) throws IOException {
+        if (putAckBlock != null) putAckBlock.awaitRelease();
         var headers = exchange.getResponseHeaders();
         if (putVersion != null) headers.set("x-oss-version-id", putVersion);
         if (duplicatePutVersion != null) headers.add("x-oss-version-id", duplicatePutVersion);
@@ -496,8 +523,21 @@ final class OssHttpFixture implements AutoCloseable {
             send(exchange, 200, "<Retention><Mode/><RetainUntilDate/></Retention>");
             return;
         }
-        send(exchange, 200, "<Retention><Mode>COMPLIANCE</Mode><RetainUntilDate>"
-                + retained + "</RetainUntilDate></Retention>");
+        String body = "<Retention><Mode>COMPLIANCE</Mode><RetainUntilDate>"
+                + retained + "</RetainUntilDate></Retention>";
+        var block = retentionBodyBlock;
+        if (block == null) {
+            send(exchange, 200, body);
+        } else {
+            byte[] encoded = body.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/xml");
+            exchange.sendResponseHeaders(200, encoded.length);
+            int half = encoded.length / 2;
+            exchange.getResponseBody().write(encoded, 0, half);
+            exchange.getResponseBody().flush();
+            block.awaitRelease();
+            exchange.getResponseBody().write(encoded, half, encoded.length - half);
+        }
     }
 
     private void listObjects(HttpExchange exchange, Map<String, String> params) throws IOException {
@@ -735,8 +775,12 @@ final class OssHttpFixture implements AutoCloseable {
     @Override
     public void close() throws Exception {
         if (bodyBlock != null) bodyBlock.close();
+        if (rangeBodyBlock != null) rangeBodyBlock.close();
         if (headerBlock != null) headerBlock.close();
         if (controlBlock != null) controlBlock.close();
+        if (retentionHeadBlock != null) retentionHeadBlock.close();
+        if (retentionBodyBlock != null) retentionBodyBlock.close();
+        if (putAckBlock != null) putAckBlock.close();
         Throwable failure = null;
         for (AutoCloseable owner : new AutoCloseable[]{() -> { if (server != null) server.stop(0); },
                 () -> {

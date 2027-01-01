@@ -5,15 +5,13 @@ import org.pangrova.types.value.TypedRow;
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
-import org.pangrova.testing.integration.e2e.fixture.TestLeaseNamespace;
-import org.pangrova.testing.integration.e2e.fixture.schema.MetadataSchemaInitializer;
+import org.pangrova.server.coordinator.bootstrap.MetaElectionFixture;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
-import javax.sql.DataSource;
 import java.util.List;
 import java.util.Optional;
 
@@ -22,9 +20,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * E2E test for HA leader election and failover via unified DistributedLease.
  *
- * <p>Validates the full leader election lifecycle through real PostgreSQL:
+ * <p>Validates the full leader election lifecycle through real MetaServer:
  * acquire → renew → release → re-acquire by standby.
- * Uses TestContainers PostgreSQL shared with the metadata store.</p>
+ * Each candidate owns an independently enrolled process fence.</p>
  */
 @DisplayName("HA Leader Election Failover E2E")
 class LeaderElectionFailoverE2ETest extends SqlE2ETestBase {
@@ -33,7 +31,6 @@ class LeaderElectionFailoverE2ETest extends SqlE2ETestBase {
     private static final String SCHEMA = "default";
     private static final long LEASE_MS = 5000;
 
-    private DataSource leaderDs;
     private FencedLeaderElectionTestDriver backend;
 
     @Override
@@ -42,19 +39,17 @@ class LeaderElectionFailoverE2ETest extends SqlE2ETestBase {
                 CATALOG, SCHEMA, icebergWarehouse().toString()));
     }
 
+    private MetaElectionFixture election;
+
     @BeforeEach
     void initLeaderElection() throws Exception {
-        leaderDs = MetadataSchemaInitializer.createDataSource(
-                mysqlJdbcUrl(), mysqlUsername(), mysqlPassword());
-        MetadataSchemaInitializer.createSchema(leaderDs);
-        DistributedLease lease = new TestLeaseNamespace().jdbc(leaderDs);
-        backend = new FencedLeaderElectionTestDriver(
-                new LeaseBackedLeaderElection(lease));
+        election = new MetaElectionFixture(tempDir);
+        backend = new FencedLeaderElectionTestDriver(new LeaseBackedLeaderElection(election));
     }
 
     @AfterEach
-    void cleanupLeaderElection() {
-        if (backend != null) {
+    void cleanupLeaderElection() throws Exception {
+        try (var authority = election) {
             backend.release("coordinator-1");
             backend.release("coordinator-2");
         }

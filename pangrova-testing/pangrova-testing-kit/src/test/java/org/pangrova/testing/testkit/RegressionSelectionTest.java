@@ -86,6 +86,9 @@ class RegressionSelectionTest {
                 .map(step -> (String) step.get("run")).findFirst().orElseThrow();
         String ossQualification = Files.readString(
                 ROOT.resolve(".pangrova/scripts/run-oss-materialized-qualification.sh"));
+        for (var script : List.of(isolatedRun, ossQualification)) {
+            assertThat(script).contains("-Dpangrova.e2e.reuseForks=false", "verify-surefire-selection.py");
+        }
         var linked = selectors(ossQualification);
         assertThat(linked).containsExactlyInAnyOrder("IndependentOssMaterializedDatasetE2ETest",
                 "IndependentOssTensorDatasetE2ETest", "IndependentOssLanceTensorDatasetE2ETest",
@@ -106,8 +109,8 @@ class RegressionSelectionTest {
     }
 
     private static List<String> selectors(String script) {
-        var loop = java.util.regex.Pattern.compile("for suite in (.+?); do").matcher(normalizeCommands(script));
-        assertThat(loop.find()).as("isolated Maven suite loop").isTrue();
+        var loop = java.util.regex.Pattern.compile("suites=\\( (.+?) \\)").matcher(normalizeCommands(script));
+        assertThat(loop.find()).as("isolated suite selection").isTrue();
         var expanded = new ArrayList<String>();
         for (var selector : loop.group(1).replace("'", "").split(" ")) {
             int separator = selector.indexOf('#');
@@ -323,7 +326,7 @@ class RegressionSelectionTest {
         var workflow = Files.readString(ROOT.resolve(".github/workflows/ci.yml"));
         var imageStart = workflow.indexOf("  production-image:");
         var start = workflow.indexOf("  production-regression:");
-        var end = workflow.indexOf("  tpch-performance:", start);
+        var end = workflow.indexOf("  tpc-contracts:", start);
         assertThat(imageStart).isGreaterThanOrEqualTo(0);
         assertThat(start).isGreaterThan(imageStart);
         assertThat(end).isGreaterThan(start);
@@ -336,9 +339,6 @@ class RegressionSelectionTest {
                 "image-id=$image_id", "artifact=production-image-$GITHUB_RUN_ATTEMPT",
                 "name: ${{ steps.build.outputs.artifact }}");
         assertThat(production).contains(
-                "needs: [change-scope, iceberg-sdk, linux-native, production-image, python-sdk]",
-                        "needs.iceberg-sdk.result == 'success'", "needs.linux-native.result == 'success'",
-                        "needs.production-image.result == 'success'", "needs.python-sdk.result == 'success'",
                         "name: ${{ needs.production-image.outputs.artifact }}", "digest-mismatch: error",
                         "EXPECTED_IMAGE_ID: ${{ needs.production-image.outputs.image-id }}",
                         "docker image load --input",

@@ -27,7 +27,7 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
-/** Actual PG/plugin/SDK split-source component evidence; no Native task or distributed E2E claim. */
+/** Actual catalog/plugin/SDK split-source component evidence; no Native task or distributed E2E claim. */
 class SplitFetcherSdkIntegrationTest extends ContainerTestBase {
     @TempDir Path warehouse;
 

@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import com.google.protobuf.ByteString;
 import io.substrait.proto.NamedStruct;
 import io.substrait.proto.Plan;
 import io.substrait.proto.PlanRel;
@@ -21,6 +22,8 @@ import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.LanceExternalManifestObservationResult;
 import org.pangrova.protocol.v2.LanceExternalReadDeclaration;
 import org.pangrova.protocol.v2.LanceExternalReadField;
+import org.pangrova.protocol.http.TaskSubmission;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
 
@@ -101,7 +104,48 @@ class ExternalLanceReadQualificationTest {
         return new WorkerExecutionIdentity(UUID.randomUUID().toString(), UUID.randomUUID().toString());
     }
 
+    @Test
+    void approvalCannotSwitchBetweenPlainManagedAndRegisteredReads() throws Exception {
+        var catalog = CatalogExecutionBinding.newBuilder().setConnectorProvider("lance").setCatalogName("lake")
+                .setCatalogIncarnationId("instance").setCatalogRevision(1).build();
+        var id = java.util.UUID.randomUUID();
+        var role = new ExternalLanceReadQualification(inventory(catalog, id.toString()), worker(),
+                Sha256Digests.sha256Hex("closure"), Sha256Digests.sha256Hex("native"));
+        var split = ExternalLanceReadQualification.project(role.split(catalog), plan().toByteString());
+        var input = TaskRequest.newBuilder().setTaskKind(TaskKind.TASK_KIND_READ).addSplits(split)
+                .setSubstraitPlan(plan().toByteString());
+        input.getResourceGrantBuilder().setNativeMemoryBytes(1024).setObjectStoreReadBytes(96);
+        input.getSecurityBuilder().setTenantId("tenant").setPrincipal("reader");
+        var task = input.build();
+        var prefix = ExternalLanceReadQualification.approvalPrefix(task);
+        assertThat(prefix.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX)).isTrue();
+        var selected = prefix.substring(prefix.size() - 16).asReadOnlyByteBuffer();
+        assertThat(new java.util.UUID(selected.getLong(), selected.getLong())).isEqualTo(id);
+        var approval = prefix.concat(ByteString.copyFromUtf8("detached"));
+        var encoded = SubmitTaskRequest.from(task).encode(approval);
+        var original = TaskSubmission.parseFrom(encoded);
+        assertThat(original.getExternalLanceReadApproval()).isEqualTo(approval);
+        assertThat(SubmitTaskRequest.decode(encoded).taskApproval()).isEqualTo(approval);
+        for (var invalid : List.of(
+                original.toBuilder().setIcebergReadApproval(SubmitTaskRequest.ICEBERG_READ_PREFIX),
+                original.toBuilder().setQualityReadApproval(SubmitTaskRequest.QUALITY_READ_PREFIX),
+                original.toBuilder().setIcebergWriteApproval(SubmitTaskRequest.ICEBERG_WRITE_PREFIX),
+                original.toBuilder().setTableFreeApproval(ByteString.copyFromUtf8("plain")),
+                original.toBuilder().clearExternalLanceReadApproval().setTableFreeApproval(approval),
+                original.toBuilder().setExternalLanceReadApproval(SubmitTaskRequest.QUALITY_READ_PREFIX),
+                original.toBuilder().setTask(task.toBuilder().clearSplits()))) {
+            assertThatThrownBy(() -> SubmitTaskRequest.decode(invalid.build().toByteArray()))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThatThrownBy(() -> ExternalLanceReadQualification.requireApproval(task, approval))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static ExternalLanceReadQualification.Inventory inventory(CatalogExecutionBinding catalog) {
+        return inventory(catalog, "registered");
+    }
+
+    private static ExternalLanceReadQualification.Inventory inventory(CatalogExecutionBinding catalog, String id) {
         String scope = Sha256Digests.sha256Hex("scope");
         var manifest = NativeDatasetReadReceiptCodec.checksum(Sha256Digests.sha256Hex("manifest"));
         var schema = NativeDatasetReadReceiptCodec.checksum(Sha256Digests.sha256Hex("schema"));
@@ -111,7 +155,7 @@ class ExternalLanceReadQualificationTest {
                 .setReadDeclaration(LanceExternalReadDeclaration.newBuilder().setDataRelativePath(DATA)
                         .addFields(LanceExternalReadField.newBuilder().setName("id").setSqlType("BIGINT"))).build();
         var key = new SourceTableKey("tenant", new SchemaTableName("db", "events"));
-        var row = new ExternalSourceRegistration(key, "registered", DATASET, 1,
+        var row = new ExternalSourceRegistration(key, id, DATASET, 1,
                 schema.getDigest().toByteArray(), manifest.getDigest().toByteArray(), observed.toByteArray(), 1);
         return new ExternalLanceReadQualification.Inventory(new SourceCatalogDeployment("lake", "instance", 1),
                 Sha256Digests.sha256Hex(catalog.toByteArray()), ROOT, row, Sha256Digests.sha256Hex("evidence"),

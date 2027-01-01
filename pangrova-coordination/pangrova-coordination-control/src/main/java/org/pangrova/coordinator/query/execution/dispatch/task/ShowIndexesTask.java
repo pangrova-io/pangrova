@@ -25,8 +25,11 @@ public final class ShowIndexesTask implements MetadataTask<ShowIndexesStatement>
 
     @Override
     public StatementResult execute(ShowIndexesStatement statement, StatementExecutionContext context) {
-        List<TypedRow> rows = executor.executeShowIndexes(
-                statement, context.session());
+        return result(statement, executor.executeShowIndexes(statement, context.session()));
+    }
+
+    /** Preserve positional and typed SHOW INDEXES columns for the selected status mode. */
+    public static StatementResult result(ShowIndexesStatement statement, List<TypedRow> rows) {
         if (statement.withStatus()) {
             return new StatementResult(rows, IndexDdlExecutor.SHOW_INDEX_STATUS_COLUMNS, null, StatementCategory.INDEX,
                     Map.ofEntries(Map.entry("generation", PangrovaType.INTEGER),

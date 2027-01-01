@@ -101,7 +101,8 @@ Implemented chain:
 ```
 SQL → Parser/Planner → Stage/Task dispatch → Worker NativeWriteExecutor
     → binary TaskStatusDelivery write evidence → TaskStatusReceiver
-    → WriteCommitJournal → ConnectorMetadata.finishDistributedWrite()
+    → NativeTaskWriteCompletion → MetaWriteJournal → format-specific publication
+    → MetaServer source receipt
 ```
 
 The resultless DML dispatch can acknowledge Worker readiness before execution
@@ -125,37 +126,74 @@ Current implementation anchors:
 | Area | Status | Code anchor |
 |------|--------|-------------|
 | Worker write executor | Implemented | `NativeWriteExecutor` owns per-task sink sessions and commit metadata isolation |
-| Coordinator commit aggregation | Implemented | `TaskStatusReceiver` collects write results and calls `finishDistributedWrite()` once per query |
-| Recoverable commit journal | Implemented for Iceberg and Paimon, including retryable index-event publication | The redo record includes tenant, original base snapshot, exact Worker-dispatched v2 write binding, immutable fragments, execution fence and canonical commit fingerprint |
+| Coordinator commit aggregation | Managed SQL writes | `NativeWriteCommitTracker` retains the write context and fragments. `NativeTaskWriteCompletion` enforces write quality and records the selected intent before publication. |
+| Managed write journal | Per accepted query | `MetaWriteJournal` uses `MetaQueryJournalPublisher` for the exact redo and source proposal. A successful task report alone cannot confirm publication. |
 | Connector atomic commit | Implemented for Iceberg and Paimon | `IcebergMetadata.finishDistributedWrite()`, `PaimonMetadata.finishDistributedWrite()` |
 | Protected DELETE routing | Implemented; full-chain verification pending | `PlanExecutionFactory` passes the original DELETE to the Native compiler. No-WHERE DELETE retains policy-hidden rows, or emits no survivors when unrestricted; it cannot bypass authenticated admission and the journal |
 | Copy-on-write mutation policies | Planner and single-worker Iceberg/Paimon E2E passed; distributed verification pending | Target policies restrict UPDATE/DELETE/MERGE matches, while original physical survivor values remain intact. Predicate/assignment masks never become replacement values for untouched target columns. A conditional matched-only MERGE adds the action predicate to target matching; conditional matched+insert, conditional insert, and repeated actions of one kind fail before lowering because their full clause semantics are not implemented. |
 | Full relational distributed UPDATE/DELETE/MERGE execution | In progress | Multi-worker row preservation, failure recovery and final-source release gates remain required |
-| CDC ingestion | Journaled publication in COMBINED and MAINTENANCE | `JournaledCdcRuntime` publishes the exact staged fragments with a commit context before acknowledging PostgreSQL offsets |
+| CDC ingestion | Scheduled publication under the maintenance term | MetaServer records the admitted source range, commit receipt, progress and table publication in one apply operation |
 
 Routing rule: relational writes, including DELETE ALL and VALUES, use Native tasks. DDL metadata operations and the final fenced catalog commit remain coordinator-owned through the connector SPI.
 
 ---
 
+
+### Ordinary Iceberg grants
+
+An operator can authorize the first append with
+`SourceBootstrapCodec.aclOrdinaryFirstWrite` (ACL tag 13). Reading a later
+native snapshot requires an independent grant. To authorize such reads for the
+first table created at a name, sign an `aclOrdinaryRead` row (tag 18) with the
+catalog incarnation and revision, exact principal, authorization revision,
+direct roles and complete ordered list of field IDs and names. Supply each
+required row explicitly in the signed bootstrap roster. The rows have separate
+keys. A bootstrap row may never specify a preclaimed UUID.
+
+CREATE binds each applicable grant to the first table UUID. A drop and
+same-name recreation cannot transfer that grant. At read time MetaServer
+checks current SELECT, identity, policy, schema and column tags, and verifies
+the accepted head against the native publication history and object membership.
+A grant carries no file list and confers no authority to publish. A missing
+archive, conflicting policy, required filter or mask, or revoked privilege
+prevents unrestricted access. Deployment of signed native origins and the
+independent proof reader remains necessary for operations that use them.
+
+### TaskWindow recovery and UNKNOWN external writes
+
+The Rust MetaServer TaskWindow runtime records bounded execution-window roots,
+slot states, a 64-bit roster coverage bitmap and the contiguous confirmed
+frontier rather than per-task or per-receipt payloads. A completion may arrive
+out of order or cover only part of the expected roster; overlapping or repeated
+coverage from a new operation is rejected as a conflict. The window closes only
+when the whole expected roster is confirmed, and a gap blocks convergence.
+
+Any dispatched external write or DML attempt whose outcome is unknown remains
+UNKNOWN. It is never replayed, completed, cancelled or counted as coverage, and
+it blocks resource release until resolved by the owning authority. Replacement
+with a new attempt id and explicit supersession is allowed only for a
+never-dispatched attempt or for a task whose declared sink contract proves it
+pure/idempotent. Never blindly retry a DML or unknown external write on
+coordinator or leader change. Execution budget credits and slots are released
+only on proven worker drain or terminal custody, never by expiry, TTL,
+maximum-slot limits or process restart; a durable restart preserves the exact
+window root, coverage and operation receipts.
+
 ## 2. Write Transaction Atomicity
 
-Ordinary SQL writes use the execution owner's catalog and journal fences. The Coordinator
-checks the durable materialization consumer for trusted internal executions and during recovery.
-A COPY write persists its exact file receipt before finalizing the journal. An owned execution
-finalizes its journal in one PostgreSQL statement that locks the execution anchor and exact
-intent, checks expiry against the database clock after obtaining the row locks, and records the
-outcome under the current fencing token. Recovery supplies its claimed token with the
-original fingerprint. A connector publication recorded by the journal carries its durable
-evidence into the remaining commit steps.
+For managed SQL writes, `WriteCommitComponentFactory` binds the accepted Meta
+query journal and an execution-anchor fencer. `MetaWriteJournal.recordIntent`
+requires the pending entry, original owner ID, incarnation, execution fence and
+authorization from `MetaWriteQualityGate`. It rejects a COPY file or an
+already supplied publication. COPY needs its own file admission and proof.
 
-Paimon takes a one-time publication claim just before invoking its snapshot
-publisher. The claim and an abort-before-publication decision lock the same
-execution anchor and exact journal intent. A successor can record an abort after
-a confirmed missing target when the claim is still unopened. Once the claim
-is recorded, recovery requires the exact published snapshot marker. If the
-marker is absent, the intent remains pending for reconciliation. An abort
-receipt establishes the logical outcome and leaves physical object cleanup to
-its own authority.
+`MetaWriteJournal.Selected` binds the exact approval to one publication.
+For Paimon, `MetaPaimonInsert.Readback` checks the issued fragments against
+the original allocation. `MetaPaimonPublication` adopts the elected object
+receipts and checks the parent and prepared proposal. The publication client
+records the candidate before requesting the source commit. Only a confirmed
+result satisfies the journal. A missing result leaves the outcome unresolved
+and grants no authority to repeat the physical write or delete its objects.
 
 The private authoritative Paimon SDK append session owns the one original
 catalog transport outside the SDK's writer/commit lifetime. The SDK receives a
@@ -183,10 +221,10 @@ or grant physical cleanup. An unknown started submission without the original
 acknowledgement remains held. A moved deployment, revoked authorization or
 untrusted owner still cannot establish a receipt.
 
-The private issued Paimon Worker path (V217) additionally qualifies one
+The private issued Paimon Worker path additionally qualifies one
 unpartitioned, append-only Parquet file per nonempty winning attempt. Its exact
 NETWORK task, authorized table root, parent revision and schema seed come from
-the original coordinator plan, and the immutable V156 issuance precedes any
+the original coordinator plan, and the immutable task issuance precedes any
 provider PUT. The official Paimon SDK writes a bounded, process-owned local
 draft; its `DataFileMeta.rename` changes only the logical filename to the
 pre-issued object. The opposite rename must reproduce the original SDK message
@@ -195,23 +233,15 @@ filesystem SPI and returns the original immutable provider version, content
 digest and canonical SDK commit message. An empty, cancelled, over-budget or
 unacknowledged attempt cannot create a winning receipt.
 
-The Coordinator accepts only the elected journal fragments and exact original
-issued owner. V217 adopts the originating ACK into the existing V183 slot
-ledger, including a terminal task whose immutable V156 inventory has already
-archived. It independently reads the acknowledged version and verifies its
-digest before the SDK commits those same messages, not reconstructed row data.
-Every selected original slot must occur in the accepted manifest closure. The
-same parent CAS and sealed-wire replay rules apply; errors never authorize
-another PUT, an SDK rebase or physical deletion. The original row ingress
-cannot rewrite issued winners. The initial qualification used the Java Worker
-Arrow write adapter, Paimon 1.4.1, PostgreSQL and the OSS Java V2 SDK through
-an isolated TLS provider fixture. The current pin is Paimon 2.1.1; that
-historical result is not a qualification of every current write path. It is not general task admission, a Native
-C++ writer or production cloud qualification. Partitioned, MOR, multi-file,
-large single-file and maintenance paths require their own bounded qualification.
+The Coordinator accepts only the elected journal fragments bound to the
+original owner. It verifies the exact acknowledged object revision and digest
+before adopting it into the publication. The manifest must cover the selected
+members. The bounded SDK path does not establish production cloud, Native
+writer or maintenance qualification.
 
 For a Native physical Paimon append, the Coordinator resolves the table and
-durable binding once. Before a replacement attempt is issued, the Coordinator
+durable binding once. Only a proven undispatched attempt is eligible for
+replacement on this external-write path. Before replacement the Coordinator
 checks the original principal and tenant, and binds the admitted allocation to
 the original attempt to verify its issued file names and snapshot. It then
 uses the admitted allocation with the new attempt and Worker identity, giving
@@ -220,32 +250,13 @@ publication share the same observed snapshot marker. Verified closed-file receip
 SDK commit messages directly. The existing Worker SDK fragment format is
 decoded at its original boundary.
 
-Before HTTP dispatch, each Native physical attempt records its tenant, catalog
-incarnation and revision, target table, allocation and output-handle digests,
-write generation, base snapshot and exact file location on the fenced task
-issuance. PostgreSQL retains these fields and the original admission seal across
-task journal retirement. Operators can inspect both live and retired allocations
-for a specific query without resolving its table name against the current catalog.
-
-```sql
-SELECT task_id, worker_id, coordinator_id, owner_incarnation, owner_fencing_token,
-       physical_write_allocation, retired
-FROM physical_write_issuance_inventory
-WHERE query_id = $1
-ORDER BY task_id;
-```
-
-Each physical attempt contributes one row, including attempts whose files were
-published. The issuance transaction checks the indexed retired identities for
-a conflicting attempt. Routine query-status reads do not visit the inventory.
-Operators can count rows by tenant or query and measure archived bytes with
-`pg_total_relation_size('retired_physical_write_issuance')`. Match the sealed
-file location and allocation digest to the winning fragment and check the
-connector's published snapshot. An inventory row proves the allocation only.
-Retirement of its evidence requires provider proof of the actual object version
-and writer exit, plus reconciliation of the catalog publication and every
-protected reference. No age-based expiry applies. Older issued tasks lack this
-inventory. An empty result for those tasks leaves file ownership unknown.
+For a managed physical attempt, consult the original task issuance, its
+admission seal and the matching MetaServer TaskWindow. Check the exact
+Worker, attempt and request checksum against the retained roster. Use the
+format owner's object receipts and committed head to verify publication.
+An allocation alone proves neither a provider write nor a published file.
+A complete operator inventory across retired attempts remains a gap.
+Missing evidence cannot authorize deletion.
 
 Paimon output handle version 6 binds a distinct SDK staging allocation. The
 handle preserves the catalog's data and changelog filename prefixes with an
@@ -269,27 +280,26 @@ separate index or a data-file sidecar, recovery retains the entire set, includin
 observed data files. Version 3 can verify and remove a present matching file and
 defers for an absent file.
 
-The authoritative object-store append cohort additionally seals its original V215
-SDK schema bytes, exact table scope, parent revision, and (for a positive parent)
-V178 accepted publication identity in the same connector output handle. It never
-reselects a newer snapshot or combines that authority with a Native physical
-allocation. Before transport, the original SDK allocation and its positive
-Paimon parent enter the existing V156/V170 task-issuance transaction. V221
-extends the same typed task read-root ledger to exact Paimon publications;
-the prior Lance root and drainage semantics are unchanged. The retained SDK
-parent request and bounded member pages can be restored using only the exact
-active original task root and current owner. No secondary pin ledger, complete
-membership in each task handle, current-key lookup, or premature physical
-cleanup is required. Logical finish does not release a root; actual Worker
-drain and execution retirement are both required. This private JVM/SDK
-qualification is not a public Worker transport, Native route or cloud guarantee.
+The authoritative Paimon object-store append binds the schema seed,
+table scope, parent revision and exact parent snapshot. The original
+Worker allocation and acknowledged versions must match this selection.
+A newer head cannot supply a missing parent. Logical completion alone
+does not prove physical Worker exit or permit object cleanup.
+
+A dedicated Meta QUERY Coordinator exposes the internal catalog deployment
+endpoint to authenticated Workers. The Worker
+requests the exact catalog name, incarnation and revision carried by the split.
+For managed Iceberg on S3, the Coordinator serves the verified deployment with
+unresolved credential references. The Worker checks its tenant and configuration
+fingerprint and resolves those references locally. A different revision cannot
+stand in for a missing deployment. This lookup grants no public catalog routes.
 
 For the explicitly qualified in-process SDK Worker, the existing catalog
 deployment client authenticates to the existing catalog-deployment endpoint.
 The same tenant, unresolved fingerprint, locally resolved credential route and
 counted Worker catalog lease are used for ordinary and private resources.
 Only the private host installs the Paimon task read authority. It restores the
-original V156 issuance and V221 positive parent before admitting the task, and
+original issuance and exact positive parent before admitting the task, and
 checks that authority again before opening the one-use SDK sink. Bounded member
 pages are borrowed from that same task root; the ordinary mutable catalog is
 not opened. The actual Worker Arrow write and resource release still produce
@@ -301,52 +311,39 @@ remain separate gates.
 ### Problem Statement
 
 There is an inherently ambiguous boundary between an external catalog commit and the coordinator
-marking its local journal committed. A coordinator crash or timeout in that interval cannot prove
+confirming publication in the accepted query journal. A coordinator crash or timeout in that interval cannot prove
 from the RPC result alone whether publication happened. Recovery therefore needs both a durable
 redo record and an externally visible idempotency marker.
 
-Write-intent admission resolves the compact fingerprint receipt and inserts missing
-redo in one PostgreSQL statement. Ordinary writes and CDC can proceed with a new
-or existing pending intent, or recognize an exact committed replay without a
-separate preflight query. A concurrent winner outside the statement snapshot is
-resolved through an exact receipt read. The COPY journal trigger checks the immutable
-file admission in the insert transaction. Query events with lineage still commit
-with their outbox rows. The coordinator
-uses one loaded COMMITTED write entry for recovery, COPY proof, and deferred
-work acknowledgement. COPY resolves an existing immutable publication or inserts a
-new one in a single PostgreSQL statement. A concurrent winner outside the
-statement's snapshot is resolved through a fresh read of the exact proof.
+`MetaWriteFrame` encodes the accepted write event and the exact redo bytes.
+MetaServer retains references to the immutable records and associates the
+source operation with the accepted execution. For a managed write, use the
+original operation and its publication receipt to resolve an uncertain result.
+A write fingerprint alone cannot establish who won the source commit.
 
 ### Failure Scenarios
 
 | Scenario | Data State | Coordinator State | User Impact |
 |----------|-----------|-------------------|-------------|
-| Worker exits before reporting a commit fragment | The storage service may have accepted unpublished files | Task recovery may dispatch another attempt | Unreported files remain in storage. Deletion requires proof of writer exit, ownership of the exact objects and absence from protected publications. |
-| Coordinator crash before catalog commit | Durable PENDING intent | Unknown | New owner replays the exact intent under its execution fence |
-| Coordinator crash after catalog commit | Snapshot may be published; journal remains PENDING | Unknown | Recovery finds the fingerprint in Iceberg or Paimon snapshot history, skips physical append and retries index-event publication |
-| Catalog commit timeout | Outcome verified before failure: commit-marker proof, definite failure, or UNKNOWN | PENDING unless proven committed | Staged files and redo record are retained; recovery proves the result |
-| Concurrent table change | Depends on write mode/base snapshot validation | PENDING | Iceberg OCC retry preserves the original base and the same fingerprint |
+| Worker exits before reporting a commit fragment | Files may already exist | Original issuance remains unresolved | Inspect the exact Worker attempt and its object receipts. Do not issue a replacement for an unknown external effect. |
+| Coordinator exits with a durable redo | Source submission may be in flight | Inspect original custody and proposal | A successor claim alone does not permit another submission. |
+| Coordinator exits after publication | The head may already have advanced | Read the original publication proof | Match the accepted execution, redo and exact proposal. A later head cannot replace this evidence. |
+| Catalog commit timeout | Outcome unknown | Retain original evidence | Resolve the operation through its owner. Preserve staged objects until the outcome is known. |
+| Concurrent table change | The selected parent may be stale | Enforce the format-specific parent and identity checks | A conflict does not authorize rebasing an uncertain write. |
 
-A timed-out catalog commit is resolved in three states, never by an immediate retry:
-
-- `SUCCEEDED` — the in-flight commit finished inside the grace window, or the catalog shows the
-  commit fingerprint marker in the current snapshot ancestry. The write completes normally.
-  Snapshot lineage alone is never sufficient: a concurrent writer's snapshot descends from the
-  same base, so a commit without a durable marker context cannot be attributed to us.
-- `FAILED` — the snapshot is unchanged after the grace period. The commit definitely did not land;
-  the caller may retry under the normal policy.
-- `UNKNOWN` — the snapshot advanced without the commit marker, or verification itself failed. The
-  write fails closed with Iceberg's `org.apache.iceberg.exceptions.CommitStateUnknownException`;
-  the durable PENDING intent is retained
-  and only recovery/reconciliation may resolve it. Automatic retries are forbidden because they
-  could duplicate an already-published commit.
+A confirmed receipt proves the result only for its original operation. A
+definitive rejection applies to the rejected request. An unchanged snapshot
+after a timeout, an unavailable status read or a missing receipt leaves the
+effect unknown. For external connectors, use the connector's own durable
+marker and lineage checks. An unrelated descendant of the same base is
+insufficient proof.
 
 ### Two-Phase Write Commit Protocol
 
-Workers write data files and produce commit metadata fragments. The Coordinator
-performs the single atomic catalog commit and uses `WriteCommitComponentFactory`
-to construct the commit journal, quarantine store, recovery service, and
-execution-owner fencer.
+Workers write data files and produce commit metadata fragments. The
+Coordinator prepares the managed intent, invokes the selected publication
+owner and requires confirmation before completing the write. Object-store
+writes occur outside MetaServer's atomic apply operation.
 
 SPI change on `ConnectorPageSink`:
 
@@ -430,20 +427,30 @@ is metadata-only and is not authorization to delete referenced files. See
 
 <!-- behaviour: write.commit-journal-idempotency -->
 
-Before the first `finishDistributedWrite()` call, the coordinator persists a complete redo record.
-The record binds the execution ID, authenticated tenant, catalog/table, write mode, original base
-snapshot, exact canonical v2 Worker write binding, and an order-independent digest of all worker fragments. The SHA-256 fingerprint is the
-idempotency key used by both the first attempt and every replay; a query ID cannot be reused with
-a different fingerprint.
+`NativeTaskWriteCompletion` records the managed intent before the catalog
+commit and rechecks execution ownership before entering the selected writer.
+`MetaWriteFrame` binds the exact event, tenant, table, write mode, base
+snapshot, output binding, owner incarnation and fence. It preserves the
+ordered fragment bytes and their boundaries. The Coordinator requires
+`Selected.requireCommitted()` before removing the managed write context.
+
+For the ordinary Iceberg and private refresh Native routes,
+`MetaQueryJournalPublisher.nativeReplay` checks the accepted actor, original
+owner and acceptance digest. `NO_MANAGED_INTENT` allows the normal admission
+checks to continue. `REDO_CUSTODY_COMMITTED` requires the exact original redo,
+including its byte length and SHA-256. `SOURCE_COMMITTED` requires the original
+redo, proposal and confirmed source receipt before returning a historical
+result. An in-flight or unresolved phase blocks another submission.
+These checks do not grant a successor permission to dispatch the original task.
 
 <!-- behaviour: write.table-identity-fence -->
 
-Recovery is scoped to execution IDs claimed through the durable execution-anchor store. The
-recovering owner revalidates its fence before catalog reconciliation and before changing journal
-state. It reconstructs the connector session with the persisted tenant and decodes the exact
-Worker-dispatched output handle only after checking catalog incarnation, revision, provider,
-configuration fingerprint, codec identity, payload checksum, table, mode and base snapshot.
-The first commit performs the same binding validation. Missing or changed identity fails closed.
+The following connector checks apply when the connector owns the catalog
+commit. Its identity must match the durable binding, including the catalog
+incarnation, revision, provider, configuration fingerprint, codec, payload
+checksum, table, mode and base snapshot. A caller cannot use a generic
+connector replay to bypass a managed source receipt.
+
 On Paimon the journaled output binding is authoritative: replay decodes that handle and refuses a
 caller handle for a different schema/table. The live table is then fenced against the journaled
 `uuid`, `location` and schema fingerprint, so a drop/recreate of the same `schema.table` fails
@@ -496,90 +503,30 @@ until the catalog enforces a durable per-write claim/fence in the same atomic co
 or recovery quarantines every ambiguous attempt instead of republishing it. A process-local lock
 and snapshot-marker lookup alone are insufficient.
 
-Index-event publication is a separate durable step after the external catalog commit, not an
-atomic transaction spanning the catalog and Pangrova metadata database. A listener or metadata
-store failure must reach the coordinator so that the write journal remains PENDING and recovery
-re-drives the same fingerprint and exact snapshot marker. The JDBC `index_commit_log` accepts an
-identical journaled event once per tenant/catalog/schema/table/fingerprint and rejects the same
-key with different snapshot, type, or file sets. Ordinary non-journaled events have no fingerprint
-and remain distinct. An index metadata store that cannot persist the event fails explicitly;
-it may not acknowledge a journaled notification through a no-op implementation.
-The maintenance poller orders events within each table but selects fairly across tables, so a
-failed table head cannot monopolize every bounded poll batch and block unrelated tables.
+For SQL writes, a successor execution grant alone cannot settle a pending
+publication. `MetaLancePublication` checks the original permit, uses
+`MetaLanceWinners` to verify the elected fragments and binds preparation to
+one issued invocation under the execution deadline. A Worker membership
+change cannot establish a publication result or elect a new set of winners.
 
-Every authenticated write now retains one typed authorization receipt: the actual writer and
-tenant, the SDK-observed table/schema/generated-definition declaration (including explicit
-absence), exact write privileges, compiler-observed read policies, and exact model contracts.
-Deferred generated work uses INVOKER authority, not an invented system identity or the writer's
-persisted IdP groups. PostgreSQL rechecks current tenant membership, direct roles, grants,
-policies, model incarnation/deployment, and backend execution ownership at dispatch and
-publication. Deleting a role also clears its model administration/usage policy references in
-the same exclusive authority transaction; recreating the name does not restore those policies.
+Index-event delivery across an external catalog commit remains a separate
+recovery requirement. An external snapshot marker does not prove that an
+index consumer durably accepted the event. End-to-end deduplication and
+recovery of that notification still need qualification against the actual
+consumer.
 
-A COMMITTED journal row is collected only after an explicit durable deferred-work ACK and
-after its authentic commit-queue event is consumed. Ordinary writes ACK their persisted
-no-generated-definition declaration. Generated writes atomically enqueue all durable jobs and
-descriptors with the ACK on the same PostgreSQL connection. ACKed replay does not recompile
-or turn a completed notification into a failure merely because permissions were later revoked.
-The production listener/maintenance-lease/queue path is also used by SQL E2E; tests must not
-substitute a direct materialization-service call for a committed SQL write.
+For generated writes, `MetaWriteJournal` rejects a mismatch between the
+authorization receipt's generated-column declaration and the selected
+authorization. Generated work has its own execution and publication checks.
+A source receipt alone does not prove delivery of every deferred job or
+authorize collection of its original inputs. End-to-end recovery of all
+deferred work after a lost acknowledgement remains a gap.
 
-These PostgreSQL fences do not atomically fence an external connector SDK schema/definition
-change. An actual SDK expected-revision CAS at catalog commit remains necessary; a pre-commit
-comparison alone cannot close that race. A confirmed unpublished abort now transitions the exact
-fingerprint to durable `ABORTED`, retaining its intent identity. The same identity cannot be
-reinserted, published, committed, or removed by ordinary committed-entry GC. The abort and
-publication updates are mutually exclusive on the journal row; a published PENDING intent cannot
-be aborted. Missing intent evidence fails closed, rather than being treated as a successful abort.
-This barrier does not close the separate execution-anchor check/update transaction race or define
-safe long-term terminal retention. Ambiguous PENDING writes still require explicit reconciliation.
-Recovery reconstructs the allocation from its persisted codec payload,
-including the original write mode, snapshot and overwrite scope. Iceberg
-allocation uses the current table metadata already loaded by write admission.
-PostgreSQL stores the canonical output binding as `bytea` and Worker fragments
-as an ordered `bytea[]`. The journal preserves fragment boundaries, including
-zero-length fragments, and passes the original bytes to recovery.
-
-The Coordinator decodes the exact Worker write binding and rebuilds it once
-to verify the canonical payload, columns, and allocation. If publication
-reports a missing target, abort confirmation uses the same bound handle and
-connector metadata authority.
-Native task authorization ends at the earlier of the initial execution lease and task timeout;
-database lease renewal does not extend an already issued Native credential. Large builds need
-a canonical acknowledged Native lease-renewal contract rather than a widened timeout.
-
-An ambiguous exception never authorizes deletion of staged files. The PENDING record and files are
-retained until recovery proves publication or an operator reconciles a quarantined intent.
-
-A quarantined intent is recorded in `write_commit_quarantine` by `query_id` and the exact commit
-fingerprint, so the decision survives the coordinator that made it. Later recovery passes skip a
-matching fingerprint instead of re-attempting the commit, and a different intent that reuses a query
-id is not skipped by an older decision. If the quarantine decision cannot be persisted, the intent
-stays eligible and the next pass retries it; recovery still reports the intent as quarantined.
-
-The `COMBINED` and `MAINTENANCE` roles share the journal and connector commit
-context when CDC is enabled. `MAINTENANCE` stages admitted ranges with a local
-page sink.
-Its recovery acquires the exact execution anchor before consulting the catalog
-reconciler. Recovered offsets advance only while the PostgreSQL stream revision
-matches the running definition.
-
-Participant rollback now claims `PREPARED → ROLLING_BACK` before aborting staged
-files; otherwise a concurrent publisher could claim `COMMITTING` between the
-state read and file deletion. PostgreSQL tests exercise this interleaving.
-The JDBC intent stores every exact topic/partition start/end range in
-`offset_ranges`. The COMMITTED state transition exposes the entire checkpoint
-for recovery at once; source acknowledgement follows that durable transition.
-Checkpoint identities include starting offsets and topics, and reuse of an
-explicit batch identity with different ranges is rejected. Failed batches remain
-pending rather than polling past unpublished data. Recovery uses the recorded
-topics and committed next offsets, overriding stale startup offsets for those
-partitions. This does not resolve ambiguous external catalog publication.
-
-Migration V73 retains old representative columns as reconciliation evidence.
-Old active/committed records without complete source checkpoints cannot be safely
-reconstructed and explicitly block recovery until reconciled against actual
-source and catalog history. The migration never substitutes a stream ID for a topic.
+Execution renewal cannot extend an already issued Native task credential.
+Retain the exact attempt and staged files until the owning authority can
+prove the publication outcome. A timeout, missing target or failed lookup
+grants no cleanup permission. General automatic reconciliation and durable
+quarantine across all connector and mutation paths remain unqualified.
 
 <span id="cdc-repair-contract-identity-implemented-execution-pending" />
 
@@ -587,22 +534,38 @@ source and catalog history. The migration never substitutes a stream ID for a to
 
 <!-- behaviour: streaming.cdc-offset-acknowledgement -->
 
-The durable write intent now binds tenant, stream ID, source ownership epoch, exact
-topic/partition offset ranges, target table UUID, base snapshot, and canonical output
-binding, and derives a distinct CDC contract fingerprint from that identity. Migration
-`V116__cdc_write_commit_identity.sql` persists the source identity with the journal and
-rejects later mutation. The Worker completion path accepts a CDC result only as a successful
-`WORKER_EXECUTED` report with `WORKER_TASK_COMPLETED` drain evidence and no Native task
-statistics; Native task reports keep their existing `NATIVE` contract. When a Coordinator
-hosts both streaming and query roles, the streaming scheduler selects the supervised Worker
-CDC runtime and disables the local Coordinator pipeline; leadership loss blocks publication
-and offset acknowledgement. The Worker runtime writes the exact bound task
-issuance under the current execution anchor before HTTP. That write verifies
-execution ownership atomically. The stream identity and maintenance epoch are
-checked separately. On failure, the Coordinator yields its anchor so the
-successor can reconcile any admitted attempt even if publication never began.
-Successful completion removes the task journal facts after each Worker owner
-has drained and publication and acknowledgement have finished. A reusable Worker
+When streaming and source frames are configured on a maintenance-capable
+Coordinator, the current maintenance leader discovers enrolled definitions
+through MetaServer. Each scheduled occurrence binds one partition range,
+the original creator and tenant, the stream epoch and definition, the stable
+target UUID, and the execution grant. `MetaCdcSink` selects the managed
+Iceberg append path or the event-table path. The target must independently
+authorize the operation. Other formats and mutation modes supported by
+individual connectors do not automatically qualify for scheduled dispatch.
+
+The Worker must return the original task result and drain proof. Publication
+advances the table and checkpoint together. The Coordinator matches the
+committed source range, query ID, fingerprint and target against the original
+history before submitting the terminal. A later checkpoint cannot substitute
+for the selected receipt. If the proof read fails, discovery can re-read it
+under the same grant. If the same process is re-elected, the new discovery
+scan checks its own term around the read and still requires the original
+process fence, stream identity, execution grant and write receipt. The scan
+cannot dispatch or publish under the old term. If the terminal response is
+lost, only the original terminal is looked up. Neither path resubmits the task or publication.
+
+A succeeding maintenance term may close a verified, unaccepted initial
+reservation after expiry. For a successful write, it requires the original
+commit, positive drain, Coordinator exit, and a verified or already committed
+terminal. It releases the matching tenant slot and expiry index in the same
+MetaServer operation and preserves the historical fence. Missing evidence
+leaves the execution unresolved. A committed pre-dispatch failure can release
+its slot only without a write, reserved write frames or even a released task
+window. External acknowledgements are separate.
+
+#### Connector and task capabilities
+
+A reusable Worker
 range ingestor seeks each admitted partition start, filters records to the exact intervals,
 decodes and stages each batch, and returns commit fragments without publishing the catalog
 or acknowledging source offsets. Empty polls probe exact source end offsets and only complete
@@ -638,39 +601,11 @@ pinned SDK. The ordered range sink resolves visible row positions against
 the exact base, folds changes to earlier rows from the range, and returns one
 typed fragment. The Coordinator atomically publishes the position deletes and
 after-images under the existing catalog CAS and source-fingerprint fences.
-A live acceptance test drives real Kafka records through two independent
-Worker CDC backends into one Paimon INSERT publication for distinct keys. It injects failure before one backend reports a
-terminal state and verifies that the attempt leaves both publication and offsets unchanged.
-The retry publishes once and acknowledges only after publication. Independent
-process tests also exercise Iceberg and Paimon recovery before Worker staging,
-after staging, during catalog publication, after publication with a PENDING
-intent, and after COMMITTED with a failed source-offset acknowledgement. The
-tests verify the original fingerprint when a durable intent exists, a single
-publication, and the exact acknowledged source offset.
-
-One source batch must bind tenant,
-stream ID, source ownership epoch, exact topic/partition offset ranges, target table UUID,
-base snapshot, and canonical output binding before any Worker task is dispatched. Persist
-that immutable identity and its attempt state in the write journal. Worker tasks receive
-the same canonical v2 task/write descriptor as SQL DML, stage fragments, and return only
-validated terminal metadata to a COMBINED Coordinator. A MAINTENANCE Coordinator
-stages the same ranges locally. Derive the commit fingerprint from this durable source identity and
-the exact fragment digest, never from the current offset or a newly selected snapshot on
-replay. The source offset acknowledgement follows proof of the exact catalog publication;
-on an ambiguous result, preserve files and replay the same intent rather than deleting or
-minting a new fingerprint.
-
-When a SQL query ends with an unresolved PENDING write, PostgreSQL expires
-its execution anchor instead of deleting it. A successor can claim the original
-execution under a new fencing token and confirm the same intent. If a Native
-dataset operation cannot start because no Worker is registered, the Coordinator
-yields that claim for a later recovery scan and continues handling other
-executions. An explicit PostgreSQL serialization failure or deadlock also
-yields the claim after the managed source authority transaction aborts. A
-durable quarantine decision ends automatic recovery for that fingerprint.
-Lance preparation gives priority to a registered Worker incarnation that
-produced one of the winning staging fragments. This allows the replacement
-attempt to publish while the original Worker's heartbeat entry expires.
+Connector-level staging capabilities do not establish scheduled recovery.
+The scheduled path needs the exact original range, fragment digest, target
+and commit proof before offset acknowledgement. An ambiguous result requires
+lookup of the original operation. Preserve its files, fingerprint and task
+identity while the outcome is unknown.
 
 An UPDATE batch must publish its delete and insert fragments in **one** target-table
 snapshot/commit operation (Iceberg's
@@ -687,10 +622,8 @@ notification, and before offset acknowledgement. Every recovery must show either
 visible catalog commit and one advancing source offset or a quarantined PENDING intent;
 `SKIPPED`, component fakes, and a merely correct final row count do not qualify.
 
-Operational invariant: Iceberg snapshot expiration must retain commit-marker snapshots longer than
-the maximum write-recovery SLA. Schema migration `V33__recoverable_write_commit_identity.sql`
-intentionally has no defaults; deployments with unresolved legacy intents must reconcile them
-before upgrading rather than inventing tenant or snapshot identity.
+Iceberg snapshot expiration must retain commit-marker snapshots beyond the
+maximum write-recovery interval. Missing history leaves the outcome unknown.
 
 ---
 
@@ -724,8 +657,8 @@ the commit notifier. A write with a bound base validates that snapshot
 directly. Initial writes still inspect the earliest retained snapshot.
 The Paimon SDK owns snapshot conflict retries. If the SDK returns an ambiguous error, journal
 recovery checks retained snapshot history for the original fingerprint. The connector SPI requires
-the durable intent identity for abort. Journal recovery quarantines Paimon intents when it cannot
-obtain a durable abort receipt and preserves their staged files. CDC stages ordered mutations
+the durable intent identity for abort. Without a confirmed abort,
+retain the original intent and its staged files. CDC stages ordered mutations
 through the bound connector sink and uses the same journaled publication path. The Native physical-file adapter validates
 allocations and builds commit metadata. Physical cleanup of a journaled intent requires an
 irrevocable non-publication decision and separately fenced object deletion.
@@ -736,12 +669,12 @@ irrevocable non-publication decision and separately fenced object deletion.
 
 | Risk | Mitigation |
 |------|-----------|
-| Partial commit on worker failure | Coordinator tracks per-worker status; abort uncommitted on failure |
+| Partial commit on worker failure | Resolve issued attempts and retain their objects until publication and exit are proven |
 | Connector sink not serializable | `serializeOutputHandle()` SPI; fallback to single-phase for non-implementing connectors |
 | Memory pressure on write workers | Account write buffers through the existing worker memory-arbitration path |
 | Atomicity for COW tables | Single coordinator-side commit after all workers report success |
-| Coordinator crash before commit | Durable redo record plus execution-anchor fencing scopes recovery to the new owner |
-| Duplicate commit on ambiguous recovery | The same fingerprint is written to and searched across retained Iceberg or Paimon snapshot lineage; index-event replay is idempotent only for the identical journaled event |
+| Coordinator crash before commit | Use the original execution, redo and source proof. A successor fence alone grants no resubmission authority. |
+| Duplicate commit on ambiguous recovery | Check the original Meta publication receipt or the external connector’s exact marker and lineage. Independent event delivery still requires proof. |
 | Tenant drift during recovery | Tenant is persisted in the redo record and rebuilt into the connector session |
 | Catalog or base snapshot drift during recovery | The exact Worker-dispatched binding and original base are persisted; first commit and replay refuse a changed catalog and never substitute the live snapshot |
 | Drop/recreate of the target table between planning and commit | Paimon fences `uuid + location + schema fingerprint` at sink creation, commit and replay; a replacement table is rejected instead of written |
@@ -780,8 +713,8 @@ after a newer fence is installed. A lost commit ACK is reconciled by reading the
 matching `PUBLISHED` proof returns the exact snapshot; `PENDING` under an expired owner can be
 fenced and retried; a different payload, missing table UUID, non-current published snapshot, or
 uncertain catalog result fails closed. The claim/tombstone cannot be garbage-collected while any
-PENDING journal or old owner request can still reappear. After catalog proof, index-event
-publication is retried under the journal and deduplicated separately in `index_commit_log`.
+PENDING journal or old owner request can still reappear. After catalog proof, the index consumer
+must independently deduplicate the exact event and confirm its durable acceptance.
 
 This requires a catalog implementation that owns the atomic metadata-pointer update, such as a
 certified REST catalog service or a transactional catalog store. It cannot be implemented safely
@@ -817,22 +750,17 @@ the exact immutable anchors committed by one backend batch, including execution
 ID, owner/incarnation, token and backend-clock expiry. A scalar count cannot
 establish ownership under concurrent acquisition or completion.
 
-The JDBC batch locks the owned rows before evaluating eligibility and uses the
-database's live clock for both the expiry check and the new deadline. A renewal
-blocked on a row lock must not revive a lease that expired while it waited;
-transaction-start timestamps cannot establish that invariant.
+`MetaExecutionAnchorStore.renewOwned` reconciles outstanding operations
+under the registered Coordinator identity before issuing `ExecutionRenewOwned`.
+The response must contain the exact renewed roster for the same process.
+An owned-lease capacity response supplies no usable grants. A delayed receipt
+cannot extend a lease beyond its recorded expiry. The Coordinator checks
+registration and the remaining call budget again before exposing the result.
 
-The process-wide renewal scheduler snapshots query fences before its single
-batch, checks each still-owned fence against the receipt, invalidates lost
-entries and refreshes publication deadlines. Additional maintenance anchors
-cannot conceal a missing query fence. Query acquisition uses that process
-authority's lease duration; it does not inherit a different control-election
-TTL. Standalone HA consumes the same receipt contract. Completion and yield
-mark local entries unusable before backend I/O; a backend exception retains
-the exact entry for an explicit retry. Backend I/O never runs under a cache
-lock. These are control-plane changes, not Coordinator row execution or a new
-AI/vector protocol. Broader failure recovery and production acceptance gates
-remain required.
+Existing work can renew while draining. An unresolved mutation is looked up
+by its original operation. Neither a missing roster entry nor lease expiry
+proves physical task exit. Retirement still requires the applicable drain and
+terminal evidence.
 
 The canonical runtime exposes `DATASET_SCHEMA_FINGERPRINT` and
 `FINALIZE_DISTRIBUTED_WRITE`. Neither command carries data rows. Schema
@@ -874,8 +802,7 @@ this is not an unbounded-scale recovery guarantee.
 | Fault cleanup | Expand orphan-file cleanup and abort handling across all write failure cases |
 | Marker retention | Enforce/monitor that Iceberg and Paimon snapshot expiration remain longer than the maximum recovery SLA |
 | Iceberg marker loss after rollback | Add a non-expiring per-write marker or durable catalog-generation/history proof; current-to-base lineage checks catch expiration gaps but cannot distinguish rollback to the original base from no commit |
-| Upgrade operations | Reconcile pre-V33 PENDING intents before applying the fail-closed recovery-identity migration |
-| Table incarnation | Iceberg connector handle v2 carries the immutable table UUID and checks it on Worker sink and final commit; reconcile version-1 pending intents before upgrade and test concurrent drop/recreate against each production catalog |
+| Table incarnation | Test concurrent drop/recreate against each production catalog with the immutable table UUID from the dispatched binding. |
 | Commit concurrency | Add catalog-level durable per-write claim/fence that atomically prevents both an old timed-out commit and recovery from publishing, including empty overwrites; until then, do not claim exactly-once for ambiguous concurrent recovery |
 | Event delivery | Add failure-injection coverage across catalog commit, index-event persistence, journal ACK and recovery; the external catalog and metadata database do not share an atomic transaction |
 | Performance policy | Add threshold-based routing and benchmarks for coordinator-local vs distributed write choices |

@@ -1,0 +1,19 @@
+[package]
+name = "meta-state-machine"
+description = "Deterministic metadata decisions, pinned-state queries and staged transitions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+snapshot-test-fixtures = []
+
+[dependencies]
+meta-capability = { path = "../meta-capability" }
+meta-common = { path = "../meta-common" }
+meta-protocol = { path = "../meta-protocol", features = ["bootstrap-signature"] }
+meta-storage = { path = "../meta-storage" }
+
+sha2.workspace = true
+rustls.workspace = true

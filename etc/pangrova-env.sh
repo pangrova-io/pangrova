@@ -52,17 +52,13 @@
 
 
 # ════════════════════════════════════════════════════════════
-# DATABASE — State Store and Metadata (Coordinator only)
+# METASERVER
 #
-# coordinator.yml interpolates these placeholders into the HA and
-# metadata JDBC URLs. The JDBC connections themselves are opened
-# with empty username/password — authenticate via connection-string
-# parameters or instance-level trust.
+# Supply the active Root route and the enrolled credentials in each role's
+# YAML file. Use a different certificate, private key and enrollment directory
+# for each process. Keep private key material out of the environment.
+# See docs/configuration/coordinator.md and docs/configuration/worker.md.
 # ════════════════════════════════════════════════════════════
-
-# PostgreSQL host and port (required for HA mode)
-# export PANGROVA_DB_HOST="postgres.internal"
-# export PANGROVA_DB_PORT="5432"
 
 
 # ════════════════════════════════════════════════════════════

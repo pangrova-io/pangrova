@@ -32,6 +32,7 @@ public final class PaimonCompactionStageRequest {
     public SourceTableKey key() { return request.key(); }
     public String principal() { return request.principal(); }
     public CompactionStage.Attempt attempt() { return request.attempt(); }
+    public String attemptSha256() { return request.attemptSha256(); }
     public long pageOrdinal() { return request.pageOrdinal(); }
     public long deadlineEpochMs() { return request.deadlineEpochMs(); }
 

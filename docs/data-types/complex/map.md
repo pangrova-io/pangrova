@@ -62,6 +62,12 @@ Map construction and lookup are documented in
 | Apache Paimon | Paimon `MAP` | `MAP` with preserved key/value types |
 | Lance | Canonical Arrow map schema, subject to Native validation | `MAP` with persisted key/value-type signatures |
 
+The Paimon SDK typed-row reader also represents an existing `MULTISET(element)` value as
+`MAP(element, INTEGER)`, with multiplicities kept as counts, not repeated rows. An empty
+multiset stays an empty map and a null multiset stays SQL NULL. Null elements cannot
+be represented as SQL map keys. This is a read mapping, not a new SQL MULTISET DDL or
+Native Worker qualification.
+
 ## Example
 
 ```sql

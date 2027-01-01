@@ -71,9 +71,9 @@ public final class QueryStatusResource {
         int effectivePageSize = Math.max(1, Math.min(pageSize, MAX_PAGE_SIZE));
         String requestedState = stateFilter == null || stateFilter.isBlank() ? null : stateFilter;
 
-        String principal = AuthenticationFilter.queryPrincipal(requestContext);
+        var access = QueryResource.caller(requestContext).select(queryManager);
         var page = queryManager.pageStateMachines(
-                state -> state.isOwnedBy(principal)
+                state -> access.permits(state)
                         && (requestedState == null || state.getState().name().equalsIgnoreCase(requestedState)),
                 pageToken, effectivePageSize);
 
@@ -86,6 +86,7 @@ public final class QueryStatusResource {
         String nextPageToken = nextOffset < totalCount ? String.valueOf(nextOffset) : null;
 
         var result = new QueryListResponse(queries, totalCount, nextPageToken);
+        access.requireCurrent();
         return Response.ok(result).build();
     }
 
@@ -97,11 +98,13 @@ public final class QueryStatusResource {
     public Response getQueryDetail(@PathParam("queryId") String queryId,
             @Context ContainerRequestContext requestContext) {
         QueryStateMachine sm = queryManager.getStateMachine(queryId);
-        if (sm == null || !sm.isOwnedBy(AuthenticationFilter.queryPrincipal(requestContext))) {
+        var access = QueryResource.caller(requestContext).select(queryManager);
+        if (!access.permits(sm)) {
             return notFound();
         }
 
         QueryDetail detail = toQueryDetail(queryId, sm);
+        access.requireCurrent();
         return Response.ok(detail).build();
     }
 
@@ -113,7 +116,8 @@ public final class QueryStatusResource {
     public Response getQueryStages(@PathParam("queryId") String queryId,
             @Context ContainerRequestContext requestContext) {
         QueryStateMachine sm = queryManager.getStateMachine(queryId);
-        if (sm == null || !sm.isOwnedBy(AuthenticationFilter.queryPrincipal(requestContext))) {
+        var access = QueryResource.caller(requestContext).select(queryManager);
+        if (!access.permits(sm)) {
             return notFound();
         }
 
@@ -124,6 +128,7 @@ public final class QueryStatusResource {
                 .toList();
 
         var result = new QueryStagesResponse(queryId, sm.getState().name(), stages);
+        access.requireCurrent();
         return Response.ok(result).build();
     }
 

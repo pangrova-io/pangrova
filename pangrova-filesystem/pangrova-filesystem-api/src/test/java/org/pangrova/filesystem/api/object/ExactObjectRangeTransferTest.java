@@ -425,7 +425,84 @@ class ExactObjectRangeTransferTest {
         }
     }
 
+    @Test
+    void reservedWholeFrameChargesOnceAndUsesOnlyJoinedExactWindows() throws IOException {
+        int window = ExactObjectRangeTransfer.MAX_RANGE_BYTES;
+        byte[] content = new byte[window + 3];
+        content[window] = 19;
+        content[window + 2] = 31;
+        var fixture = new Readback(content);
+        var charges = new ArrayList<Long>();
+        var timer = Executors.newSingleThreadScheduledExecutor();
+        try {
+            assertThatThrownBy(() -> ExactObjectRangeTransfer.readVerifiedReserved(fixture, fixture.location,
+                    fixture.receipt, Sha256Digests.sha256Hex(content), content.length, charges::add,
+                    () -> java.time.Duration.ofSeconds(15), timer, () -> {})).isInstanceOf(IllegalArgumentException.class);
+            assertThat(charges).isEmpty();
+            assertThat(fixture.stats).isZero();
+            byte[] raw = ExactObjectRangeTransfer.readVerifiedReservedWhole(fixture, fixture.location, fixture.receipt,
+                    Sha256Digests.sha256Hex(content), content.length, bytes -> {
+                        assertThat(fixture.stats).isZero();
+                        charges.add(bytes);
+                    }, () -> java.time.Duration.ofSeconds(15), timer, () -> {});
+            assertThat(raw).containsExactly(content);
+            assertThat(charges).containsExactly((long) content.length);
+            assertThat(fixture.stats).isOne();
+            assertThat(fixture.offsets).containsExactly(0L, (long) window);
+            assertThat(fixture.closes).isEqualTo(2);
+        } finally {
+            timer.shutdownNow();
+        }
+    }
+
+    @Test
+    void reservedWholeFrameFailsBeforeAnyNextWindowOrUnadmittedAllocation() {
+        int window = ExactObjectRangeTransfer.MAX_RANGE_BYTES;
+        var timer = Executors.newSingleThreadScheduledExecutor();
+        try {
+            for (boolean budgetDenied : List.of(true, false)) {
+                var fixture = new Readback(new byte[window + 3]);
+                fixture.closeFails = !budgetDenied;
+                assertThatThrownBy(() -> ExactObjectRangeTransfer.readVerifiedReservedWhole(fixture, fixture.location,
+                        fixture.receipt, Sha256Digests.sha256Hex(fixture.bytes), fixture.bytes.length,
+                        bytes -> { if (budgetDenied) throw new IllegalStateException("Original budget denied"); },
+                        () -> java.time.Duration.ofSeconds(15), timer, () -> {}))
+                        .isInstanceOf(budgetDenied ? IllegalStateException.class : IOException.class);
+                assertThat(fixture.offsets).hasSize(budgetDenied ? 0 : 1);
+                assertThat(fixture.stats).isEqualTo(budgetDenied ? 0 : 1);
+                assertThat(fixture.closes).isEqualTo(budgetDenied ? 0 : 1);
+            }
+        } finally {
+            timer.shutdownNow();
+        }
+    }
+
     /** Pure body/window oracle; actual provider SDK regressions exercise the same physical helper. */
+    @Test
+    void boundedExactSubrangeDoesNotOpenAfterExpiryOrReturnOnCancelledClose() throws Exception {
+        var timer = Executors.newSingleThreadScheduledExecutor();
+        try {
+            var fixture = new Readback(new byte[]{0, 1, 2, 3, 4});
+            var target = ByteBuffer.allocate(2);
+            assertThat(ExactObjectRangeTransfer.copyBounded(fixture, fixture.location, fixture.receipt, 1, 2,
+                    target, () -> java.time.Duration.ofSeconds(5), timer, () -> {})).isEqualTo(2);
+            assertThat(target.array()).containsExactly(1, 2);
+            assertThat(fixture.offsets).containsExactly(1L);
+            assertThat(fixture.closes).isOne();
+            assertThatThrownBy(() -> ExactObjectRangeTransfer.copyBounded(fixture, fixture.location, fixture.receipt,
+                    0, 1, ByteBuffer.allocate(1), () -> java.time.Duration.ZERO, timer, () -> {}))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(fixture.offsets).containsExactly(1L);
+            fixture.closeFails = true;
+            assertThatThrownBy(() -> ExactObjectRangeTransfer.copyBounded(fixture, fixture.location, fixture.receipt,
+                    2, 1, ByteBuffer.allocate(1), () -> java.time.Duration.ofSeconds(5), timer, () -> {}))
+                    .isInstanceOf(IOException.class);
+            assertThat(fixture.offsets).containsExactly(1L, 2L);
+        } finally {
+            timer.shutdownNow();
+        }
+    }
+
     private static final class Readback implements ObjectStoreAccessor {
         private final ObjectLocation location = new ObjectLocation(new StorageProfile("fixture", StorageType.S3,
                 "bucket", "objects", "https://fixture.invalid", "us-east-1", Map.of(), Map.of()), "objects");
@@ -458,6 +535,16 @@ class ExactObjectRangeTransferTest {
             stats++;
             return new FileStat("file", bytes.length, Instant.EPOCH, null, null, observedVersion, null,
                     observedVersion);
+        }
+        @Override public FileStat statReservedRevision(ObjectLocation selected, ExactObjectRevision original, java.time.Duration remaining) {
+            assertThat(remaining).isPositive();
+            return statReservedRevision(selected, original);
+        }
+        @Override public InputStream openRevisionRange(ObjectLocation selected, ExactObjectRevision original,
+                long offset, long length, java.time.Duration remaining) {
+            assertThat(remaining).isPositive();
+            var body = openRevisionRange(selected, original, offset, length);
+            return new ExactObjectReadStream(body, body::close, length);
         }
         @Override public InputStream openRevisionRange(ObjectLocation selected, ExactObjectRevision original,
                 long offset, long length) {

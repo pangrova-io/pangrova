@@ -1,9 +1,8 @@
 package org.pangrova.coordinator.query.statement;
 
-import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.coordinator.scheduler.contract.SchedulerCancelResult;
-import org.pangrova.persistence.query.api.state.QueryStateJournal;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.ExecutionDrainState;
@@ -14,7 +13,6 @@ import org.pangrova.query.api.journal.TaskStateEvent;
 
 import java.io.IOException;
 import java.time.Duration;
-import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -22,22 +20,22 @@ import java.util.concurrent.TimeoutException;
 
 /** Fences the original private finalizer until its exact Worker confirms Native release. */
 final class LanceFinalizationTaskLifecycle {
-    private final QueryStateJournal journal;
+    private final LanceQualifiedFinalization.Journal journal;
     private final TaskDispatcher tasks;
     private final long exitWaitMillis;
 
-    LanceFinalizationTaskLifecycle(QueryStateJournal journal, TaskDispatcher tasks, Duration exitWait) {
+    LanceFinalizationTaskLifecycle(LanceQualifiedFinalization.Journal journal, TaskDispatcher tasks, Duration exitWait) {
         this.journal = Objects.requireNonNull(journal);
         this.tasks = Objects.requireNonNull(tasks);
         exitWaitMillis = Objects.requireNonNull(exitWait).toMillis();
         if (exitWaitMillis <= 0) throw new IllegalArgumentException("Lance finalization exit wait must be bounded");
     }
 
-    void issue(TaskStateEvent event) {
-        journal.appendTaskIssuancesSync(List.of(event));
+    void issue(FinalizationDispatch dispatch, TaskStateEvent event) throws IOException {
+        journal.issue(dispatch, event);
     }
 
-    TaskReport retainJoined(TaskStateEvent event) throws IOException {
+    TaskReport retainJoined(FinalizationDispatch dispatch, TaskStateEvent event) throws IOException {
         var seal = TaskAdmissionSealRequest.parseFrom(event.issuance().admissionSeal());
         var pending = tasks.recoverTaskDrain(event);
         final SchedulerCancelResult result;
@@ -52,10 +50,7 @@ final class LanceFinalizationTaskLifecycle {
             throw new IOException("The original Lance finalization owner has no confirmed exit", failure);
         }
         var compact = requireJoined(seal, result);
-        var attempt = seal.getAttempt();
-        var owner = attempt.getExecutionOwner();
-        journal.retainJoinedTaskDrain(attempt.getQueryOrJobId(), attempt.getTaskId(), owner.getOwnerIncarnation(),
-                owner.getFencingToken(), Sha256Digests.sha256Hex(attempt.toByteArray()), compact.toByteArray());
+        journal.release(dispatch, event, compact.toByteArray());
         return compact;
     }
 

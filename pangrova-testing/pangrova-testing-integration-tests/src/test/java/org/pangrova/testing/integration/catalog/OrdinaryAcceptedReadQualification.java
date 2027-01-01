@@ -14,21 +14,17 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 
-import java.io.IOException;
-import java.math.BigInteger;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Comparator;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Independent SDK read oracle over the exact accepted membership, never a public read route or fallback. */
-final class OrdinaryAcceptedReadQualification {
+public final class OrdinaryAcceptedReadQualification {
     private static final long MIB = 1024L * 1024;
-    private static final int WINDOW = 64 * 1024;
 
     private OrdinaryAcceptedReadQualification() {}
 
@@ -70,26 +66,13 @@ final class OrdinaryAcceptedReadQualification {
         assertThat(Sha256Digests.equalSha256(selected.selectedMembershipSha256(),
                 originalClosure.dataMembershipSha256())).isTrue();
 
-        var root = Files.createDirectory(oracleDirectory);
-        var manifest = originalClosure.manifest();
-        assertThat(manifest.revision().sizeBytes()).isEqualTo(accepted.manifestSize());
-        assertThat(Sha256Digests.equalSha256(manifest.sha256(), HexFormat.of()
-                .formatHex(accepted.manifestSha256()))).isTrue();
-        // Reopen the exact SDK bytes in an isolated test oracle. The V2 reverse-padded version
-        // filename is only for the official SDK's local view; no new manifest is serialized.
-        assertThat(accepted.namingScheme()).isEqualTo("V2");
-        String versionFile = String.format(java.util.Locale.ROOT, "%020d",
-                BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE).subtract(BigInteger.valueOf(accepted.version())));
-        copyExact(location, objects, manifest, root.resolve("_versions/" + versionFile + ".manifest"), 8 * MIB);
-        long total = 0;
-        for (var file : selected.receipts()) {
-            total = Math.addExact(total, file.revision().sizeBytes());
-            assertThat(total).isLessThanOrEqualTo(64 * MIB);
-            String path = file.uri().substring(accepted.datasetUri().length() + 1);
-            AcceptedSourceSnapshot.requireRelativePath(path);
-            copyExact(location, objects, file, root.resolve(path), 64 * MIB);
-        }
-        return root;
+        return reopen(accepted, originalClosure.manifest(), selected.receipts(), location, objects, oracleDirectory);
+    }
+
+    /** The process fixture supplies the exact receipt set selected by the authorized Meta read. */
+    public static Path reopen(AcceptedSourceSnapshot accepted, ExactReceipt manifest, List<ExactReceipt> data,
+            ObjectLocation location, ObjectStoreAccessor objects, Path oracleDirectory) throws Exception {
+        return ExactLanceSdkOriginals.reopen(accepted, manifest, data, location, objects, oracleDirectory);
     }
 
     /**
@@ -97,7 +80,7 @@ final class OrdinaryAcceptedReadQualification {
      * Lance 15 inline deletion vectors. Reopen every generation, including the original
      * parent, with the same pinned SDK over the unmodified accepted manifest and DATA.
      */
-    static java.util.Map<Long, Integer> stableRows(Path root, long version, long expectedRows) throws Exception {
+    public static java.util.Map<Long, Integer> stableRows(Path root, long version, long expectedRows) throws Exception {
         var python = System.getProperty("pangrova.e2e.lance.python", "python3");
         var report = root.resolveSibling(root.getFileName() + "-sdk.log");
         var result = root.resolveSibling(root.getFileName() + "-sdk.rows");
@@ -154,30 +137,7 @@ final class OrdinaryAcceptedReadQualification {
         return java.util.Map.copyOf(rows);
     }
 
-    private static void copyExact(ObjectLocation location, ObjectStoreAccessor objects, ExactReceipt receipt,
-            Path destination, long maximum) throws IOException {
-        var revision = receipt.revision();
-        assertThat(revision.sizeBytes()).isPositive().isLessThanOrEqualTo(maximum);
-        assertThat(objects.statRevision(location, revision).size()).isEqualTo(revision.sizeBytes());
-        Files.createDirectories(destination.getParent());
-        var hash = Sha256Digests.sha256();
-        try (var output = Files.newOutputStream(destination, java.nio.file.StandardOpenOption.CREATE_NEW)) {
-            for (long offset = 0; offset < revision.sizeBytes();) {
-                int length = (int) Math.min(WINDOW, revision.sizeBytes() - offset);
-                try (var input = objects.openRevisionRange(location, revision, offset, length)) {
-                    byte[] buffer = input.readNBytes(length);
-                    assertThat(buffer).hasSize(length);
-                    assertThat(input.read()).isEqualTo(-1);
-                    output.write(buffer);
-                    hash.update(buffer);
-                }
-                offset += length;
-            }
-        }
-        assertThat(Sha256Digests.equalSha256(receipt.sha256(), HexFormat.of().formatHex(hash.digest()))).isTrue();
-    }
-
-    static List<Integer> readOfficialRows(Path root, long version) throws Exception {
+    public static List<Integer> readOfficialRows(Path root, long version) throws Exception {
         var rows = new ArrayList<Integer>();
         try (var allocator = new RootAllocator(16 * MIB);
                 var sdk = Dataset.open(allocator, root.toString(), new ReadOptions.Builder()
@@ -193,7 +153,7 @@ final class OrdinaryAcceptedReadQualification {
         }
         return rows;
     }
-    static List<Long> readOfficialI64Rows(Path root, long version) throws Exception {
+    public static List<Long> readOfficialI64Rows(Path root, long version) throws Exception {
         var rows = new ArrayList<Long>();
         try (var allocator = new RootAllocator(16 * MIB);
                 var sdk = Dataset.open(allocator, root.toString(), new ReadOptions.Builder()

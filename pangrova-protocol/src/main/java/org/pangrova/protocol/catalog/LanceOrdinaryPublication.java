@@ -137,6 +137,8 @@ public record LanceOrdinaryPublication(SourcePublicationReservation reservation,
         return "_transactions/" + reservation.base().version() + "-" + transactionId() + ".txn";
     }
 
+    public boolean updatesStableRows() { return updatesStableRows(operation); }
+
     public static boolean updatesStableRows(LanceWriteOperation operation) {
         return operation == LanceWriteOperation.LANCE_WRITE_OPERATION_UPDATE
                 || operation == LanceWriteOperation.LANCE_WRITE_OPERATION_MERGE;

@@ -7,8 +7,9 @@
 #include <string_view>
 
 #include "engine/resource/ExactObjectRoute.h"
+#include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/FileContentIdentity.h"
-#include "engine/resource/ScopedVersionReadLease.h"
+#include "engine/resource/storage/lease/ScopedVersionReadLease.h"
 #include "engine/resource/OrdinaryFileProviderSession.h"
 
 namespace pangrova::lance {

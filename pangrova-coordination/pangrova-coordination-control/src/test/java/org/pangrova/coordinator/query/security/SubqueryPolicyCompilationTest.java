@@ -14,7 +14,7 @@ import org.pangrova.testing.testkit.ContainerTestBase;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 
-/** Actual catalog binding, PostgreSQL policy application, optimization and wire conversion. */
+/** Actual catalog binding, mutable policy application, optimization and wire conversion. */
 class SubqueryPolicyCompilationTest extends ContainerTestBase {
     @TempDir Path warehouse;
 

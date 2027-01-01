@@ -63,14 +63,21 @@ import org.pangrova.materialization.api.refresh.RefreshContext;
 import org.pangrova.materialization.strategy.AffectedKeyRefreshStrategyFactory;
 import org.pangrova.materialization.strategy.RefreshSql;
 import org.pangrova.materialization.strategy.SnapshotCdcRefreshStrategyFactory;
-import org.pangrova.testing.testkit.ContainerTestBase;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.types.enums.PangrovaType;
 
-import javax.sql.DataSource;
+import org.apache.calcite.DataContext;
+import org.apache.calcite.jdbc.CalciteConnection;
+import org.apache.calcite.linq4j.Enumerable;
+import org.apache.calcite.linq4j.Linq4j;
+import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.rel.type.RelDataTypeFactory;
+import org.apache.calcite.schema.ScannableTable;
+import org.apache.calcite.schema.SchemaPlus;
+import org.apache.calcite.schema.impl.AbstractSchema;
+import org.apache.calcite.schema.impl.AbstractTable;
+import org.apache.calcite.sql.type.SqlTypeName;
 import java.io.IOException;
 import java.nio.file.Path;
-import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -84,12 +91,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Real retained Iceberg reads and actual PostgreSQL execution of the generated
+ * Real retained Iceberg reads and in-process Calcite execution of the generated
  * incremental query, compared to a fresh aggregate of the exact target.
  * No production Native execution or durable materialization publication is claimed.
  */
 @Tag("integration")
-class AffectedKeyRefreshOracleIntegrationTest extends ContainerTestBase {
+class AffectedKeyRefreshOracleIntegrationTest {
     private static final String TENANT = "key-oracle";
     private static final String POLICY = "key-oracle-policy";
     private static final String GROUP = "group_key";
@@ -110,26 +117,21 @@ class AffectedKeyRefreshOracleIntegrationTest extends ContainerTestBase {
 
     @Test
     void independentlyReadRetainedTargetsAndCompareIncrementalWithFreshAggregate() throws Exception {
-        verify(MigratedPostgres.create(), warehouse);
+        verify(warehouse, ChangeSetMode.AFFECTED_KEY);
     }
 
     @Test
     void actualSnapshotCdcUsesTheChangedFileIntervalAndMatchesFreshAggregate() throws Exception {
-        verify(MigratedPostgres.create(), warehouse, ChangeSetMode.CDC);
+        verify(warehouse, ChangeSetMode.CDC);
     }
 
-    static void verify(DataSource source, Path warehouse) throws Exception {
-        verify(source, warehouse, ChangeSetMode.AFFECTED_KEY);
-    }
-
-    static void verify(DataSource source, Path warehouse, ChangeSetMode mode) throws Exception {
-        try (Connection db = source.getConnection()) {
-            db.setAutoCommit(false);
-            String name;
-            try (var statement = db.createStatement(); var result = statement.executeQuery("SELECT current_database()")) {
-                result.next();
-                name = result.getString(1);
-            }
+    private static void verify(Path warehouse, ChangeSetMode mode) throws Exception {
+        var settings = new java.util.Properties();
+        settings.setProperty("unquotedCasing", "UNCHANGED");
+        settings.setProperty("caseSensitive", "false");
+        try (var db = new org.apache.calcite.jdbc.Driver().connect("jdbc:calcite:", settings)
+                .unwrap(CalciteConnection.class)) {
+            String name = "lake";
             String schema = "affected_" + UUID.randomUUID().toString().replace("-", "");
             var sdk = CatalogUtil.buildIcebergCatalog(name, Map.of("type", "hadoop", "warehouse", warehouse.toString()),
                     new org.apache.hadoop.conf.Configuration());
@@ -137,7 +139,6 @@ class AffectedKeyRefreshOracleIntegrationTest extends ContainerTestBase {
                 var fixture = new Fixture(db, sdk, new SourceRef("iceberg", name, schema, "events"), mode);
                 scenario(fixture);
             } finally {
-                db.rollback();
                 if (sdk instanceof AutoCloseable closeable) closeable.close();
             }
         }
@@ -194,7 +195,11 @@ class AffectedKeyRefreshOracleIntegrationTest extends ContainerTestBase {
 
     private record Selected(PinnedSource pin, ConnectorReadSelection read) {}
 
-    private record Fixture(Connection db, Catalog sdk, SourceRef source, ChangeSetMode mode) {
+    private record Fixture(CalciteConnection db, Catalog sdk, SourceRef source, ChangeSetMode mode) {
+        private SchemaPlus schema(String name) {
+            return db.getRootSchema().getSubSchema(source.catalog()).getSubSchema(name);
+        }
+
         private String events() {
             return RefreshSql.quote(source.catalog()) + "." + RefreshSql.quote(source.schema()) + ".events";
         }
@@ -225,9 +230,9 @@ class AffectedKeyRefreshOracleIntegrationTest extends ContainerTestBase {
         }
 
         Table create() throws SQLException {
-            execute("CREATE SCHEMA " + RefreshSql.quote(source.schema()));
-            execute("CREATE SCHEMA IF NOT EXISTS " + InternalNamespace.SCHEMA_NAME);
-            execute("CREATE TABLE " + events() + " (id BIGINT, group_key VARCHAR, amount BIGINT)");
+            var root = db.getRootSchema().add(source.catalog(), new AbstractSchema());
+            root.add(source.schema(), new AbstractSchema());
+            root.add(InternalNamespace.SCHEMA_NAME, new AbstractSchema());
             ((SupportsNamespaces) sdk).createNamespace(Namespace.of(source.schema()));
             return sdk.createTable(TableIdentifier.of(source.schema(), source.table()), SCHEMA,
                     PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
@@ -275,22 +280,22 @@ class AffectedKeyRefreshOracleIntegrationTest extends ContainerTestBase {
         void load(Selected target, List<Row> expected) throws SQLException {
             var actual = read(target);
             assertThat(actual).containsExactlyInAnyOrderElementsOf(expected);
-            execute("TRUNCATE TABLE " + events());
-            try (var insert = db.prepareStatement("INSERT INTO " + events() + " VALUES (?, ?, ?)")) {
-                for (var row : actual) {
-                    insert.setLong(1, row.id());
-                    insert.setString(2, row.group());
-                    insert.setLong(3, row.amount());
-                    insert.addBatch();
-                }
-                insert.executeBatch();
-            }
+            var schema = schema(source.schema());
+            if (schema.getTable(source.table()) != null) assertThat(schema.removeTable(source.table())).isTrue();
+            schema.add(source.table(), new Rows(false, actual.stream()
+                    .map(row -> new Object[]{row.id(), row.group(), row.amount()}).toList()));
+        }
+
+        private void materialize(PhysicalTableRef table, String query) throws SQLException {
+            var copy = aggregate(query).stream()
+                    .map(row -> new Object[]{row.group(), row.count(), row.total()}).toList();
+            schema(table.schema()).add(table.table(), new Rows(true, copy));
         }
 
         Generation full(Selected selected, List<Row> expected) throws SQLException {
             load(selected, expected);
             var table = candidate();
-            execute("CREATE TABLE " + RefreshSql.qualified(table) + " AS " + sql());
+            materialize(table, sql());
             return generation(table, selected, Optional.empty(), RefreshKind.FULL, IncarnationId.random(), 1);
         }
 
@@ -328,7 +333,7 @@ class AffectedKeyRefreshOracleIntegrationTest extends ContainerTestBase {
             assertThat(plan.canonicalSql()).contains(RefreshSql.qualified(base.physicalTable()));
             assertThat(plan.canonicalSql().contains("UNION ALL")).isEqualTo(!affected.isEmpty());
             var oldGeneration = aggregate("SELECT * FROM " + RefreshSql.qualified(base.physicalTable()));
-            execute("CREATE TABLE " + RefreshSql.qualified(candidate) + " AS " + plan.canonicalSql());
+            materialize(candidate, plan.canonicalSql());
             assertThat(aggregate("SELECT * FROM " + RefreshSql.qualified(candidate)))
                     .containsExactlyInAnyOrderElementsOf(aggregate(sql()));
             assertThat(aggregate("SELECT * FROM " + RefreshSql.qualified(base.physicalTable())))
@@ -366,11 +371,11 @@ class AffectedKeyRefreshOracleIntegrationTest extends ContainerTestBase {
         private Generation generation(PhysicalTableRef table, Selected selected, Optional<GenerationId> base,
                 RefreshKind kind, IncarnationId incarnation, long version) {
             Instant now = Instant.now();
-            // Oracle fixture models a published base over the successfully evaluated PG table; no production commit.
+            // Oracle fixture models a published base over the successfully evaluated aggregate; no production commit.
             return Generation.candidate(GenerationId.random(), definition().object(), incarnation, 1,
                     AttemptId.random(), base, table, kind,
                     new SourceVector(Map.of(source, selected.pin().snapshot()), version), now)
-                    .commit(new CommitEvidence("fixture-pg", table.table(), "fixture-manifest", "1", now), now)
+                    .commit(new CommitEvidence("fixture-calcite", table.table(), "fixture-manifest", "1", now), now)
                     .publish(now);
         }
 
@@ -382,10 +387,33 @@ class AffectedKeyRefreshOracleIntegrationTest extends ContainerTestBase {
             return rows;
         }
 
-        private void execute(String sql) throws SQLException {
-            try (var statement = db.createStatement()) {
-                statement.execute(sql);
+    }
+
+    private static final class Rows extends AbstractTable implements ScannableTable {
+        private final boolean aggregated;
+        private final List<Object[]> rows;
+
+        Rows(boolean aggregated, List<Object[]> rows) {
+            this.aggregated = aggregated;
+            this.rows = rows;
+        }
+
+        @Override
+        public Enumerable<Object[]> scan(DataContext context) {
+            return Linq4j.asEnumerable(rows);
+        }
+
+        @Override
+        public RelDataType getRowType(RelDataTypeFactory factory) {
+            var schema = factory.builder();
+            if (aggregated) {
+                schema.add("g", SqlTypeName.VARCHAR).nullable(true)
+                        .add("n", SqlTypeName.BIGINT).add("total", SqlTypeName.BIGINT);
+            } else {
+                schema.add("id", SqlTypeName.BIGINT).add(GROUP, SqlTypeName.VARCHAR).nullable(true)
+                        .add("amount", SqlTypeName.BIGINT);
             }
+            return schema.build();
         }
     }
 

@@ -1,7 +1,7 @@
 package org.pangrova.coordinator.generation;
 
 import org.pangrova.generation.api.page.GenerationLease;
-import org.pangrova.persistence.generation.api.job.GenerationJobStore;
+import org.pangrova.persistence.generation.api.job.GenerationPageControl;
 import org.pangrova.generation.api.exception.GenerationExecutionOwnerLostException;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.slf4j.Logger;
@@ -15,7 +15,7 @@ final class GenerationLeaseRetry {
 
     private GenerationLeaseRetry() {}
 
-    static void retry(GenerationJobStore store, GenerationLease lease,
+    static void retry(GenerationPageControl store, GenerationLease lease,
                       Instant nextAvailableAt, String reason, Instant now) {
         if (jobTerminated(store, lease)) return;
         try {
@@ -32,7 +32,7 @@ final class GenerationLeaseRetry {
         }
     }
 
-    private static boolean jobTerminated(GenerationJobStore store, GenerationLease lease) {
+    private static boolean jobTerminated(GenerationPageControl store, GenerationLease lease) {
         var job = store.findJob(lease.tenantId(), lease.jobId()).orElseThrow(() ->
                 new IllegalStateException(
                         "Exact artifact job disappeared before its attempt retired: " + lease.jobId()));

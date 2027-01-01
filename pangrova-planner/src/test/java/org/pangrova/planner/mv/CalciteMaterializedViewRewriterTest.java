@@ -34,7 +34,7 @@ class CalciteMaterializedViewRewriterTest {
         var db = schema.plus().add("test", new AbstractSchema())
                 .add("db", new AbstractSchema());
         db.add("orders", table("id", "amount"));
-        db.add("__pg_mat_orders", table("id", "total"));
+        db.add("__pangrova_mat_orders", table("id", "total"));
         catalog = new MutableCatalog();
         planner = planner(catalog);
     }
@@ -47,7 +47,7 @@ class CalciteMaterializedViewRewriterTest {
                 .plan();
 
         assertThat(plan.explain().toLowerCase())
-                .contains("__pg_mat_orders")
+                .contains("__pangrova_mat_orders")
                 .doesNotContain("logicalaggregate");
         MaterializedViewRewriteDecision decision = planner.lastMaterializedViewRewrite();
         assertThat(decision.applied()).isTrue();
@@ -64,7 +64,7 @@ class CalciteMaterializedViewRewriterTest {
 
         assertThat(plan.explain().toLowerCase())
                 .contains("table=[[test, db, orders]]")
-                .doesNotContain("__pg_mat_orders");
+                .doesNotContain("__pangrova_mat_orders");
         assertThat(planner.lastMaterializedViewRewrite().applied()).isFalse();
         assertThat(planner.lastMaterializedViewRewrite().reason()).isEqualTo("stale");
     }
@@ -76,7 +76,7 @@ class CalciteMaterializedViewRewriterTest {
         RelNode plan = planner.plan("SELECT id, amount FROM orders WHERE amount > 5")
                 .plan();
 
-        assertThat(plan.explain().toLowerCase()).doesNotContain("__pg_mat_orders");
+        assertThat(plan.explain().toLowerCase()).doesNotContain("__pangrova_mat_orders");
         assertThat(planner.lastMaterializedViewRewrite().reason())
                 .isEqualTo("no_equivalent_substitution");
     }
@@ -85,7 +85,7 @@ class CalciteMaterializedViewRewriterTest {
     void queryWithoutPublishedCandidateReportsThatReason() {
         RelNode plan = planner.plan("SELECT id, amount FROM orders").plan();
 
-        assertThat(plan.explain().toLowerCase()).doesNotContain("__pg_mat_orders");
+        assertThat(plan.explain().toLowerCase()).doesNotContain("__pangrova_mat_orders");
         assertThat(planner.lastMaterializedViewRewrite().reason())
                 .isEqualTo("no_published_candidate");
     }
@@ -98,7 +98,7 @@ class CalciteMaterializedViewRewriterTest {
 
         assertThat(definition.explain().toLowerCase())
                 .contains("table=[[test, db, orders]]")
-                .doesNotContain("__pg_mat_orders");
+                .doesNotContain("__pangrova_mat_orders");
     }
 
     @Test
@@ -127,7 +127,7 @@ class CalciteMaterializedViewRewriterTest {
     void outerJoinIsRejected() {
         assertThat(MaterializedViewPlanEligibility.ineligibleReason(
                 planner.planDefinition("SELECT o.id FROM orders o "
-                        + "LEFT JOIN __pg_mat_orders m ON o.id = m.id").plan()))
+                        + "LEFT JOIN __pangrova_mat_orders m ON o.id = m.id").plan()))
                 .hasValueSatisfying(reason -> assertThat(reason).contains("only INNER"));
     }
 
@@ -139,7 +139,7 @@ class CalciteMaterializedViewRewriterTest {
     private static MaterializedViewRewriteCatalog.PublishedView view(String definition,
             Instant publishedAt) {
         return new MaterializedViewRewriteCatalog.PublishedView("test", "db", "orders_mv",
-                definition, "test", "db", "__pg_mat_orders", 1, publishedAt,
+                definition, "test", "db", "__pangrova_mat_orders", 1, publishedAt,
                 Duration.ofMinutes(30));
     }
 

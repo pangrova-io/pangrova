@@ -3,6 +3,7 @@ package org.pangrova.filesystem.oss.object;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
@@ -54,6 +55,7 @@ import org.pangrova.filesystem.api.object.ReservedMultipartUpload;
 import org.pangrova.filesystem.api.object.UploadedPart;
 import org.pangrova.filesystem.api.object.enums.ExactDeleteFailure;
 import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.filesystem.oss.client.OssSdkClients;
 import org.pangrova.filesystem.oss.client.OssStorageSettings;
 import org.pangrova.filesystem.oss.client.exception.OversizedControlResponse;
 import org.pangrova.filesystem.oss.object.exception.InitialRevisionAbsence;
@@ -156,8 +158,98 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
     @Override
     public Instant requireImmutableRetentionThrough(ObjectLocation location, ExactObjectRevision receipt,
             Instant through) {
+        return exactRetention(location, receipt, through);
+    }
+
+    @Override
+    public Instant requireImmutableRetentionThrough(ObjectLocation location, ExactObjectRevision receipt,
+            Instant through, Duration maxIo) {
+        Objects.requireNonNull(through, "Original immutable retention horizon");
+        return OssSdkClients.withImmutableRetentionDeadline(maxIo, () -> exactRetention(location, receipt, through));
+    }
+
+    @Override
+    public DefaultComplianceRetention requireDefaultComplianceRetention(ObjectLocation location,
+            Instant requiredThrough, Duration maxIo) {
+        if (!profile.equals(location.profile())) throw precondition("OSS bucket differs from exact provider profile");
+        Objects.requireNonNull(requiredThrough, "Original required retention");
+        return OssSdkClients.withBucketRetentionDeadline(maxIo, () -> {
+            Instant observed = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+            requireVersionedBucket();
+            try {
+                var result = client.getBucketObjectWormConfiguration(
+                        com.aliyun.sdk.service.oss2.models.GetBucketObjectWormConfigurationRequest.newBuilder()
+                                .bucket(profile.bucket()).build(), ONCE);
+                var lock = result.objectWormConfiguration();
+                var rule = lock == null ? null : lock.rule();
+                var retained = rule == null ? null : rule.defaultRetention();
+                if (result.statusCode() != SUCCESS || lock == null || !"Enabled".equals(lock.objectWormEnabled())
+                        || retained == null || !"COMPLIANCE".equals(retained.mode())) {
+                    throw precondition("Original OSS bucket has no fixed COMPLIANCE default");
+                }
+                return DefaultComplianceRetention.fixed(observed, retained.days(), retained.years(), requiredThrough);
+            } catch (PangrovaException failure) {
+                throw failure;
+            } catch (RuntimeException failure) {
+                throw translate("Original OSS default COMPLIANCE retention unavailable", failure);
+            }
+        });
+    }
+
+    @Override
+    public Instant extendImmutableRetentionThrough(ObjectLocation location, ExactObjectRevision receipt,
+            Instant priorRequiredThrough, Instant requiredThrough, Duration maxIo) {
+        Objects.requireNonNull(priorRequiredThrough, "Original fixed retention commitment");
+        Objects.requireNonNull(requiredThrough, "New fixed retention commitment");
+        if (!requiredThrough.isAfter(priorRequiredThrough)) {
+            throw new IllegalArgumentException("Immutable retention extension must advance original horizon");
+        }
+        return OssSdkClients.withImmutableRetentionExtensionDeadline(maxIo,
+                () -> extendExactRetention(location, receipt, priorRequiredThrough, requiredThrough));
+    }
+
+    private Instant extendExactRetention(ObjectLocation location, ExactObjectRevision receipt,
+            Instant priorRequiredThrough, Instant requiredThrough) {
+        statReservedRevision(location, receipt);
+        Instant retained = observeRetention(location, receipt, priorRequiredThrough);
+        if (!retained.isAfter(Instant.now())) {
+            throw precondition("Exact original OSS compliance retention is no longer active");
+        }
+        if (!retained.isBefore(requiredThrough)) return retained;
+        String path = location.requireRevisionPath(storageType(), receipt);
+        try {
+            var result = client.putObjectRetention(
+                    com.aliyun.sdk.service.oss2.models.PutObjectRetentionRequest.newBuilder()
+                    .bucket(profile.bucket()).key(objectKey(location, path)).versionId(receipt.versionId())
+                    .retention(com.aliyun.sdk.service.oss2.models.Retention.newBuilder()
+                            .mode(com.aliyun.sdk.service.oss2.models.ObjectRetentionModeType.COMPLIANCE)
+                            .retainUntilDate(requiredThrough.toString()).build()).build(), ONCE);
+            if (result.statusCode() != SUCCESS || result.headers() == null
+                    || result.headers().entrySet().stream().noneMatch(header ->
+                            "x-oss-version-id".equalsIgnoreCase(header.getKey())
+                                    && receipt.versionId().equals(header.getValue()))) {
+                throw precondition("Exact original OSS retention extension acknowledgement unavailable");
+            }
+            statReservedRevision(location, receipt);
+            Instant readback = observeRetention(location, receipt, requiredThrough);
+            if (readback.isBefore(retained)) {
+                throw precondition("Exact original OSS retention regressed");
+            }
+            return readback;
+        } catch (PangrovaException failure) {
+            throw failure;
+        } catch (RuntimeException failure) {
+            throw translate("OSS exact retention extension outcome unavailable", failure);
+        }
+    }
+
+    private Instant exactRetention(ObjectLocation location, ExactObjectRevision receipt, Instant through) {
         Objects.requireNonNull(through, "Original immutable retention horizon");
         statRevision(location, receipt);
+        return observeRetention(location, receipt, through);
+    }
+
+    private Instant observeRetention(ObjectLocation location, ExactObjectRevision receipt, Instant through) {
         String path = location.requireRevisionPath(storageType(), receipt);
         try {
             var result = client.getObjectRetention(GetObjectRetentionRequest.newBuilder()
@@ -192,6 +284,23 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
             long offset, long length) throws IOException {
         String path = location.requireRevisionPath(storageType(), receipt);
         return openPinnedRange(location, path, receipt.versionId(), receipt.sizeBytes(), offset, length);
+    }
+
+    @Override
+    public InputStream openRevisionRange(ObjectLocation location, ExactObjectRevision receipt,
+            long offset, long length, Duration maxOpenIo) throws IOException {
+        String path = location.requireRevisionPath(storageType(), receipt);
+        try {
+            return OssSdkClients.withExactRangeOpenDeadline(maxOpenIo, () -> {
+                try {
+                    return openPinnedRange(location, path, receipt.versionId(), receipt.sizeBytes(), offset, length);
+                } catch (IOException failure) {
+                    throw new java.io.UncheckedIOException(failure);
+                }
+            });
+        } catch (java.io.UncheckedIOException failure) {
+            throw failure.getCause();
+        }
     }
 
     private InputStream openPinnedRange(ObjectLocation location, String path, String versionId, long size,
@@ -257,6 +366,42 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
     }
 
     @Override
+    public ExactObjectRevision putReservedRevision(ObjectLocation location, String path, InputStream data,
+            long size, String contentType, Duration maxIo) throws IOException {
+        try {
+            return OssSdkClients.withReservedPutDeadline(maxIo, () -> {
+                try {
+                    return putReservedRevision(location, path, data, size, contentType);
+                } catch (IOException failure) {
+                    throw new java.io.UncheckedIOException(failure);
+                }
+            });
+        } catch (java.io.UncheckedIOException failure) {
+            throw failure.getCause();
+        }
+    }
+
+    @Override
+    public ExactObjectRevision putReservedComplianceRevision(ObjectLocation location, String path, InputStream data,
+            long size, String contentType, Instant retainThrough, Duration maxIo) throws IOException {
+        Objects.requireNonNull(retainThrough, "Original fixed retention");
+        if (!retainThrough.isAfter(Instant.now())) throw new IllegalArgumentException("Expired retained PUT horizon");
+        var target = requireReservedPutTarget(location, path, size);
+        try {
+            return OssSdkClients.withReservedPutDeadline(maxIo, () -> {
+                try {
+                    var result = putOnce(target.objectKey(), data, target.sizeBytes(), contentType, retainThrough);
+                    return target.acknowledged(requireVersion(result.versionId()));
+                } catch (IOException failure) {
+                    throw new java.io.UncheckedIOException(failure);
+                }
+            });
+        } catch (java.io.UncheckedIOException failure) {
+            throw failure.getCause();
+        }
+    }
+
+    @Override
     public FileStat put(ObjectLocation location, String path, InputStream data, long size, String contentType)
             throws IOException {
         requireSize(size);
@@ -266,6 +411,11 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
 
     private com.aliyun.sdk.service.oss2.models.PutObjectResult putOnce(String key,
             InputStream data, long size, String contentType) throws IOException {
+        return putOnce(key, data, size, contentType, null);
+    }
+
+    private com.aliyun.sdk.service.oss2.models.PutObjectResult putOnce(String key,
+            InputStream data, long size, String contentType, Instant retainThrough) throws IOException {
         var input = new ExactUploadStream(data, size);
         requireVersionedBucket();
         try {
@@ -273,6 +423,16 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
                     .serverSideEncryption(encryption.algorithm()).body(BinaryData.fromStream(input, size));
             if (contentType != null && !contentType.isBlank()) request.contentType(contentType);
             if (!encryption.kmsKeyId().isEmpty()) request.serverSideEncryptionKeyId(encryption.kmsKeyId());
+            if (retainThrough != null) {
+                if (retainThrough.getNano() != 0) {
+                    throw new IllegalArgumentException(
+                            "Exact OSS retained PUT requires a whole-second non-rounded-down horizon");
+                }
+                request.header("x-oss-object-worm-mode", "COMPLIANCE")
+                        .header("x-oss-object-worm-retain-until-date",
+                                new java.time.format.DateTimeFormatterBuilder().appendInstant(3).toFormatter()
+                                        .format(retainThrough));
+            }
             var result = client.putObject(request.build(), ONCE);
             input.requireConsumed();
             if (result.statusCode() != SUCCESS
@@ -395,6 +555,11 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
             throw precondition("Reserved OSS revision size changed");
         }
         return observed;
+    }
+
+    @Override
+    public FileStat statReservedRevision(ObjectLocation location, ExactObjectRevision receipt, Duration maxIo) {
+        return OssSdkClients.withReservedStatDeadline(maxIo, () -> statReservedRevision(location, receipt));
     }
 
     @Override

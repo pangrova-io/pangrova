@@ -1,0 +1,4 @@
+# Pangrova MetaServer persistent storage and private input directories.
+# Install as /etc/tmpfiles.d/pangrova-meta.conf.
+d /var/lib/pangrova-meta 0750 pangrova-meta pangrova-meta -
+d /etc/pangrova-meta 0750 root pangrova-meta -

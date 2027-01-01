@@ -39,15 +39,34 @@ final class StaticResultSet implements ResultSet {
 
     private final List<String> columnNames;
     private final List<Integer> columnTypes;
+    private final List<String> columnClassNames;
     private final List<Object[]> rows;
     private int cursor = -1;
     private boolean closed;
     private boolean wasNull;
 
     StaticResultSet(List<String> columnNames, List<Integer> columnTypes, List<Object[]> rows) {
+        this(columnNames, columnTypes, rows, columnTypes.stream()
+                .map(StaticResultSet::metadataClassName).toList());
+    }
+
+    /** An explicit producer can declare a different detached Java representation. */
+    StaticResultSet(List<String> columnNames, List<Integer> columnTypes, List<Object[]> rows,
+            List<String> columnClassNames) {
         this.columnNames = List.copyOf(columnNames);
         this.columnTypes = List.copyOf(columnTypes);
+        this.columnClassNames = List.copyOf(columnClassNames);
         this.rows = List.copyOf(rows);
+        if (this.columnNames.size() != this.columnTypes.size()
+                || this.columnNames.size() != this.columnClassNames.size()) {
+            throw new IllegalArgumentException("Static result metadata must describe every column");
+        }
+    }
+
+    private static String metadataClassName(int sqlType) {
+        // DatabaseMetaData rows use the standard JDBC object mapping for the narrow integer codes.
+        return sqlType == Types.TINYINT || sqlType == Types.SMALLINT
+                ? Integer.class.getName() : JdbcColumnSemantics.className(sqlType);
     }
 
     @Override
@@ -65,7 +84,7 @@ final class StaticResultSet implements ResultSet {
 
     @Override
     public ResultSetMetaData getMetaData() {
-        return new StaticResultSetMetaData(columnNames, columnTypes);
+        return new StaticResultSetMetaData(columnNames, columnTypes, columnClassNames);
     }
 
     @Override
@@ -460,7 +479,7 @@ final class StaticResultSet implements ResultSet {
      * Minimal ResultSetMetaData for static metadata result sets.
      */
     private record StaticResultSetMetaData(
-            List<String> names, List<Integer> types) implements ResultSetMetaData {
+            List<String> names, List<Integer> types, List<String> classes) implements ResultSetMetaData {
 
         @Override public int getColumnCount() { return names.size(); }
         @Override public String getColumnName(int column) { return names.get(column - 1); }
@@ -480,7 +499,7 @@ final class StaticResultSet implements ResultSet {
         @Override public boolean isSearchable(int column) { return true; }
         @Override public boolean isCurrency(int column) { return false; }
         @Override public int isNullable(int column) { return ResultSetMetaData.columnNullable; }
-        @Override public boolean isSigned(int column) { return types.get(column - 1) == Types.INTEGER; }
+        @Override public boolean isSigned(int column) { return JdbcColumnSemantics.isSigned(types.get(column - 1)); }
         @Override public int getColumnDisplaySize(int column) { return 256; }
         @Override public String getSchemaName(int column) { return ""; }
         @Override public int getPrecision(int column) { return 0; }
@@ -490,7 +509,7 @@ final class StaticResultSet implements ResultSet {
         @Override public boolean isReadOnly(int column) { return true; }
         @Override public boolean isWritable(int column) { return false; }
         @Override public boolean isDefinitelyWritable(int column) { return false; }
-        @Override public String getColumnClassName(int column) { return String.class.getName(); }
+        @Override public String getColumnClassName(int column) { return classes.get(column - 1); }
         @Override public <T> T unwrap(Class<T> iface) throws SQLException {
             if (iface.isInstance(this)) return iface.cast(this);
             throw new SQLException("Cannot unwrap");

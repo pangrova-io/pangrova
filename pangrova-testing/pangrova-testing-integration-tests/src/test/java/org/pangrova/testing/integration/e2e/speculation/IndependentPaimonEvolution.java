@@ -231,20 +231,13 @@ final class IndependentPaimonEvolution {
         }
         String output = analyze(sql, 3L, members(reopen(sdk), after));
         assertThat(output).isNotBlank().isNotEqualTo(input);
-        try (var db = processes.metadataDataSource().getConnection(); var query = db.prepareStatement("""
-                SELECT version_before, version_after, actor, state FROM table_control_maintenance_run
-                WHERE run_id=? AND operation='COMPACT' AND mode='MANUAL' AND finished_at IS NOT NULL
-                """)) {
-            query.setObject(1, run);
-            try (var row = query.executeQuery()) {
-                assertThat(row.next()).isTrue();
-                assertThat(row.getString("state")).isEqualTo("SUCCEEDED");
-                assertThat(row.getString("actor")).isEqualTo(ProcessSecurityAuthority.USER);
-                assertThat(row.getString("version_before")).isEqualTo(input);
-                assertThat(row.getString("version_after")).isEqualTo(output);
-                assertThat(row.next()).isFalse();
-            }
-        }
+        var terminal = processes.originalCompaction(run);
+        assertThat(terminal.runId()).isEqualTo(run);
+        assertThat(terminal.mode()).isEqualTo("MANUAL");
+        assertThat(terminal.state().name()).isEqualTo("SUCCEEDED");
+        assertThat(terminal.actor()).isEqualTo(ProcessSecurityAuthority.USER);
+        assertThat(terminal.versionBefore()).isEqualTo(input);
+        assertThat(terminal.versionAfter()).isEqualTo(output);
         LOG.info("Paimon filesystem COMPACT run={} parent={} snapshot={} uuid={} schema={}",
                 run, before.id(), after.id(), after.uuid(), schema);
         return after;

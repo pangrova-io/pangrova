@@ -192,7 +192,7 @@ final class PaimonDynamicStatisticsAssertions implements ConnectorSession, Conne
         var seed = new PaimonInitialSchema(root.schemaFingerprint(), uri, json, Sha256Digests.sha256Hex(json));
         String scheme = profile.type() == StorageType.S3 ? "s3" : "oss";
         String prefix = "native.storage." + scheme + ".";
-        var config = Map.of("warehouse", scheme + "://bucket/root", "metastore", "pangrova",
+        var config = Map.of("warehouse", scheme + "://bucket/root", "type", "meta",
                 prefix + "endpoint", profile.endpoint(), prefix + "region", profile.region(),
                 prefix + "tls-enabled", "true", prefix + "path-style-access", "false",
                 prefix + "access-key", "fixture", prefix + "secret-key", "secret");
@@ -253,6 +253,10 @@ final class PaimonDynamicStatisticsAssertions implements ConnectorSession, Conne
             List<CatalogObjectMembership.Receipt> members) {
         return PaimonServingCatalog.class.cast(Proxy.newProxyInstance(PaimonServingCatalog.class.getClassLoader(),
                 new Class<?>[]{PaimonServingCatalog.class}, (proxy, method, args) -> {
+                    if (args != null && args.length > 0
+                            && args[0] instanceof org.pangrova.connector.api.session.ConnectorSession) {
+                        args = java.util.Arrays.copyOfRange(args, 1, args.length);
+                    }
                     if (method.getName().equals("select")) {
                         assertThat(args[0]).isEqualTo(new SourceTableKey("tenant", name));
                         var version = (OptionalLong) args[1];

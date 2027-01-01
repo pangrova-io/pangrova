@@ -24,7 +24,7 @@ class PaimonCatalogCommitHandlerTest {
         var h = head("oss");
         var req = request(h, verified(h, "rev"), WRITE);
         var expected = new PaimonCatalogCommit("db", "docs", "main", h.tableId(), WRITE,
-                PaimonSnapshotCommitPolicy.requestDigest(req));
+                PaimonSnapshotCommitPolicy.requestDigest(req), 1L, 1L);
         assertThat(PaimonCatalogCommitHandler.commit("db", "docs", text(JsonSerdeUtil.toJson(req)), actual -> {
             assertThat(actual).isEqualTo(expected);
             return false;

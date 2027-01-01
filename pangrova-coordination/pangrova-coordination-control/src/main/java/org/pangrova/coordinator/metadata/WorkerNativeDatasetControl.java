@@ -184,6 +184,13 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         private final Supplier<Optional<LanceBlobExtentQualification>> blobExtentQualification;
         private final java.util.function.Predicate<WorkerInfo> blobExtentReady;
         private final OriginalRetainedMediaHolds originalMediaHolds = new OriginalRetainedMediaHolds();
+        private final RealtimeHistoryDispatches history = new RealtimeHistoryDispatches();
+
+        /** An authenticated Worker may confirm only its own in-flight retained observation. */
+        public void confirmHistory(String workerId, org.pangrova.protocol.execution.identity.WorkerExecutionIdentity peer,
+                ByteString digest) {
+            history.confirm(workerId, peer, digest);
+        }
 
         /** One shared process owner for controls obtained from separate catalog ports. */
         public Dependencies(Supplier<List<WorkerInfo>> workers, Supplier<WriteCommitJournal> journal,
@@ -651,14 +658,22 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         if (!catalogBinding().equals(request.getCatalog()) || !security(session).equals(request.getSecurity())) {
             throw new SecurityException("External observation differs from its exact original catalog or principal");
         }
-        var worker = exactExternalWorker(workerId, workerIdentity);
+        return observeExternalManifest(client, dependencies.workers(), request, workerId, workerIdentity);
+    }
+
+    /** Submit only to the independently selected live process, retaining its identity across the response. */
+    public static LanceExternalManifestObservationResult observeExternalManifest(NativeDatasetControlClient client,
+            Supplier<List<WorkerInfo>> workers, LanceExternalManifestObservationRequest request,
+            String workerId, org.pangrova.protocol.execution.identity.WorkerExecutionIdentity workerIdentity) {
+        LanceExternalManifestCodec.requireRequest(request);
+        var worker = exactExternalWorker(workers, workerId, workerIdentity);
         var response = client.call(workerEndpoint(worker),
                 command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_EXTERNAL_MANIFEST_OBSERVE, request),
                 request.getDeadlineEpochMs());
         try {
             var observed = response.getPayload().unpack(LanceExternalManifestObservationResult.class);
             LanceExternalManifestCodec.requireResult(request, observed);
-            var current = exactExternalWorker(workerId, workerIdentity);
+            var current = exactExternalWorker(workers, workerId, workerIdentity);
             if (!workerEndpoint(worker).equals(workerEndpoint(current))) {
                 throw new IllegalStateException("External observation Worker changed endpoint before settlement");
             }
@@ -669,13 +684,14 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     }
 
     /** Only the exact registered process chosen by independent release qualification may observe the manifest. */
-    private WorkerInfo exactExternalWorker(String workerId,
+    private static WorkerInfo exactExternalWorker(
+            Supplier<List<WorkerInfo>> workers, String workerId,
             org.pangrova.protocol.execution.identity.WorkerExecutionIdentity identity) {
         Objects.requireNonNull(identity);
         if (workerId == null || workerId.isBlank()) {
             throw new IllegalArgumentException("External observation requires its original registered Worker");
         }
-        return dependencies.workers().get().stream()
+        return workers.get().stream()
                 .filter(worker -> worker.healthState() == HealthState.ACTIVE && workerId.equals(worker.workerId())
                         && identity.equals(worker.workerExecutionIdentity())).findFirst()
                 .orElseThrow(NativeDatasetWorkerUnavailableException::new);
@@ -745,34 +761,59 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
     }
 
-    @Override
-    public boolean realtimeEventsQualified() {
+    /** The independent Meta event release and the exact warehouse provider are both required. */
+    public static boolean metaRealtimeEventsQualified(CatalogDescriptor catalog,
+            java.util.Optional<WorkerRealtimeEventPublisher> realtimeEvents) {
         return realtimeEvents.filter(WorkerRealtimeEventPublisher::qualified).isPresent()
                 && StorageObjectScope.remoteProvider(catalog.properties().get("warehouse"))
                     .filter(provider -> provider == StorageType.S3).isPresent();
     }
 
+    /** Same original Worker observation over the Meta-issued event authority, without a source catalog port. */
+    public static String metaObserveRealtimeEventStore(CatalogDescriptor catalog, ConnectorSession session,
+            AcceptedSourceSnapshot accepted,
+            org.pangrova.connector.api.commit.WriteAuthorizationReceipt authorization,
+            java.util.Optional<WorkerRealtimeEventPublisher> realtimeEvents) {
+        if (!metaRealtimeEventsQualified(catalog, realtimeEvents)) {
+            throw new UnsupportedOperationException("Realtime event publisher provider is not qualified");
+        }
+        return realtimeEvents.orElseThrow(() -> new UnsupportedOperationException(
+                        "Realtime event release is not qualified"))
+                .observe(CatalogExecutionBindingFactory.from(catalog), security(catalog, session), accepted,
+                        authorization);
+    }
+
+    /** Same original event redo publication over the Meta-issued event authority. */
+    public static org.pangrova.connector.api.write.CommittedWrite metaPublishRealtimeEvents(
+            CatalogDescriptor catalog, ConnectorSession session,
+            org.pangrova.connector.api.metadata.RealtimeCdcEventAllocation allocation,
+            List<byte[]> fragments, DistributedWriteCommitContext context,
+            java.util.Optional<WorkerRealtimeEventPublisher> realtimeEvents) {
+        if (!metaRealtimeEventsQualified(catalog, realtimeEvents)) {
+            throw new UnsupportedOperationException("Realtime event publisher provider is not qualified");
+        }
+        return realtimeEvents.orElseThrow(() -> new UnsupportedOperationException(
+                        "Realtime event release is not qualified"))
+                .publish(CatalogExecutionBindingFactory.from(catalog), security(catalog, session), allocation,
+                        fragments, context);
+    }
+
+    @Override
+    public boolean realtimeEventsQualified() {
+        return metaRealtimeEventsQualified(catalog, realtimeEvents);
+    }
+
     @Override
     public String observeRealtimeEventStore(ConnectorSession session, AcceptedSourceSnapshot accepted,
             org.pangrova.connector.api.commit.WriteAuthorizationReceipt authorization) {
-        if (!realtimeEventsQualified()) {
-            throw new UnsupportedOperationException("Realtime event publisher provider is not qualified");
-        }
-        return realtimeEvents.filter(WorkerRealtimeEventPublisher::qualified)
-                .orElseThrow(() -> new UnsupportedOperationException("Realtime event release is not qualified"))
-                .observe(catalogBinding(), security(session), accepted, authorization);
+        return metaObserveRealtimeEventStore(catalog, session, accepted, authorization, realtimeEvents);
     }
 
     @Override
     public org.pangrova.connector.api.write.CommittedWrite publishRealtimeEvents(ConnectorSession session,
             org.pangrova.connector.api.metadata.RealtimeCdcEventAllocation allocation,
             List<byte[]> fragments, DistributedWriteCommitContext context) {
-        if (!realtimeEventsQualified()) {
-            throw new UnsupportedOperationException("Realtime event publisher provider is not qualified");
-        }
-        return realtimeEvents.filter(WorkerRealtimeEventPublisher::qualified)
-                .orElseThrow(() -> new UnsupportedOperationException("Realtime event release is not qualified"))
-                .publish(catalogBinding(), security(session), allocation, fragments, context);
+        return metaPublishRealtimeEvents(catalog, session, allocation, fragments, context, realtimeEvents);
     }
 
     @Override
@@ -825,6 +866,54 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
     }
 
+    /** Narrow Meta owner: compare the real empty declaration and signed release before issuing any original input. */
+    public static List<WorkerInfo> requireMetaBlobGenesis(CatalogDescriptor catalog, ConnectorSession session,
+            org.pangrova.connector.api.metadata.OriginalBlobCreateScope source, Dependencies dependencies) {
+        return metaBlobGenesisRole(catalog, session, source, dependencies).workers();
+    }
+
+    /** Signed ABI release and the current enrolled original Worker cohort are one selection. */
+    public record GenesisRole(LanceBlobExtentQualification release, List<WorkerInfo> workers) {
+        public GenesisRole { workers = List.copyOf(workers); }
+    }
+
+    public static GenesisRole metaBlobGenesisRole(CatalogDescriptor catalog, ConnectorSession session,
+            org.pangrova.connector.api.metadata.OriginalBlobCreateScope source, Dependencies dependencies) {
+        var owner = session.getQueryAuthority().orElseThrow();
+        var binding = CatalogExecutionBindingFactory.from(catalog);
+        if (owner.isClosed() || !source.table().key().tenant().equals(security(catalog, session).getTenantId())
+                || !source.deployment().catalog().equals(binding.getCatalogName())
+                || !source.deployment().incarnation().equals(binding.getCatalogIncarnationId())
+                || source.deployment().revision() != binding.getCatalogRevision()) {
+            throw new SecurityException("Meta Blob GENESIS differs from the current query and deployment");
+        }
+        try (var operation = owner.enterOperation()) {
+            var role = dependencies.blobExtentQualification.get().filter(value -> value.matches(source))
+                    .orElseThrow(() -> new SecurityException("No current release for this exact Blob genesis"));
+            return new GenesisRole(role, role.eligible(dependencies.workers().get().stream()
+                    .filter(dependencies.blobExtentReady).toList()));
+        }
+    }
+
+    /** Resolve the signed P2 Native release for an already committed exact accepted parent. */
+    public static GenesisRole metaBlobAppendRole(CatalogDescriptor catalog, ConnectorSession session,
+            AcceptedSourceSnapshot source, Dependencies dependencies) {
+        var owner=session.getQueryAuthority().orElseThrow();
+        var binding=CatalogExecutionBindingFactory.from(catalog);
+        if (owner.isClosed() || !source.tenant().equals(security(catalog,session).getTenantId())
+                || !source.deployment().catalog().equals(binding.getCatalogName())
+                || !source.deployment().incarnation().equals(binding.getCatalogIncarnationId())
+                || source.deployment().revision()!=binding.getCatalogRevision()) {
+            throw new SecurityException("Meta Blob APPEND differs from its current source deployment");
+        }
+        try (var operation=owner.enterOperation()) {
+            var release=dependencies.blobExtentQualification.get().filter(value -> value.matches(source))
+                    .orElseThrow(() -> new SecurityException("Missing signed Native role for this exact Blob parent"));
+            return new GenesisRole(release,release.eligible(dependencies.workers().get().stream()
+                    .filter(dependencies.blobExtentReady).toList()));
+        }
+    }
+
     /** A real version-zero definition is metadata only; it cannot stand in for an accepted snapshot. */
     @Override
     public boolean supportsOriginalBlobExtentCreate(ConnectorSession session,
@@ -867,6 +956,11 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             ConnectorSession session, List<ConnectorTableMetadata.Column> columns, List<String> managedBlobColumns,
             org.pangrova.connector.api.enums.NativeDatasetSchemaProfile profile) {
         var observed = schemaObservation(session, columns, true, managedBlobColumns, profile);
+        return verifiedInputSchema(observed, managedBlobColumns);
+    }
+
+    private static org.pangrova.connector.api.metadata.NativeDatasetInputSchema verifiedInputSchema(
+            DatasetSchemaFingerprintResult observed, List<String> managedBlobColumns) {
         if (observed.getInputArrowSchemaIpc().isEmpty()
                 || !ProtocolChecksums.sha256(observed.getInputArrowSchemaIpc())
                         .equals(observed.getInputArrowSchemaSha256())) {
@@ -888,18 +982,74 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private DatasetSchemaFingerprintResult schemaObservation(ConnectorSession session,
             List<ConnectorTableMetadata.Column> columns, boolean includeInputSchema, List<String> managedBlobColumns,
             org.pangrova.connector.api.enums.NativeDatasetSchemaProfile profile) {
+        return observeSchema(catalog, session, columns, includeInputSchema, managedBlobColumns, profile,
+                client, endpoint(), deadline());
+    }
+
+    /** The authenticated schema-only command neither opens a dataset nor grants write authority. */
+    public static byte[] observeManagedSchema(CatalogDescriptor catalog, ConnectorSession session,
+            List<ConnectorTableMetadata.Column> columns,
+            org.pangrova.connector.api.enums.NativeDatasetSchemaProfile profile,
+            List<WorkerInfo> active, NativeDatasetControlClient client, java.time.Instant expiresAt) {
+        var worker = active.stream().filter(w -> w.healthState() == HealthState.ACTIVE
+                        && w.workerExecutionIdentity() != null)
+                .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
+                .orElseThrow(NativeDatasetWorkerUnavailableException::new);
+        var observed = observeSchema(catalog, session, columns, false, List.of(), profile, client,
+                workerEndpoint(worker), Math.min(deadline(), expiresAt.toEpochMilli()));
+        return observed.getPhysicalSchemaSha256().getDigest().toByteArray();
+    }
+
+    /** Observe the exact input Arrow schema over the same authenticated Worker command. */
+    public static org.pangrova.connector.api.metadata.NativeDatasetInputSchema observeManagedInputSchema(
+            CatalogDescriptor catalog, ConnectorSession session, List<ConnectorTableMetadata.Column> columns,
+            org.pangrova.connector.api.enums.NativeDatasetSchemaProfile profile, List<WorkerInfo> active,
+            NativeDatasetControlClient client, java.time.Instant expiresAt) {
+        if (profile != org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.STANDARD
+                && profile != org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.ORDINARY_VECTOR) {
+            throw new IllegalArgumentException("Published ordinary input schema profile is unsupported");
+        }
+        var worker = active.stream().filter(w -> w.healthState() == HealthState.ACTIVE
+                        && w.workerExecutionIdentity() != null)
+                .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
+                .orElseThrow(NativeDatasetWorkerUnavailableException::new);
+        var observed = observeSchema(catalog, session, columns, true, List.of(), profile, client,
+                workerEndpoint(worker), Math.min(deadline(), expiresAt.toEpochMilli()));
+        return verifiedInputSchema(observed, List.of());
+    }
+
+    /** Schema-only: the target is the official managed Blob representation, not the input ROW. */
+    public static org.pangrova.connector.api.metadata.NativeDatasetInputSchema observeManagedBlobSchema(
+            CatalogDescriptor catalog, ConnectorSession session, List<ConnectorTableMetadata.Column> columns,
+            List<String> blobColumns, List<WorkerInfo> active, NativeDatasetControlClient client, java.time.Instant expiresAt) {
+        var names = List.copyOf(blobColumns);
+        if (names.size() != 1 || columns.stream().filter(c -> c.name().equals(names.get(0))).count() != 1) {
+            throw new IllegalArgumentException("Expected exactly one declared managed Blob field");
+        }
+        var worker = active.stream().filter(w -> w.healthState() == HealthState.ACTIVE && w.workerExecutionIdentity() != null)
+                .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
+                .orElseThrow(NativeDatasetWorkerUnavailableException::new);
+        var response = observeSchema(catalog, session, columns, true, names,
+                org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.STANDARD, client, workerEndpoint(worker),
+                Math.min(deadline(), expiresAt.toEpochMilli()));
+        return verifiedInputSchema(response, names);
+    }
+
+    private static DatasetSchemaFingerprintResult observeSchema(CatalogDescriptor catalog, ConnectorSession session,
+            List<ConnectorTableMetadata.Column> columns, boolean includeInputSchema, List<String> managedBlobColumns,
+            org.pangrova.connector.api.enums.NativeDatasetSchemaProfile profile, NativeDatasetControlClient client,
+            URI target, long deadline) {
         if (profile != org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.STANDARD
                 && !managedBlobColumns.isEmpty()) {
             throw new IllegalArgumentException("Realtime event schema does not declare original Blob input");
         }
         var schema = NativeDatasetSchemaCompiler.compile(columns);
-        long deadline = deadline();
-        var request = DatasetSchemaFingerprintRequest.newBuilder().setCatalog(catalogBinding())
-                .setSecurity(security(session)).setSchema(schema.schema()).addAllColumnTypes(schema.columnTypes())
+        var request = DatasetSchemaFingerprintRequest.newBuilder().setCatalog(CatalogExecutionBindingFactory.from(catalog))
+                .setSecurity(security(catalog, session)).setSchema(schema.schema()).addAllColumnTypes(schema.columnTypes())
                 .setDeadlineEpochMs(deadline).setIncludeInputArrowSchema(includeInputSchema)
                 .setSchemaProfile(org.pangrova.protocol.write.NativeDatasetSchemaProfiles.encode(profile))
                 .addAllManagedBlobColumns(managedBlobColumns).build();
-        var response = client.call(endpoint(),
+        var response = client.call(target,
                 command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT, request), deadline);
         try {
             var observed = response.getPayload().unpack(DatasetSchemaFingerprintResult.class);
@@ -1027,10 +1177,48 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 true, schemaScope);
     }
 
+    @Override
+    public org.pangrova.connector.api.metadata.NativeDatasetScanPage scanOrdinaryPartitions(
+            ConnectorSession session, SourceTableKey key, AcceptedSourceSnapshot snapshot,
+            OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget) {
+        if (!(sourceCatalog instanceof org.pangrova.protocol.catalog.LanceServingSnapshots serving)
+                || !key.tenant().equals(security(session).getTenantId())
+                || !snapshot.tenant().equals(key.tenant()) || !snapshot.datasetUri().startsWith("s3://")
+                || snapshot.exactRevisionScopeSha256().isEmpty()
+                || !sourceCatalog.deployment().equals(snapshot.deployment())) {
+            throw new SecurityException("Ordinary scan requires its original managed Lance source");
+        }
+        var query = session.getQueryAuthority().orElseThrow(
+                () -> new SecurityException("Ordinary scan requires the original query"));
+        try (var operation = query.enterOperation()) {
+            budget.check(0);
+            var closure = serving.ordinaryClosure(session, key, snapshot);
+            if (!closure.publication().equals(SourceRetentionIdentity.from(snapshot))) {
+                throw new SecurityException("Scan identity changed before Worker planning");
+            }
+            var observed = scan(session, snapshot, afterPartitionId, pageSize, budget,
+                    Optional.empty(), Optional.empty(), false, ByteString.EMPTY, Optional.of(closure));
+            budget.check(0);
+            if (query.isClosed() || !closure.equals(serving.ordinaryClosure(session, key, snapshot))) {
+                throw new SecurityException("Ordinary source changed during Worker planning");
+            }
+            budget.check(0);
+            return observed.page();
+        }
+    }
+
     private ScanObservation scan(ConnectorSession session, AcceptedSourceSnapshot snapshot,
             OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget,
             Optional<WorkerInfo> observer, Optional<LanceDeleteSelection> selection, boolean includeOriginalFields,
             ByteString schemaScope) {
+        return scan(session, snapshot, afterPartitionId, pageSize, budget, observer, selection,
+                includeOriginalFields, schemaScope, Optional.empty());
+    }
+
+    private ScanObservation scan(ConnectorSession session, AcceptedSourceSnapshot snapshot,
+            OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget,
+            Optional<WorkerInfo> observer, Optional<LanceDeleteSelection> selection, boolean includeOriginalFields,
+            ByteString schemaScope, Optional<AcceptedSourceClosure> held) {
         long version = snapshot.version();
         byte[] schemaFingerprint = snapshot.schemaSha256();
         if (!security(session).getTenantId().equals(snapshot.tenant())) {
@@ -1061,21 +1249,22 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
         selection.ifPresent(request::setDeleteSelection);
         afterPartitionId.ifPresent(request::setAfterPartitionId);
-        return executeScan(snapshot, afterPartitionId, pageSize, budget, binding, request, observer);
+        return executeScan(snapshot, afterPartitionId, pageSize, budget, binding, request, observer, held);
     }
 
     private ScanObservation executeScan(
             AcceptedSourceSnapshot snapshot, java.util.OptionalLong afterPartitionId,
             int pageSize, SplitPlanningBudget budget, CatalogExecutionBinding binding,
-            DatasetScanPartitionsRequest.Builder request, Optional<WorkerInfo> observer) {
+            DatasetScanPartitionsRequest.Builder request, Optional<WorkerInfo> observer,
+            Optional<AcceptedSourceClosure> held) {
         int grant = 0;
         boolean entered = false;
         try {
             if (!snapshot.exactRevisionScopeSha256().isEmpty()) {
-                var closure = readReceiptAuthority.orElseThrow(() ->
+                var closure = held.orElseGet(() -> readReceiptAuthority.orElseThrow(() ->
                         new IllegalStateException("Retained manifest requires the original catalog authority"))
                         .acceptedExactClosure(snapshot).orElseThrow(() ->
-                                new IllegalStateException("Original immutable manifest receipt is unavailable"));
+                                new IllegalStateException("Original immutable manifest receipt is unavailable")));
                 grant = budget.encodedMetadata()
                         .reserve(Math.toIntExact(NativeRetainedManifestScan.MAX_METADATA_BYTES));
                 if (grant < snapshot.manifestSize()) {
@@ -1297,11 +1486,35 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     planOriginalOssSelectedPartition(session, execution, context, worker, partition,
                             snapshot, physicalProjection, limits));
         }
+        return planOrdinaryPartition(this, session, partition, snapshot, physicalProjection, limits);
+    }
+
+    /** Scoped to one authorized export page. Never register the held members on a catalog handle. */
+    public DataSplit planHeldExport(ConnectorSession session, DataSplit split,
+            NativeDatasetReadPlanCodec.PhysicalProjection projection, ReadPlanningLimits limits,
+            List<ExactReceipt> originals) {
+        limits.requireCurrent();
+        if (!split.getCatalog().equals(catalogBinding()) || !split.getOpaqueLocation().startsWith("s3://")
+                || split.getFileDetail().getFileFormat() != org.pangrova.protocol.v2.FileFormat.FILE_FORMAT_LANCE) {
+            throw new SecurityException("Export split differs from its original Lance deployment");
+        }
+        var snapshot = org.pangrova.protocol.source.SourceSnapshotCodec.decode(
+                split.getFileDetail().getScanPartition().getAcceptedSnapshot(), split.getCatalog());
+        if (!snapshot.datasetUri().startsWith("s3://") || !snapshot.tenant().equals(security(session).getTenantId())) {
+            throw new SecurityException("Foreign retained Lance export");
+        }
+        return new HeldLanceExportRead(this, snapshot, originals).planReadSplit(session, split, projection, limits);
+    }
+
+    ScanPartitionDetail planOrdinaryPartition(NativeDatasetReadReceiptPort receipts, ConnectorSession session,
+            ScanPartitionDetail partition, AcceptedSourceSnapshot snapshot, List<String> physicalProjection,
+            ReadPlanningLimits limits) {
+        limits.requireCurrent();
         long deadline = Math.min(deadline(), limits.deadlineEpochMs());
         var bounded = new ReadPlanningLimits(deadline, limits.metadataBytes());
         var manifestOnly = new Requirements(SourceRetentionIdentity.from(snapshot), partition.getPartitionId(),
                 partition.getPhysicalRows(), List.of());
-        var original = hydratePartitionReadReceipts(session, partition, snapshot, manifestOnly);
+        var original = receipts.hydratePartitionReadReceipts(session, partition, snapshot, manifestOnly);
         bounded.requireCurrent();
         var request = DatasetPlanPartitionReadRequest.newBuilder().setCatalog(catalogBinding())
                 .setSecurity(security(session)).setManifestPartition(original)
@@ -1312,7 +1525,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ, request), deadline);
         var selected = NativeDatasetReadPlanCodec.decode(request, planned);
         bounded.requireCurrent();
-        var hydrated = hydratePartitionReadReceipts(session, partition, snapshot, selected);
+        var hydrated = receipts.hydratePartitionReadReceipts(session, partition, snapshot, selected);
         bounded.requireCurrent();
         NativeDatasetReadPlanCodec.requireSameCompleteSeal(original, hydrated);
         return NativeDatasetReadPlanCodec.freezeProjection(hydrated, request.getPhysicalProjectionList());
@@ -1649,69 +1862,69 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
     private record ExtentManifestObservation(LanceBlobExtentManifestResult manifest, long consumedBytes) {}
 
-    private final class ExtentReadActivity {
-        private static final long METADATA_GRANT = 8L * 1024 * 1024;
-        private static final int MAX_MANIFEST_FRAGMENTS = 100_000;
-        private static final long TOTAL_PROOF_GRANT = 32L * 1024 * 1024;
-        private final OriginalInputDefinitionScope scope;
-        private final SourceExactClosureAuthority.ExtentReadSnapshot held;
-        private final AcceptedSourceSnapshot snapshot;
-        private final ExtentWorker selected;
-        private final RetainedReadOwner owner;
-        private long remaining = TOTAL_PROOF_GRANT;
-        private final Optional<ExtentAppendOwner> appendOwner;
-        private final boolean originalMedia;
-        private final java.util.Map<String, LanceBlobMemberProof> knownProofs = new java.util.HashMap<>();
-        private boolean pendingRpc;
-
-        private ExtentReadActivity(ConnectorSession session, OriginalInputDefinitionScope scope,
-                SourceExactClosureAuthority.ExtentReadSnapshot held, ExtentWorker selected) {
-            this(session, scope, held, selected, Optional.empty(), false);
+    /** Native-joined partial-leaf proofs, selected receipts and parent dependencies. This common
+     * implementation carries no catalog or storage authority; the caller supplies the original owner. */
+    private abstract static class JoinedExtentReads {
+        static final long METADATA_GRANT = 8L * 1024 * 1024;
+        static final int MAX_MANIFEST_FRAGMENTS = 100_000;
+        static final long TOTAL_PROOF_GRANT = 32L * 1024 * 1024;
+        final SourceExactClosureAuthority.ExtentReadSnapshot held;
+        final AcceptedSourceSnapshot snapshot;
+        long remaining;
+        boolean pendingRpc;
+        final java.util.Map<String,LanceBlobMemberProof> knownProofs=new java.util.HashMap<>();
+        JoinedExtentReads(SourceExactClosureAuthority.ExtentReadSnapshot held,long remaining) {
+            this.held=Objects.requireNonNull(held);this.snapshot=held.snapshot().reference();this.remaining=remaining;
         }
+        abstract CatalogExecutionBinding catalogBinding();
+        abstract SecurityContext security();
+        abstract ExecutionOwnerIdentity executionOwner();
+        abstract String execution();
+        abstract long epoch();
+        abstract long expires();
+        abstract String releaseSha();
+        abstract WorkerInfo current();
+        abstract NativeDatasetControlClient transport();
+        RuntimeCommand bound(RuntimeCommand original){return original;}
+        abstract LanceBlobExtentPackReference resolveAncestor(LanceBlobExtentPriorNeed need);
+        abstract SourceExactClosureAuthority.ExtentSelectedMembers members(List<LanceBlobMemberProof> proofs);
 
-        private ExtentReadActivity(ConnectorSession session, OriginalInputDefinitionScope scope,
-                SourceExactClosureAuthority.ExtentReadSnapshot held, ExtentWorker selected,
-                Optional<ExtentAppendOwner> appendOwner) {
-            this(session, scope, held, selected, appendOwner, false);
-        }
-
-        private ExtentReadActivity(ConnectorSession session, OriginalInputDefinitionScope scope,
-                SourceExactClosureAuthority.ExtentReadSnapshot held, ExtentWorker selected,
-                Optional<ExtentAppendOwner> appendOwner, boolean originalMedia) {
-            if (originalMedia && appendOwner.isPresent()) {
-                throw new IllegalArgumentException("Original extent media hold cannot be a write-reservation witness");
+        /** Re-open an exact, already selected descriptor, never an ordinal or current-table guess. */
+        final LanceBlobPlanResult plan(LanceBlobSelection selection) {
+            var builder = LanceBlobPlanRequest.newBuilder().setCatalog(catalogBinding()).setSecurity(security())
+                    .setExecutionId(execution()).setExecutionOwner(executionOwner()).setControlEpoch(epoch())
+                    .setDeadlineEpochMs(expires()).setSelection(selection);
+            boolean oss = snapshot.datasetUri().startsWith("oss://");
+            if (oss) builder.setOriginalOssBlobTarget(ossBlobTarget(current()));
+            var request = builder.build();
+            NativeLanceBlobCodec.requireExtentPlanRequest(request, oss);
+            final LanceBlobPlanResult plan;
+            try {
+                var endpoint = workerEndpoint(current());
+                pendingRpc = true;
+                plan = transport().call(endpoint, bound(command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN,
+                        request)), expires()).getPayload().unpack(LanceBlobPlanResult.class);
+            } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+                throw new NativeDatasetControlRpcException("Original typed Blob plan is unconfirmed", malformed);
             }
-            this.appendOwner = appendOwner;
-            this.originalMedia = originalMedia;
-            // The old partial leaf contains at most 255 stable rows. This
-            // separate bounded write proof allowance is cumulative across
-            // joined metadata operations, never a new provider read grant.
-            if (appendOwner.isPresent()) this.remaining = 8L * 1024 * 1024 * 1024;
-            this.scope = scope;
-            this.held = held;
-            this.snapshot = held.snapshot().reference();
-            this.selected = selected;
-            this.owner = extentReadOwner(session, snapshot, held);
+            NativeLanceBlobCodec.requirePlan(selection, plan);
+            pendingRpc = false;
+            current();
+            return plan;
         }
 
-        private WorkerInfo current() {
-            requireOwner(owner.fencer(), owner.anchor(), scope.executionId());
-            return extentWorker(snapshot, Optional.of(retainedReadWorker(selected.worker())),
-                    Optional.of(selected.role().acceptanceSha256())).worker();
-        }
-
-        private LanceBlobExtentProofRequest.Builder request() {
+        final LanceBlobExtentProofRequest.Builder request() {
             var builder = LanceBlobExtentProofRequest.newBuilder().setCatalog(catalogBinding())
-                    .setSecurity(owner.security()).setExecutionId(scope.executionId()).setExecutionOwner(owner.owner())
-                    .setControlEpoch(owner.epoch()).setDeadlineEpochMs(owner.deadline())
+                    .setSecurity(security()).setExecutionId(execution()).setExecutionOwner(executionOwner())
+                    .setControlEpoch(epoch()).setDeadlineEpochMs(expires())
                     .setExtentRoleSha256(ByteString.copyFrom(
-                            java.util.HexFormat.of().parseHex(selected.role().acceptanceSha256())));
+                            java.util.HexFormat.of().parseHex(releaseSha())));
             if (snapshot.datasetUri().startsWith("oss://")) builder.setOriginalOssBlobTarget(ossBlobTarget(current()));
             return builder;
         }
 
-        private LanceBlobExtentProofResult call(LanceBlobExtentProofRequest request, long charge) {
-            if (request.getDeadlineEpochMs() > owner.deadline()
+        final LanceBlobExtentProofResult call(LanceBlobExtentProofRequest request, long charge) {
+            if (request.getDeadlineEpochMs() > expires()
                     || request.getDeadlineEpochMs() <= System.currentTimeMillis()) {
                 throw new IllegalArgumentException(
                         "Original typed extent proof deadline is outside its live owner grant");
@@ -1726,8 +1939,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             try {
                 var endpoint = workerEndpoint(current());
                 pendingRpc = true;
-                var response = client.call(endpoint,
-                        command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_EXTENT_PROOF, request),
+                var response = transport().call(endpoint,
+                        bound(command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_EXTENT_PROOF, request)),
                         request.getDeadlineEpochMs());
                 var result = response.getPayload().unpack(LanceBlobExtentProofResult.class);
                 NativeLanceBlobCodec.requireExtentProofResult(request, result, oss);
@@ -1739,19 +1952,19 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             }
         }
 
-        private LanceBlobExtentManifestResult manifest(OptionalLong row, OptionalLong after, int pageSize,
+        final LanceBlobExtentManifestResult manifest(OptionalLong row, OptionalLong after, int pageSize,
                 int maxFragments) {
-            return manifestObservation(row, after, pageSize, maxFragments, owner.deadline()).manifest();
+            return manifestObservation(row, after, pageSize, maxFragments, expires()).manifest();
         }
 
-        private ExtentManifestObservation manifestObservation(OptionalLong row, OptionalLong after, int pageSize,
+        final ExtentManifestObservation manifestObservation(OptionalLong row, OptionalLong after, int pageSize,
                 int maxFragments, long planningDeadline) {
             var plan = LanceBlobExtentManifestPlan.newBuilder()
                     .setManifest(NativeLanceBlobCodec.extentManifestReceipt(held))
                     .setPageSize(pageSize).setHasCursor(after.isPresent()).setMaxFragments(maxFragments);
             row.ifPresent(plan::setStableRowId);
             after.ifPresent(plan::setAfterPartitionId);
-            var joined = call(request().setDeadlineEpochMs(Math.min(owner.deadline(), planningDeadline)).setCurrent(
+            var joined = call(request().setDeadlineEpochMs(Math.min(expires(), planningDeadline)).setCurrent(
                     NativeLanceBlobCodec.extentPackReference(held, catalogBinding(), false))
                     .setManifestPlan(plan).build(), METADATA_GRANT);
             var result = joined.getManifestPlan();
@@ -1762,7 +1975,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             return new ExtentManifestObservation(result, NativeLanceBlobCodec.extentManifestConsumedBytes(joined));
         }
 
-        private LanceBlobMemberProof proof(String path) {
+        final LanceBlobMemberProof proof(String path) {
             var known = knownProofs.get(path);
             if (known != null) return known;
             var current = NativeLanceBlobCodec.extentPackReference(held, catalogBinding(), true);
@@ -1796,21 +2009,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             throw new IllegalArgumentException("Original extent prior path exceeds bound");
         }
 
-        private LanceBlobExtentPackReference resolveAncestor(LanceBlobExtentPriorNeed need) {
-            if (appendOwner.isPresent()) {
-                var write = appendOwner.orElseThrow();
-                return write.authority().resolveOriginalExtentAppendAncestor(write.reservation(), write.grant(),
-                        catalogBinding(), need);
-            }
-            if (originalMedia) {
-                return extentAuthority().resolveOriginalExtentMediaAncestor(scope,
-                        SourceRetentionIdentity.from(snapshot), catalogBinding(), need);
-            }
-            return extentAuthority().resolveOriginalExtentAncestor(scope, SourceRetentionIdentity.from(snapshot),
-                    catalogBinding(), need);
-        }
-
-        private List<LanceBlobExtentPackReference> successorDependencies() {
+        final List<LanceBlobExtentPackReference> successorDependencies() {
             var current = NativeLanceBlobCodec.extentPackReference(held, catalogBinding(), true);
             var ancestors = new ArrayList<LanceBlobExtentPackReference>();
             long bytes = current.getRoot().getPackBytes();
@@ -1837,33 +2036,11 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             throw new IllegalArgumentException("Original extent dependency path exceeds bound");
         }
 
-        private SourceExactClosureAuthority.ExtentSelectedMembers members(List<LanceBlobMemberProof> proofs) {
-            final SourceExactClosureAuthority.ExtentSelectedMembers selectedMembers;
-            if (appendOwner.isPresent()) {
-                var write = appendOwner.orElseThrow();
-                selectedMembers = write.authority().selectOriginalExtentAppendMembers(
-                        write.reservation(), write.grant(), proofs);
-            } else if (originalMedia) {
-                selectedMembers = extentAuthority().selectOriginalExtentMedia(
-                        scope, SourceRetentionIdentity.from(snapshot), proofs);
-            } else {
-                selectedMembers = extentAuthority().selectOriginalExtent(
-                        scope, SourceRetentionIdentity.from(snapshot), proofs);
-            }
-            requireSameExtentSnapshot(snapshot, selectedMembers.held());
-            if (!selectedMembers.held().closure().equals(held.closure())
-                    || !selectedMembers.held().semanticSchemaSha256().equals(held.semanticSchemaSha256())) {
-                throw new IllegalStateException("Original typed extent authority changed during selected read");
-            }
-            current();
-            return selectedMembers;
-        }
-
-        private ExtentCell cell(BlobWindow window) {
+        final ExtentCell cell(BlobWindow window) {
             return cell(window, false);
         }
 
-        private ExtentCell cell(BlobWindow window, boolean requirePayload) {
+        final ExtentCell cell(BlobWindow window, boolean requirePayload) {
             if (window.rowId() >= held.closure().extentPack().root().getRows()) throw new RetainedBlobAbsentException();
             var manifest = manifest(OptionalLong.of(window.rowId()), OptionalLong.empty(), 1, MAX_MANIFEST_FRAGMENTS);
             if (!manifest.getBlobFieldName().equals(window.column())) {
@@ -1886,26 +2063,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             var selection = NativeLanceBlobCodec.bindExtent(held, catalogBinding(), partition.getPartitionId(),
                     location.getPhysicalOffset(), window.rowId(), window.column(), exact, METADATA_GRANT,
                     16L * 1024 * 1024, 128L * 1024 * 1024, ByteString.copyFrom(
-                            java.util.HexFormat.of().parseHex(selected.role().acceptanceSha256())));
-            var builder = LanceBlobPlanRequest.newBuilder().setCatalog(catalogBinding()).setSecurity(owner.security())
-                    .setExecutionId(scope.executionId()).setExecutionOwner(owner.owner()).setControlEpoch(owner.epoch())
-                    .setDeadlineEpochMs(owner.deadline()).setSelection(selection);
-            boolean oss = snapshot.datasetUri().startsWith("oss://");
-            if (oss) builder.setOriginalOssBlobTarget(ossBlobTarget(current()));
-            var request = builder.build();
-            NativeLanceBlobCodec.requireExtentPlanRequest(request, oss);
-            final LanceBlobPlanResult plan;
-            try {
-                var endpoint = workerEndpoint(current());
-                pendingRpc = true;
-                plan = client.call(endpoint, command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN,
-                        request), owner.deadline()).getPayload().unpack(LanceBlobPlanResult.class);
-            } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
-                throw new NativeDatasetControlRpcException("Original typed Blob plan is unconfirmed", malformed);
-            }
-            NativeLanceBlobCodec.requirePlan(selection, plan);
-            pendingRpc = false;
-            current();
+                            java.util.HexFormat.of().parseHex(releaseSha())));
+            var plan = plan(selection);
             if (plan.getIsNull() || (!requirePayload && (!window.fits(plan.getBlobDescriptor().getLength())
                     || (window.length() == 0 && window.offset() < plan.getBlobDescriptor().getLength())))) {
                 return new ExtentCell(selection, plan, null, null);
@@ -1919,10 +2078,10 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             return new ExtentCell(selection, plan, payload, payloadProof);
         }
 
-        private LanceBlobReadResult read(ExtentCell cell, long offset, int length) {
-            var builder = LanceBlobReadRequest.newBuilder().setCatalog(catalogBinding()).setSecurity(owner.security())
-                    .setExecutionId(scope.executionId()).setExecutionOwner(owner.owner()).setControlEpoch(owner.epoch())
-                    .setDeadlineEpochMs(owner.deadline()).setSelection(cell.selection()).setOriginalPlan(cell.plan())
+        final LanceBlobReadResult read(ExtentCell cell, long offset, int length) {
+            var builder = LanceBlobReadRequest.newBuilder().setCatalog(catalogBinding()).setSecurity(security())
+                    .setExecutionId(execution()).setExecutionOwner(executionOwner()).setControlEpoch(epoch())
+                    .setDeadlineEpochMs(expires()).setSelection(cell.selection()).setOriginalPlan(cell.plan())
                     .setPayload(Objects.requireNonNull(cell.payload()))
                     .setPayloadMemberProof(Objects.requireNonNull(cell.proof()))
                     .setRangeOffset(offset).setRangeLength(length);
@@ -1933,8 +2092,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             try {
                 var endpoint = workerEndpoint(current());
                 pendingRpc = true;
-                var result = client.call(endpoint, command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ,
-                        request), owner.deadline()).getPayload().unpack(LanceBlobReadResult.class);
+                var result = transport().call(endpoint, bound(command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ,
+                        request)), expires()).getPayload().unpack(LanceBlobReadResult.class);
                 NativeLanceBlobCodec.requireExtentResult(request, result, oss);
                 pendingRpc = false;
                 current();
@@ -1943,6 +2102,94 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 throw new NativeDatasetControlRpcException("Original typed Blob range is unconfirmed", malformed);
             }
         }
+    }
+
+    private final class ExtentReadActivity extends JoinedExtentReads {
+        private final OriginalInputDefinitionScope scope;
+        private final ExtentWorker selected;
+        private final RetainedReadOwner owner;
+        private final Optional<ExtentAppendOwner> appendOwner;
+        private final boolean originalMedia;
+
+        private ExtentReadActivity(ConnectorSession session, OriginalInputDefinitionScope scope,
+                SourceExactClosureAuthority.ExtentReadSnapshot held, ExtentWorker selected) {
+            this(session, scope, held, selected, Optional.empty(), false);
+        }
+
+        private ExtentReadActivity(ConnectorSession session, OriginalInputDefinitionScope scope,
+                SourceExactClosureAuthority.ExtentReadSnapshot held, ExtentWorker selected,
+                Optional<ExtentAppendOwner> appendOwner) {
+            this(session, scope, held, selected, appendOwner, false);
+        }
+
+        private ExtentReadActivity(ConnectorSession session, OriginalInputDefinitionScope scope,
+                SourceExactClosureAuthority.ExtentReadSnapshot held, ExtentWorker selected,
+                Optional<ExtentAppendOwner> appendOwner, boolean originalMedia) {
+            super(held,appendOwner.isPresent()?8L*1024*1024*1024:TOTAL_PROOF_GRANT);
+            if (originalMedia && appendOwner.isPresent()) {
+                throw new IllegalArgumentException("Original extent media hold cannot be a write-reservation witness");
+            }
+            this.appendOwner = appendOwner;
+            this.originalMedia = originalMedia;
+            // The old partial leaf contains at most 255 stable rows. This
+            // separate bounded write proof allowance is cumulative across
+            // joined metadata operations, never a new provider read grant.
+            this.scope = scope;
+            this.selected = selected;
+            this.owner = extentReadOwner(session, snapshot, held);
+        }
+
+        @Override CatalogExecutionBinding catalogBinding(){return WorkerNativeDatasetControl.this.catalogBinding();}
+        @Override SecurityContext security(){return owner.security();}
+        @Override ExecutionOwnerIdentity executionOwner(){return owner.owner();}
+        @Override String execution(){return scope.executionId();}
+        @Override long epoch(){return owner.epoch();}
+        @Override long expires(){return owner.deadline();}
+        @Override String releaseSha(){return selected.role().acceptanceSha256();}
+        @Override NativeDatasetControlClient transport(){return client;}
+        @Override WorkerInfo current() {
+            requireOwner(owner.fencer(), owner.anchor(), scope.executionId());
+            return extentWorker(snapshot, Optional.of(retainedReadWorker(selected.worker())),
+                    Optional.of(selected.role().acceptanceSha256())).worker();
+        }
+
+        @Override LanceBlobExtentPackReference resolveAncestor(LanceBlobExtentPriorNeed need) {
+            if (appendOwner.isPresent()) {
+                var write = appendOwner.orElseThrow();
+                return write.authority().resolveOriginalExtentAppendAncestor(write.reservation(), write.grant(),
+                        catalogBinding(), need);
+            }
+            if (originalMedia) {
+                return extentAuthority().resolveOriginalExtentMediaAncestor(scope,
+                        SourceRetentionIdentity.from(snapshot), catalogBinding(), need);
+            }
+            return extentAuthority().resolveOriginalExtentAncestor(scope, SourceRetentionIdentity.from(snapshot),
+                    catalogBinding(), need);
+        }
+
+        @Override SourceExactClosureAuthority.ExtentSelectedMembers members(List<LanceBlobMemberProof> proofs) {
+            final SourceExactClosureAuthority.ExtentSelectedMembers selectedMembers;
+            if (appendOwner.isPresent()) {
+                var write = appendOwner.orElseThrow();
+                selectedMembers = write.authority().selectOriginalExtentAppendMembers(
+                        write.reservation(), write.grant(), proofs);
+            } else if (originalMedia) {
+                selectedMembers = extentAuthority().selectOriginalExtentMedia(
+                        scope, SourceRetentionIdentity.from(snapshot), proofs);
+            } else {
+                selectedMembers = extentAuthority().selectOriginalExtent(
+                        scope, SourceRetentionIdentity.from(snapshot), proofs);
+            }
+            requireSameExtentSnapshot(snapshot, selectedMembers.held());
+            if (!selectedMembers.held().closure().equals(held.closure())
+                    || !selectedMembers.held().semanticSchemaSha256().equals(held.semanticSchemaSha256())) {
+                throw new IllegalStateException("Original typed extent authority changed during selected read");
+            }
+            current();
+            return selectedMembers;
+        }
+
+
     }
 
     private record ExtentAppendOwner(org.pangrova.protocol.catalog.LanceBlobStageAuthority authority,
@@ -1957,7 +2204,175 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         var worker = extentWorker(snapshot, Optional.empty(), Optional.of(role.acceptanceSha256()));
         var activity = new ExtentReadActivity(session, scope, held, worker,
                 Optional.of(new ExtentAppendOwner(stages, reservation, grant)));
-        long rows = held.closure().extentPack().root().getRows();
+        return joinedWitness(activity);
+    }
+
+    /** Exactly the two original parent selections needed by an elected foreground APPEND. No catalog facade. */
+    public interface ElectedExtentReceipts {
+        LanceBlobExtentPackReference ancestor(CatalogExecutionBinding catalog,LanceBlobExtentPriorNeed need);
+        SourceExactClosureAuthority.ExtentSelectedMembers members(List<LanceBlobMemberProof> proofs);
+    }
+
+    /** Use the same manifest, prior-pack and descriptor Native joins as retained extent reads. */
+    public static LanceBlobExtentSuccessorWitness originalMetaExtentSuccessor(CatalogDescriptor catalog,
+            ConnectorSession session, Dependencies enrollment, NativeDatasetControlClient client,
+            Supplier<Optional<OriginalOssBlobReader>> ossReader, SourceExactClosureAuthority.ExtentReadSnapshot held,
+            org.pangrova.protocol.v2.LanceBlobStageControlRequest original,ElectedExtentReceipts receipts,Runnable live) {
+        var ref=held.snapshot().reference();var expected=CatalogExecutionBindingFactory.from(catalog);
+        var owner=session.getQueryAuthority().orElseThrow();
+        if (!original.getCatalog().equals(expected) || !original.getSecurity().equals(security(catalog,session))
+                || !original.getExecutionId().equals(owner.queryId()) || !original.getDatasetUri().equals(ref.datasetUri())
+                || !original.getExactRevisionScopeSha256().equals(ByteString.copyFrom(java.util.HexFormat.of().parseHex(ref.exactRevisionScopeSha256())))
+                || original.getExecutionOwner().getFencingToken()<=0) throw new SecurityException("Foreign APPEND proof owner");
+        var activity=joinedOriginal(catalog,session,enrollment,client,ossReader,held,original.getExecutionOwner(),original.getControlEpoch(),
+                original.getDeadlineEpochMs(),receipts,live,8L*1024*1024*1024,Optional.empty(),Optional.empty());
+        try(var operation=owner.enterOperation()) {activity.current();return joinedWitness(activity);}
+    }
+
+    /** Only available to a separately authenticated foreground reader owner. Public callers never receive the pins or frames. */
+    public static final class OriginalExtentReader {
+        private final ConnectorSession session;private final JoinedExtentReads activity;
+        private final int purpose;
+        private OriginalExtentReader(ConnectorSession session,JoinedExtentReads activity,int purpose) {
+            this.session=session;this.activity=activity;this.purpose=purpose;
+        }
+        /** Existing SQL acceptance alone owns this read; callers cannot choose a physical key, field number or Worker. */
+        OriginalJoinedCell logicalCell(BlobWindow window,int expectedFragments) {
+            if(purpose!=1 || expectedFragments<1 || expectedFragments>256) throw new SecurityException("Invalid original SQL read");
+            try(var op=session.getQueryAuthority().orElseThrow().enterOperation()) {
+                activity.current();
+                var observed=activity.manifestObservation(OptionalLong.empty(),OptionalLong.empty(),Math.max(2,expectedFragments),
+                        0,activity.expires());
+                if(observed.consumedBytes()<activity.snapshot.manifestSize() || observed.consumedBytes()>org.pangrova.protocol.catalog.NativeRetainedManifestScan.MAX_METADATA_BYTES)
+                    throw new IllegalStateException("Invalid Native original manifest charge");
+                var manifest=observed.manifest();
+                var scan=manifest.getScan();
+                if(scan.getTotalPartitions()!=expectedFragments || scan.getPartitionsCount()!=expectedFragments
+                        || scan.getHasMore() || scan.getPartitionsList().stream().anyMatch(p->p.getPhysicalRows()!=1)
+                        || window.rowId()>=expectedFragments || !manifest.getBlobFieldName().equals(window.column()))
+                    throw new IllegalStateException("Native original fragment cohort differs");
+                var cell=activity.cell(window);
+                if(cell.selection().getPartitionId()!=scan.getPartitions((int)window.rowId()).getPartitionId()
+                        || cell.selection().getStableRowId()!=window.rowId() || cell.selection().getPhysicalOffset()!=0
+                        || !cell.plan().getFieldName().equals(window.column()))throw new SecurityException("Original Native row differs");
+                activity.current();return new OriginalJoinedCell(session,activity,cell);
+            }
+        }
+
+        public Optional<BlobPage> window(BlobWindow window) {
+            if (purpose!=1 && purpose!=4) throw new SecurityException("Not the original active range owner");
+            try(var op=session.getQueryAuthority().orElseThrow().enterOperation()) {
+                activity.current();var page=readExtentWindow(activity,window);activity.current();return page;
+            }
+        }
+        public org.pangrova.protocol.v2.RetainedBlobReadDetail datasetFlightPlan(BlobWindow window,ByteString manifest) {
+            if (purpose!=3 || manifest.size()!=32) throw new SecurityException("Not the original preparing Dataset Flight owner");
+            try(var op=session.getQueryAuthority().orElseThrow().enterOperation()) {
+                activity.current();
+                return originalHeldPlan(activity,window,manifest);
+            }
+        }
+        public org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput retainedInput(SnapshotPinOwner pin,MediaSelection selection) {
+            if (purpose!=2 || !pin.equals(SnapshotPinOwner.forOriginalRetainedMedia(activity.execution())))
+                throw new SecurityException("Not the original retained input owner");
+            try(var op=session.getQueryAuthority().orElseThrow().enterOperation()) {
+                activity.current();
+                var input = originalExtentMediaInput(activity, pin, selection);
+                // Transfer the claim to the writer only after all range/proof I/O has JOINED. The original
+                // Worker performs this final immutable descriptor observation; its durable JOIN is selected by Raft.
+                if (!input.getOriginalPlan().equals(activity.plan(input.getSelection()))) {
+                    throw new SecurityException("Retained media changed at the original read-to-write handoff");
+                }
+                return input;
+            }
+        }
+    }
+
+    @FunctionalInterface public interface OriginalReadIssuer{
+        ByteString issue(WorkerInfo current,GenesisRole elected,org.pangrova.protocol.catalog.OriginalBlobReadControlCommand actual);
+    }
+    public static OriginalExtentReader originalMetaExtentReader(CatalogDescriptor catalog,ConnectorSession session,
+            Dependencies workers,NativeDatasetControlClient client,Supplier<Optional<OriginalOssBlobReader>> ossReader,
+            SourceExactClosureAuthority.ExtentReadSnapshot held,ExecutionOwnerIdentity owner,long epoch,long deadline,
+            ElectedExtentReceipts receipts,Runnable currentPin,int purpose,OriginalReadIssuer issuer) {
+        if ((purpose!=1 && purpose!=2)||owner.getFencingToken()<=0)throw new SecurityException("Invalid original reader purpose");
+        currentPin.run();
+        var joined=joinedOriginal(catalog,session,workers,client,ossReader,held,owner,epoch,deadline,receipts,currentPin,
+                purpose==1?JoinedExtentReads.TOTAL_PROOF_GRANT:8L*1024*1024*1024,Optional.empty(),Optional.of(issuer));
+        joined.current();return new OriginalExtentReader(session,joined,purpose);
+    }
+
+    /** Separate retained Dataset read lifetime. Public release must have selected this exact Worker. */
+    public static OriginalExtentReader originalDatasetExtentReader(CatalogDescriptor catalog,ConnectorSession session,
+            Dependencies workers,NativeDatasetControlClient client,Supplier<Optional<OriginalOssBlobReader>> ossReader,
+            SourceExactClosureAuthority.ExtentReadSnapshot held,ExecutionOwnerIdentity owner,long epoch,long deadline,
+            ElectedExtentReceipts receipts,Runnable currentDataset, RetainedReadWorker target,boolean preparing,OriginalReadIssuer issuer) {
+        if(owner.getFencingToken()<=0 || deadline<=System.currentTimeMillis())throw new SecurityException("Expired Dataset reader");
+        var joined=joinedOriginal(catalog,session,workers,client,ossReader,held,owner,epoch,deadline,receipts,
+                currentDataset,JoinedExtentReads.TOTAL_PROOF_GRANT,Optional.of(target),Optional.of(issuer));
+        joined.current();
+        return new OriginalExtentReader(session,joined,preparing?3:4);
+    }
+
+    private static JoinedExtentReads joinedOriginal(CatalogDescriptor catalog,ConnectorSession session,Dependencies enrollment,
+            NativeDatasetControlClient client,Supplier<Optional<OriginalOssBlobReader>> ossReader,
+            SourceExactClosureAuthority.ExtentReadSnapshot held,ExecutionOwnerIdentity ownerIdentity,long ownerEpoch,long deadline,
+            ElectedExtentReceipts receipts,Runnable live,long proofBudget,Optional<RetainedReadWorker> selected,Optional<OriginalReadIssuer> issuer) {
+        var ref=held.snapshot().reference();var expected=CatalogExecutionBindingFactory.from(catalog);
+        var owner=session.getQueryAuthority().orElseThrow();
+        var release=metaBlobAppendRole(catalog,session,ref,enrollment);
+        boolean oss=ref.datasetUri().startsWith("oss://");
+        var originalOss=oss?Objects.requireNonNull(ossReader.get()).orElseThrow():null;
+        var worker=release.workers().stream().filter(w->selected.isEmpty() || retainedReadWorker(w).equals(selected.get()))
+                .filter(w->!oss || retainedReadWorker(w).equals(retainedReadWorker(originalOss.worker())))
+                .min(java.util.Comparator.comparing(WorkerInfo::workerId)).orElseThrow();
+        var activity=new JoinedExtentReads(held,proofBudget) {
+            @Override RuntimeCommand bound(RuntimeCommand cmd){
+                if(issuer.isEmpty())return cmd;
+                var proof=issuer.orElseThrow().issue(current(),release,org.pangrova.protocol.catalog.OriginalBlobReadControlCommand.from(cmd));
+                if(proof.size()!=32)throw new SecurityException("Missing durable original read ticket");
+                return cmd.toBuilder().setOriginalBlobReadControlSha256(proof).build();
+            }
+            @Override CatalogExecutionBinding catalogBinding(){return expected;}
+            @Override SecurityContext security(){return WorkerNativeDatasetControl.security(catalog,session);}
+            @Override ExecutionOwnerIdentity executionOwner(){return ownerIdentity;}
+            @Override String execution(){return owner.queryId();}
+            @Override long epoch(){return ownerEpoch;}
+            @Override long expires(){return deadline;}
+            @Override NativeDatasetControlClient transport(){return client;}
+            @Override String releaseSha(){return release.release().acceptanceSha256();}
+            @Override WorkerInfo current() {
+                live.run();var now=metaBlobAppendRole(catalog,session,ref,enrollment);
+                if (!now.release().acceptanceSha256().equals(releaseSha()) || owner.isClosed()
+                        || epoch()!=enrollment.controlEpoch().getAsLong() || System.currentTimeMillis()>=expires())
+                    throw new SecurityException("Original APPEND proof no longer current");
+                var actual=now.workers().stream().filter(w->w.healthState()==HealthState.ACTIVE
+                        && retainedReadWorker(w).equals(retainedReadWorker(worker)) && workerEndpoint(w).equals(workerEndpoint(worker))
+                        && w.admittedInventory().equals(worker.admittedInventory())).findFirst().orElseThrow();
+                if (oss) {
+                    var selected=ossReader.get().orElseThrow();
+                    if (!originalOss.qualification().equals(selected.qualification())
+                            || !retainedReadWorker(selected.worker()).equals(retainedReadWorker(actual)))
+                        throw new SecurityException("Original OSS proof reader no longer current");
+                    selected.qualification().requireInventory(actual.capabilityInventory());
+                }
+                return actual;
+            }
+            @Override LanceBlobExtentPackReference resolveAncestor(LanceBlobExtentPriorNeed need) {
+                current();return receipts.ancestor(expected,need);
+            }
+            @Override SourceExactClosureAuthority.ExtentSelectedMembers members(List<LanceBlobMemberProof> proofs) {
+                current();var selected=receipts.members(proofs);
+                if (!selected.held().equals(held) || !selected.proofs().equals(proofs))
+                    throw new SecurityException("Foreign original APPEND members");
+                return selected;
+            }
+        };
+        return activity;
+    }
+
+    private static LanceBlobExtentSuccessorWitness joinedWitness(JoinedExtentReads activity) {
+        long rows=activity.held.closure().extentPack().root().getRows();
         var witnesses = new java.util.TreeMap<String, LanceBlobMemberProof>();
         if (rows % 256 != 0) {
             var field = activity.manifest(OptionalLong.empty(), OptionalLong.empty(), 1, 0).getBlobFieldName();
@@ -1982,6 +2397,45 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                         .reversed()).toList());
         activity.current();
         return builder.build();
+    }
+
+    /** One private physical cell behind a checked logical selection. No endpoint or provider material escapes to SQL. */
+    static final class OriginalJoinedCell implements QualifiedRangeCell {
+        private final ConnectorSession session;private final JoinedExtentReads activity;private final ExtentCell cell;
+        private OriginalJoinedCell(ConnectorSession session,JoinedExtentReads activity,ExtentCell cell) {
+            this.session=session;this.activity=activity;this.cell=cell;
+        }
+        public boolean isNull(){return cell.plan().getIsNull();}
+        public long size(){if(isNull())throw new IllegalStateException("Null Blob has no size");return cell.plan().getBlobDescriptor().getLength();}
+        long partition(){return cell.selection().getPartitionId();}
+        int field(){return cell.selection().getFieldId();}
+        public java.io.InputStream openStream(ConnectorSession caller,long offset,long length,int window) {
+            return open(caller,(checkpoint,done)->RetainedBlobTransfer.open(size(),offset,length,window,
+                    (pos,count)->activity.read(cell,pos,count),checkpoint,done));
+        }
+        public java.nio.channels.SeekableByteChannel openChannel(ConnectorSession caller,long offset,long length,int window) {
+            return open(caller,(checkpoint,done)->RetainedBlobTransfer.openChannel(size(),offset,length,window,
+                    (pos,count)->activity.read(cell,pos,count),checkpoint,done));
+        }
+        public long transfer(ConnectorSession caller,long o,long n,int w,java.io.OutputStream sink)throws java.io.IOException {
+            try(var stream=openStream(caller,o,n,w)){return stream.transferTo(sink);}
+        }
+        private <T>T open(ConnectorSession caller,java.util.function.BiFunction<Runnable,Runnable,T> make) {
+            if(session!=caller)throw new SecurityException("Original SQL Blob caller changed");
+            var owner=session.getQueryAuthority().orElseThrow();var op=owner.enterOperation();
+            try{
+                Runnable current=()->{if(owner.isClosed() || Thread.currentThread().isInterrupted())throw new IllegalStateException("Original Blob read closed");
+                    if(!activity.execution().equals(owner.queryId()))throw new SecurityException("Different original read");activity.current();};
+                current.run();return make.apply(current,op::close);
+            }catch(RuntimeException|Error e){op.close();throw e;}
+        }
+    }
+
+    interface QualifiedRangeCell {
+        boolean isNull();long size();
+        long transfer(ConnectorSession s,long offset,long n,int w,java.io.OutputStream sink)throws java.io.IOException;
+        java.io.InputStream openStream(ConnectorSession s,long offset,long n,int w);
+        java.nio.channels.SeekableByteChannel openChannel(ConnectorSession s,long offset,long n,int w);
     }
 
     private record ExtentCell(LanceBlobSelection selection, LanceBlobPlanResult plan,
@@ -2037,19 +2491,24 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     public org.pangrova.protocol.v2.RetainedBlobReadDetail planRetainedExtentBlobResult(ConnectorSession session,
             SourceTableKey key, AcceptedSourceSnapshot snapshot, BlobWindow window, TableIdentity identity,
             RetainedReadWorker target, ByteString datasetManifest, SnapshotPinOwner heldSourceOwner) {
-        return withExtentBlobPin(session, key, snapshot, identity, target, Optional.of(heldSourceOwner), activity -> {
+        return withExtentBlobPin(session, key, snapshot, identity, target, Optional.of(heldSourceOwner),
+                activity -> originalHeldPlan(activity,window,datasetManifest));
+    }
+
+    private static org.pangrova.protocol.v2.RetainedBlobReadDetail originalHeldPlan(
+            JoinedExtentReads activity,BlobWindow window,ByteString datasetManifest){
             var cell = activity.cell(window);
             var detail = org.pangrova.protocol.v2.RetainedBlobReadDetail.newBuilder()
                     .setPlanNodeId("retained-blob-result").setDatasetManifestSha256(datasetManifest)
                     .setOutputSchema(org.pangrova.protocol.catalog.RetainedBlobReadContract.outputSchema())
                     .setSelection(cell.selection()).setOriginalPlan(cell.plan()).setRangeOffset(window.offset())
                     .setRangeLength(window.length()).setExtentRoleSha256(ByteString.copyFrom(
-                            java.util.HexFormat.of().parseHex(activity.selected.role().acceptanceSha256())));
+                            java.util.HexFormat.of().parseHex(activity.releaseSha())));
             if (cell.payload() != null) detail.setPayload(cell.payload()).setPayloadMemberProof(cell.proof());
             var result = detail.build();
             org.pangrova.protocol.catalog.RetainedBlobReadContract.requireSelection(result);
+            activity.current();
             return result;
-        });
     }
 
     @Override
@@ -2060,7 +2519,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 activity -> readExtentWindow(activity, window));
     }
 
-    private Optional<BlobPage> readExtentWindow(ExtentReadActivity activity, BlobWindow window) {
+    private static Optional<BlobPage> readExtentWindow(JoinedExtentReads activity, BlobWindow window) {
         var cell = activity.cell(window);
         if (cell.plan().getIsNull()) return Optional.empty();
         return Optional.of(RetainedBlobReads.readPlannedWindow(cell.plan().getBlobDescriptor().getLength(),
@@ -2329,8 +2788,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
     }
 
-    private org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput originalExtentMediaInput(
-            ExtentReadActivity activity, SnapshotPinOwner pin, MediaSelection requested) {
+    private static org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput originalExtentMediaInput(
+            JoinedExtentReads activity, SnapshotPinOwner pin, MediaSelection requested) {
         final ExtentCell cell;
         final RetainedMediaCell range;
         boolean external = false;
@@ -2390,7 +2849,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 .setSelection(cell.selection()).setOriginalPlan(plan).setPayload(payload)
                 .setRangeOffset(range.rangeOffset()).setRangeLength(range.rangeLength()).setRangeSha256(digest)
                 .setDestinationColumn(range.column()).setSourceHoldId(pin.id())
-                .setExecutionId(activity.scope.executionId()).setExternalReference(external);
+                .setExecutionId(activity.execution()).setExternalReference(external);
         if (role == 4) input.setPayloadMemberProof(proof);
         return input.build();
     }
@@ -3047,7 +3506,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     }
 
     /** A cell contains its original joined plan only; each read gets current authorization and ownership. */
-    final class BlobCell {
+    final class BlobCell implements QualifiedRangeCell {
         private final SourceTableKey key;
         private final SnapshotPinOwner pin;
         private final AcceptedSourceSnapshot snapshot;
@@ -3070,9 +3529,9 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             this.selectedWorker = selectedWorker;
         }
 
-        boolean isNull() { return plan.getIsNull(); }
+        @Override public boolean isNull() { return plan.getIsNull(); }
 
-        long size() {
+        @Override public long size() {
             if (isNull()) throw new IllegalStateException("Null Blob has no size");
             return plan.getBlobDescriptor().getLength();
         }
@@ -3125,7 +3584,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
 
         /** Stream an admitted exact range while retaining the original query operation through sink delivery. */
-        long transfer(ConnectorSession session, long offset, long length, int windowBytes,
+        @Override public long transfer(ConnectorSession session, long offset, long length, int windowBytes,
                 java.io.OutputStream sink) throws java.io.IOException {
             // Use the same owner and cancellation checks before and after each joined Native range.
             try (var stream = openStream(session, offset, length, windowBytes)) {
@@ -3137,13 +3596,13 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
          * Lazy pull-based range stream; its operation retains the original pin owner until
          * EOF, early close or a failed read. Each entered Native range still checks its own fence.
          */
-        java.io.InputStream openStream(ConnectorSession session, long offset, long length, int windowBytes) {
+        @Override public java.io.InputStream openStream(ConnectorSession session, long offset, long length, int windowBytes) {
             return openOwnedRange(session, (checkpoint, release) -> RetainedBlobTransfer.open(size(), offset, length,
                     windowBytes, (position, count) -> read(session, position, count), checkpoint, release));
         }
 
         /** Private seekable view of the same exact admitted extent and its fixed Native read byte allowance. */
-        java.nio.channels.SeekableByteChannel openChannel(ConnectorSession session, long offset, long length,
+        @Override public java.nio.channels.SeekableByteChannel openChannel(ConnectorSession session, long offset, long length,
                 int windowBytes) {
             return openOwnedRange(session, (checkpoint, release) -> RetainedBlobTransfer.openChannel(size(), offset,
                     length, windowBytes, (position, count) -> read(session, position, count), checkpoint, release));
@@ -3233,6 +3692,18 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
     @Override
     public Optional<DataSplit> planScalarRead(ConnectorSession session, ScalarReadRequest original) {
+        return planScalarRead(session, original, (worker, command, deadline) ->
+                client.call(workerEndpoint(worker), command, deadline));
+    }
+
+    /** The query authority can bind the exact outbound manifest request to its registered Worker callback. */
+    @FunctionalInterface
+    public interface ScalarPlanDispatch {
+        RuntimeCommandResponse call(WorkerInfo worker, RuntimeCommand command, long deadline);
+    }
+
+    public Optional<DataSplit> planScalarRead(ConnectorSession session, ScalarReadRequest original,
+            ScalarPlanDispatch transport) {
         var query = session.getQueryAuthority().orElseThrow();
         try (var ignored = query.enterOperation()) {
             var snapshot = original.snapshot();
@@ -3254,7 +3725,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             return Optional.of(planPrivateScalarRead(session, original.key(), original.pin(), snapshot,
                     new ScalarReadPlan(sourceId, original.fieldId(), original.equality().projection(),
                             original.equality().value(), original.originalPlan(), original.limits(), target.profile()),
-                    current));
+                    current, transport));
         }
     }
 
@@ -3360,7 +3831,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     /** Private scalar lookup; never infer the qualified target from Blob or write capability. */
     org.pangrova.protocol.v2.DataSplit planPrivateScalarRead(ConnectorSession session, SourceTableKey key,
             SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot, ScalarReadPlan original,
-            WorkerInfo qualifiedWorker) {
+            WorkerInfo qualifiedWorker, ScalarPlanDispatch transport) {
         var query = session.getQueryAuthority().orElseThrow();
         try (var ignored = query.enterOperation()) {
             original.limits().requireCurrent();
@@ -3388,7 +3859,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     .setTargetWorkerId(worker.workerId()).setTargetWorker(worker.workerExecutionIdentity().toProto())
                     .build();
             requireOwner(context.fencer(), context.anchor(), query.queryId());
-            var response = client.call(workerEndpoint(worker), command(
+            var response = transport.call(worker, command(
                     RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_SCALAR_INDEX_READ_PLAN, request), boundedDeadline);
             var planned = response.getPayload().unpack(org.pangrova.protocol.v2.LanceScalarIndexReadPlanResult.class);
             bounded.requireCurrent();
@@ -3413,14 +3884,11 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         var query = session.getQueryAuthority().orElseThrow();
         limits.requireCurrent();
         try (var ignored = query.enterOperation()) {
-            var context = retainedReadOwner(session, selection.key(), selection.owner(), selection.base());
+            var held = retainedHistoryPage(session, selection, afterStageSha256, limit, limits);
+            var context = readOwner(query.queryId(), security(session), selection.base(), held.source());
             var bounded = new ReadPlanningLimits(Math.min(context.deadline(), limits.deadlineEpochMs()),
                     limits.metadataBytes());
-            bounded.requireCurrent();
-            if (!(sourceCatalog instanceof RealtimeEventHistoryAuthority authority)) {
-                throw new UnsupportedOperationException("Original retained event history metadata is unavailable");
-            }
-            var page = authority.readRetainedEventStagePage(selection, afterStageSha256, limit);
+            var page = held.page();
             page.requireSelection(selection, afterStageSha256, limit, bounded);
             requireOwner(context.fencer(), context.anchor(), query.queryId());
             bounded.requireCurrent();
@@ -3442,22 +3910,21 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         limits.requireCurrent();
         var query = session.getQueryAuthority().orElseThrow();
         try (var ignored = query.enterOperation()) {
-            var context = retainedReadOwner(session, selection.key(), selection.owner(), selection.base());
+            var held = retainedHistoryPage(session, selection, afterStageSha256, 1, limits);
+            var context = readOwner(query.queryId(), security(session), selection.base(), held.source());
             var bounded = new ReadPlanningLimits(Math.min(context.deadline(), limits.deadlineEpochMs()),
                     limits.metadataBytes());
-            var authority = requireRealtimeHistoryAuthority();
-            var page = authority.readRetainedEventStagePage(selection, afterStageSha256, 1);
+            var page = held.page();
             page.requireSelection(selection, afterStageSha256, 1, bounded);
             if (page.stages().isEmpty()) return Optional.empty();
             var stage = page.stages().get(0);
-            var original = readReceiptAuthority.orElseThrow().selectAcceptedExactMembers(selection.base(), List.of());
             var worker = currentRealtimeHistoryWorker(target);
             var request = org.pangrova.protocol.v2.LanceRealtimeHistoryObserveRequest.newBuilder()
                     .setStage(NativeRealtimeHistoryReadCodec.stage(selection, stage, catalogBinding()))
                     .addAllObservedMembers(NativeRealtimeHistoryReadCodec.baseMembers(
                             selection.base(), page, bounded.metadataBytes()))
                     .setManifest(NativeRealtimeHistoryReadCodec.manifest(
-                            selection.base(), original.closure().manifest()))
+                            selection.base(), held.manifest()))
                     .setSecurity(context.security()).setExecutionId(query.queryId()).setExecutionOwner(context.owner())
                     .setControlEpoch(context.epoch()).setTargetWorkerId(worker.workerId())
                     .setTargetWorker(worker.workerExecutionIdentity().toProto())
@@ -3467,15 +3934,35 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     .setRetentionUntilEpochMs(retentionUntilEpochMs).build();
             NativeRealtimeHistoryReadCodec.requireObservation(request, false);
             requireOwner(context.fencer(), context.anchor(), query.queryId());
-            var response = client.call(workerEndpoint(worker), command(
-                    RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_REALTIME_HISTORY_OBSERVE, request),
-                    bounded.deadlineEpochMs());
+            var command = command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_REALTIME_HISTORY_OBSERVE, request);
+            var response = dependencies.history.send(command, request, () -> {
+                if (query.isClosed() || context.epoch() != dependencies.controlEpoch().getAsLong()) {
+                    throw new SecurityException("Retained history owner changed before observation");
+                }
+                requireRealtimeHistoryCurrent(session, selection, afterStageSha256, held, bounded, context, target, worker);
+            }, () -> client.call(workerEndpoint(worker), command, bounded.deadlineEpochMs()));
             var result = response.getPayload().unpack(org.pangrova.protocol.v2.LanceRealtimeHistoryObserveResult.class);
             var frozen = NativeRealtimeHistoryReadCodec.freeze(request, result, physicalProjection);
-            requireRealtimeHistoryCurrent(session, selection, afterStageSha256, page, bounded, context, target, worker);
+            requireRealtimeHistoryCurrent(session, selection, afterStageSha256, held, bounded, context, target, worker);
             return Optional.of(new RealtimeEventHistoryAuthority.FrozenStage(stage, frozen, page.nextStageSha256()));
         } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
             throw new NativeDatasetControlRpcException("Original event history observation is unconfirmed", malformed);
+        }
+    }
+
+    @Override
+    public org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata.RealtimeMergeTarget realtimeMergeTarget(
+            ConnectorSession session, RealtimeEventHistoryAuthority.Selection selection,
+            RealtimeEventHistoryAuthority.FrozenStage frozen, ReadPlanningLimits limits) {
+        var query = session.getQueryAuthority().orElseThrow();
+        try (var ignored = query.enterOperation()) {
+            limits.requireCurrent();
+            if (query.isClosed() || !security(session).getTenantId().equals(selection.base().tenant())
+                    || !(sourceCatalog instanceof RealtimeMergeAuthority.Provider provider)
+                    || realtimeEvents.filter(WorkerRealtimeEventPublisher::qualified).isEmpty()) {
+                throw new SecurityException("Missing original event maintenance owner");
+            }
+            return provider.realtimeMergeTarget(session, selection, frozen, limits);
         }
     }
 
@@ -3496,7 +3983,12 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             }
             var publisher = realtimeEvents.filter(WorkerRealtimeEventPublisher::qualified).orElseThrow(
                     () -> new IllegalStateException("Original realtime event publication is not qualified"));
-            var context = retainedReadOwner(session, original.key(), original.owner(), original.base());
+            var held = retainedHistoryPage(session, original, "", 1, limits);
+            if (original.dataset().orElseThrow().manifestSha256().isEmpty()
+                    || !held.page().stages().equals(List.of(frozen.original())) || !held.page().nextStageSha256().isEmpty()) {
+                throw new SecurityException("Realtime merge no longer owns the single frozen original stage");
+            }
+            var context = readOwner(query.queryId(), security(session), original.base(), held.source());
             var name = original.key().table();
             var table = new QualifiedTableName(catalog.name(), name.schema(), name.table());
             var columns = org.pangrova.connector.api.metadata.RealtimeCdcEventSchema.names();
@@ -3513,6 +4005,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     .setObservationBytes(grant.physicalReadBytes()).build();
             var generation = new RealtimeMergeAuthority.Generation(original, successor.source(), successor.target(),
                     plan, ByteString.copyFrom(DeferredAuthorizationScopeCodec.encode(scope)));
+            generation.requireInput(frozen.original(), held.page().transaction(), held.manifest());
             Runnable current = () -> {
                 limits.requireCurrent();
                 requireOwner(context.fencer(), context.anchor(), query.queryId());
@@ -3529,6 +4022,20 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         } catch (java.io.IOException failure) {
             throw new NativeDatasetControlRpcException("Realtime base publication is unconfirmed", failure);
         }
+    }
+
+    private RealtimeEventHistoryAuthority.HeldPage retainedHistoryPage(ConnectorSession session,
+            RealtimeEventHistoryAuthority.Selection selection, String after, int limit, ReadPlanningLimits limits) {
+        limits.requireCurrent();
+        var query = session.getQueryAuthority().orElseThrow();
+        if (query.isClosed() || !security(session).getTenantId().equals(selection.base().tenant())
+                || selection.dataset().isEmpty() || !sourceCatalog.deployment().equals(selection.base().deployment())) {
+            throw new SecurityException("Event history requires the original scoped Dataset session");
+        }
+        var held = requireRealtimeHistoryAuthority().readRetainedEventStagePage(session, selection, after, limit, limits);
+        held.page().requireSelection(selection, after, limit, limits);
+        if (query.isClosed()) throw new SecurityException("Event history lost its query owner");
+        return held;
     }
 
     private RealtimeEventHistoryAuthority requireRealtimeHistoryAuthority() {
@@ -3549,14 +4056,13 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
     private void requireRealtimeHistoryCurrent(ConnectorSession session,
             RealtimeEventHistoryAuthority.Selection selection, String after,
-            RealtimeEventHistoryAuthority.Page original, ReadPlanningLimits bounded, RetainedReadOwner context,
+            RealtimeEventHistoryAuthority.HeldPage original, ReadPlanningLimits bounded, RetainedReadOwner context,
             RealtimeEventHistoryAuthority.HistoryReadTarget target, WorkerInfo worker) {
         var query = session.getQueryAuthority().orElseThrow();
         requireOwner(context.fencer(), context.anchor(), query.queryId());
-        retainedReadOwner(session, selection.key(), selection.owner(), selection.base());
-        var current = requireRealtimeHistoryAuthority().readRetainedEventStagePage(selection, after, 1);
-        current.requireSelection(selection, after, 1, bounded);
-        if (!original.equals(current)
+        var current = retainedHistoryPage(session, selection, after, 1, bounded);
+        readOwner(query.queryId(), security(session), selection.base(), current.source());
+        if (!original.page().equals(current.page()) || !original.manifest().equals(current.manifest())
                 || !workerEndpoint(worker).equals(workerEndpoint(currentRealtimeHistoryWorker(target)))) {
             throw new IllegalStateException("Original retained history changed before its immutable freeze");
         }
@@ -3599,7 +4105,12 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
     private RetainedReadOwner readOwner(String queryId, SecurityContext security, AcceptedSourceSnapshot snapshot,
             org.pangrova.connector.api.metadata.SourceSnapshot held) {
-        if (!org.pangrova.protocol.source.SourceSnapshotCodec.encode(held.reference(), catalogBinding())
+        return readOwner(queryId, security, snapshot, held.reference());
+    }
+
+    private RetainedReadOwner readOwner(String queryId, SecurityContext security, AcceptedSourceSnapshot snapshot,
+            AcceptedSourceSnapshot held) {
+        if (!org.pangrova.protocol.source.SourceSnapshotCodec.encode(held, catalogBinding())
                 .equals(org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, catalogBinding()))) {
             throw new IllegalStateException("Snapshot differs from its actual durable hold");
         }
@@ -3733,7 +4244,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                                 reservation, lance.getCatalog()) : Optional.empty();
         if (lance.hasOrdinaryFile() && org.pangrova.common.file.StorageObjectScope.remoteProvider(
                 lance.getDatasetUri()).isPresent()) {
-            return prepareOrdinaryInitial(request, reservation, context, deadline, frozenStage);
+            return prepareOrdinaryInitial(request, reservation, context, frozenStage);
         }
         if (frozenStage.isPresent()) {
             throw new IllegalStateException("Frozen Stage requires the original remote ordinary publication");
@@ -3808,7 +4319,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
     /** Ordinary metadata uses the original terminal elected writer and separately verified final owner. */
     private NativeWritePreparation prepareOrdinaryInitial(PrepareDistributedWriteRequest request,
-            SourcePublicationReservation reservation, DistributedWriteCommitContext context, long deadline,
+            SourcePublicationReservation reservation, DistributedWriteCommitContext context,
             Optional<LanceOrdinaryFileAuthority.FrozenStagePreparation> frozenStage) {
         var binding = request.getOutputBinding().getLance();
         if (!(sourceCatalog instanceof LanceOrdinaryFileAuthority ordinary)
@@ -3850,27 +4361,12 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
                 .orElseThrow(NativeDatasetWorkerUnavailableException::new);
         URI endpoint = workerEndpoint(worker);
-        var originalBuilder = request.toBuilder().setObjectPageIndex(0).setAfterObjectPath("")
-                .setObjectPageSize(SourceObjectPage.MAX_PAGE_OBJECTS)
-                .setOrdinaryTargetWorker(worker.workerExecutionIdentity().toProto())
-                .setOrdinaryTargetWorkerId(worker.workerId());
+        var originalBuilder = OrdinaryPublicationDispatch.target(request, worker);
         frozenStage.ifPresent(stage -> originalBuilder.setFrozenStageProjection(stage.projection()));
         var original = originalBuilder.build();
         var invocation = ordinary.issueOrdinaryPreparation(reservation, original, endpoint.toString());
         try {
-            var response = client.call(endpoint, command(
-                    RuntimeCommandType.RUNTIME_COMMAND_TYPE_PREPARE_DISTRIBUTED_WRITE,
-                    original.toBuilder().setInvocationId(invocation.invocationId()).build()), deadline);
-            var marker = response.getPayload().unpack(PrepareDistributedWriteResult.class);
-            if (!marker.getSdkJoined() || !marker.getCommitFingerprint().equals(context.commitFingerprint())
-                    || !marker.getInvocationId().equals(invocation.invocationId())
-                    || marker.getOutcome()
-                    != org.pangrova.protocol.v2.WritePreparationOutcome.WRITE_PREPARATION_OUTCOME_PREPARED
-                    || marker.hasPublication() || marker.hasObjectPage()) {
-                throw new IllegalArgumentException("Ordinary worker marker differs from its original preparation");
-            }
-        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
-            throw new IllegalArgumentException("Ordinary worker marker is malformed", malformed);
+            OrdinaryPublicationDispatch.send(client, endpoint, original, invocation);
         } catch (NativeDatasetControlRpcException uncertain) {
             LOG.warn("event=ordinary_preparation_unknown queryId={} fingerprint={}",
                     context.executionId(), context.commitFingerprint(), uncertain);
@@ -4946,6 +5442,10 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     }
 
     private SecurityContext security(ConnectorSession session) {
+        return security(catalog, session);
+    }
+
+    private static SecurityContext security(CatalogDescriptor catalog, ConnectorSession session) {
         String tenant = session.getProperties().get("tenant_id");
         if (tenant == null || tenant.isBlank() || session.getUser() == null || session.getUser().isBlank()
                 || !session.getCatalog().equals(java.util.Optional.of(catalog.name()))
@@ -5020,7 +5520,32 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 .orElseThrow(NativeDatasetWorkerUnavailableException::new);
     }
 
-    private static URI workerEndpoint(WorkerInfo worker) {
+    /** Calls only this enrolled process and the existing metadata control RPC; no storage binding is attached. */
+    public static org.pangrova.protocol.v2.DatasetScanPartitionsResult protectedManifestPage(NativeDatasetControlClient client,
+            WorkerInfo worker,org.pangrova.protocol.v2.DatasetScanPartitionsRequest request) {
+        org.pangrova.protocol.catalog.ProtectedLanceManifestContract.require(request,true);
+        return manifestOnlyPage(client,worker,request);
+    }
+    public static org.pangrova.protocol.v2.DatasetScanPartitionsResult ordinaryScalarManifestPage(NativeDatasetControlClient client,
+            WorkerInfo worker,org.pangrova.protocol.v2.DatasetScanPartitionsRequest request) {
+        org.pangrova.protocol.catalog.LanceScalarManifestContract.require(request,true);
+        return manifestOnlyPage(client,worker,request);
+    }
+    public static org.pangrova.protocol.v2.DatasetScanPartitionsResult qualityManifestPage(NativeDatasetControlClient client,
+            WorkerInfo worker,org.pangrova.protocol.v2.DatasetScanPartitionsRequest request) {
+        org.pangrova.protocol.catalog.LanceQualityManifestContract.require(request,true);
+        return manifestOnlyPage(client,worker,request);
+    }
+    private static org.pangrova.protocol.v2.DatasetScanPartitionsResult manifestOnlyPage(NativeDatasetControlClient client,
+            WorkerInfo worker,org.pangrova.protocol.v2.DatasetScanPartitionsRequest request) {
+        var response=client.call(workerEndpoint(worker),command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS,request),
+                request.getDeadlineEpochMs());
+        if(!response.getSuccess())throw new IllegalStateException("Protected metadata Worker rejected the exact request");
+        try {return response.getPayload().unpack(org.pangrova.protocol.v2.DatasetScanPartitionsResult.class);}
+        catch(com.google.protobuf.InvalidProtocolBufferException invalid){throw new IllegalStateException("Invalid protected SDK observation",invalid);}
+    }
+
+    static URI workerEndpoint(WorkerInfo worker) {
         try {
             return new URI("http", null, worker.host(), worker.httpPort(), "/v1/native-dataset/control", null, null);
         } catch (java.net.URISyntaxException invalid) {
@@ -5028,7 +5553,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
     }
 
-    private static RuntimeCommand command(RuntimeCommandType type, com.google.protobuf.Message payload) {
+    static RuntimeCommand command(RuntimeCommandType type, com.google.protobuf.Message payload) {
         return RuntimeCommand.newBuilder().setProtocol(CanonicalProtocolIdentity.current()).setCommandType(type)
                 .setPayload(Any.pack(payload)).build();
     }

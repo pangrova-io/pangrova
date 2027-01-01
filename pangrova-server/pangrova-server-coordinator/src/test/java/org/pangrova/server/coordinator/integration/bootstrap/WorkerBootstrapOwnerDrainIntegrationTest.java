@@ -14,6 +14,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.pangrova.common.exception.BootstrapFailedException;
+import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
 import org.pangrova.testing.nativefixture.ActualNativeTaskFixture;
 import org.pangrova.worker.jni.NativeCommandBuilder;
@@ -67,7 +68,10 @@ class WorkerBootstrapOwnerDrainIntegrationTest {
             assertThat(registered).isNotNull();
             assertThat(registered.httpPort()).isEqualTo(bootstrap.getHttpPort()).isPositive();
             assertThat(registered.resultServerPort()).isEqualTo(bootstrap.getTransportPort()).isPositive();
-            assertThat(registered.capabilityInventory().getCapabilitiesCount()).isPositive();
+            assertThat(registered.workerExecutionIdentity())
+                    .isEqualTo(bootstrap.getTaskManager().workerExecutionIdentity());
+            assertThat(CapabilityInventoryCodec.decode(registered.capabilityInventory()).getCapabilitiesCount())
+                    .isPositive();
         }
         finally { bootstrap.shutdown(); }
         bootstrap.awaitShutdown();
@@ -76,11 +80,11 @@ class WorkerBootstrapOwnerDrainIntegrationTest {
         assertThatThrownBy(() -> bootstrap.setCdcConsumer(() -> {})).hasMessageContaining("STOPPED");
         assertThat(bootstrap.getNodeMemoryPool().getUsedBytes()).isZero();
         assertThat(control.registration("one-shot-worker")).isNull();
+        assertThat(control.retiredAndClosed()).isTrue();
     }
 
     @Test void nativeWriterConfigurationFailureKeepsFailedRollbackOwnersForShutdownRetry() throws Exception {
-        var config = control.config("failed-start-owner");
-        var bootstrap = new WorkerBootstrap(config, event -> {});
+        var bootstrap = control.unconfiguredCatalog("failed-start-owner");
         var blocked = new AtomicBoolean(true);
         bootstrap.setCdcConsumer(() -> { if (blocked.get()) throw new IOException("rollback owner still active"); });
         try {

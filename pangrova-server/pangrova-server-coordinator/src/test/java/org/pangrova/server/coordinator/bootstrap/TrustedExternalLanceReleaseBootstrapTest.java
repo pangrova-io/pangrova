@@ -5,21 +5,16 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.config.PangrovaConfiguration;
-import org.pangrova.connector.api.query.ConnectorQueryAuthority;
-import org.pangrova.connector.api.session.ConnectorSession;
-import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
-import org.postgresql.ds.PGSimpleDataSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyPairGenerator;
 import java.security.Signature;
-import java.time.Clock;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
@@ -30,7 +25,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** Actual independent signed metadata-only role handoff; fixture is not production admission evidence. */
 class TrustedExternalLanceReleaseBootstrapTest {
     @Test
-    void independentlyAcceptedExternalMetadataRoleReachesExistingNativeControl(@TempDir Path directory)
+    void independentlyAcceptedExternalMetadataRoleReachesMetaQueryControl(@TempDir Path directory)
             throws Exception {
         var proof = signed(directory, StorageType.S3, TrustedReleaseRole.LANCE_EXTERNAL_REGISTRATION);
         var ossProof = signed(directory, StorageType.OSS, TrustedReleaseRole.LANCE_OSS_EXTERNAL_REGISTRATION);
@@ -51,36 +46,37 @@ class TrustedExternalLanceReleaseBootstrapTest {
                 Map.of("external_read_root", "s3://fixture/external"), "", Set.of("tenant"));
         var ossCatalog = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE,
                 Map.of("external_read_root", "oss://fixture/external"), "", Set.of("tenant"));
-        try (var control = new NativeDatasetControlBootstrap("fixture-credential", () -> null, () -> null,
-                new PGSimpleDataSource(), new JdbcCurrentModelAuthority(), ignored -> "fixture")) {
-            var session = metadataSession();
-            assertThat(control.forCatalog(catalog).orElseThrow().externalSourceRegistration(session)).isEmpty();
-            // The actual role is installed before the format owner is assembled; no actual query or I/O here.
-            var dependencies = new ExternalLanceReleaseAuthority.Dependencies(
-                    unused -> { throw new AssertionError(); }, () -> { throw new AssertionError(); },
-                    unused -> { throw new AssertionError(); }, (unused, tenant) -> { throw new AssertionError(); },
-                    unused -> { throw new AssertionError(); });
-            role.install(control, Duration.ofMinutes(1), dependencies, Clock.systemUTC());
-            assertThat(control.forCatalog(catalog).orElseThrow().externalSourceRegistration(session)).isPresent();
-            assertThat(control.forCatalog(ossCatalog).orElseThrow().externalSourceRegistration(session)).isEmpty();
-            ossRole.install(control, Duration.ofMinutes(1), dependencies, Clock.systemUTC());
-            assertThat(control.forCatalog(ossCatalog).orElseThrow().externalSourceRegistration(session)).isPresent();
-            assertThat(control.forCatalog(catalog).orElseThrow().externalSourceRegistration(session)).isPresent();
-        }
+        var dependencies = new ExternalLanceReleaseAuthority.Dependencies(
+                unused -> { throw new AssertionError(); }, () -> { throw new AssertionError(); },
+                unused -> { throw new AssertionError(); }, (unused, tenant) -> { throw new AssertionError(); },
+                unused -> { throw new AssertionError(); });
+        java.util.function.Function<java.util.List<TrustedExternalLanceRegistration.Enrollment>,
+                MetaExternalRegistrationTask.Deployment> enroll = selected ->
+                        MetaExternalRegistrationTask.Deployment.enroll(selected, Duration.ofMinutes(1), dependencies,
+                                () -> { throw new AssertionError(); }, () -> { throw new AssertionError(); });
+        assertThat(enroll.apply(java.util.List.of()).role(catalog)).isEmpty();
+        var single = enroll.apply(java.util.List.of(role));
+        assertThat(single.role(catalog)).isPresent();
+        assertThat(single.role(ossCatalog)).isEmpty();
+        var both = enroll.apply(java.util.List.of(role, ossRole));
+        assertThat(both.role(ossCatalog)).isPresent();
+        assertThat(both.role(catalog)).isPresent();
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> enroll.apply(java.util.List.of(role, role)));
         assertThat(TrustedExternalLanceRegistration.unavailable().resolve(release)).isEmpty();
-        var config = CoordinatorBootstrapConfig.withDefaults("external-fixture", 0);
-        assertThat(PangrovaCoordinatorMain.configuredBootstrap(PangrovaConfiguration.fromYaml(Map.of()), config,
-                Optional.empty(), Optional.empty(), release).isStarted()).isFalse();
-    }
-
-    private static ConnectorSession metadataSession() {
-        return new ConnectorSession() {
-            @Override public String getUser() { return "fixture"; }
-            @Override public Optional<String> getCatalog() { return Optional.of("lake"); }
-            @Override public Optional<String> getSchema() { return Optional.of("db"); }
-            @Override public Map<String, String> getProperties() { return Map.of("tenant_id", "tenant"); }
-            @Override public Optional<ConnectorQueryAuthority> getQueryAuthority() { return Optional.empty(); }
-        };
+        try (var tls = new org.pangrova.testing.testkit.security.TestTlsAuthority(
+                Files.createDirectory(directory.resolve("tls")))) {
+            var settings = PangrovaCoordinatorMainTest.catalogWriterConfig(tls,
+                    tls.issue("coordinator", "coordinator.example.test", false),
+                    tls.issue("issuer", "issuer.example.test", false),
+                    tls.issue("journal", "journal.example.test", false),
+                    tls.issue("writer", "writer.example.test", false),
+                    Files.createDirectory(directory.resolve("ready")).toRealPath());
+            var config = PangrovaConfiguration.fromYaml(settings);
+            assertThat(PangrovaCoordinatorMain.configuredBootstrap(config,
+                    PangrovaCoordinatorMain.buildBootstrapConfig(config), Optional.empty(), Optional.empty(),
+                    release).isStarted()).isFalse();
+        }
     }
 
     private static TrustedReleaseEvidence.VerifiedRole signed(Path directory, StorageType storage,

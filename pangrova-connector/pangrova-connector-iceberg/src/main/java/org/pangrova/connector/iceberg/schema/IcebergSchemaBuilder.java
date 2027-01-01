@@ -22,10 +22,7 @@ import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
 import org.apache.iceberg.NullOrder;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
-import org.apache.iceberg.SortDirection;
-import org.apache.iceberg.SortField;
 import org.apache.iceberg.SortOrder;
-import org.apache.iceberg.Table;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 
@@ -234,26 +231,4 @@ public final class IcebergSchemaBuilder {
         return null;
     }
 
-    /**
-     * Applies the given sort order to the table via a {@code replaceSortOrder}
-     * commit; a no-op when the sort order is unsorted.
-     */
-    public static void applySortOrder(Table table, Schema schema, SortOrder sortOrder) {
-        if (sortOrder.isUnsorted()) {
-            return;
-        }
-        var replaceSortOrder = table.replaceSortOrder();
-        for (SortField field : sortOrder.fields()) {
-            String colName = schema.findColumnName(field.sourceId());
-            if (colName == null) {
-                continue;
-            }
-            if (field.direction() == SortDirection.ASC) {
-                replaceSortOrder.asc(colName, field.nullOrder());
-            } else {
-                replaceSortOrder.desc(colName, field.nullOrder());
-            }
-        }
-        replaceSortOrder.commit();
-    }
 }

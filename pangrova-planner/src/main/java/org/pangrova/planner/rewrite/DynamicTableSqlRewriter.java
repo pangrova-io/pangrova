@@ -235,7 +235,7 @@ public final class DynamicTableSqlRewriter {
 
     // Mirrors the kernel's InternalNamespace; the planner must not depend on materialization.
     private static final String RESERVED_SCHEMA = "__pangrova_materializations";
-    private static final String CANDIDATE_PREFIX = "__pg_mat_";
+    private static final String CANDIDATE_PREFIX = "__pangrova_mat_";
     private static final String LEGACY_CANDIDATE_PREFIX = "__pg_dt_";
 
     /** Query-owned, immutable table identity mapping consumed by protected planning. */

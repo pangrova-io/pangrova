@@ -301,6 +301,32 @@ else
     status=1
 fi
 
+# Separate internal Meta v1 schema; original v2 fingerprint remains exact.
+if [[ -d "${JAVA_PROTO_DIR}/pangrova/protocol/meta/v1" ]]; then
+    CANONICAL_OUT="${DESCRIPTOR_TMP_DIR}/canonical-meta-v1.descriptor"
+    generate_descriptor "canonical-meta-v1" "${JAVA_PROTO_DIR}" \
+        "${CANONICAL_OUT}" "pangrova/protocol/meta/v1"
+    SEMANTIC_OUT="${DESCRIPTOR_TMP_DIR}/canonical-meta-v1.semantic.txt"
+    # Generate the human-reviewable form from the same actual official descriptor.
+    # A failed raw comparison must not suppress the independent semantic comparison.
+    if java --class-path "${PROTOBUF_JAVA_JAR}" \
+            "${ROOT_DIR}/.pangrova/scripts/ProtoDescriptorManifest.java" \
+            "${CANONICAL_OUT}" "${SEMANTIC_OUT}"; then
+        diff_or_update "canonical-meta-v1" "${CANONICAL_OUT}" || status=1
+        semantic_diff_or_update "canonical-meta-v1" "${SEMANTIC_OUT}" || status=1
+    else
+        echo "FAIL: Meta v1 semantic manifest generation failed." >&2
+        # Even if the new gate cannot decode metadata, preserve the independent raw check.
+        if [[ "${UPDATE}" != "true" ]]; then
+            diff_or_update "canonical-meta-v1" "${CANONICAL_OUT}" || status=1
+        fi
+        status=1
+    fi
+else
+    echo "ERROR: canonical Meta proto dir missing: ${JAVA_PROTO_DIR}/pangrova/protocol/meta/v1" >&2
+    status=1
+fi
+
 if [[ -d "${ROOT_DIR}/pangrova-velox/proto" ]] && \
    find "${ROOT_DIR}/pangrova-velox/proto" -type f \
         -path "${ROOT_DIR}/pangrova-velox/proto/pangrova/*" \

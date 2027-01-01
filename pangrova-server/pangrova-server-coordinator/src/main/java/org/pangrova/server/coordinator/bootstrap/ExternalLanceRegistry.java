@@ -7,7 +7,6 @@ import java.util.Objects;
 import java.util.UUID;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistration;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
-import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
@@ -25,7 +24,7 @@ final class ExternalLanceRegistry implements ExternalSourceRegistrationService {
                 ExternalSourceRegistration original);
     }
 
-    /** Original current owner outside I/O and its local guard while the DB holds the same execution lock. */
+    /** Original current owner outside I/O and its local guard while Meta commits the same execution grant. */
     record OriginalOwner(ExecutionAnchor anchor, Runnable requireCurrent, Runnable requireLocal) {
         OriginalOwner {
             Objects.requireNonNull(anchor);
@@ -55,10 +54,20 @@ final class ExternalLanceRegistry implements ExternalSourceRegistrationService {
         }
     }
 
+    /** No provider route, credential or fabricated observation enters the host registration adapter. */
+    record ExternalLanceRegistration(SourceTableKey key, String registrationId, String datasetUri, long version,
+            long byteBudget, long deadlineEpochMs, String workerId,
+            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity workerIdentity) {}
+
+    @FunctionalInterface
+    interface Lookup {
+        java.util.Optional<ExternalSourceRegistration> loadExternal(SourceTableKey key);
+    }
+
     @FunctionalInterface
     interface Observer {
         ExternalSourceRegistration observe(CatalogDescriptor catalog, ConnectorSession session,
-                NativeDatasetControlBootstrap.ExternalLanceRegistration request,
+                ExternalLanceRegistration request,
                 OriginalOwner owner) throws IOException;
     }
 
@@ -68,13 +77,13 @@ final class ExternalLanceRegistry implements ExternalSourceRegistrationService {
     }
 
     private final CatalogDescriptor catalog;
-    private final ManagedSourceCatalog source;
+    private final Lookup source;
     private final ReleaseAuthority release;
     private final Observer observer;
     private final Retirement retirement;
     private final Runnable requireCurrent;
 
-    ExternalLanceRegistry(CatalogDescriptor catalog, ManagedSourceCatalog source, ReleaseAuthority release,
+    ExternalLanceRegistry(CatalogDescriptor catalog, Lookup source, ReleaseAuthority release,
             Observer observer, Retirement retirement, Runnable requireCurrent) {
         this.catalog = Objects.requireNonNull(catalog);
         this.source = Objects.requireNonNull(source);
@@ -99,7 +108,7 @@ final class ExternalLanceRegistry implements ExternalSourceRegistrationService {
             return old.registrationId();
         }).orElseGet(() -> UUID.randomUUID().toString());
         try {
-            var request = new NativeDatasetControlBootstrap.ExternalLanceRegistration(key, registrationId,
+            var request = new ExternalLanceRegistration(key, registrationId,
                     location, version, budget.bytes(), budget.deadlineEpochMs(),
                     budget.workerId(), budget.workerIdentity());
             var registered = observer.observe(catalog, session, request, owner);

@@ -3,7 +3,6 @@ package org.pangrova.protocol.catalog;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
-import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 
 import java.security.MessageDigest;
@@ -20,11 +19,11 @@ public final class LanceIndexedCompactionProof {
     /** Authenticate one already-issued indexed producer before exposing its exact successor INDEX proposal. */
     public static VerifiedIndexProposal verifyProducer(LanceCompactionFinalJoin joined,
             LanceFinalizationPlanContext.Expected expected,
-            LanceCompactionAuthority.StageSource original, String registeredWorker, WorkerExecutionIdentity live) {
+            LanceCompactionAuthority.StageSource original, LanceCompactionFinalWorkerLease.Target authenticated) {
         var lease = expected.role().assignment();
         var invocation = expected.role().invocation();
         var identity = expected.identity();
-        joined.requireJoinedIdentity(invocation, lease, identity, registeredWorker, live);
+        joined.requireJoinedIdentity(invocation, lease, identity, authenticated);
         requireIndexedInvocation(expected, original);
         if (!(joined.outcome() instanceof LanceCompactionFinalJoin.Frozen frozen) || frozen.index() == null) {
             throw new IllegalArgumentException("Joined index proposal differs from its recorded indexed invocation");
@@ -40,10 +39,10 @@ public final class LanceIndexedCompactionProof {
     /** Verify the independent assigned observer before reconciling the one original durable publication. */
     public static LanceCompactionAuthority.IndexedFinalReceipts verifyObserver(LanceCompactionFinalJoin joined,
             LanceFinalizationPlanContext.Expected expected, LanceCompactionAuthority.StageSource original,
-            LanceCompactionAuthority.FinalPublication publication, String registeredWorker,
-            WorkerExecutionIdentity live) {
+            LanceCompactionAuthority.FinalPublication publication,
+            LanceCompactionFinalWorkerLease.Target authenticated) {
         joined.requireJoinedIdentity(expected.role().invocation(), expected.role().assignment(), expected.identity(),
-                registeredWorker, live);
+                authenticated);
         requireIndexedInvocation(expected, original);
         LanceCompactionAuthority.requireOriginalWorkerPair(expected.role().assignment(),
                 Optional.ofNullable(expected.originalProducer()));
@@ -118,8 +117,8 @@ public final class LanceIndexedCompactionProof {
     public static byte[] verifyObserverDigest(LanceCompactionFinalJoin joined,
             LanceFinalizationPlanContext.Expected expected,
             LanceCompactionAuthority.StageSource original, LanceCompactionAuthority.FinalPublication publication,
-            String registeredWorker, WorkerExecutionIdentity live) {
-        verifyObserver(joined, expected, original, publication, registeredWorker, live);
+            LanceCompactionFinalWorkerLease.Target authenticated) {
+        verifyObserver(joined, expected, original, publication, authenticated);
         return joined.digest();
     }
 

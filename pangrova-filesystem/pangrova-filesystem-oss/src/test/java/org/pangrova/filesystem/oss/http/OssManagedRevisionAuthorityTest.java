@@ -6,7 +6,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.SQLException;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.StandardOpenOption;
 import java.util.HexFormat;
 import java.util.Map;
 import java.util.Optional;
@@ -14,7 +15,6 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import javax.sql.DataSource;
 
 import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
 import org.junit.jupiter.api.Test;
@@ -27,12 +27,11 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
-import org.pangrova.testing.testkit.postgres.SharedPostgres;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Qualification of the existing exact object SPI with actual PostgreSQL selection and official OSS SDK/TLS.
+ * Qualification of the existing exact object SPI with durable, exclusive receipt selection and official OSS SDK/TLS.
  * The isolated test ledger is not a production publication authority, schema, provider qualification, or GC route.
  */
 class OssManagedRevisionAuthorityTest {
@@ -46,7 +45,7 @@ class OssManagedRevisionAuthorityTest {
     @Test
     void originalAcknowledgementsSelectOneHistoricalContentRevisionWhileUnobservedWritesStayReserved()
             throws Exception {
-        var ledger = new TestLedger(SharedPostgres.isolatedDataSource());
+        var ledger = new TestLedger(Files.createDirectory(directory.resolve("receipts")));
         try (var http = new OssHttpFixture(directory)) {
             http.versionedMode = true;
             http.filePlaneMode = true;
@@ -95,7 +94,7 @@ class OssManagedRevisionAuthorityTest {
                 first.putReservedRevision(destination, selectedPath, new ByteArrayInputStream(REPLACEMENT),
                         REPLACEMENT.length, null);
                 assertThat(first.head(destination, selectedPath).immutableVersionId()).isEqualTo("later-current");
-                var restored = new TestLedger(ledger.source(), false)
+                var restored = new TestLedger(ledger.root())
                         .selected(draft.identity(), destination.revisionScopeSha256());
                 assertThat(restored).isEqualTo(selected);
                 try (var output = new java.io.ByteArrayOutputStream()) {
@@ -126,7 +125,7 @@ class OssManagedRevisionAuthorityTest {
     }
 
     private static Attempt reserve(TestLedger ledger, ObjectLocation destination, BlobObjectId object)
-            throws SQLException {
+            throws IOException {
         UUID id = UUID.randomUUID();
         String path = "publication/" + id;
         ledger.reserve(id, object, destination.exactTarget(path, object.size()));
@@ -209,136 +208,89 @@ class OssManagedRevisionAuthorityTest {
 
     private record Attempt(UUID id, String path) {}
 
-    /** Minimal, explicitly test-local SQL to validate transaction ordering before a production migration is designed. */
-    private static final class TestLedger {
-        private final DataSource source;
+    /** Test evidence. A single link selects one verified receipt without overwriting a winner. */
+    private record TestLedger(Path root) {
+        void reserve(UUID id, BlobObjectId object, ExactObjectRevision.Target target) throws IOException {
+            assertThat(target.sizeBytes()).isEqualTo(object.size());
+            var key = target.provider().name() + ":" + target.scopeSha256() + ":" + target.objectKey();
+            Files.createFile(root.resolve("target-" + Sha256Digests.sha256Hex(key)));
+            Path attempt = Files.createDirectory(root.resolve(id.toString()));
+            save(attempt, "content", object.checksum());
+            save(attempt, "selection", identity(object, target.scopeSha256()));
+            save(attempt, "provider", target.provider().name());
+            save(attempt, "size", Long.toString(object.size()));
+            save(attempt, "scope", target.scopeSha256());
+            save(attempt, "key", target.objectKey());
+        }
 
-        TestLedger(DataSource source, boolean initialize) throws SQLException {
-            this.source = source;
-            if (!initialize) return;
-            try (var connection = source.getConnection(); var statement = connection.createStatement()) {
-                statement.execute("""
-                        CREATE TABLE fixture_attempt (
-                            id UUID PRIMARY KEY, tenant_scope TEXT NOT NULL, content_sha256 TEXT NOT NULL,
-                            content_bytes BIGINT NOT NULL, provider TEXT NOT NULL, scope_sha256 TEXT NOT NULL,
-                            object_key TEXT NOT NULL, version_id TEXT, verified_sha256 TEXT,
-                            UNIQUE(provider,scope_sha256,object_key),
-                            CHECK(verified_sha256 IS NULL OR
-                                    (version_id IS NOT NULL AND verified_sha256=content_sha256))
-                        );
-                        CREATE TABLE fixture_selected (
-                            tenant_scope TEXT NOT NULL, content_sha256 TEXT NOT NULL,
-                            content_bytes BIGINT NOT NULL, scope_sha256 TEXT NOT NULL,
-                            attempt_id UUID NOT NULL REFERENCES fixture_attempt(id),
-                            PRIMARY KEY(tenant_scope,content_sha256,content_bytes,scope_sha256)
-                        )
-                        """);
+        void acknowledge(UUID id, ExactObjectRevision receipt) throws IOException {
+            Path attempt = root.resolve(id.toString());
+            assertThat(restore(attempt, receipt.versionId())).isEqualTo(receipt);
+            save(attempt, "version", receipt.versionId());
+        }
+
+        void verify(UUID id, ExactObjectRevision receipt, String checksum) throws IOException {
+            Path attempt = root.resolve(id.toString());
+            assertThat(restore(attempt, load(attempt, "version"))).isEqualTo(receipt);
+            assertThat(checksum).isEqualTo(load(attempt, "content"));
+            save(attempt, "verified", checksum);
+        }
+
+        boolean accept(UUID id) throws IOException {
+            Path attempt = root.resolve(id.toString());
+            if (!"VERIFIED".equals(state(id))) return false;
+            assertThat(load(attempt, "verified")).isEqualTo(load(attempt, "content"));
+            Path selected = root.resolve(load(attempt, "selection"));
+            Path candidate = Files.createTempFile(root, "candidate", ".txt");
+            Files.writeString(candidate, id.toString());
+            try {
+                Files.createLink(selected, candidate);
+                return true;
+            } catch (FileAlreadyExistsException lost) {
+                return false;
+            } finally {
+                Files.delete(candidate);
             }
         }
 
-        TestLedger(DataSource source) throws SQLException {
-            this(source, true);
-        }
-
-        DataSource source() { return source; }
-
-        void reserve(UUID id, BlobObjectId object, ExactObjectRevision.Target target) throws SQLException {
-            try (var connection = source.getConnection(); var statement = connection.prepareStatement("""
-                    INSERT INTO fixture_attempt(id,tenant_scope,content_sha256,content_bytes,
-                        provider,scope_sha256,object_key) VALUES (?,?,?,?,?,?,?)
-                    """)) {
-                statement.setObject(1, id);
-                statement.setString(2, object.tenantScope());
-                statement.setString(3, object.checksum());
-                statement.setLong(4, object.size());
-                statement.setString(5, target.provider().name());
-                statement.setString(6, target.scopeSha256());
-                statement.setString(7, target.objectKey());
-                assertThat(statement.executeUpdate()).isEqualTo(1);
-            }
-        }
-
-        void acknowledge(UUID id, ExactObjectRevision receipt) throws SQLException {
-            try (var connection = source.getConnection(); var statement = connection.prepareStatement("""
-                    UPDATE fixture_attempt SET version_id=? WHERE id=? AND version_id IS NULL
-                        AND provider=? AND scope_sha256=? AND object_key=? AND content_bytes=?
-                    """)) {
-                statement.setString(1, receipt.versionId());
-                bindReceipt(statement, id, receipt);
-                assertThat(statement.executeUpdate()).isEqualTo(1);
-            }
-        }
-
-        void verify(UUID id, ExactObjectRevision receipt, String checksum) throws SQLException {
-            try (var connection = source.getConnection(); var statement = connection.prepareStatement("""
-                    UPDATE fixture_attempt SET verified_sha256=? WHERE id=? AND verified_sha256 IS NULL
-                        AND provider=? AND scope_sha256=? AND object_key=? AND content_bytes=?
-                        AND version_id=?
-                    """)) {
-                statement.setString(1, checksum);
-                bindReceipt(statement, id, receipt);
-                statement.setString(7, receipt.versionId());
-                assertThat(statement.executeUpdate()).isEqualTo(1);
-            }
-        }
-
-        private static void bindReceipt(java.sql.PreparedStatement statement, UUID id, ExactObjectRevision receipt)
-                throws SQLException {
-            statement.setObject(2, id);
-            statement.setString(3, receipt.provider().name());
-            statement.setString(4, receipt.scopeSha256());
-            statement.setString(5, receipt.objectKey());
-            statement.setLong(6, receipt.sizeBytes());
-        }
-
-        boolean accept(UUID id) throws SQLException {
-            try (var connection = source.getConnection(); var statement = connection.prepareStatement("""
-                    INSERT INTO fixture_selected(tenant_scope,content_sha256,content_bytes,scope_sha256,attempt_id)
-                    SELECT tenant_scope,content_sha256,content_bytes,scope_sha256,id FROM fixture_attempt
-                    WHERE id=? AND version_id IS NOT NULL AND verified_sha256=content_sha256
-                    ON CONFLICT DO NOTHING
-                    """)) {
-                statement.setObject(1, id);
-                return statement.executeUpdate() == 1;
-            }
-        }
-
-        ExactObjectRevision selected(BlobObjectId object, String scope) throws SQLException {
+        ExactObjectRevision selected(BlobObjectId object, String scope) throws IOException {
             return findSelected(object, scope).orElseThrow();
         }
 
-        Optional<ExactObjectRevision> findSelected(BlobObjectId object, String scope) throws SQLException {
-            try (var connection = source.getConnection(); var statement = connection.prepareStatement("""
-                    SELECT a.provider,a.scope_sha256,a.object_key,a.version_id,a.content_bytes
-                    FROM fixture_selected s JOIN fixture_attempt a ON a.id=s.attempt_id
-                    WHERE s.tenant_scope=? AND s.content_sha256=? AND s.content_bytes=? AND s.scope_sha256=?
-                    """)) {
-                statement.setString(1, object.tenantScope());
-                statement.setString(2, object.checksum());
-                statement.setLong(3, object.size());
-                statement.setString(4, scope);
-                try (var rows = statement.executeQuery()) {
-                    if (!rows.next()) return Optional.empty();
-                    var receipt = ExactObjectRevision.restore(rows.getString(1), rows.getString(2),
-                            rows.getString(3), rows.getString(4), rows.getLong(5)).orElseThrow();
-                    assertThat(rows.next()).isFalse();
-                    return Optional.of(receipt);
-                }
-            }
+        Optional<ExactObjectRevision> findSelected(BlobObjectId object, String scope) throws IOException {
+            String key = identity(object, scope);
+            if (Files.notExists(root.resolve(key))) return Optional.empty();
+            var id = UUID.fromString(load(root, key));
+            var attempt = root.resolve(id.toString());
+            assertThat(load(attempt, "selection")).isEqualTo(key);
+            assertThat(load(attempt, "verified")).isEqualTo(object.checksum());
+            return Optional.of(restore(attempt, load(attempt, "version")));
         }
 
-        String state(UUID id) throws SQLException {
-            try (var connection = source.getConnection(); var statement = connection.prepareStatement("""
-                    SELECT CASE WHEN verified_sha256 IS NOT NULL THEN 'VERIFIED'
-                                WHEN version_id IS NOT NULL THEN 'ACKNOWLEDGED' ELSE 'RESERVED' END
-                    FROM fixture_attempt WHERE id=?
-                    """)) {
-                statement.setObject(1, id);
-                try (var rows = statement.executeQuery()) {
-                    assertThat(rows.next()).isTrue();
-                    return rows.getString(1);
-                }
-            }
+        String state(UUID id) throws IOException {
+            Path attempt = root.resolve(id.toString());
+            if (!Files.notExists(attempt.resolve("verified"))) return "VERIFIED";
+            if (!Files.notExists(attempt.resolve("version"))) return "ACKNOWLEDGED";
+            load(attempt, "selection");
+            return "RESERVED";
+        }
+
+        private static ExactObjectRevision restore(Path attempt, String version) throws IOException {
+            return ExactObjectRevision.restore(load(attempt, "provider"), load(attempt, "scope"),
+                    load(attempt, "key"), version, Long.parseLong(load(attempt, "size"))).orElseThrow();
+        }
+
+        private static void save(Path directory, String field, String value) throws IOException {
+            Files.writeString(directory.resolve(field), value, StandardOpenOption.CREATE_NEW, StandardOpenOption.SYNC);
+        }
+
+        private static String load(Path directory, String field) throws IOException {
+            return Files.readString(directory.resolve(field));
+        }
+
+        private static String identity(BlobObjectId object, String scope) {
+            return "selected-" + Sha256Digests.sha256Hex(object.tenantScope() + ":" + object.checksum()
+                    + ":" + object.size() + ":" + scope);
         }
     }
 }

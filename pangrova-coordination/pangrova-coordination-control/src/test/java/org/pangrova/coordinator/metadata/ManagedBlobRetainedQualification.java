@@ -72,6 +72,19 @@ public final class ManagedBlobRetainedQualification {
         // Each generation appends a single fragment in the official stable-row-ID domain.
         // Native descriptor planning independently confirms the row identity; never infer it from the Blob bytes.
         var cell = worker.openRetainedBlobCell(session, key, owner, snapshot, descriptor, 0, stableRowId, fieldId);
+        return verifyRanges(cell,session,partition.id());
+    }
+
+    /** Same stream/partial/seek assertions using the actually held foreground Meta reader and original Native plan. */
+    public static Read readOriginal(WorkerNativeDatasetControl.OriginalExtentReader reader,ConnectorSession session,int field,
+            int stableRow,int fragments)throws IOException {
+        var w=new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobWindow("payload",stableRow,0,0);
+        var cell=reader.logicalCell(w,fragments);
+        if(cell.field()!=field)throw new IllegalStateException("Not the selected original physical column");
+        return verifyRanges(cell,session,cell.partition());
+    }
+
+    private static Read verifyRanges(WorkerNativeDatasetControl.QualifiedRangeCell cell,ConnectorSession session,long partition)throws IOException {
         if (cell.isNull()) throw new IllegalStateException("Published fixture Blob is null");
         // These deliberately non-aligned, out-of-order media windows exercise
         // the ordinary exact seek/read path in the separately packaged Native SDK.
@@ -106,7 +119,7 @@ public final class ManagedBlobRetainedQualification {
             copied = stream.transferTo(sink);
             if (copied != cell.size()) throw new IllegalStateException("Retained Blob extent differs");
         }
-        return new Read(copied, HexFormat.of().formatHex(digest.digest()), List.of(tail, middle, seek), partition.id());
+        return new Read(copied, HexFormat.of().formatHex(digest.digest()), List.of(tail, middle, seek), partition);
     }
 
     /**
@@ -134,7 +147,7 @@ public final class ManagedBlobRetainedQualification {
         return new Read(copied, HexFormat.of().formatHex(digest.digest()), List.of(), partition.getPartitionId());
     }
 
-    private static RangeRead digestRange(WorkerNativeDatasetControl.BlobCell cell, ConnectorSession session,
+    private static RangeRead digestRange(WorkerNativeDatasetControl.QualifiedRangeCell cell, ConnectorSession session,
             long offset, long bytes) throws IOException {
         var digest = Sha256Digests.sha256();
         long copied;
@@ -145,7 +158,7 @@ public final class ManagedBlobRetainedQualification {
         return new RangeRead(offset, copied, HexFormat.of().formatHex(digest.digest()));
     }
 
-    private static RangeRead readResumedRange(WorkerNativeDatasetControl.BlobCell cell, ConnectorSession session,
+    private static RangeRead readResumedRange(WorkerNativeDatasetControl.QualifiedRangeCell cell, ConnectorSession session,
             long offset, long bytes, int resume) throws IOException {
         var digest = Sha256Digests.sha256();
         long copied;
@@ -165,7 +178,7 @@ public final class ManagedBlobRetainedQualification {
         return new RangeRead(offset, copied, HexFormat.of().formatHex(digest.digest()));
     }
 
-    private static RangeRead readAfterSkip(WorkerNativeDatasetControl.BlobCell cell, ConnectorSession session,
+    private static RangeRead readAfterSkip(WorkerNativeDatasetControl.QualifiedRangeCell cell, ConnectorSession session,
             long offset, long bytes) throws IOException {
         var digest = Sha256Digests.sha256();
         long copied;
@@ -180,7 +193,7 @@ public final class ManagedBlobRetainedQualification {
         return new RangeRead(offset, copied, HexFormat.of().formatHex(digest.digest()));
     }
 
-    private static RangeRead readRandomRange(WorkerNativeDatasetControl.BlobCell cell, ConnectorSession session,
+    private static RangeRead readRandomRange(WorkerNativeDatasetControl.QualifiedRangeCell cell, ConnectorSession session,
             long offset, long bytes) throws IOException {
         var digest = Sha256Digests.sha256();
         long copied = 0;

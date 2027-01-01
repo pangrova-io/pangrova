@@ -23,10 +23,13 @@ import org.pangrova.query.api.enums.StatementCategory;
 import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.query.dispatch.StatementResult;
 import org.pangrova.semantic.api.version.SemanticViewOperations;
+import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.types.value.TypedRow;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.function.Function;
 
 /** Lists governed Semantic View versions visible in an authorized tenant schema. */
 public final class ShowSemanticViewsTask implements MetadataTask<ShowSemanticViewsStatement> {
@@ -35,17 +38,22 @@ public final class ShowSemanticViewsTask implements MetadataTask<ShowSemanticVie
             "catalog_name", "schema_name", "view_name", "version", "active",
             "active_version", "publication_epoch", "validation_state", "owner", "created_at");
 
-    private final SemanticViewOperations service;
+    private static final Map<String, PangrovaType> COLUMN_TYPES =
+            Map.of("version", PangrovaType.BIGINT, "active", PangrovaType.BOOLEAN,
+                    "active_version", PangrovaType.BIGINT, "publication_epoch", PangrovaType.BIGINT);
 
-    public ShowSemanticViewsTask(SemanticViewOperations service) {
-        this.service = Objects.requireNonNull(service, "service must not be null");
+    private final Function<StatementExecutionContext, SemanticViewOperations> serviceForStatement;
+
+    public ShowSemanticViewsTask(Function<StatementExecutionContext, SemanticViewOperations> serviceForStatement) {
+        this.serviceForStatement = Objects.requireNonNull(serviceForStatement, "serviceForStatement");
     }
 
     @Override
     public StatementResult execute(
             ShowSemanticViewsStatement statement,
             StatementExecutionContext context) {
-        var scope = SemanticViewSqlScope.from(context.session()).resolveSchema(statement.scope());
+        var scope = SemanticViewSqlScope.from(context).resolveSchema(statement.scope());
+        var service = serviceForStatement.apply(context);
         List<TypedRow> rows = service.show(scope.user(), scope.tenantId(), scope.catalog(), scope.schema()).stream()
                 .map(status -> TypedRow.builder()
                         .putString("catalog_name", status.id().catalogName())
@@ -61,6 +69,6 @@ public final class ShowSemanticViewsTask implements MetadataTask<ShowSemanticVie
                         .putString("created_at", status.createdAt().toString())
                         .build())
                 .toList();
-        return new StatementResult(rows, COLUMNS, null, StatementCategory.SHOW);
+        return new StatementResult(rows, COLUMNS, null, StatementCategory.SHOW, COLUMN_TYPES);
     }
 }

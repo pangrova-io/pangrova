@@ -1,7 +1,13 @@
 package org.pangrova.connector.lance;
 
+import org.apache.arrow.vector.types.FloatingPointPrecision;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
+import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.types.ArrayType;
 import org.pangrova.types.MapType;
 import org.pangrova.types.NullOnlyType;
@@ -61,6 +67,29 @@ class LanceManagedWriteTypeTest {
             assertThat(reopened.parameterizedType()).isEqualTo(type);
             assertThat(reopened.parameterizedType().getTypeSignature()).isEqualTo(column.signature());
         }
+    }
+
+    @Test
+    void recursiveFixedSizeListDeclarationRetainsDimensionsAndFieldOrder() {
+        var item = Field.nullable("item", new ArrowType.FloatingPoint(FloatingPointPrecision.SINGLE));
+        var firstVector = new Field("embedding", FieldType.notNullable(new ArrowType.FixedSizeList(3)),
+                List.of(item));
+        var historyVector = new Field("item", FieldType.notNullable(new ArrowType.FixedSizeList(3)), List.of(item));
+        var history = new Field("history", FieldType.notNullable(ArrowType.List.INSTANCE), List.of(historyVector));
+        var payload = new Field("payload", FieldType.notNullable(ArrowType.Struct.INSTANCE), List.of(firstVector, history));
+        var schema = new Schema(List.of(Field.notNullable("id", new ArrowType.Int(64, true)), payload));
+        var declaration = LanceFixtureSchema.metadata(new SchemaTableName("sdk", "nested"),
+                schema.serializeAsMessage());
+        var vector = new VectorType(3, VectorElementType.FLOAT);
+        var expected = new RowType(List.of(new RowField("embedding", vector),
+                new RowField("history", new ArrayType(vector))));
+        assertThat(declaration.columns()).containsExactly("id", "payload");
+        var nested = declaration.typedColumns().get(1);
+        assertThat(nested.parameterizedType()).isEqualTo(expected);
+        var column = LanceColumn.from(nested);
+        assertThatCode(column::requireManagedWriteSupported).doesNotThrowAnyException();
+        assertThat(column.metadata().parameterizedType()).isEqualTo(expected);
+        assertThat(column.signature()).isEqualTo(expected.getTypeSignature());
     }
 
     private static LanceColumn column(Type type) {

@@ -3,7 +3,7 @@ package org.pangrova.server.coordinator.governance;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.concurrency.ThreadSleeper;
-import org.pangrova.protocol.catalog.GeneratedInputWitnessReadContract;
+import org.pangrova.protocol.substrait.GeneratedInputWitnessReadContract;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.session.QuerySession;

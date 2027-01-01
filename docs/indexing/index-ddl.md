@@ -152,7 +152,10 @@ does not establish object health, query latency or ANN Recall@K.
   and `state`. The state describes the accepted descriptor transition, not build
   completion.
 - `CREATE INDEX IF NOT EXISTS` returns the existing descriptor's real `index_id`
-  and current `state`; it does not submit another build.
+  and current `state`. The request does not submit another build. On a managed
+  Iceberg table, this response and `SHOW INDEXES` both report `READY` only
+  when MetaServer confirms the active generation for the current snapshot
+  under the caller's current permissions.
 - `FORCE` only overrides a conflicting connector-native index capability. It
   does not rebuild or replace an existing Pangrova index.
 - `DROP INDEX` returns no rows. `DROP INDEX IF EXISTS` also returns no rows when

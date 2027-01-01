@@ -13,7 +13,7 @@
 <rect width="2060" height="3930" fill="url(#bg)"/>
 <g font-family="ui-sans-serif, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif">
 <text x="60" y="74" font-size="34" font-weight="800" fill="#111827">Pangrova system panorama</text>
-<text x="60" y="104" font-size="16" fill="#64748B">Runtime topology · Maven module layering (131 artifacts) · statement lifecycle · Java/Native and external-state boundary</text>
+<text x="60" y="104" font-size="16" fill="#64748B">Runtime topology · Maven module layering (124 artifacts) · statement lifecycle · Java/Native and external-state boundary</text>
 <rect x="60" y="150" width="48" height="31" rx="9" fill="#1E1B4B"/>
 <text x="84" y="171" font-size="15" font-weight="800" fill="#FFFFFF" text-anchor="middle">1</text>
 <text x="124" y="173" font-size="22" font-weight="800" fill="#111827">Runtime topology</text>
@@ -116,7 +116,7 @@
 <text x="84" y="974" font-size="12.5" fill="#64748B">JVM · pangrova-worker</text>
 <text x="84" y="995" font-size="12.5" fill="#64748B">TaskResource /v1/task · TaskManager</text>
 <text x="84" y="1016" font-size="12.5" fill="#64748B">NativeRuntime JNI · secrets · provider callbacks</text>
-<text x="84" y="1037" font-size="12.5" fill="#64748B">registration + heartbeat → Coordinator</text>
+<text x="84" y="1037" font-size="12.5" fill="#64748B">membership + telemetry → MetaServer</text>
 <text x="84" y="1058" font-size="12.5" fill="#64748B">──────────────────────────────</text>
 <text x="84" y="1079" font-size="12.5" fill="#64748B">Native · libpangrova_native (one library)</text>
 <text x="84" y="1100" font-size="12.5" fill="#64748B">Velox scan · join · agg · shuffle · write</text>
@@ -127,7 +127,7 @@
 <text x="569" y="974" font-size="12.5" fill="#64748B">JVM · pangrova-worker</text>
 <text x="569" y="995" font-size="12.5" fill="#64748B">TaskResource /v1/task · TaskManager</text>
 <text x="569" y="1016" font-size="12.5" fill="#64748B">NativeRuntime JNI · secrets · provider callbacks</text>
-<text x="569" y="1037" font-size="12.5" fill="#64748B">registration + heartbeat → Coordinator</text>
+<text x="569" y="1037" font-size="12.5" fill="#64748B">membership + telemetry → MetaServer</text>
 <text x="569" y="1058" font-size="12.5" fill="#64748B">──────────────────────────────</text>
 <text x="569" y="1079" font-size="12.5" fill="#64748B">Native · libpangrova_native (one library)</text>
 <text x="569" y="1100" font-size="12.5" fill="#64748B">Velox scan · join · agg · shuffle · write</text>
@@ -138,7 +138,7 @@
 <text x="1054" y="974" font-size="12.5" fill="#64748B">JVM · pangrova-worker</text>
 <text x="1054" y="995" font-size="12.5" fill="#64748B">TaskResource /v1/task · TaskManager</text>
 <text x="1054" y="1016" font-size="12.5" fill="#64748B">NativeRuntime JNI · secrets · provider callbacks</text>
-<text x="1054" y="1037" font-size="12.5" fill="#64748B">registration + heartbeat → Coordinator</text>
+<text x="1054" y="1037" font-size="12.5" fill="#64748B">membership + telemetry → MetaServer</text>
 <text x="1054" y="1058" font-size="12.5" fill="#64748B">──────────────────────────────</text>
 <text x="1054" y="1079" font-size="12.5" fill="#64748B">Native · libpangrova_native (one library)</text>
 <text x="1054" y="1100" font-size="12.5" fill="#64748B">Velox scan · join · agg · shuffle · write</text>
@@ -180,20 +180,20 @@
 <rect x="68" y="1472" width="305" height="148" rx="12" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.5" stroke-width="1.4"/>
 <rect x="68" y="1472" width="4" height="148" rx="2" fill="#0D9488"/>
 <text x="84" y="1496" font-size="14.5" font-weight="700" fill="#111827">PostgreSQL</text>
-<text x="84" y="1516" font-size="12.5" fill="#64748B">MANDATORY control state</text>
-<text x="84" y="1534" font-size="12.5" fill="#64748B">14 domain postgresql backends</text>
-<text x="84" y="1552" font-size="12.5" fill="#64748B">278 canonical Flyway migrations</text>
-<text x="84" y="1570" font-size="12.5" fill="#64748B">journal · leases · catalog · quotas</text>
+<text x="84" y="1516" font-size="12.5" fill="#64748B">remaining SQL stores</text>
+<text x="84" y="1534" font-size="12.5" fill="#64748B">12 domain PostgreSQL modules</text>
+<text x="84" y="1552" font-size="12.5" fill="#64748B">Flyway migrations</text>
+<text x="84" y="1570" font-size="12.5" fill="#64748B">catalog · quotas · workflows</text>
 <rect x="284.6" y="1481" width="76.4" height="23" rx="11.5" fill="#0D9488" fill-opacity="0.10" stroke="#0D9488" stroke-opacity="0.35"/>
 <text x="322.8" y="1497" font-size="12.5" font-weight="700" fill="#0D9488" text-anchor="middle">required</text>
 <rect x="392" y="1472" width="305" height="148" rx="12" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.5" stroke-width="1.4"/>
 <rect x="392" y="1472" width="4" height="148" rx="2" fill="#0D9488"/>
-<text x="408" y="1496" font-size="14.5" font-weight="700" fill="#111827">ZooKeeper</text>
-<text x="408" y="1516" font-size="12.5" fill="#64748B">optional HA quorum</text>
-<text x="408" y="1534" font-size="12.5" fill="#64748B">coordination-zookeeper</text>
-<text x="408" y="1552" font-size="12.5" fill="#64748B">lease backend default = jdbc</text>
+<text x="408" y="1496" font-size="14.5" font-weight="700" fill="#111827">MetaServer</text>
+<text x="408" y="1516" font-size="12.5" fill="#64748B">OpenRaft · RocksDB</text>
+<text x="408" y="1534" font-size="12.5" fill="#64748B">membership · execution authority</text>
+<text x="408" y="1552" font-size="12.5" fill="#64748B">mTLS · enrolled process identity</text>
 <rect x="608.6" y="1481" width="76.4" height="23" rx="11.5" fill="#0D9488" fill-opacity="0.10" stroke="#0D9488" stroke-opacity="0.35"/>
-<text x="646.8" y="1497" font-size="12.5" font-weight="700" fill="#0D9488" text-anchor="middle">optional</text>
+<text x="646.8" y="1497" font-size="12.5" font-weight="700" fill="#0D9488" text-anchor="middle">required</text>
 <rect x="716" y="1472" width="305" height="148" rx="12" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.5" stroke-width="1.4"/>
 <rect x="716" y="1472" width="4" height="148" rx="2" fill="#0D9488"/>
 <text x="732" y="1496" font-size="14.5" font-weight="700" fill="#111827">Redis</text>
@@ -239,7 +239,7 @@
 <rect x="60" y="1654" width="48" height="31" rx="9" fill="#1E1B4B"/>
 <text x="84" y="1675" font-size="15" font-weight="800" fill="#FFFFFF" text-anchor="middle">2</text>
 <text x="124" y="1677" font-size="22" font-weight="800" fill="#111827">Maven module layering</text>
-<text x="124" y="1697" font-size="13.5" fill="#64748B">131 artifacts in 37 families. Cross-module imports are default-deny: POM edge ∧ allowedImports ∧ exports.</text>
+<text x="124" y="1697" font-size="13.5" fill="#64748B">124 artifacts in 35 families. Cross-module imports are default-deny: POM edge ∧ allowedImports ∧ exports.</text>
 <rect x="60" y="1716" width="330" height="58" rx="10" fill="#7C3AED"/>
 <text x="76" y="1741" font-size="14.5" font-weight="800" fill="#FFFFFF">L0 · Foundation contracts</text>
 <text x="76" y="1761" font-size="11.5" fill="#FFFFFF" fill-opacity="0.85">wire-free values, types, config, canonical protocol</text>
@@ -269,29 +269,23 @@
 <rect x="60" y="1852" width="330" height="58" rx="10" fill="#7C3AED"/>
 <text x="76" y="1877" font-size="14.5" font-weight="800" fill="#FFFFFF">L2 · Coordination</text>
 <text x="76" y="1897" font-size="11.5" fill="#FFFFFF" fill-opacity="0.85">session, admission, placement, leases, operations</text>
-<text x="376" y="1877" font-size="13" font-weight="800" fill="#FFFFFF" text-anchor="end">9</text>
+<text x="376" y="1877" font-size="13" font-weight="800" fill="#FFFFFF" text-anchor="end">6</text>
 <rect x="416" y="1856" width="52.24999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
 <text x="442.125" y="1872" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">query</text>
 <rect x="476.25" y="1856" width="110.24999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
 <text x="531.375" y="1872" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">scheduler-api</text>
 <rect x="594.5" y="1856" width="132.0" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
 <text x="660.5" y="1872" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">scheduler-policy</text>
-<rect x="734.5" y="1856" width="218.99999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
-<text x="844.0" y="1872" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">scheduler-strategies-builtin</text>
-<rect x="961.5" y="1856" width="132.0" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
-<text x="1027.5" y="1872" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">coordination-api</text>
-<rect x="1101.5" y="1856" width="160.99999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
-<text x="1182.0" y="1872" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">coordination-control</text>
-<rect x="1270.5" y="1856" width="175.49999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
-<text x="1358.25" y="1872" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">coordination-zookeeper</text>
-<rect x="1454.0" y="1856" width="139.25" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
-<text x="1523.625" y="1872" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">execution-context</text>
-<rect x="1601.25" y="1856" width="88.49999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
-<text x="1645.5" y="1872" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">operations</text>
+<rect x="734.5" y="1856" width="132.0" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="800.5" y="1872" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">coordination-api</text>
+<rect x="874.5" y="1856" width="160.99999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="955.0" y="1872" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">coordination-control</text>
+<rect x="1043.5" y="1856" width="139.25" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="1113.125" y="1872" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">execution-context</text>
 <rect x="60" y="1920" width="330" height="58" rx="10" fill="#0D9488"/>
 <text x="76" y="1945" font-size="14.5" font-weight="800" fill="#FFFFFF">L3 · Data domain and lifecycles</text>
 <text x="76" y="1965" font-size="11.5" fill="#FFFFFF" fill-opacity="0.85">identity, versions, retrieval, generation, CDC</text>
-<text x="376" y="1945" font-size="13" font-weight="800" fill="#FFFFFF" text-anchor="end">21</text>
+<text x="376" y="1945" font-size="13" font-weight="800" fill="#FFFFFF" text-anchor="end">20</text>
 <rect x="416" y="1924" width="102.99999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
 <text x="467.5" y="1940" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">metadata-api</text>
 <rect x="527.0" y="1924" width="117.49999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
@@ -319,7 +313,7 @@
 <rect x="416" y="1954" width="153.74999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
 <text x="492.875" y="1970" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">generation-workflow</text>
 <rect x="577.75" y="1954" width="102.99999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
-<text x="629.25" y="1970" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">streaming ×5</text>
+<text x="629.25" y="1970" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">streaming ×4</text>
 <rect x="60" y="1988" width="330" height="58" rx="10" fill="#0D9488"/>
 <text x="76" y="2013" font-size="14.5" font-weight="800" fill="#FFFFFF">L4 · Storage-facing SPI</text>
 <text x="76" y="2033" font-size="11.5" fill="#FFFFFF" fill-opacity="0.85">provider contracts and plugin implementations</text>
@@ -345,49 +339,51 @@
 <rect x="60" y="2124" width="330" height="58" rx="10" fill="#0D9488"/>
 <text x="76" y="2149" font-size="14.5" font-weight="800" fill="#FFFFFF">L6 · Platform services</text>
 <text x="76" y="2169" font-size="11.5" fill="#FFFFFF" fill-opacity="0.85">security, AI, governance, telemetry, cache</text>
-<text x="376" y="2149" font-size="13" font-weight="800" fill="#FFFFFF" text-anchor="end">30</text>
+<text x="376" y="2149" font-size="13" font-weight="800" fill="#FFFFFF" text-anchor="end">28</text>
 <rect x="416" y="2128" width="102.99999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
 <text x="467.5" y="2144" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">security ×11</text>
 <rect x="527.0" y="2128" width="52.24999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
 <text x="553.125" y="2144" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">ai ×7</text>
 <rect x="587.25" y="2128" width="110.24999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
-<text x="642.375" y="2144" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">governance ×5</text>
-<rect x="705.5" y="2128" width="132.0" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
-<text x="771.5" y="2144" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">observability ×4</text>
-<rect x="845.5" y="2128" width="81.24999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
-<text x="886.125" y="2144" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">cache-api</text>
-<rect x="934.75" y="2128" width="102.99999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
-<text x="986.25" y="2144" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">cache-memory</text>
-<rect x="1045.75" y="2128" width="95.74999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
-<text x="1093.625" y="2144" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">cache-redis</text>
+<text x="642.375" y="2144" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">governance ×4</text>
+<rect x="705.5" y="2128" width="139.25" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="775.125" y="2144" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">observability-api</text>
+<rect x="852.75" y="2128" width="226.24999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="965.875" y="2144" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">observability-instrumentation</text>
+<rect x="1087.0" y="2128" width="139.25" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="1156.625" y="2144" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">observability-sdk</text>
+<rect x="1234.25" y="2128" width="81.24999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="1274.875" y="2144" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">cache-api</text>
+<rect x="1323.5" y="2128" width="102.99999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="1375.0" y="2144" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">cache-memory</text>
+<rect x="1434.5" y="2128" width="95.74999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="1482.375" y="2144" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">cache-redis</text>
 <rect x="60" y="2192" width="330" height="58" rx="10" fill="#E11D48"/>
 <text x="76" y="2217" font-size="14.5" font-weight="800" fill="#FFFFFF">L7 · Persistence ports and backends</text>
 <text x="76" y="2237" font-size="11.5" fill="#FFFFFF" fill-opacity="0.85">domain storage seams + canonical schema</text>
-<text x="376" y="2217" font-size="13" font-weight="800" fill="#FFFFFF" text-anchor="end">32</text>
-<rect x="416" y="2196" width="132.0" height="23" rx="11.5" fill="#FFFFFF" stroke="#E11D48" stroke-opacity="0.4"/>
-<text x="482.0" y="2212" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">&lt;domain&gt;-api ×10</text>
-<rect x="556.0" y="2196" width="74.0" height="23" rx="11.5" fill="#FFFFFF" stroke="#E11D48" stroke-opacity="0.4"/>
-<text x="593.0" y="2212" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">jdbc-api</text>
-<rect x="638.0" y="2196" width="182.74999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#E11D48" stroke-opacity="0.4"/>
-<text x="729.375" y="2212" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">&lt;domain&gt;-postgresql ×14</text>
-<rect x="828.75" y="2196" width="146.49999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#E11D48" stroke-opacity="0.4"/>
-<text x="902.0" y="2212" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">&lt;domain&gt;-memory ×5</text>
-<rect x="983.25" y="2196" width="102.99999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#E11D48" stroke-opacity="0.4"/>
-<text x="1034.75" y="2212" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">jdbc-support</text>
-<rect x="1094.25" y="2196" width="255.24999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#E11D48" stroke-opacity="0.4"/>
-<text x="1221.875" y="2212" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">schema-migrations (resource-only)</text>
+<text x="376" y="2217" font-size="13" font-weight="800" fill="#FFFFFF" text-anchor="end">30</text>
+<rect x="416" y="2196" width="124.74999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#E11D48" stroke-opacity="0.4"/>
+<text x="478.375" y="2212" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">&lt;domain&gt;-api ×9</text>
+<rect x="548.75" y="2196" width="74.0" height="23" rx="11.5" fill="#FFFFFF" stroke="#E11D48" stroke-opacity="0.4"/>
+<text x="585.75" y="2212" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">jdbc-api</text>
+<rect x="630.75" y="2196" width="182.74999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#E11D48" stroke-opacity="0.4"/>
+<text x="722.125" y="2212" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">&lt;domain&gt;-postgresql ×12</text>
+<rect x="821.5" y="2196" width="146.49999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#E11D48" stroke-opacity="0.4"/>
+<text x="894.75" y="2212" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">&lt;domain&gt;-memory ×5</text>
+<rect x="976.0" y="2196" width="102.99999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#E11D48" stroke-opacity="0.4"/>
+<text x="1027.5" y="2212" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">jdbc-support</text>
+<rect x="1087.0" y="2196" width="88.49999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#E11D48" stroke-opacity="0.4"/>
+<text x="1131.25" y="2212" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">migrations</text>
+<rect x="1183.5" y="2196" width="59.49999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#E11D48" stroke-opacity="0.4"/>
+<text x="1213.25" y="2212" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">client</text>
 <rect x="60" y="2260" width="330" height="58" rx="10" fill="#1E1B4B"/>
 <text x="76" y="2285" font-size="14.5" font-weight="800" fill="#FFFFFF">L8 · Process assembly</text>
 <text x="76" y="2305" font-size="11.5" fill="#FFFFFF" fill-opacity="0.85">role composition and packaged artifacts</text>
-<text x="376" y="2285" font-size="13" font-weight="800" fill="#FFFFFF" text-anchor="end">4</text>
-<rect x="416" y="2264" width="132.0" height="23" rx="11.5" fill="#FFFFFF" stroke="#1E1B4B" stroke-opacity="0.4"/>
-<text x="482.0" y="2280" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">server-bootstrap</text>
-<rect x="556.0" y="2264" width="146.49999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#1E1B4B" stroke-opacity="0.4"/>
-<text x="629.25" y="2280" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">server-coordinator</text>
-<rect x="710.5" y="2264" width="110.24999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#1E1B4B" stroke-opacity="0.4"/>
-<text x="765.625" y="2280" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">server-worker</text>
-<rect x="828.75" y="2264" width="88.49999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#1E1B4B" stroke-opacity="0.4"/>
-<text x="873.0" y="2280" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">standalone</text>
+<text x="376" y="2285" font-size="13" font-weight="800" fill="#FFFFFF" text-anchor="end">5</text>
+<rect x="416" y="2264" width="81.24999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#1E1B4B" stroke-opacity="0.4"/>
+<text x="456.625" y="2280" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">server ×4</text>
+<rect x="505.25" y="2264" width="88.49999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#1E1B4B" stroke-opacity="0.4"/>
+<text x="549.5" y="2280" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">standalone</text>
 <rect x="60" y="2328" width="330" height="58" rx="10" fill="#2563EB"/>
 <text x="76" y="2353" font-size="14.5" font-weight="800" fill="#FFFFFF">L9 · Client SDKs</text>
 <text x="76" y="2373" font-size="11.5" fill="#FFFFFF" fill-opacity="0.85">external access paths</text>
@@ -437,7 +433,7 @@
 <rect x="548" y="2688" width="4" height="104" rx="2" fill="#7C3AED"/>
 <text x="564" y="2712" font-size="14.5" font-weight="700" fill="#111827">2 · Session and state</text>
 <text x="564" y="2732" font-size="12.5" fill="#64748B">QueryManager · QueryStateMachine</text>
-<text x="564" y="2750" font-size="12.5" fill="#64748B">durable journal via QueryStateJournalFactory</text>
+<text x="564" y="2750" font-size="12.5" fill="#64748B">MetaServer query journal</text>
 <line x1="1008" y1="2740" x2="1028" y2="2740" stroke="#7C3AED" stroke-width="2.2" marker-end="url(#arrow)"/>
 <rect x="1028" y="2688" width="460" height="104" rx="12" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.5" stroke-width="1.4"/>
 <rect x="1028" y="2688" width="4" height="104" rx="2" fill="#7C3AED"/>

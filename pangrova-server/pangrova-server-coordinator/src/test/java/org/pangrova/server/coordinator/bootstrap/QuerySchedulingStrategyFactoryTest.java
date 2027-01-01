@@ -17,19 +17,20 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class QuerySchedulingStrategyFactoryTest {
     @Test
     void incompatibleFactoryIsRejectedBeforeCreation() {
-        assertThatThrownBy(() -> QueryPlacementFactory.create(null, "test", List.of(new IncompatibleFactory("test", 0))))
+        assertThatThrownBy(() -> QueryPlacementFactory.createShared("test",
+                List.of(new IncompatibleFactory("test", 0))))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Unsupported placement API version");
     }
 
     @Test
     void emptyProviderIdentityIsRejectedBeforeCreation() {
-        assertThatThrownBy(() -> QueryPlacementFactory.create(null, "test", List.of(new IncompatibleFactory(" ", 1))))
+        assertThatThrownBy(() -> QueryPlacementFactory.createShared("test", List.of(new IncompatibleFactory(" ", 1))))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("providerId");
     }
 
     @Test
     void builtinIsSelectedFromItsPackagedDescriptor() {
-        var scheduler = QueryPlacementFactory.create(null, "load-balanced");
+        var scheduler = QueryPlacementFactory.createShared("load-balanced");
         var busy = worker("busy", .8);
         var idle = worker("idle", 0);
         assertThat(scheduler.selectWorker(1, List.of(busy, idle))).containsSame(idle);
@@ -37,7 +38,7 @@ class QuerySchedulingStrategyFactoryTest {
 
     @Test
     void missingProviderFailsWithoutSubstitutingTheBuiltin() {
-        assertThatThrownBy(() -> QueryPlacementFactory.create(null, "missing"))
+        assertThatThrownBy(() -> QueryPlacementFactory.createShared("missing"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("missing").hasMessageContaining("load-balanced");
     }
@@ -45,7 +46,7 @@ class QuerySchedulingStrategyFactoryTest {
     @Test
     void duplicateProviderIsRejectedBeforeEitherCreatesAStrategy() {
         var factory = new IncompatibleFactory("duplicate", WorkerSelectionStrategyFactory.API_VERSION);
-        assertThatThrownBy(() -> QueryPlacementFactory.create(null, "duplicate", List.of(factory, factory)))
+        assertThatThrownBy(() -> QueryPlacementFactory.createShared("duplicate", List.of(factory, factory)))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Duplicate placement provider");
     }
 
@@ -55,7 +56,7 @@ class QuerySchedulingStrategyFactoryTest {
                 Map.of("coordinator.query.placement-provider", "test-first-eligible")));
         var busy = worker("busy", .8);
         var idle = worker("idle", 0);
-        var scheduler = QueryPlacementFactory.create(null, config.query().placementProvider());
+        var scheduler = QueryPlacementFactory.createShared(config.query().placementProvider());
         assertThat(scheduler.selectWorker(1, List.of(busy, idle))).containsSame(busy);
     }
 
@@ -67,7 +68,7 @@ class QuerySchedulingStrategyFactoryTest {
             @Override public int apiVersion() { return API_VERSION; }
             @Override public WorkerSelectionStrategy create() { throw failure; }
         };
-        assertThatThrownBy(() -> QueryPlacementFactory.create(null, factory.providerId(), List.of(factory)))
+        assertThatThrownBy(() -> QueryPlacementFactory.createShared(factory.providerId(), List.of(factory)))
                 .isSameAs(failure);
     }
 

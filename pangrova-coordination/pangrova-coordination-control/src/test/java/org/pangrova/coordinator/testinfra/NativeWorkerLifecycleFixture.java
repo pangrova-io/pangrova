@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.testinfra;
 
+import org.pangrova.testing.nativefixture.NativeWorkerMembership;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
@@ -13,6 +14,11 @@ public final class NativeWorkerLifecycleFixture {
 
     /** Uses a caller-owned temporary directory and the production resource budget defaults. */
     public static WorkerBootstrap create(WorkerBootstrapConfig original, Path shuffleDirectory) {
+        return create(original, shuffleDirectory, new NativeWorkerMembership());
+    }
+
+    static WorkerBootstrap create(WorkerBootstrapConfig original, Path shuffleDirectory,
+            NativeWorkerMembership membership) {
         var resource = original.resourceConfig();
         var configured = new WorkerBootstrapConfig.ResourceConfig(
                 resource.memoryBudgetBytes(), resource.systemReservedBytes(),
@@ -35,6 +41,7 @@ public final class NativeWorkerLifecycleFixture {
                 original.admissionStateDirectory(),
                 original.fileStorageConfig()), event -> {});
         worker.setCatalogResourceResolver(new LifecycleCatalogGuard());
+        membership.install(worker);
         return worker;
     }
 

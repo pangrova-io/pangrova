@@ -16,18 +16,9 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.FileCapabilityKeys;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
-import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.observability.noop.NoOpTracingProvider;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry;
-import org.pangrova.persistence.query.api.state.StateJournalConfig;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
-import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
-import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
-import org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore;
-import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
+import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
+import org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.stage.FrozenStageReadAssignment;
@@ -38,12 +29,7 @@ import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.security.api.secret.SecretReference;
 import org.pangrova.security.audit.AuditEventEmitter;
-import org.pangrova.security.mask.ColumnMaskingProcessor;
-import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;
-import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
 import org.pangrova.security.secret.file.FileSecretProvider;
-import org.pangrova.security.tenant.TenantResolver;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -62,41 +48,41 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class PrivateExactStageRuntimeTest {
     @TempDir Path directory;
 
-    @Test
-    void privateHostOwnsActualInstalledOssScopeAndNeverRegistersPublicOrChildPorts() throws Exception {
-        var db = MigratedPostgres.create();
-        var catalog = new CatalogRegistry(CoordinatorBootstrap.loadTableStores(getClass().getClassLoader(), db),
-                new PostgresCatalogDeploymentRepository(db));
-        var access = new DynamicRbacAccessControl(new JdbcGrantStore(db), new JdbcRoleStore(db),
-                new RowLevelSecurityFilter(new JdbcRowPolicyStore(db)), new ColumnMaskingProcessor(new JdbcColumnMaskStore(db)));
+    static void verifyPrivateHost(Path directory, CoordinatorMetaRuntime meta)
+            throws Exception {
+        var files = QueryFileServices.fromMeta(meta);
+        var access = files.accessControl(new CoordinatorMetaAccessControl(new CoordinatorMetaCatalogAuthority(meta)));
         var defaults = CoordinatorBootstrapConfig.withDefaults("private-fixture", 0);
         var config = new CoordinatorBootstrapConfig(defaults.core(), defaults.featureFlags(), defaults.query(),
-                defaults.transport(), defaults.workerHealth(), null,
+                defaults.transport(), defaults.workerHealth(),
                 new CoordinatorBootstrapConfig.SecurityConfig(Optional.empty(), "fixture-internal-secret", Map.of()),
                 null);
-        var keys = keyReferences();
+        var keys = keyReferences(directory);
         var file = new FileStorageConfig(Map.of("file.storage-backend", "oss",
                 "file.storage.oss.bucket", "stage-fixture", "file.storage.oss.region", "cn-hangzhou",
                 "file.storage.oss.endpoint", "https://storage.example.test", "file.storage.oss.prefix", "managed",
                 "file.storage.oss.sse", "AES256", "file.storage.oss.path-style-access", "true"));
+        assertThat(StageImportRuntime.exactDestination(file, Optional.empty()).profile().bucket())
+                .isEqualTo("stage-fixture");
         try (var owner = new HighAvailabilityCoordinationService(
-                    new org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease(db),
-                    new JdbcExecutionAnchorStore(db));
+                    new InMemoryDistributedLease(), new InMemoryExecutionAnchorStore());
                 var remote = new RemoteTaskDispatcher(CircuitBreakerPolicy.noOp(), new NoOpTracingProvider(),
                         "fixture-internal-secret");
-                var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 50, 24, 1000));
-                var runtime = StageImportRuntime.createPrivateExact(new StageImportRuntime.Dependencies(db, catalog,
-                        access, config, new WorkerManager(new InMemoryWorkerRegistry()), new AuditEventEmitter(e -> {}),
-                        new TenantResolver(new JdbcTenantStore(db)), owner), file, keys, new FileSecretProvider(directory))) {
-            runtime.start(null, journal, null, remote);
+                var runtime = StageImportRuntime.createPrivateExact(new StageImportRuntime.Dependencies(
+                        access, config, new WorkerManager(meta.workerRegistry()), new AuditEventEmitter(e -> {}),
+                        owner, files),
+                        file, keys, new FileSecretProvider(directory))) {
+            // A pure QUERY process does not acquire the DDL leader term.
+            assertThat(owner.getCurrentEpoch()).isZero();
+            assertThat(files.executionAuthorityEpoch()).isPositive().isEqualTo(meta.executionAuthorityEpoch());
+            assertThat(runtime.frozenReadRuns()).isEmpty();
+            runtime.start(null, null, remote);
             assertThat(runtime.publicResource()).isNull();
             assertThat(runtime.writeAdmission()).isNull();
             assertThat(runtime.privateResource()).isNotNull();
             assertThat(runtime.privateExactResource()).isNotNull();
-            assertThatThrownBy(() -> runtime.start(null, journal, null, remote)).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> runtime.start(null, null, remote)).isInstanceOf(IllegalStateException.class);
             runtime.poll();
-        } finally {
-            catalog.shutdown();
         }
     }
 
@@ -138,7 +124,7 @@ class PrivateExactStageRuntimeTest {
         var verified = TrustedReleaseEvidence.verify(keys.getPublic(), acceptance, signature.sign(),
                 new TrustedReleaseEvidence.Observation(
                         release, coordinator, worker, nativeArtifact, inventory, report));
-        var exact = new TrustedExactStageRelease(verified, file, keyReferences());
+        var exact = new TrustedExactStageRelease(verified, file, keyReferences(directory));
         assertThat(exact.displacedRetirement()).isEmpty();
         assertThatThrownBy(verified::displacedStageRetirementBackendSha256)
                 .isInstanceOf(IllegalArgumentException.class);
@@ -151,9 +137,9 @@ class PrivateExactStageRuntimeTest {
         var retirement = TrustedReleaseEvidence.verify(keys.getPublic(), retirementAcceptance, signature.sign(),
                 new TrustedReleaseEvidence.Observation(release, coordinator, worker, nativeArtifact, inventory,
                         retirementReport));
-        assertThat(new TrustedExactStageRelease(verified, file, keyReferences(), Optional.empty(), Optional.empty(),
+        assertThat(new TrustedExactStageRelease(verified, file, keyReferences(directory), Optional.empty(), Optional.empty(),
                 Optional.of(retirement)).displacedRetirement()).contains(retirement);
-        assertThatThrownBy(() -> new TrustedExactStageRelease(verified, file, keyReferences(), Optional.empty(),
+        assertThatThrownBy(() -> new TrustedExactStageRelease(verified, file, keyReferences(directory), Optional.empty(),
                 Optional.empty(), Optional.of(verified))).isInstanceOf(IllegalArgumentException.class);
         var role = exact.qualification();
         assertThat(role.matchesInventory(actual)).isTrue();
@@ -475,7 +461,7 @@ class PrivateExactStageRuntimeTest {
         return Sha256Digests.sha256Hex(Files.readAllBytes(artifact));
     }
 
-    private FileCapabilityKeys keyReferences() throws Exception {
+    private static FileCapabilityKeys keyReferences(Path directory) throws Exception {
         byte[] key = new byte[32];
         new java.security.SecureRandom().nextBytes(key);
         try {

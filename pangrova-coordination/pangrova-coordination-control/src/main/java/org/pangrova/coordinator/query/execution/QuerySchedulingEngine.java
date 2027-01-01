@@ -59,6 +59,7 @@ import org.pangrova.coordinator.scheduler.placement.DefaultWorkerSelector;
 import org.pangrova.coordinator.query.stage.Stage;
 import org.pangrova.coordinator.query.stage.StageDAG;
 import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
+import org.pangrova.coordinator.query.task.write.ManagedInsertAuthority;
 import org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime;
 import org.pangrova.execution.authority.OriginalSdkWritePlan;
 import org.pangrova.coordinator.query.task.write.WriteAllocationIntent;
@@ -125,12 +126,29 @@ final class QuerySchedulingEngine {
         this.retrievalIntents = new RetrievalIntentCollector(deps.workerSelector());
     }
 
+    void installPhysicalIndexLookup(QueryDispatcher.PhysicalIndexLookup lookup){enricher.installPhysicalIndexLookup(lookup);}
+
     void setWriteCommitTracker(NativeWriteCommitTracker tracker) {
         this.writeCommitTracker = tracker;
     }
 
     DAGDispatchEngine dagEngine() {
         return deps.dagEngine();
+    }
+
+    /**
+     * Freezes the exact retrieval generation intents for one compiled export source through the
+     * same index enrichment and collector live SQL uses. Missing index authority yields no intent.
+     */
+    List<org.pangrova.execution.stage.intent.RetrievalGenerationIntent> freezeRetrievalArtifactIntents(
+            PlannedQuery plannedQuery, QuerySession session, Statement statement, String originalSql) {
+        var context = new DispatchQueryContext(Map.of(), originalSql, null);
+        var enriched = enricher.enrichWithVectorSearch(plannedQuery, context, session.queryId(),
+                session.tenantId(), session.userIdentity() == null ? null : session.userIdentity().principal());
+        enriched = enricher.enrichWithReranker(plannedQuery::splitSources, enriched, statement,
+                session.queryId(), session.tenantId());
+        return retrievalIntents.collectRetrievalArtifactIntents(enriched.vectorSearchNode(),
+                enriched.rerankerPlan(), session.tenantId(), plannedQuery.splitSources());
     }
 
     /** Schedules one original ranked read through the ordinary live output stage and completion owner. */
@@ -181,7 +199,7 @@ final class QuerySchedulingEngine {
                                 ? ctx.originalSql().substring(0, SQL_PREVIEW_LIMIT) + "..."
                                 : ctx.originalSql());
         DispatchQueryContext effectiveCtx = enricher.enrichWithVectorSearch(
-                plannedQuery, ctx, session.queryId(), session.tenantId());
+                plannedQuery, ctx, session.queryId(), session.tenantId(),session.userIdentity()==null?null:session.userIdentity().principal());
         effectiveCtx = enricher.enrichWithReranker(
                 plannedQuery::splitSources, effectiveCtx, statement, session.queryId(), session.tenantId());
         return dispatchToWorker(
@@ -255,6 +273,8 @@ final class QuerySchedulingEngine {
         var admitted = ensureWriteContextRegistered(
                 session, write, materialization, originalInput,
                 statement instanceof MergeStatement || plannedQuery.usesStableRowUpdate()
+                        || statement instanceof DeleteStatement && write.deleteMutationMode() == DeleteMutationMode.MATCHED_ROWS
+                                && writeCommitTracker != null && writeCommitTracker.managedInserts().isPresent()
                         ? Optional.of(plannedQuery) : Optional.empty());
         var registered = writeCommitTracker.peekWriteState(session.queryId());
         if (registered == null) {
@@ -306,9 +326,24 @@ final class QuerySchedulingEngine {
         requireWritePrerequisites(session);
         var observation = dmlCtx.policyObservation().orElseThrow(() ->
                 new IllegalStateException("Distributed write requires actual compiled policy observations"));
-        if (deps.catalogRegistry() == null) {
+        var managed = writeCommitTracker.managedInserts();
+        if (managed.isEmpty() && deps.catalogRegistry() == null) {
             throw new IllegalStateException(
                     "Distributed write requires a catalog registry to create its commit context");
+        }
+        boolean fixedMutation = managed.isPresent() && mutation.isPresent()
+                && ("DELETE".equals(dmlCtx.writeMode()) || "MERGE".equals(dmlCtx.writeMode()))
+                && session.sqlSessionAdmission().isPresent() && session.stageImportWrite().isEmpty();
+        var resolvedFile = originalInput.flatMap(OriginalInputInsertAdmission::resolvedFile);
+        if (session.retainedFileAuthority().isPresent() && (resolvedFile.isEmpty() || managed.isEmpty())) {
+            throw new SecurityException("Retained FILE requires its exact resolved managed source");
+        }
+        if (managed.isPresent() && (deps.catalogRegistry() != null || (!fixedMutation && !"INSERT".equals(dmlCtx.writeMode()))
+                || session.internalMaterializationExecution()
+                || materialization.isPresent() || (originalInput.isPresent() && resolvedFile.isEmpty())
+                || dmlCtx.realtimeCreate().isPresent()
+                || !dmlCtx.partitionSpec().isEmpty())) {
+            throw new SecurityException("Expected one managed INSERT without alternate publication paths");
         }
         var targetTable = dmlCtx.targetTable();
         String catalog = targetTable.catalog();
@@ -317,31 +352,52 @@ final class QuerySchedulingEngine {
         try {
             var allocationIntent = new WriteAllocationIntent(dmlCtx.writeMode(),
                     staticPartitionBindings(dmlCtx.partitionSpec()));
-            var tableControl = deps.catalogRegistry().tableControl();
-            var catalogHandle = deps.catalogRegistry().getCatalog(catalog);
+            var connectorSession = org.pangrova.coordinator.query.session.SessionContextConverter
+                    .toConnectorSession(session, catalog, schema);
+            var qualifiedName = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
+                    catalog, schema, table);
+            var approval = managed.map(a -> fixedMutation
+                    ? a.selectPaimonMutation(session, connectorSession, qualifiedName, dmlCtx.writeMode(), observation)
+                    : a.select(session, connectorSession, qualifiedName, observation))
+                    .orElse(null);
+            if (fixedMutation && (!(approval instanceof ManagedInsertAuthority.OriginalSdk sdk)
+                    || sdk.paimonMutationActions().filter(actions -> actions.statementMode().equals(dmlCtx.writeMode())).isEmpty())) {
+                throw new SecurityException("Missing the original fixed-PK mutation authorization");
+            }
+            if (managed.isPresent()) requireManagedStage(session, approval);
+            if (managed.isPresent() && resolvedFile.isPresent()) {
+                if (!(approval instanceof ManagedInsertAuthority.BlobAppendApproval append)
+                        || session.retainedFileAuthority().isPresent() == session.sqlSessionAdmission().isPresent()) {
+                    throw new SecurityException("FILE requires one original foreground Blob append authority");
+                }
+                append.requireFileInput(resolvedFile.orElseThrow());
+            }
+            var catalogHandle = approval == null ? deps.catalogRegistry().getCatalog(catalog) : approval.catalog();
             if (catalogHandle == null) {
                 throw new IllegalStateException(
                         "Distributed write catalog not found: " + catalog);
             }
             dmlCtx.realtimeCreate().ifPresent(admission -> admission.requireTarget(session, targetTable,
                     dmlCtx.writeMode(), dmlCtx.partitionSpec(), catalogHandle.getDescriptor().identity()));
-            var connectorSession = org.pangrova.coordinator.query.session.SessionContextConverter
-                    .toConnectorSession(session, catalog, schema);
-            var metadata = catalogHandle.getMetadata(connectorSession);
-            var qualifiedName = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
-                    catalog, schema, table);
+            var metadata = approval == null ? catalogHandle.getMetadata(connectorSession) : approval.metadata();
             var tableHandle = org.pangrova.metadata.resolution.ConnectorTableLookup
                     .requireTableHandle(metadata, connectorSession, qualifiedName);
             var stableUpdate = mutation.filter(PlannedQuery::usesStableRowUpdate)
                     .map(plan -> StableRowUpdateAdmission.bind(plan, dmlCtx, tableHandle,
                             session.tenantId(), metadata, connectorSession));
-            if (stableUpdate.isEmpty()) {
+            if (stableUpdate.isEmpty() && !(fixedMutation && "DELETE".equals(dmlCtx.writeMode()))) {
                 mutation.ifPresent(compiled -> compiled.requireCurrentMergeTarget(tableHandle));
             }
-            tableControl.requireManagedForWrite(catalog, schema, table, dmlCtx.writeMode(),
-                    tableControl.enforcing()
-                            ? resolveTableIdentity(metadata, connectorSession, tableHandle)
-                            : java.util.Optional.empty());
+            if (approval == null) {
+                var control = deps.catalogRegistry().tableControl();
+                control.requireManagedForWrite(catalog, schema, table, dmlCtx.writeMode(), control.enforcing()
+                        ? resolveTableIdentity(metadata, connectorSession, tableHandle) : Optional.empty());
+            } else {
+                var actual = metadata.getTableIdentity(connectorSession, tableHandle).orElseThrow();
+                if (!approval.tableUuid().equals(actual.formatTableUuid())) {
+                    throw new SecurityException("Managed table identity changed before allocation");
+                }
+            }
             session.stageImportWrite().ifPresent(permit -> requireStageTarget(permit, dmlCtx, catalogHandle,
                     metadata, connectorSession, tableHandle));
             var admittedInput = originalInput.or(() -> metadata.sqlOriginalInputLimits(connectorSession, tableHandle)
@@ -358,7 +414,12 @@ final class QuerySchedulingEngine {
                         return input;
                     }));
             boolean sdkWrite = stableUpdate.isEmpty() && materialization.isEmpty() && admittedInput.isEmpty()
-                    && qualifiedOriginalWrite(session, dmlCtx, catalogHandle, metadata, connectorSession, tableHandle);
+                    && (approval == null
+                        ? qualifiedOriginalWrite(session, dmlCtx, catalogHandle, metadata,
+                                connectorSession, tableHandle)
+                        : approval instanceof ManagedInsertAuthority.OriginalSdk
+                            && (fixedMutation ? qualifiedMutation(dmlCtx, metadata, connectorSession, tableHandle)
+                                    : metadata.supportsOriginalSdkInsert(connectorSession, tableHandle)));
             if (dmlCtx.realtimeCreate().isPresent()
                     && (sdkWrite || materialization.isPresent() || admittedInput.isPresent())) {
                 throw new IllegalStateException("Original realtime CREATE requires its ordinary Native sink");
@@ -367,8 +428,9 @@ final class QuerySchedulingEngine {
                     sdkWrite, stableUpdate.isPresent());
             var deferredAuthority = resolveGeneratedWriteAuthority(
                     qualifiedName, metadata, tableHandle, connectorSession, dmlCtx.writeMode(), observation,
-                    session.internalMaterializationExecution(), queryId, admittedInput);
-            var reservation = writeCommitTracker.reserveWriteContext(queryId);
+                    session.internalMaterializationExecution(), queryId, admittedInput, approval);
+            var reservation = writeCommitTracker.reserveWriteContext(queryId, session.sqlSessionAdmission(),
+                    session.maintenanceStatementAuthority(), session.retainedFileAuthority(), approval);
             if (!reservation.owner()) {
                 if (materialization.isPresent()) {
                     throw new IllegalStateException(
@@ -392,7 +454,7 @@ final class QuerySchedulingEngine {
             }
             var admitted = allocateReservedWrite(reservation, new WriteAdmission(queryId, catalog, connectorSession,
                     metadata, tableHandle, dmlCtx, catalogHandle, deferredAuthority, allocationIntent,
-                    session.stageImportWrite(), materialization, admittedInput, sdkWrite, stableUpdate));
+                    session.stageImportWrite(), materialization, admittedInput, sdkWrite, stableUpdate, approval));
             LOG.info("event=write_context_auto_registered queryId={} table={} writeMode={}",
                     queryId, targetTable, dmlCtx.writeMode());
             return admitted;
@@ -445,7 +507,7 @@ final class QuerySchedulingEngine {
         control.requireManagedForWrite(target.catalog(), target.schema(), target.table(), write.writeMode(),
                 control.enforcing() ? resolveTableIdentity(metadata, connector, handle) : Optional.empty());
         var receipt = resolveGeneratedWriteAuthority(target, metadata, handle, connector, write.writeMode(),
-                observation, false, session.queryId(), Optional.empty());
+                observation, false, session.queryId(), Optional.empty(), null);
         if (!sm.tryTransition(QueryState.RUNNING)) {
             throw new IllegalStateException("Stable DELETE lost its admitted execution");
         }
@@ -488,6 +550,21 @@ final class QuerySchedulingEngine {
         };
     }
 
+    private static boolean qualifiedMutation(DmlWriteContext context, ConnectorMetadata metadata,
+            ConnectorSession session, ConnectorTableHandle table) {
+        return switch (context.writeMode()) {
+            case "DELETE" -> context.deleteMutationMode() == DeleteMutationMode.MATCHED_ROWS
+                    && table.plannedDeleteMode() == DeleteMutationMode.MATCHED_ROWS && metadata.supportsOriginalSdkDelete(session, table);
+            case "MERGE" -> context.mergeMutationMode() == MergeMutationMode.ORDERED_ACTIONS
+                    && table.mergeMutationMode() == MergeMutationMode.ORDERED_ACTIONS && metadata.supportsOriginalSdkMerge(session, table);
+            default -> false;
+        };
+    }
+
+    Optional<ManagedInsertAuthority> originalManagedWriter() {
+        return writeCommitTracker == null ? Optional.empty() : writeCommitTracker.managedInserts();
+    }
+
     private record WriteAdmission(String queryId, String catalogName, ConnectorSession session,
             ConnectorMetadata metadata, ConnectorTableHandle table, DmlWriteContext context,
             org.pangrova.metadata.api.catalog.CatalogHandle catalogHandle,
@@ -496,7 +573,7 @@ final class QuerySchedulingEngine {
             java.util.Optional<org.pangrova.query.api.session.StageImportWritePermit> stagePermit,
             Optional<MaterializationInsertAdmission.Prepared> materialization,
             Optional<OriginalInputInsertAdmission> originalInput, boolean sdkWrite,
-            Optional<StableRowUpdateAdmission> stableUpdate) {}
+            Optional<StableRowUpdateAdmission> stableUpdate, ManagedInsertAuthority.Approval approval) {}
 
     private Optional<MaterializationScanScope> allocateReservedWrite(
             NativeWriteCommitTracker.WriteReservation reservation, WriteAdmission admission) {
@@ -518,6 +595,23 @@ final class QuerySchedulingEngine {
             }
             StableRowUpdateAdmission.requireAllocation(admission.stableUpdate(), outputHandle);
             var allocated = outputHandle;
+            if (admission.approval() != null) {
+                var approval = admission.approval();
+                var current = approval.requireCurrent();
+                if (approval instanceof ManagedInsertAuthority.LanceApproval lance) {
+                    requireLanceAllocation(lance, current, allocated);
+                }
+                boolean original = approval instanceof ManagedInsertAuthority.OriginalSdk;
+                if (allocated.requiresOriginalSdkPublication() != original
+                        || allocated.nativeWriteAllocation().isPresent()
+                                != (approval instanceof ManagedInsertAuthority.LanceApproval)
+                        || allocated.nativePhysicalWriteAllocation().isPresent()
+                        || (!original && allocated.writeBaseSnapshotId().isEmpty())
+                        || allocated.writeBaseSnapshotId().orElse(-1) != approval.snapshotId()
+                        || !allocated.tableIdentity().orElseThrow().formatTableUuid().equals(approval.tableUuid())) {
+                    throw new SecurityException("Managed INSERT output moved off its original table snapshot");
+                }
+            }
             admission.context().realtimeCreate().ifPresent(exact -> {
                 exact.requireAllocation(admission.session(), allocated);
                 exact.requireLiveDeployment(
@@ -560,6 +654,64 @@ final class QuerySchedulingEngine {
         } catch (RuntimeException | Error failure) {
             reservation.fail(failure, outputHandle);
             throw failure;
+        }
+    }
+
+    static void requireLanceAllocation(ManagedInsertAuthority.LanceApproval approval,
+            ManagedInsertAuthority.Approval current, ConnectorOutputTableHandle allocated) {
+        var expected = approval.source();
+        var write = allocated.nativeWriteAllocation().orElseThrow();
+        var operation = expected.version() == 0 ? org.pangrova.connector.api.enums.NativeWriteOperation.CREATE
+                : org.pangrova.connector.api.enums.NativeWriteOperation.APPEND;
+        if (!(current instanceof ManagedInsertAuthority.LanceApproval refreshed)
+                || !approval.receipt().equals(current.receipt())
+                || !approval.tableUuid().equals(expected.tableId())
+                || approval.snapshotId() != expected.version()
+                || !expected.datasetUri().equals(write.datasetUri())
+                || write.readVersion() != expected.version()
+                || write.operation() != operation
+                || !java.util.Arrays.equals(write.schemaFenceSha256(), expected.schemaSha256())
+                || !sameLanceSource(expected, refreshed.source())
+                || (approval instanceof ManagedInsertAuthority.BlobGenesisApproval) != (current instanceof ManagedInsertAuthority.BlobGenesisApproval)
+                || (approval instanceof ManagedInsertAuthority.BlobAppendApproval) != (current instanceof ManagedInsertAuthority.BlobAppendApproval)
+                || !sameLanceSource(expected, (approval instanceof ManagedInsertAuthority.BlobGenesisApproval
+                        ? allocated.originalBlobGenesisSource() : approval instanceof ManagedInsertAuthority.BlobAppendApproval
+                          ? allocated.originalBlobAppendSource() : allocated.nativeDatasetFileSource()).orElseThrow())) {
+            throw new SecurityException("Managed Lance allocation differs from its authorized source");
+        }
+        if (approval instanceof ManagedInsertAuthority.StageApproval stage
+                && (!(current instanceof ManagedInsertAuthority.StageApproval selected)
+                        || !stage.permit().equals(selected.permit()))) {
+            throw new SecurityException("Stage permit changed during allocation");
+        }
+    }
+
+    private static boolean sameLanceSource(org.pangrova.connector.api.metadata.SourceTableState left,
+            org.pangrova.connector.api.metadata.SourceTableState right) {
+        return left.key().equals(right.key()) && left.tableId().equals(right.tableId())
+                && left.datasetUri().equals(right.datasetUri()) && left.generation() == right.generation()
+                && left.revision() == right.revision() && left.version() == right.version()
+                && left.rows() == right.rows() && java.util.Arrays.equals(left.schemaSha256(), right.schemaSha256())
+                && java.util.Arrays.equals(left.payload(), right.payload());
+    }
+
+    static void requireManagedStage(QuerySession session, ManagedInsertAuthority.Approval approval) {
+        var expected = session.stageImportWrite();
+        if (approval.retainedFileAuthority().orElse(null) != session.retainedFileAuthority().orElse(null)
+                || session.retainedFileAuthority().isPresent() && (expected.isPresent()
+                || !(approval instanceof ManagedInsertAuthority.BlobExtentApproval))) {
+            throw new SecurityException("FILE input must match the admitted Blob write");
+        }
+        if (approval instanceof ManagedInsertAuthority.StageApproval stage) {
+            var permit = expected.orElseThrow(() -> new SecurityException("Missing Stage import approval"));
+            if (session.sqlSessionAdmission().isPresent() || !permit.equals(stage.permit())
+                    || !session.queryId().equals(permit.childExecutionId())
+                    || !permit.physicalTableId().equals(stage.tableUuid())
+                    || permit.baseVersion() != stage.snapshotId()) {
+                throw new SecurityException("Stage write approval changed before allocation");
+            }
+        } else if (expected.isPresent()) {
+            throw new SecurityException("Stage import requires its original approval");
         }
     }
 
@@ -632,7 +784,8 @@ final class QuerySchedulingEngine {
             org.pangrova.connector.api.metadata.table.QualifiedTableName table,
             ConnectorMetadata metadata, ConnectorTableHandle handle,
             ConnectorSession session, String writeMode, WritePolicyObservation observation,
-            boolean internalMaterializationExecution, String queryId, Optional<OriginalInputInsertAdmission> input) {
+            boolean internalMaterializationExecution, String queryId, Optional<OriginalInputInsertAdmission> input,
+            ManagedInsertAuthority.Approval approval) {
         var file = input.flatMap(OriginalInputInsertAdmission::resolvedFile);
         var retainedMediaColumn = input.flatMap(OriginalInputInsertAdmission::resolvedMedia)
                 .map(media -> media.getSelection().getFieldName())
@@ -652,7 +805,7 @@ final class QuerySchedulingEngine {
                         internalMaterializationExecution,
                         observation.synchronousInsert().map(proof -> proof.forExecution(queryId)), retainedMediaColumn,
                         file.map(org.pangrova.protocol.catalog.OriginalRetainedFile::source)),
-                definitions, writeAuthorityResolver);
+                definitions, approval == null ? writeAuthorityResolver : request -> approval.receipt());
     }
 
     /**
@@ -745,12 +898,38 @@ final class QuerySchedulingEngine {
 
     org.pangrova.planner.analysis.FragmentedPlan ordinaryFragments(QuerySession session, PlannedQuery plan,
             org.pangrova.planner.analysis.SqlCompiler compiler, int workerCount) {
+        var fixed = fixedPaimonDelete(session,plan,compiler);
+        if (fixed.isPresent()) return fixed.orElseThrow();
         boolean usesDefaultDrivers = !session.sessionProperties().containsKey("velox.max_drivers");
         int limit = deps.dagEngine().prefersSingleReadRoot(session, plan) ? 1 : clusterParallelismLimit(workerCount);
         return compiler.fragmentQueryForCluster(plan, limit,
                 parallelism -> usesDefaultDrivers
                         ? deps.workerSelector().estimateMaximumTaskDrivers(workerCount, parallelism) : 0,
                 deps.dagEngine().supportsBroadcastExchange());
+    }
+
+    private Optional<org.pangrova.planner.analysis.FragmentedPlan> fixedPaimonDelete(QuerySession session,PlannedQuery plan, org.pangrova.planner.analysis.SqlCompiler compiler) {
+        if (writeCommitTracker==null || plan.dmlWriteTarget().isEmpty()) return Optional.empty();
+        var entry=writeCommitTracker.peekWriteState(session.queryId());
+        if (entry==null || !java.util.Set.of("DELETE","MERGE").contains(entry.allocationIntent().sqlWriteMode())
+                || !entry.outputHandle().requiresOriginalSdkPublication()) return Optional.empty();
+        var approval=writeCommitTracker.managedApproval(session.queryId(),entry);
+        if (!(approval instanceof org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.OriginalSdk sdk)
+                || sdk.paimonMutationActions().isEmpty()) return Optional.empty();
+        var actions=sdk.paimonMutationActions().orElseThrow();
+        if (!entry.allocationIntent().sqlWriteMode().equals(actions.statementMode())
+                || !sdk.receipt().equals(entry.authorizationReceipt()) || session.internalMaterializationExecution()
+                || session.stageImportWrite().isPresent()
+                || writeCommitTracker.requireAdmission(session.queryId(),entry)!=session.sqlSessionAdmission().orElseThrow()) {
+            throw new SecurityException("Fixed-PK writer lost its original SQL admission");
+        }
+        var original=sdk.requireCurrent();
+        var bytes=com.google.protobuf.ByteString.copyFrom(plan.observeWriteInput(compiler).serialized().planBytes());
+        var graph=actions.modeTag()==2
+                ? plan.fragmentCurrentPaimonMerge(original.receipt().declaration().table(),original.tableUuid(),original.snapshotId(),actions,bytes)
+                : plan.fragmentCurrentPaimonDelete(original.receipt().declaration().table(),original.tableUuid(),original.snapshotId());
+        sdk.bindPaimonDeletePlan(bytes);
+        return Optional.of(graph);
     }
 
     private static int clusterParallelismLimit(int workerCount) {
@@ -851,10 +1030,47 @@ final class QuerySchedulingEngine {
             WriteConfig write) {
         if (write == null || writeCommitTracker == null) return Optional.empty();
         var admitted = writeCommitTracker.peekWriteState(session.queryId());
-        if (admitted == null || !admitted.outputHandle().requiresOriginalSdkPublication()) return Optional.empty();
+        if (admitted == null) return Optional.empty();
+        if (!admitted.outputHandle().requiresOriginalSdkPublication()) {
+            if (writeCommitTracker.managedInserts().isEmpty() || session.sqlSessionAdmission().isEmpty())
+                return Optional.empty();
+            final org.pangrova.protocol.v2.WriteOutputBinding output;
+            try { output=org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(admitted.writeOutputBinding()); }
+            catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+                throw new IllegalArgumentException("Malformed original managed output",malformed);
+            }
+            if (!output.hasConnector() || !"iceberg".equals(output.getConnector().getCatalog().getConnectorProvider()))
+                return Optional.empty();
+            var original=writeCommitTracker.managedApproval(session.queryId(),admitted);
+            if (!original.ordinaryIcebergAppend()) return Optional.empty();
+            if (!original.receipt().equals(admitted.authorizationReceipt())
+                    || writeCommitTracker.requireStatementAuthority(session.queryId(),admitted)
+                        !=session.originalStatementAuthority().orElseThrow())
+                throw new SecurityException("Partitioned write lost its original statement");
+            var frozen=original.partitionedAppendPlan(state.journalGrant(),session.tenantId(),admitted.writeOutputBinding());
+            if (frozen.isPresent()) {
+                if(!state.hasJournalOwnership() || state.journalGrant()==null
+                        || !state.journalGrant().executionId().equals(session.queryId()))
+                    throw new SecurityException("Partitioned write has no live original owner");
+                frozen.orElseThrow().requireWrite(write);
+            }
+            return frozen;
+        }
         var owner = state.journalGrant();
         if (owner == null || !state.hasJournalOwnership() || !owner.executionId().equals(session.queryId())) {
             throw new IllegalStateException("Original SDK write requires its live durable query owner");
+        }
+        if (writeCommitTracker.managedInserts().isPresent()) {
+            var selected = writeCommitTracker.managedApproval(session.queryId(), admitted);
+            if (!(selected instanceof ManagedInsertAuthority.OriginalSdk original)
+                    || !selected.receipt().equals(admitted.authorizationReceipt())
+                    || writeCommitTracker.requireStatementAuthority(session.queryId(), admitted)
+                            != session.originalStatementAuthority().orElseThrow()) {
+                throw new SecurityException("Managed SDK write lost its original statement");
+            }
+            var plan = original.prepare(owner, session.tenantId(), admitted.writeOutputBinding());
+            plan.requireWrite(write);
+            return Optional.of(plan);
         }
         var catalog = deps.catalogRegistry().getCatalog(admitted.catalogName()).getDescriptor();
         var runtime = originalSdkWrites.filter(value -> value.qualifies(catalog, session.tenantId())).orElseThrow(
@@ -883,7 +1099,8 @@ final class QuerySchedulingEngine {
     }
 
     private String connectorWriteBinding(String queryId) {
-        if (writeCommitTracker == null || deps.catalogRegistry() == null) {
+        if (writeCommitTracker == null || deps.catalogRegistry() == null
+                && writeCommitTracker.managedInserts().isEmpty()) {
             throw new IllegalStateException(
                     "Distributed write binding requires commit tracker and catalog registry");
         }

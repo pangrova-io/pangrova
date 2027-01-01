@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.task;
 
+import org.pangrova.coordinator.testinfra.TestCatalogDeployments;
+
 // behaviour: write.commit-journal-idempotency
 
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
@@ -459,7 +461,7 @@ class WriteCommitJournalIdempotencyTest {
                 descriptor, new TestConnector(metadata));
         ConnectorHandleFactory factory = desc -> handle;
         return new CatalogRegistry(memoryTableStores(),
-                new TaskWriteCatalogDeployments(List.of(descriptor)), factory, null, null);
+                new TestCatalogDeployments(List.of(descriptor)), factory, null, null);
     }
 
     // --- Test doubles ---

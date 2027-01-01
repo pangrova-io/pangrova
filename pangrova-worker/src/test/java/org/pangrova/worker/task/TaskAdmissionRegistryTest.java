@@ -1,6 +1,5 @@
 package org.pangrova.worker.task;
 
-import org.pangrova.protocol.catalog.enums.LanceFinalizationRole;
 import org.pangrova.worker.exception.TaskAdmissionException;
 
 import org.junit.jupiter.api.Test;
@@ -458,7 +457,7 @@ class TaskAdmissionRegistryTest {
     @Test
     void expiredAbsentIdentityDoesNotReopenAfterClockRollbackOrConsumeCapacity() {
         var clock = new AdmissionClock(2000);
-        var registry = new TaskAdmissionRegistry(1, clock);
+        var registry = new TaskAdmissionRegistry(1, clock, () -> 0L);
         var expired = request("forgotten", 2000);
         var result = registry.seal(sealRequest(expired), true);
         assertThat(result.expiredAbsent()).isTrue();
@@ -571,15 +570,16 @@ class TaskAdmissionRegistryTest {
         assertThat(registry.inFlightTaskCount()).isZero();
 
         long horizon = org.pangrova.protocol.constants.TerminalReportDeliveryPolicy.ACK_RETENTION.toNanos();
+        long freshDeadline = 3000 + TimeUnit.NANOSECONDS.toMillis(horizon);
         ticker.addAndGet(horizon - 1);
         clock.time.set(1000); // A wall-clock rollback cannot readmit the expired attempt.
         assertThatThrownBy(() -> registry.reserve(task, "again")).isInstanceOf(TaskAdmissionException.class)
                 .hasMessageContaining("deadline has expired");
-        assertThatThrownBy(() -> registry.reserve(request("fresh", 3000), "new"))
+        assertThatThrownBy(() -> registry.reserve(request("fresh", freshDeadline), "new"))
                 .isInstanceOf(TaskAdmissionException.class).hasMessageContaining("identity limit reached");
         registry.retainDrainReceipt("local", receipt, 2000); // Replay does not extend retention.
         ticker.incrementAndGet();
-        assertThat(registry.reserve(request("fresh", 3000), "new").first()).isTrue();
+        assertThat(registry.reserve(request("fresh", freshDeadline), "new").first()).isTrue();
         assertThat(registry.seal(seal, true).expiredAbsent()).isTrue();
     }
 
@@ -619,6 +619,160 @@ class TaskAdmissionRegistryTest {
                         .setErrorClass(org.pangrova.protocol.v2.ErrorClass.ERROR_CLASS_DEADLINE)
                         .setCode("TASK_DEADLINE_EXCEEDED").setMessage("Task deadline exceeded")
                         .setFailedComponent("native")).build();
+    }
+
+    @Test
+    void originalHandoffIsExactNotReusableAdmissionAndExpiresOrRetires() {
+        var clock = new AdmissionClock(1000);
+        var registry = new TaskAdmissionRegistry(4, clock);
+        var worker = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                "00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002");
+        var attempt = TaskAttemptId.newBuilder().setTaskId("existing").setQueryOrJobId("query")
+                .setPlanEpoch(1).setFencingToken(1).setControlEpoch(1).setWorkerExecutionIdentity(worker.toProto())
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId("owner")
+                        .setOwnerIncarnation("process").setFencingToken(7)).build();
+        var request = request("existing", 2000).toBuilder().setAttempt(attempt).build();
+        var original = sealRequest(request).toBuilder().setProtocol(CanonicalProtocolIdentity.current()).build();
+        assertThatThrownBy(() -> registry.originalHandoff(original)).isInstanceOf(TaskAdmissionException.class);
+        var reservation = registry.reserve(request, "physical-worker-task");
+        assertThatThrownBy(() -> registry.originalHandoff(original)).isInstanceOf(TaskAdmissionException.class);
+        reservation.handOff();
+        var active = registry.originalHandoff(original);
+        registry.closeAdmissions();
+        assertThat(active.requireCurrent()).isEqualTo(original);
+        assertThatThrownBy(() -> registry.reserve(request, "new-owner")).isInstanceOf(TaskAdmissionException.class);
+        var other = original.toBuilder().setAttempt(attempt.toBuilder().setPlanEpoch(2)).build();
+        assertThatThrownBy(() -> registry.originalHandoff(other)).isInstanceOf(TaskAdmissionException.class);
+        var shortened = original.toBuilder().setDeadlineEpochMs(1999).build();
+        assertThatThrownBy(() -> registry.originalHandoff(shortened)).isInstanceOf(TaskAdmissionException.class);
+        registry.seal(original, true);
+        assertThatThrownBy(active::requireCurrent).isInstanceOf(TaskAdmissionException.class);
+
+        var expiring = new TaskAdmissionRegistry(4, clock);
+        expiring.reserve(request, "physical-worker-task").handOff();
+        var live = expiring.originalHandoff(original);
+        clock.time.set(2000);
+        assertThatThrownBy(live::requireCurrent).isInstanceOf(TaskAdmissionException.class);
+        var restarted = new TaskAdmissionRegistry(4, new AdmissionClock(1000));
+        assertThatThrownBy(() -> restarted.originalHandoff(original)).isInstanceOf(TaskAdmissionException.class);
+    }
+
+    @Test
+    void backwardsWallClockCannotReopenOriginalReplyOrRefreshADuplicateAdmission() {
+        var wall = new AdmissionClock(1000);
+        var ticks = new java.util.concurrent.atomic.AtomicLong(25);
+        var registry = new TaskAdmissionRegistry(2, wall, ticks::get);
+        var request = request("original-monotonic-reply", 2000);
+        var first = registry.reserve(request, "physical-worker");
+        first.installOriginalReply(null);
+        first.admitted();
+        wall.time.set(500);
+        ticks.addAndGet(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(999));
+        assertThat(first.originalReply("physical-worker")).isNull();
+        assertThat(registry.reserve(request, "unused").first()).isFalse();
+        ticks.addAndGet(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(1));
+        assertThatThrownBy(() -> first.originalReply("physical-worker")).isInstanceOf(TaskAdmissionException.class);
+        assertThatThrownBy(() -> registry.reserve(request, "cannot-refresh")).isInstanceOf(TaskAdmissionException.class);
+    }
+
+    @Test
+    void aWallRollbackCannotStartOrPublishWorkAfterTheOriginalBudget() {
+        var wall = new AdmissionClock(1000);
+        var ticks = new java.util.concurrent.atomic.AtomicLong(50);
+        var registry = new TaskAdmissionRegistry(1, wall, ticks::get);
+        var builder = org.pangrova.testing.testkit.CanonicalTaskRequestTestFixture.builder(
+                "source-execution-budget", "query", 0, 0, org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ,
+                new byte[] {1});
+        var request = builder.setDeadlineEpochMs(2000).setAttempt(builder.getAttempt().toBuilder()
+                .setWorkerExecutionIdentity(exactDeadlineTask().getAttempt().getWorkerExecutionIdentity())).build();
+        var pending = registry.reserve(request, "physical-worker");
+        var duplicate = registry.reserve(request, "unused");
+        var exact = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(request);
+        var published = new java.util.concurrent.atomic.AtomicBoolean();
+        wall.time.set(500);
+        ticks.addAndGet(java.util.concurrent.TimeUnit.SECONDS.toNanos(1));
+        assertThatThrownBy(pending::checkCanPublish).isInstanceOf(TaskAdmissionException.class);
+        assertThatThrownBy(() -> pending.publish(() -> published.set(true))).isInstanceOf(TaskAdmissionException.class);
+        assertThat(published).isFalse();
+        assertThatThrownBy(pending::handOff).isInstanceOf(TaskAdmissionException.class);
+        assertThatThrownBy(pending::completeTaskSetup).isInstanceOf(TaskAdmissionException.class);
+        assertThatThrownBy(duplicate::awaitAdmission).isInstanceOf(TaskAdmissionException.class);
+        assertThatThrownBy(() -> registry.requireActiveRetainedFileCopy(exact))
+                .isInstanceOf(TaskAdmissionException.class);
+        // Cleanup without a physical owner remains legal after the grant expires.
+        pending.rejectedBeforeOwnership(new IllegalStateException("never started"));
+        assertThat(registry.inFlightTaskCount()).isZero();
+        assertThatThrownBy(() -> registry.reserve(request, "cannot-restart")).isInstanceOf(TaskAdmissionException.class);
+        assertThat(registry.reserve(request("next", 3000), "next-worker").first()).isTrue();
+    }
+
+    @Test
+    void preOwnerRetryUsesTheRemainingTimeNotTheOriginalDuration() {
+        var wall = new AdmissionClock(1000);
+        var ticks = new java.util.concurrent.atomic.AtomicLong(50);
+        var registry = new TaskAdmissionRegistry(1, wall, ticks::get);
+        var request = request("not-physically-started", 2000);
+        var first = registry.reserve(request, "first");
+        ticks.addAndGet(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(800));
+        wall.time.set(500);
+        first.rejectedBeforeOwnership(new IllegalStateException("no native owner"));
+        var retry = registry.reserve(request, "retry");
+        assertThat(retry.first()).isTrue();
+        ticks.addAndGet(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(199));
+        retry.checkCanPublish();
+        ticks.addAndGet(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(1));
+        assertThatThrownBy(retry::handOff).isInstanceOf(TaskAdmissionException.class);
+    }
+
+    @Test
+    void shortenedOrExpiredGrantCannotReturnAfterEitherClockMovesBackwards() {
+        var wall = new AdmissionClock(1000);
+        var ticks = new java.util.concurrent.atomic.AtomicLong(100);
+        var registry = new TaskAdmissionRegistry(3, wall, ticks::get);
+        var request = request("shortening", 2000);
+        var first = registry.reserve(request, "worker");
+        wall.time.set(1999);
+        first.checkCanPublish();
+        wall.time.set(1100);
+        ticks.addAndGet(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(1));
+        assertThatThrownBy(first::handOff).isInstanceOf(TaskAdmissionException.class);
+        assertThatThrownBy(first::checkCanPublish).isInstanceOf(TaskAdmissionException.class);
+
+        var second = registry.reserve(request("second", 3000), "worker2");
+        wall.time.set(3000);
+        assertThatThrownBy(second::checkCanPublish).isInstanceOf(TaskAdmissionException.class);
+        wall.time.set(1200);
+        assertThatThrownBy(second::handOff).isInstanceOf(TaskAdmissionException.class);
+        var third = registry.reserve(request("third", 4000), "worker3");
+        ticks.decrementAndGet();
+        assertThatThrownBy(third::checkCanPublish).isInstanceOf(TaskAdmissionException.class);
+        ticks.incrementAndGet();
+        assertThatThrownBy(third::handOff).isInstanceOf(TaskAdmissionException.class);
+        third.rejectedBeforeOwnership(new IllegalStateException("original work never started"));
+        assertThatThrownBy(() -> registry.reserve(request("third", 4000), "late-retry"))
+                .isInstanceOf(TaskAdmissionException.class);
+        assertThatThrownBy(() -> registry.reserve(request("fourth", 5000), "different"))
+                .isInstanceOf(TaskAdmissionException.class);
+    }
+
+    @Test
+    void releasedReservationCallbacksCannotPublishIntoALaterRetry() {
+        var wall = new AdmissionClock(1000);
+        var registry = new TaskAdmissionRegistry(1, wall, () -> 20L);
+        var request = request("same-original", 2000);
+        var old = registry.reserve(request, "old");
+        old.rejectedBeforeOwnership(new IllegalStateException("admission refunded"));
+        var live = registry.reserve(request, "new");
+        var publications = new java.util.concurrent.atomic.AtomicInteger();
+        assertThatThrownBy(old::checkCanPublish).isInstanceOf(TaskAdmissionException.class);
+        assertThatThrownBy(() -> old.publish(publications::incrementAndGet)).isInstanceOf(TaskAdmissionException.class);
+        assertThatThrownBy(old::handOff).isInstanceOf(TaskAdmissionException.class);
+        assertThatThrownBy(old::completeTaskSetup).isInstanceOf(TaskAdmissionException.class);
+        assertThat(publications.get()).isZero();
+        live.publish(publications::incrementAndGet);
+        live.admitted();
+        assertThat(live.awaitAdmission()).isEqualTo("new");
+        assertThat(publications.get()).isEqualTo(1);
     }
 
     private static org.pangrova.protocol.v2.TaskAdmissionSealRequest sealRequest(TaskRequest request) {
@@ -661,6 +815,7 @@ class TaskAdmissionRegistryTest {
         @Override public Instant instant() { return Instant.ofEpochMilli(millis()); }
         @Override public long millis() { return time.get(); }
     }
+
     @Test
     void membershipFenceClosesReservationAndPendingPublicationWithoutClaimingDrain() {
         var registry = new TaskAdmissionRegistry(4, NOW);

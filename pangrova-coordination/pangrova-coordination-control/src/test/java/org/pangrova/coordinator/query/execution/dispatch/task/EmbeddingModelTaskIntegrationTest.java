@@ -15,6 +15,7 @@ package org.pangrova.coordinator.query.execution.dispatch.task;
 
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
+import org.apache.arrow.vector.IntVector;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.ai.control.embedding.ConcurrentMapEmbeddingModelRegistry;
@@ -45,6 +46,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.pangrova.coordinator.result.CoordinatorResultTestAccess.withControlResult;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class EmbeddingModelTaskIntegrationTest {
@@ -52,6 +54,20 @@ class EmbeddingModelTaskIntegrationTest {
     private static final String ADMIN_ROLE = "embedding_admin";
     private static final UserIdentity ADMIN = new UserIdentity(
             "admin", Set.of(ADMIN_ROLE), Map.of(), Instant.now());
+
+    @Test
+    void showModelIntegerColumnsRemainTypedWithoutAnyVisibleRows() {
+        var registry = registry();
+        var show = new ShowEmbeddingModelsTask(registry);
+        var context = context(ADMIN);
+        var statement = new ShowEmbeddingModelsStatement();
+        withControlResult(show.execute(statement, context), root -> {
+            assertThat(root.getRowCount()).isZero();
+            assertThat(root.getVector("dimension")).isInstanceOf(IntVector.class);
+            assertThat(root.getVector("max_batch_size")).isInstanceOf(IntVector.class);
+            assertThat(root.getVector("version")).isInstanceOf(IntVector.class);
+        });
+    }
 
     @Test
     void parserToCreateTaskPersistsExactDeploymentFence() {
@@ -72,6 +88,13 @@ class EmbeddingModelTaskIntegrationTest {
 
         EmbeddingModelDescriptor stored = registry.find("catalog_embed", ADMIN)
                 .orElseThrow();
+        withControlResult(new ShowEmbeddingModelsTask(registry)
+                .execute(new ShowEmbeddingModelsStatement(), context(ADMIN)), root -> {
+                    assertThat(root.getRowCount()).isOne();
+                    assertThat(root.getVector("dimension").getObject(0)).isEqualTo(768);
+                    assertThat(root.getVector("max_batch_size").getObject(0)).isEqualTo(32);
+                    assertThat(root.getVector("version").getObject(0)).isEqualTo(stored.version());
+                });
         assertThat(stored.maxRequestsPerSecond()).isEqualTo(75);
         assertThat(stored.deploymentVersion()).isEqualTo("model-v7");
         assertThat(stored.deploymentSignatureSha256()).isEqualTo("04" + "00".repeat(31));

@@ -12,6 +12,9 @@ import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
+import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
+import org.pangrova.query.api.enums.QueryState;
+import org.pangrova.query.api.lifecycle.AcceptedQueryControl;
 import org.pangrova.security.api.identity.UserIdentity;
 
 import java.time.Instant;
@@ -79,11 +82,26 @@ class StageImportBaseVersionTest {
             if (!"recoverPredecessors".equals(method.getName())) throw new AssertionError(method.getName());
             return null;
         });
-        var child = port(StageImportJobService.ChildWriter.class, (proxy, method, args) -> switch (method.getName()) {
-            case "advance" -> Optional.empty();
-            case "terminalFailure" -> false;
-            default -> throw new AssertionError(method.getName());
+        var observed = new java.util.concurrent.atomic.AtomicInteger();
+        var queries = port(AcceptedQueryControl.class, (proxy, method, args) -> {
+            throw new AssertionError("An accepted child must never be resubmitted");
         });
+        var writes = port(WriteCommitJournal.class, (proxy, method, args) -> {
+            if (!"getReceipt".equals(method.getName())) throw new AssertionError(method.getName());
+            assertThat(args[0]).isEqualTo(StageImportRows.childExecutionId(manifest.importId()));
+            return Optional.empty();
+        });
+        var child = new StageImportChildWriter(queries, (tenant, childId, request) -> {
+            assertThat(tenant).isEqualTo(manifest.tenantId());
+            assertThat(childId).isEqualTo(StageImportRows.childExecutionId(manifest.importId()));
+            assertThat(request.principal()).isEqualTo(manifest.principal());
+            assertThat(request.idempotencyKeyDigest())
+                    .isEqualTo(StageImportRows.idempotencyKeyDigest(manifest.importId()));
+            var plan = StageImportRows.plan(manifest, List.of(verified), Set.of(source.sha256()), target.target());
+            assertThat(request.requestFingerprint()).isEqualTo(StageImportRows.requestFingerprint(manifest, plan));
+            observed.incrementAndGet();
+            return Optional.of(QueryState.QUEUED);
+        }, writes, () -> { throw new AssertionError("No new execution"); });
         try (var service = new StageImportJobService(new StageImportJobService.Dependencies(
                 jobs, imports, ownership, authority, (s, path, actor) -> { throw new AssertionError(); },
                 preparation, child), 1, StagePublicationMode.GOVERNED_CONTENT, null)) {
@@ -92,6 +110,7 @@ class StageImportBaseVersionTest {
             assertThat(service.pollOnce()).isEqualTo(1);
             assertThat(binding.get().baseVersion()).isEqualTo(7);
             assertThat(baseCalls).hasValue(1);
+            assertThat(observed).hasValue(4);
             failedJob.set(new StageImportJobStore.Job(submission, List.of(source), Optional.of(manifest),
                     false, true, Optional.of(StageImportTerminal.ABORTED), new StageImportJobStore.ChildFailure("DML-0002")));
             var failed = service.describe(submission.importId(), "tenant", user);

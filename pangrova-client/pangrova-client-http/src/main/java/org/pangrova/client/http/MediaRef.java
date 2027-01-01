@@ -57,7 +57,7 @@ public final class MediaRef {
         if (offset < 0 || offset > size || length < 0 || length > WINDOW_BYTES || length > size - offset) {
             throw new IllegalArgumentException("Invalid Blob range");
         }
-        if (length == 0) return new byte[0];
+        // An explicit empty range is still a versioned read; unlike a channel at EOF, it must join the original query.
         var page = cell.fetch(offset, length).orElseThrow(() -> invalid("Missing Blob value"));
         return page.checkedBytes(size, manifest);
     }
@@ -78,6 +78,7 @@ public final class MediaRef {
                 if (!result.next()) throw invalid("Missing Blob window");
                 var page = result.row();
                 if (result.next()) throw invalid("Multiple Blob windows");
+                result.awaitDrained();
                 return page;
             }
         }

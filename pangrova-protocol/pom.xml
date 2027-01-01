@@ -16,6 +16,8 @@
 
     <properties>
         <module.name>org.pangrova.protocol</module.name>
+        <!-- Generated protocol classes need more than the SpotBugs fork's 512 MiB default. -->
+        <spotbugs.maxHeap>2048</spotbugs.maxHeap>
     </properties>
 
     <dependencies>
@@ -132,10 +134,12 @@
                 <executions>
                     <execution>
                         <id>canonical-native-capture</id>
-                        <phase>test-compile</phase>
+                        <phase>process-resources</phase>
                         <goals><goal>test-jar</goal></goals>
                         <configuration>
                             <classifier>native-capture</classifier>
+                            <!-- The checked-in capture is independent of test compilation and is needed by testing-kit. -->
+                            <testClassesDirectory>${project.basedir}/src/test/resources</testClassesDirectory>
                             <!-- Only the recorded exporter artifact leaves this module; no test class is shared. -->
                             <includes>
                                 <include>function-contracts/actual-native-catalogue.bin</include>

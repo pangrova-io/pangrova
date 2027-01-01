@@ -1,6 +1,7 @@
 #include "indexing/index/IndexHintFilter.h"
 
 #include <array>
+#include <optional>
 #include <string_view>
 
 #include <openssl/evp.h>
@@ -11,8 +12,9 @@
 #include "indexing/index/MembershipIndexReader.h"
 #include "indexing/index/SpatialIndexPayload.h"
 #include "engine/observability/PangrovaLog.h"
+#include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/ScopedSourceReaderFactory.h"
-#include "engine/resource/ScopedVersionReadLease.h"
+#include "engine/resource/storage/lease/ScopedVersionReadLease.h"
 #include "engine/split/ExactSourceIdentity.h"
 #include "pangrova/protocol/v2/connector.pb.h"
 #include "engine/split/LocalFileUri.h"
@@ -51,7 +53,7 @@ uint32_t crc32(const unsigned char* bytes, size_t length) {
 }
 
 std::string readOriginalIndex(const proto::IndexEvalHintDetail& hint, size_t ordinal,
-    const ScalarIndexReadContext& context) {
+    const ScalarIndexReadContext& context, std::optional<resource::ScopedScalarIndexReaders>& readers) {
   using namespace pangrova::resource;
   const auto* source = context.source;
   const auto& budget = context.budget;
@@ -76,7 +78,8 @@ std::string readOriginalIndex(const proto::IndexEvalHintDetail& hint, size_t ord
   auto lease = std::make_shared<StorageReadLease>(budget, *until, 1, kExactReadRangeBytes);
   auto reader = ScopedVersionReadLease::openRetained(hint.original_revision(), lease,
       source->deadline_epoch_ms, *until, [&](const auto&) {
-        return openScopedScalarIndexReader(*source, static_cast<int>(ordinal), budget->tenantId());
+        if (!readers) readers.emplace(*source, budget->tenantId());
+        return readers->open(static_cast<int>(ordinal));
       });
   std::string bytes(length, '\0');
   forEachBoundedReadRange(0, length, [&](uint64_t offset, uint64_t size) {
@@ -101,14 +104,14 @@ std::string readLocalIndex(const std::string& uri, uint64_t length) {
 }
 
 std::string readIndexArtifact(const proto::IndexEvalHintDetail& hint, size_t ordinal,
-    const ScalarIndexReadContext& context) {
+    const ScalarIndexReadContext& context, std::optional<resource::ScopedScalarIndexReaders>& readers) {
   const auto length = hint.index_size_bytes();
   if (length < kIndexHeaderBytes + kIndexTrailerBytes || length > kMaxIndexBytes ||
       hint.index_sha256().size() != SHA256_DIGEST_LENGTH) {
     return {};
   }
   auto bytes = context.source || hint.has_original_revision() || !hint.index_root_uri().empty()
-      ? readOriginalIndex(hint, ordinal, context)
+      ? readOriginalIndex(hint, ordinal, context, readers)
       : readLocalIndex(hint.index_file_path(), length);
   std::array<unsigned char, SHA256_DIGEST_LENGTH> sha256;
   unsigned int digestSize = 0;
@@ -233,6 +236,7 @@ bool IndexHintFilter::shouldKeepTypedSplit(
     *evaluated = false;
   }
   if (!hints) return true;
+  std::optional<resource::ScopedScalarIndexReaders> readers;
   for (size_t ordinal = 0; ordinal < hints->size(); ++ordinal) {
     const auto& hint = hints->at(ordinal);
     if (hint.data_file_path() != data_file_path ||
@@ -247,8 +251,11 @@ bool IndexHintFilter::shouldKeepTypedSplit(
       continue;
     }
     try {
-      const auto bytes = readIndexArtifact(hint, ordinal, context);
-      if (bytes.empty()) continue;
+      const auto bytes = readIndexArtifact(hint, ordinal, context, readers);
+      if (bytes.empty()) {
+        readers.reset();
+        continue;
+      }
       if (context.source) {
         const auto& budget = context.budget;
         if (budget->stopped()) throw resource::ScopedRangeReadError(resource::RangeStatus::REVOKED);
@@ -292,10 +299,12 @@ bool IndexHintFilter::shouldKeepTypedSplit(
         }
       }
     } catch (const resource::ScopedRangeReadError& failure) {
+      readers.reset();
       if (failure.status() == resource::RangeStatus::REVOKED ||
           failure.status() == resource::RangeStatus::DEADLINE) throw;
       PANGROVA_LOG_WARN << "event=native_index_artifact_read_failed status=" << static_cast<int>(failure.status());
     } catch (const std::exception&) {
+      readers.reset();
       PANGROVA_LOG_WARN << "event=native_index_artifact_read_failed";
       // Index I/O is advisory. Any inaccessible artifact retains the split.
     }

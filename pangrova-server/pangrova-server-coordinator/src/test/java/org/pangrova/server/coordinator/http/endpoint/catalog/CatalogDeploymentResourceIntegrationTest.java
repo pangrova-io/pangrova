@@ -14,14 +14,13 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.transport.http.EmbeddedHttpServerFactory;
 import org.pangrova.server.coordinator.http.endpoint.AuthenticationFilter;
 import org.pangrova.server.coordinator.http.endpoint.CoordinatorExceptionMapper;
-import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
+import org.pangrova.metadata.testinfra.CatalogRevisions;
 import org.pangrova.coordinator.testinfra.SignedOidcIssuer;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.metadata.catalog.CatalogMetadata;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.security.authentication.AuthenticationManager;
 import org.pangrova.security.api.authentication.AuthenticationRequest;
 import org.pangrova.security.auth.oauth2.OAuth2Authenticator;
@@ -40,7 +39,7 @@ import java.util.Set;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Real Worker HTTP client, Coordinator security filter/resource and PostgreSQL revision authority. */
+/** Real Worker HTTP client, Coordinator security filter/resource and retained catalog revision authority. */
 class CatalogDeploymentResourceIntegrationTest extends ContainerTestBase {
     private static final String INTERNAL_SECRET = "catalog-deployment-test-secret";
     private static final List<String> REJECTED_ROUTE_ROOTS = List.of(
@@ -133,14 +132,14 @@ class CatalogDeploymentResourceIntegrationTest extends ContainerTestBase {
         private SignedOidcIssuer issuer;
         private OAuth2Authenticator authenticator;
         private AuthenticationManager authentication;
-        private PostgresCatalogDeploymentRepository store;
+        private CatalogRevisions store;
         private CatalogDeploymentClient client;
         private Server server;
         private final HttpClient http = HttpClient.newHttpClient();
 
         private CatalogHttpFixture() throws Exception {
             try {
-                store = new PostgresCatalogDeploymentRepository(SharedPostgresContainer.migratedDataSource("catalog_http"));
+                store = new CatalogRevisions();
                 issuer = new SignedOidcIssuer();
                 authenticator = new OAuth2Authenticator();
                 authenticator.init(Map.of("issuerUri", issuer.uri(), "audience", "catalog-tests"));

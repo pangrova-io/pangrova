@@ -55,6 +55,20 @@ class IcebergIssuedWriteTest {
         original.requireAllocation(allocation);
         assertThat(original.encode()).containsExactly(receipt.encode());
 
+        var plan = new CatalogWriteObjectReservation.Plan(allocation.executionId(), "f".repeat(64),
+                allocation.deployment(), allocation.tenant(), allocation.schema(), allocation.table(),
+                UUID.fromString("00000000-0000-0000-0000-000000000005"), allocation.tableUuid(),
+                allocation.baseSnapshot(), allocation.provider(), scope);
+        var elected = IcebergAppendWinner.receipts(plan, allocation.outputHandleSha256(), java.util.List.of(original.encode()));
+        var admitted = object.toMembershipReceipt(scope);
+        IcebergAppendWinner.requireOriginals(elected, java.util.Map.of(admitted.uri(), admitted));
+        var sibling = new CatalogObjectMembership.Receipt(admitted.namespaceId(), admitted.uri(), "sibling",
+                admitted.bytes(), admitted.sha256());
+        assertThatThrownBy(() -> IcebergAppendWinner.requireOriginals(elected, java.util.Map.of(sibling.uri(), sibling)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> IcebergAppendWinner.receipts(plan, allocation.outputHandleSha256(),
+                java.util.List.of(original.encode(), IcebergEmptyAppendReceipt.issued(allocation).encode())))
+                .isInstanceOf(IllegalArgumentException.class);
         byte[] expectedAppend = expectedReceipt(seal, append);
         assertThat(original.encode()).containsExactly(expectedAppend);
         assertThat(Sha256Digests.sha256Hex(original.encode())).isEqualTo(Sha256Digests.sha256Hex(expectedAppend));

@@ -34,22 +34,33 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @E2ETest
 class IndependentLocalProcessesE2ETest extends ContainerTestBase {
     private static IndependentLocalProcesses processes;
+    private static IndependentStageStorage storage;
+    private static java.nio.file.Path qualityGate;
     private static String orders;
     private static String customers;
     private static String regions;
 
     @BeforeAll
     static void start() throws Exception {
+        storage = new IndependentStageStorage();
         processes = new IndependentLocalProcesses();
         try {
+            processes.configureStageStorage(storage);
+            processes.enableOrdinaryWriteReceipts();
+            processes.enableSecondTenant();
+            qualityGate = processes.enableCoordinatorQualification(QualityChildFixtureMain.class,
+                    QualityChildFixtureMain.DIRECTORY_PROPERTY, "quality-child-gate", QualityChildHold.class,
+                    ProcessMutationFaults.class);
             processes.startCoordinatorAndFirstWorker();
             String suffix = UUID.randomUUID().toString().replace("-", "");
             orders = "spec_catalog.default.local_orders_" + suffix;
             customers = "spec_catalog.default.local_customers_" + suffix;
             regions = "spec_catalog.default.local_regions_" + suffix;
-            processes.createSourceCatalog();
+            ManagedDatasetCatalogFixture.declare(processes, storage, "spec_catalog", storage.sourceBucket(), "warehouse");
+            processes.enrollManagedDatasetSource(storage, "spec_catalog");
             seedTables();
             processes.startSecondWorker();
+            processes.enrollOrdinaryWorkers();
         } catch (Exception | Error failure) {
             failure.addSuppressed(new IllegalStateException(
                     "Local process diagnostics retained at " + processes.retainDiagnostics()));
@@ -59,7 +70,11 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
 
     @AfterAll
     static void stop() throws Exception {
-        if (processes != null) processes.close();
+        try {
+            if (processes != null) processes.close();
+        } finally {
+            if (storage != null) storage.close();
+        }
     }
 
     @Test
@@ -80,35 +95,29 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
                 assertThat(rule.next()).isFalse();
             }
 
-            // Persist a sibling rule on the same stable table. Its subject has no membership
-            // in this deployment, so dispatching it would reject an otherwise valid write.
-            var storage = new org.pangrova.persistence.governance.postgresql.JdbcQualityRuleStore(
-                    processes.metadataDataSource());
-            var local = storage.getRule(localId).orElseThrow();
-            assertThat(local.executionIdentity().tenantId()).isEqualTo(ProcessSecurityAuthority.TENANT);
-            long foreignId = java.util.concurrent.ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE);
-            var now = java.time.Instant.now();
-            storage.createRule(new org.pangrova.governance.api.quality.DataQualityRule(foreignId,
-                    "foreign_only", local.catalogName(), local.schemaName(), local.tableName(), "id > 100",
-                    local.severity(), "private", true, null, now, now,
-                    new org.pangrova.governance.api.quality.QualityExecutionIdentity(
-                            local.executionIdentity().principal(), "unrelated-tenant"), tableId));
-            assertThat(storage.getRules(tableId)).extracting(org.pangrova.governance.api.quality.DataQualityRule::ruleId)
-                    .containsExactlyInAnyOrder(localId, foreignId);
-            var write = processes.command("INSERT INTO " + tableName + " VALUES (2)", ResultProtocol.GRPC_TLS);
-            try (var connection = processes.metadataDataSource().getConnection();
-                    var query = connection.prepareStatement(
-                            "SELECT rule_id, passed FROM quality_check_results WHERE table_id=?")) {
-                query.setObject(1, tableId);
-                try (var results = query.executeQuery()) {
-                    assertThat(results.next()).isTrue();
-                    assertThat(results.getLong("rule_id")).isEqualTo(localId);
-                    assertThat(results.getBoolean("passed")).isTrue();
-                    assertThat(results.next()).isFalse();
+            long foreignId;
+            try (var connection = processes.openSecondTenantJdbc(); var sql = connection.createStatement()) {
+                try (var hidden = sql.executeQuery("SHOW DATA QUALITY RULES ON " + tableName)) {
+                    assertThat(hidden.next()).isFalse();
+                }
+                try (var rule = sql.executeQuery("CREATE DATA QUALITY RULE foreign_only ON " + tableName
+                        + " CHECK (id > 100) SEVERITY ERROR")) {
+                    assertThat(rule.next()).isTrue();
+                    foreignId = rule.getLong("rule_id");
+                    assertThat(foreignId).isNotEqualTo(localId);
+                    assertThat(rule.getString("table_id")).isEqualTo(tableId.toString());
+                    assertThat(rule.next()).isFalse();
                 }
             }
-            try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl())) {
-                var table = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
+            var write = processes.command("INSERT INTO " + tableName + " VALUES (2)", ResultProtocol.GRPC_TLS);
+            var result = ProcessQualityMeasurements.read(processes, write.queryId(), tableName, tableId, localId);
+            assertThat(result.ruleId()).isEqualTo(localId);
+            assertThat(result.passed()).isTrue();
+            assertThat(result.totalRows()).isEqualTo(2);
+            assertThat(result.failedRows()).isZero();
+            ProcessQualityMeasurements.assertHidden(processes, write.queryId(), tableName, tableId, foreignId);
+            try (var original = ProcessManagedIcebergOracle.open(processes, tableName)) {
+                var table = original.table();
                 var snapshot = table.currentSnapshot();
                 try (var rows = org.apache.iceberg.data.IcebergGenerics.read(table)
                         .useSnapshot(snapshot.snapshotId()).build()) {
@@ -161,8 +170,8 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
                 assertThat(currentTable).isNotEqualTo(previousTable);
                 assertThat(currentRule).isNotEqualTo(previousRule);
             }
-            try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl())) {
-                var source = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
+            try (var original = ProcessManagedIcebergOracle.open(processes, table)) {
+                var source = original.table();
                 var snapshot = source.currentSnapshot();
                 List<Long> ids = new ArrayList<>();
                 try (var rows = org.apache.iceberg.data.IcebergGenerics.read(source)
@@ -192,35 +201,33 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
         String table = "spec_catalog.default." + name;
         processes.command("CREATE TABLE " + table + " (id BIGINT)", ResultProtocol.GRPC_TLS);
         processes.command("INSERT INTO " + table + " VALUES (7),(-1)", ResultProtocol.GRPC_TLS);
-        try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl());
+        try (var counted = ProcessManagedIcebergOracle.open(processes, table);
                 var connection = processes.openJdbc(); var sql = connection.createStatement()) {
-            var source = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
-            var before = source.currentSnapshot();
+            var before = counted.table().currentSnapshot();
             try (var rule = sql.executeQuery("CREATE DATA QUALITY RULE positive ON " + table
                     + " CHECK (id > 0) SEVERITY WARNING")) {
                 assertThat(rule.next()).isTrue();
             }
             String read = interleaveQualityRead(table);
-            source.refresh();
-            var after = source.currentSnapshot();
-            assertThat(after.snapshotId()).isNotEqualTo(before.snapshotId());
-            for (var version : List.of(before, after)) {
-                try (var rows = org.apache.iceberg.data.IcebergGenerics.read(source)
-                        .useSnapshot(version.snapshotId()).build()) {
-                    var ids = new ArrayList<Long>();
-                    for (var row : rows) ids.add(row.get(0, Long.class));
-                    if (version.snapshotId() == before.snapshotId()) {
-                        assertThat(ids).containsExactlyInAnyOrder(7L, -1L);
-                    } else {
-                        assertThat(ids).containsExactlyInAnyOrder(7L, -1L, -2L);
+            // Reopen the second Meta cut; the earlier independent oracle retains only its
+            // own immutable exact-version receipts rather than refreshing a mutable catalog.
+            try (var published = ProcessManagedIcebergOracle.open(processes, table)) {
+                assertThat(published.snapshot()).isNotEqualTo(before.snapshotId());
+                for (var original : List.of(counted, published)) {
+                    var source = original.table();
+                    long version = original.snapshot();
+                    try (var rows = org.apache.iceberg.data.IcebergGenerics.read(source).useSnapshot(version).build()) {
+                        var ids = new ArrayList<Long>();
+                        for (var row : rows) ids.add(row.get(0, Long.class));
+                        if (version == before.snapshotId()) {
+                            assertThat(ids).containsExactlyInAnyOrder(7L, -1L);
+                        } else {
+                            assertThat(ids).containsExactlyInAnyOrder(7L, -1L, -2L);
+                        }
                     }
-                }
-                try (var input = source.io().newInputFile(version.manifestListLocation()).newStream()) {
                     org.slf4j.LoggerFactory.getLogger(IndependentLocalProcessesE2ETest.class).info(
                             "event=quality_snapshot_verified queryId={} snapshot={} manifestSha256={} counted={}",
-                            read, version.snapshotId(),
-                            org.pangrova.common.crypto.Sha256Digests.sha256Hex(input.readAllBytes()),
-                            version.snapshotId() == before.snapshotId());
+                            read, version, original.manifestSha256(), version == before.snapshotId());
                 }
             }
         } catch (Exception | Error failure) {
@@ -230,46 +237,34 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
     }
 
     private static String interleaveQualityRead(String table) throws Exception {
-        // Pause only the second child grant, after the count has drained but before samples are planned.
-        try (var connection = processes.metadataDataSource().getConnection();
-                var gate = connection.createStatement()) {
-            gate.execute("""
-                    CREATE SEQUENCE quality_read_ordinal;
-                    CREATE FUNCTION pause_quality_samples() RETURNS trigger LANGUAGE plpgsql AS $$
-                    BEGIN
-                        IF nextval('quality_read_ordinal') = 2 THEN
-                            PERFORM pg_advisory_xact_lock(hashtext(current_schema()), 735);
-                        END IF;
-                        RETURN NEW;
-                    END;
-                    $$;
-                    CREATE TRIGGER pause_quality_samples AFTER INSERT ON execution_anchor
-                    FOR EACH ROW WHEN (NEW.quality_parent_id IS NOT NULL) EXECUTE FUNCTION pause_quality_samples();
-                    SELECT pg_advisory_lock(hashtext(current_schema()), 735)
-                    """);
-            var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        // Hold only the second child of the same actual admitted quality parent; never block an external DB.
+        String token = UUID.randomUUID().toString();
+        var armed = qualityGate.resolve("quality-arm");
+        java.nio.file.Files.writeString(armed, token, java.nio.file.StandardOpenOption.CREATE_NEW);
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            var check = executor.submit(() -> runPinnedQualityRead(table));
+            java.nio.file.Path second = qualityGate.resolve("second-" + token);
             try {
-                var check = executor.submit(() -> runPinnedQualityRead(table));
-                try {
-                    Awaitility.await().atMost(Duration.ofSeconds(20)).until(() -> {
-                        if (check.isDone()) {
-                            throw new AssertionError("Quality read finished before the sample barrier: " + check.get());
-                        }
-                        try (var blocked = gate.executeQuery("SELECT EXISTS (SELECT FROM pg_stat_activity "
-                                + "WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))")) {
-                            return blocked.next() && blocked.getBoolean(1);
-                        }
-                    });
-                    processes.command("INSERT INTO " + table + " VALUES (-2)", ResultProtocol.GRPC_TLS);
-                } finally {
-                    gate.execute("SELECT pg_advisory_unlock(hashtext(current_schema()), 735)");
-                }
-                return check.get(30, java.util.concurrent.TimeUnit.SECONDS);
+                Awaitility.await().atMost(Duration.ofSeconds(20)).until(() -> {
+                    if (check.isDone()) {
+                        throw new AssertionError("Quality read finished before the original sample grant: " + check.get());
+                    }
+                    return java.nio.file.Files.isRegularFile(second);
+                });
+                processes.command("INSERT INTO " + table + " VALUES (-2)", ResultProtocol.GRPC_TLS);
             } finally {
-                executor.shutdownNow();
-                gate.execute("DROP TRIGGER pause_quality_samples ON execution_anchor; "
-                        + "DROP FUNCTION pause_quality_samples(); DROP SEQUENCE quality_read_ordinal");
+                java.nio.file.Files.deleteIfExists(armed);
             }
+            String query = check.get(30, java.util.concurrent.TimeUnit.SECONDS);
+            var original = java.nio.file.Files.readAllLines(second);
+            assertThat(original).hasSize(3);
+            assertThat(original.get(0)).isEqualTo(query);
+            assertThat(original.get(1)).isNotEqualTo(original.get(2));
+            return query;
+        } finally {
+            java.nio.file.Files.deleteIfExists(armed);
+            executor.shutdownNow();
         }
     }
 
@@ -298,8 +293,8 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
             String snapshotDigest;
             long total = 0;
             long failed = 0;
-            try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl())) {
-                var table = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
+            try (var original = ProcessManagedIcebergOracle.open(processes, tableName)) {
+                var table = original.table();
                 var snapshot = table.currentSnapshot();
                 snapshotId = snapshot.snapshotId();
                 try (var input = table.io().newInputFile(snapshot.manifestListLocation()).newStream()) {
@@ -342,16 +337,9 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
                 resumedQuery = verifyQualityClient(sql, tableName, ruleId, tableId, total, failed);
             }
             assertThat(resumedQuery).isNotEqualTo(firstQuery);
-            try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl())) {
-                var snapshot = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name))
-                        .currentSnapshot();
-                assertThat(snapshot.snapshotId()).isEqualTo(snapshotId);
-                try (var input = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name))
-                        .io().newInputFile(snapshot.manifestListLocation()).newStream()) {
-                    assertThat(java.util.HexFormat.of().formatHex(
-                            java.security.MessageDigest.getInstance("SHA-256").digest(input.readAllBytes())))
-                            .isEqualTo(snapshotDigest);
-                }
+            try (var original = ProcessManagedIcebergOracle.open(processes, tableName)) {
+                assertThat(original.snapshot()).isEqualTo(snapshotId);
+                assertThat(original.manifestSha256()).isEqualTo(snapshotDigest);
             }
             org.slf4j.LoggerFactory.getLogger(IndependentLocalProcessesE2ETest.class).info(
                     "event=quality_client_verified queryId={} resumedQueryId={} ruleId={} tableId={} "

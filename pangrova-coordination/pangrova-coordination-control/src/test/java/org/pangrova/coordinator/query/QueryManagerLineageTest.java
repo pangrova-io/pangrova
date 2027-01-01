@@ -2,18 +2,26 @@ package org.pangrova.coordinator.query;
 
 // behaviour: lineage.query-event-cardinality
 
+import org.pangrova.query.api.journal.QueryAcceptance;
+import org.pangrova.query.api.journal.QueryAcceptanceRequest;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.governance.api.lineage.SourceSnapshot;
+import org.pangrova.query.api.journal.JournalEventContext;
+import org.pangrova.query.api.journal.QueryStateEvent;
+import org.pangrova.persistence.query.api.lineage.QueryLineageOutbox;
+import org.pangrova.query.api.lineage.QueryLineageFact;
+import org.pangrova.query.lifecycle.QueryTerminalCleanup;
+import org.pangrova.query.api.lineage.QueryLineageMetadata;
+import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ManualQualityRead;
 import org.pangrova.query.runtime.QueryManager;
+import java.time.Instant;
 import org.pangrova.query.runtime.QueryManagerContext;
 
 import org.pangrova.governance.api.enums.LineageEventType;
 import org.pangrova.coordinator.testinfra.QueryManagerTestContexts;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
-import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
-import org.pangrova.persistence.query.api.state.StateJournalConfig;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
-import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal;
@@ -63,6 +71,114 @@ class QueryManagerLineageTest {
     }
 
     @Test
+    void durableDeliveryFailureKeepsTheOriginalTerminalUnderTheCleanupOwner() {
+        var attempts = new java.util.ArrayList<QueryLineageFact>();
+        var outbox = new QueryLineageOutbox() {
+            private boolean interrupted = true;
+            @Override public void append(QueryLineageFact fact) {
+                attempts.add(fact);
+                if (fact.phase() == LineageEventType.COMPLETE && interrupted) {
+                    interrupted = false;
+                    throw new IllegalStateException("append unconfirmed");
+                }
+            }
+            @Override public java.util.Optional<Delivery> claim(String ns, java.time.Duration lease) {
+                return java.util.Optional.empty();
+            }
+            @Override public void acknowledge(Delivery delivery) { throw new AssertionError(); }
+            @Override public void release(Delivery delivery) { throw new AssertionError(); }
+            @Override public long pendingCount() { return 0; }
+        };
+        emitter = new LineageEventEmitter(new CapturingLineageBackend(new CopyOnWriteArrayList<>()), outbox, "ns");
+        var dispatcher = new QueryAuditDispatcher(null, emitter, buildOrchestrator(), null);
+        var state = new QueryStateMachine(false, "analyst");
+        var now = Instant.now();
+        state.bindJournalGrant(new ExecutionAnchor("read", "coord", "inc", 7, now, now.plusSeconds(30)));
+        var start = dispatcher.prepareSubmittedLineage("read", "SELECT 1", null, state);
+        var request = new QueryAcceptanceRequest("analyst", "a".repeat(64), "b".repeat(64));
+        var accepted = QueryAcceptance.pending(request, "read", QueryAcceptance.DEFAULT_RETENTION_MS);
+        var event = new QueryStateEvent(JournalEventContext.create(now.toEpochMilli(), "coord"),
+                "read", "SELECT 1", null, "QUEUED", start, accepted);
+        var observations = new java.util.ArrayList<QueryStateEvent>();
+        state.bindJournalPublisher(event, ignored -> true, observations::add, ignored -> { });
+        state.toFinisher().run();
+        var context = new QueryTerminalCleanup.Context("read", state, "done");
+        var lifecycle = new QueryJournalLifecycle(new InMemoryQueryStateJournal(), dispatcher);
+        assertThatThrownBy(() -> lifecycle.terminal(context)).hasMessage("append unconfirmed");
+        lifecycle.terminal(context);
+        var terminal = state.terminalLineage().orElseThrow();
+        dispatcher.emitAuditCompleted("read", state);
+        assertThat(observations).hasSize(2);
+        assertThat(observations.get(0)).isSameAs(observations.get(1));
+        assertThat(observations.get(0).lineage()).isSameAs(terminal);
+        assertThat(attempts).containsExactly(start, terminal, terminal);
+    }
+
+    @Test
+    void privateJournalRetainsObservedDataSetsWithoutAnExternalLineageEmitter() {
+        var dispatcher = new QueryAuditDispatcher(null, null, buildOrchestrator(), null);
+        var state = new QueryStateMachine(false, "analyst");
+        var now = Instant.now();
+        state.bindJournalGrant(new ExecutionAnchor("read", "coord", "inc", 7, now, now.plusSeconds(30)));
+        var request = new QueryAcceptanceRequest("analyst", "a".repeat(64), "b".repeat(64));
+        var accepted = QueryAcceptance.pending(request, "read", QueryAcceptance.DEFAULT_RETENTION_MS);
+        var event = new QueryStateEvent(JournalEventContext.create(now.toEpochMilli(), "coord"),
+                "read", "SELECT id FROM lake.sales.orders", null, "QUEUED", null, accepted);
+        state.bindJournalPublisher(event, ignored -> true, ignored -> {
+            throw new AssertionError("Collecting facts must not trigger a publication");
+        }, ignored -> { throw new AssertionError("No exit"); });
+        var dataset = new QueryLineageMetadata.Dataset("warehouse", "lake.sales.orders", List.of(),
+                new SourceSnapshot("iceberg", "71"));
+        state.bindLineageMetadata(new QueryLineageMetadata(List.of(dataset), List.of()));
+        state.toFinisher().run();
+        assertThat(dispatcher.terminalFact("another", state, QueryState.FINISHED)).isNull();
+        assertThat(dispatcher.terminalFact("read", state, QueryState.FAILED)).isNull();
+        var frozen = dispatcher.terminalFact("read", state, QueryState.FINISHED);
+        assertThat(frozen.lineage().inputs()).containsExactly(dataset);
+        assertThat(frozen.phase()).isEqualTo(LineageEventType.COMPLETE);
+        assertThat(state.lineageStart()).isNull();
+        assertThat(dispatcher.terminalFact("read", state, QueryState.FINISHED)).isSameAs(frozen);
+        dispatcher.emitAuditCompleted("read", state);
+    }
+
+    @Test
+    void completedManualChildRetainsItsOwnSnapshotWithoutPublishingLineage() {
+        var dispatcher = new QueryAuditDispatcher(null, null, buildOrchestrator(), null);
+        var now = Instant.now();
+        var parent = new ExecutionAnchor("run", "coord", "inc", 7, now, now.plusSeconds(60));
+        var grant = new ExecutionAnchor("count", "coord", "inc", 8, now, now.plusSeconds(30));
+        var state = new QueryStateMachine(true, "analyst");
+        state.bindJournalGrant(grant);
+        state.journalEvent(QueryState.QUEUED, () -> new QueryStateEvent(
+                JournalEventContext.create(now.toEpochMilli(), "coord"), "count", "SELECT COUNT(*) FROM lake.sales.orders",
+                null, QueryState.QUEUED.name()));
+        state.retainJournalOwnership();
+        state.resolveOwnership(true);
+        state.bindManualQualityRead(new ManualQualityRead() {
+            @Override public ExecutionAnchor parent() { return parent; }
+            @Override public void requireOriginal(String queryId, String sql, QuerySession session) {
+                throw new AssertionError("Freezing a completed read cannot submit it again");
+            }
+        });
+        var snapshot = new SourceSnapshot("iceberg", "71");
+        var input = new QueryLineageMetadata.Dataset("warehouse", "lake.sales.orders", List.of(), snapshot);
+        state.bindLineageMetadata(new QueryLineageMetadata(List.of(input), List.of()));
+        assertThat(dispatcher.terminalFact("count", state, QueryState.FINISHED)).isNull();
+        assertThat(state.terminalLineage()).isEmpty();
+        state.toFinisher().run();
+        assertThat(dispatcher.terminalFact("run", state, QueryState.FINISHED)).isNull();
+        assertThat(dispatcher.terminalFact("count", state, QueryState.CANCELLED)).isNull();
+        assertThat(state.terminalLineage()).isEmpty();
+        assertThat(dispatcher.terminalFact("count", state, QueryState.FINISHED)).isNull();
+        var fact = state.terminalLineage().orElseThrow();
+        assertThat(fact.queryId()).isEqualTo("count");
+        assertThat(fact.phase()).isEqualTo(LineageEventType.COMPLETE);
+        assertThat(fact.lineage().inputs()).containsExactly(input);
+        assertThat(dispatcher.terminalFact("count", state, QueryState.FINISHED)).isNull();
+        assertThat(state.terminalLineage()).containsSame(fact);
+    }
+
+    @Test
     void noWorkerDoesNotEmitSuccessfulLineage() throws Exception {
         var capturedEvents = new CopyOnWriteArrayList<LineageEvent>();
         var backend = new CapturingLineageBackend(capturedEvents);
@@ -99,15 +215,14 @@ class QueryManagerLineageTest {
 
     @Test
     @org.junit.jupiter.api.Tag("integration")
-    void internalExecutionFailureBeforeDispatchPersistsLineageAndDrains() throws java.sql.SQLException {
+    void internalExecutionFailureBeforeDispatchPersistsLineageAndDrains() throws java.io.IOException {
         var capturedEvents = new CopyOnWriteArrayList<LineageEvent>();
         emitter = new LineageEventEmitter(new CapturingLineageBackend(capturedEvents));
         var session = session("mat-refresh-missing-catalog");
-        var db = SharedPostgresContainer.migratedDataSource("lineage_internal");
-        try (var owner = new HighAvailabilityCoordinationService(
-                new InMemoryDistributedLease(), new JdbcExecutionAnchorStore(db));
-                var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 10, 16, 24, 1024))) {
-            var manager = buildQueryManagerWithLineage(emitter, journal);
+        try (var store = new QueryTerminalJournalFixture();
+                var owner = new HighAvailabilityCoordinationService(
+                        new InMemoryDistributedLease(), store.anchors())) {
+            var manager = buildQueryManagerWithLineage(emitter, store.journal());
             owner.start("lineage-local");
             manager.setLocalCoordinatorId("lineage-local");
             orchestrator.setOwnershipTracking(owner, "lineage-local");

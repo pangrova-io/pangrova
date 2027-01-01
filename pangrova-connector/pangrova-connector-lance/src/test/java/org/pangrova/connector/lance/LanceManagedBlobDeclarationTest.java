@@ -96,6 +96,38 @@ class LanceManagedBlobDeclarationTest {
     }
 
     @Test
+    void qualityReadsUseTheOriginalScalarIdsAndNeverExposeTheBlobField() {
+        var base = unpublishedMedia();
+        var id = java.util.UUID.randomUUID().toString();
+        var schema = new byte[32];
+        schema[0] = 4;
+        var table = new LanceTableHandle(base.catalog(), base.tenantId(), base.table(), id,
+                "s3://warehouse/" + id + ".lance", base.columns(), base.properties(), schema, 0, 1, 0);
+        var initial = LanceCatalogStore.state(table);
+        var fingerprint = "a".repeat(64);
+        var snapshot = new org.pangrova.connector.api.metadata.AcceptedSourceSnapshot(
+                new SourceCatalogDeployment("lance", "incarnation", 3), "tenant", id, 1, table.datasetUri(), 2,
+                "_pangrova/prepared/" + fingerprint + ".manifest", schema, schema, 42,
+                "V2", fingerprint, 3, "b".repeat(64));
+        var fields = Map.of("id", 6, "payload", 12);
+        var format = new LanceManagedDeclarationFormat();
+        var blob = java.util.OptionalInt.of(12);
+        var selected = format.qualitySelection("lance", initial, snapshot, 5, fields, blob);
+        assertThat(selected.declaration().requireExactDeclaration().columns()).containsExactly("id");
+        assertThat(selected.schemaIdentity().orElseThrow().fields().get(0).fieldId().orElseThrow()).isEqualTo(6);
+        assertThat(selected.physicalOwner()).contains(LanceGeneratedSourceEvidence.physicalOwner(snapshot));
+        assertThat(selected.snapshotId().orElseThrow()).isEqualTo(2);
+        assertThatThrownBy(() -> format.qualitySelection("lance", initial, snapshot, 5, fields,
+                java.util.OptionalInt.of(6))).isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> format.qualitySelection("lance", initial, snapshot, 5, fields,
+                java.util.OptionalInt.empty())).isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> format.qualitySelection("lance", initial, snapshot, 5,
+                Map.of("id", 12, "payload", 12), blob)).isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> format.qualitySelection("lance", initial, snapshot, 5,
+                Map.of("id", 6), blob)).isInstanceOf(SecurityException.class);
+    }
+
+    @Test
     void ordinaryAlterCannotReplaceTheManagedBlobSchemaBeforeFirstWrite() {
         var table = unpublishedMedia();
         var metadata = new LanceMetadata("lance", "s3://warehouse", () -> {

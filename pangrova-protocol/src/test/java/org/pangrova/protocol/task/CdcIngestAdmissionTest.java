@@ -1,6 +1,10 @@
 package org.pangrova.protocol.task;
 
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.catalog.CanonicalTaskRequests;
+import org.pangrova.protocol.catalog.IcebergCdcAdmission;
+import org.pangrova.protocol.http.TaskSubmission;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 
 import org.pangrova.protocol.CanonicalTaskRequestTestFixture;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
@@ -16,6 +20,13 @@ import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -69,6 +80,56 @@ class CdcIngestAdmissionTest {
         binding.addAllowedOperationsValue(99);
         assertThatThrownBy(() -> CanonicalTaskRequests.validateForAdmission(request.setCdcIngest(binding).build()))
                 .hasMessageContaining("explicit, unique authorized operations");
+    }
+
+    @Test
+    void icebergAppendBindsOnePhysicalRangeUnderItsOwnApproval() throws Exception {
+        var id = UUID.fromString("00000000-0000-0000-0000-000000000004");
+        var request = valid();
+        var input = request.getCdcIngestBuilder().setSourceOwnershipEpoch("2").setTargetTableUuid(id.toString());
+        var connector = input.getWriteBuilder().getConnectorBuilder();
+        connector.getCatalogBuilder().setConnectorProvider("iceberg").setCatalogName("lake")
+                .setCatalogIncarnationId("incarnation").setCatalogRevision(4);
+        var payload = ByteString.copyFromUtf8("append");
+        connector.getOutputHandleBuilder().setPayload(payload).setPayloadChecksum(ProtocolChecksums.sha256(payload));
+        request.getAttemptBuilder().getWorkerExecutionIdentityBuilder()
+                .setAdmissionDomainId("00000000-0000-0000-0000-000000000001")
+                .setIncarnationId("00000000-0000-0000-0000-000000000002");
+        var task = request.build();
+        var buffer = new ByteArrayOutputStream();
+        var out = new DataOutputStream(buffer);
+        IcebergCdcAdmission.prefix(task).writeTo(out);
+        out.writeLong(5);
+        out.writeLong(4);
+        out.writeLong(id.getMostSignificantBits());
+        out.writeLong(id.getLeastSignificantBits());
+        out.writeLong(1);
+        var digest = ProtocolChecksums.sha256(payload).getDigest();
+        digest.writeTo(out);
+        digest.writeTo(out);
+        for (String value : List.of("lake", "incarnation", "sales", "orders", "tenant", "test-user")) {
+            byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+            out.writeInt(bytes.length);
+            out.write(bytes);
+        }
+        digest.writeTo(out);
+        out.writeByte(1);
+        var approval = ByteString.copyFrom(buffer.toByteArray());
+        var encoded = SubmitTaskRequest.from(task).encode(approval);
+        assertThat(TaskSubmission.parseFrom(encoded).getIcebergCdcApproval()).isEqualTo(approval);
+        var submission = SubmitTaskRequest.decode(encoded);
+        assertThat(IcebergCdcAdmission.require(submission.taskRequest(), submission.taskApproval()))
+                .isEqualTo(CanonicalTaskAdmissionSeals.create(task));
+        assertThatThrownBy(() -> SubmitTaskRequest.decode(TaskSubmission.newBuilder().setTask(task)
+                .setIcebergWriteApproval(approval).build().toByteArray())).isInstanceOf(IllegalArgumentException.class);
+        var range = input.getRanges(0);
+        for (var changed : List.of(input.clone().setSourceIncarnation("moved"),
+                input.clone().setRanges(0, range.toBuilder().setEndOffset(21)),
+                input.clone().addRanges(range.toBuilder().setPartition(1)),
+                input.clone().addAllowedOperations(CdcWriteOperation.CDC_WRITE_OPERATION_UPDATE))) {
+            assertThatThrownBy(() -> IcebergCdcAdmission.require(task.toBuilder().setCdcIngest(changed).build(),
+                    approval)).isInstanceOf(IllegalArgumentException.class);
+        }
     }
 
     private static TaskRequest.Builder valid() {

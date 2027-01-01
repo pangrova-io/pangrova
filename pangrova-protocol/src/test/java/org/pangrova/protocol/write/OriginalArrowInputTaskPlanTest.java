@@ -5,6 +5,7 @@ import org.pangrova.protocol.catalog.NativeWriteBinder;
 
 import org.pangrova.protocol.catalog.OriginalArrowInputAllocationCodec;
 import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan;
+import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan.Partition;
 
 import com.google.protobuf.ByteString;
 import org.apache.arrow.vector.types.pojo.ArrowType;
@@ -47,6 +48,23 @@ class OriginalArrowInputTaskPlanTest {
 
     private record Fixture(TaskAttemptId attempt,
             OriginalArrowInputAllocation input, ArtifactStorageAuthority authority, TaskRequest initial) {}
+
+    @Test
+    void plannerPartitionsUseOnlyStageAndPartitionInStrictLexicographicOrder() {
+        var attempt = TaskAttemptId.newBuilder().setTaskId("first").setStageId(0)
+                .setPartitionId(Integer.MAX_VALUE).build();
+        var last = Partition.from(attempt);
+        var retry = Partition.from(attempt.toBuilder().setTaskId("replacement").build());
+        var next = new Partition(1, 0);
+        assertThat(last).isEqualTo(retry).isLessThan(next);
+        Partition.requireRoster(List.of(new Partition(0, 0), last, next));
+        assertThatThrownBy(() -> Partition.requireRoster(List.of(last, retry)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> Partition.requireRoster(List.of(next, last)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> Partition.from(attempt.toBuilder().setPartitionId(-1).build()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
 
     @Test
     void exactProducerSlotsAndRetainedWinnerUseTheSameAllocation() {

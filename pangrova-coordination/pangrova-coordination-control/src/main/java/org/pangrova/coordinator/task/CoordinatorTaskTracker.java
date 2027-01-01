@@ -621,12 +621,7 @@ public class CoordinatorTaskTracker implements CompactionTaskDispatch, Compactio
 
     static TaskIssuance.DrainIdentity canonicalDrainIdentity(org.pangrova.protocol.v2.TaskRequest request,
             org.pangrova.protocol.v2.TaskAdmissionSealRequest seal) {
-        var shuffle = request.getExecutionOptions().getShuffle();
-        boolean remote = shuffle.hasExecutionBinding()
-                || shuffle.getPersistenceMode()
-                    == org.pangrova.protocol.v2.ShufflePersistenceMode.SHUFFLE_PERSISTENCE_MODE_MEMORY_AND_REMOTE
-                || request.getExchangeInputsList().stream()
-                        .anyMatch(org.pangrova.protocol.v2.ExchangeInputBinding::hasExternal);
+        boolean remote = org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(request);
         return new TaskIssuance.DrainIdentity(
                 org.pangrova.common.crypto.Sha256Digests.sha256Hex(seal.getAttempt().toByteArray()), remote);
     }
@@ -766,6 +761,19 @@ public class CoordinatorTaskTracker implements CompactionTaskDispatch, Compactio
         return taskIdentityStore.originalDispatchAcknowledged(taskId);
     }
 
+    /** Resolves an unacknowledged original through the installed durable owner. */
+    @Override
+    public java.util.Optional<Boolean> resolveOriginalDispatch(SubmitTaskRequest request) {
+        return taskIdentityStore.resolveOriginalDispatch(request);
+    }
+
+    /** Installs the sole durable resolver for original dispatch acknowledgement. */
+    @Override
+    public void installOriginalDispatchResolver(
+            java.util.function.Function<SubmitTaskRequest, java.util.Optional<Boolean>> resolver) {
+        taskIdentityStore.onOriginalDispatchResolver(resolver);
+    }
+
     /** Reopens the exact retained task and enters transport without double placement grants. */
     public boolean beginOriginalDispatch(SubmitTaskRequest request, WorkerInfo worker) {
         String taskId = request.taskRequest().getAttempt().getTaskId();
@@ -881,6 +889,11 @@ public class CoordinatorTaskTracker implements CompactionTaskDispatch, Compactio
         return taskIdentityStore.request(taskId);
     }
 
+    /** Exact retained issued requests for one original query scope; no second task index. */
+    public List<SubmitTaskRequest> getQueryTaskRequests(String queryId) {
+        return taskIdentityStore.queryRequests(queryId);
+    }
+
     /** Returns the original issued scheduled fact, preserving event identity and producer time on retry. */
     public org.pangrova.query.api.journal.TaskStateEvent scheduledJournalEvent(String taskId) {
         return taskIdentityStore.scheduledEvent(taskId);
@@ -930,6 +943,29 @@ public class CoordinatorTaskTracker implements CompactionTaskDispatch, Compactio
      * Registers an observer of exact retained drain evidence. Observers must tolerate exact-fact replay:
      * rejection by any observer retries the whole fanout, including observers that already succeeded.
      */
+    private volatile java.util.function.BiConsumer<SubmitTaskRequest,org.pangrova.protocol.rest.task.TaskStatusReport> paimonDeleteWinner;
+
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void bindOriginalPaimonDeleteWinner(
+            java.util.function.BiConsumer<SubmitTaskRequest,org.pangrova.protocol.rest.task.TaskStatusReport> original) {
+        if (paimonDeleteWinner!=null) throw new IllegalStateException("Original Paimon winner is already bound");
+        paimonDeleteWinner=java.util.Objects.requireNonNull(original);
+    }
+
+    /** After original writer election and receipt validation, before a synchronous DAG callback may publish REDO. */
+    @org.pangrova.common.api.annotation.Internal
+    public void completeOriginalPaimonDelete(SubmitTaskRequest expected,org.pangrova.protocol.rest.task.TaskStatusReport report) {
+        if (expected==null || !org.pangrova.protocol.catalog.PaimonMutationTaskContract.candidate(expected.taskRequest())) return;
+        var finish=paimonDeleteWinner;
+        if (finish!=null) finish.accept(expected,report);
+    }
+
+    @org.pangrova.common.api.annotation.Internal
+    public org.pangrova.protocol.rest.task.TaskStatusReport requireOriginalPaimonDeleteResult(
+            SubmitTaskRequest request,org.pangrova.protocol.rest.task.TaskStatusReport report) {
+        return taskIdentityStore.originalPaimonDelete(request,report);
+    }
+
     public void addExecutionDrainListener(java.util.function.Consumer<org.pangrova.protocol.v2.TaskReport> listener) {
         executionDrainListeners.add(java.util.Objects.requireNonNull(listener));
     }

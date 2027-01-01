@@ -26,7 +26,6 @@ coordinator:
   # ---- High Availability ----
   ha:
     enabled: false
-    # jdbc-url: "jdbc:postgresql://localhost:5432/pangrova_ha"
     # DDL leader routing: when true, DDL is restricted to the leader node (HTTP 307 redirect).
     # Default false — DDL can execute on any coordinator; consistency is guaranteed by
     # connector concurrency control + cross-node invalidation propagation.
@@ -71,10 +70,6 @@ coordinator:
 
 
 metadata:
-  enabled: true
-  # jdbc-url: "jdbc:postgresql://localhost:5432/pangrova_metadata"
-  jdbc-username: "${PANGROVA_DB_USERNAME:-}"
-  jdbc-password: "${PANGROVA_DB_PASSWORD:-}"
   cache:
     l1-max-size: 10000
     l1-ttl: "60s"

@@ -39,8 +39,8 @@
 <text x="84" y="548" font-size="19" font-weight="700" fill="#0D9488">DURABLE RECORDS</text>
 <rect x="90" y="570" width="320" height="120" rx="13" fill="#FFFFFF" stroke="#E2E8F0" filter="url(#shadow)"/>
 <rect x="90" y="570" width="5" height="120" rx="2.5" fill="#0D9488"/>
-<text x="110" y="598" font-size="16.5" font-weight="700" fill="#111827">PostgreSQL</text>
-<text x="110" y="622" font-size="13.5" fill="#64748B">Tag and policy bindings</text>
+<text x="110" y="598" font-size="16.5" font-weight="700" fill="#111827">MetaServer</text>
+<text x="110" y="622" font-size="13.5" fill="#64748B">Tag and quality rule bindings</text>
 <text x="110" y="643" font-size="13.5" fill="#64748B">Audit and mutation receipts</text>
 <rect x="440" y="570" width="320" height="120" rx="13" fill="#FFFFFF" stroke="#E2E8F0" filter="url(#shadow)"/>
 <rect x="440" y="570" width="5" height="120" rx="2.5" fill="#0D9488"/>

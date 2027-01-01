@@ -10,12 +10,112 @@ import org.pangrova.coordination.api.lease.LeaseEntry;
 import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class MaintenanceLeadershipBootstrapTest {
+
+    @Test
+    void electedHostDiscoversSchedulesWithoutJdbcOrCatalogReconciliation() throws Exception {
+        var lease = new InMemoryDistributedLease();
+        var owner = MaintenanceLeaderElection.afterRegistration(lease, () -> "registered-owner");
+        var standby = MaintenanceLeaderElection.afterRegistration(lease, () -> "registered-standby");
+        var observations = new LinkedBlockingQueue<Long>();
+        try (var primary = new ModuleIntegrationBootstrap();
+             var secondary = new ModuleIntegrationBootstrap();
+             var first = new MaintenanceLeadershipBootstrap(owner, primary);
+             var second = new MaintenanceLeadershipBootstrap(standby, secondary)) {
+            primary.catalogMaintenance().setQualityDiscovery(() ->
+                    observations.add(owner.verifiedHeldEpoch().orElseThrow()));
+            secondary.catalogMaintenance().setQualityDiscovery(() ->
+                    observations.add(standby.verifiedHeldEpoch().orElseThrow()));
+            assertThat(observations).isEmpty();
+            first.poll();
+            second.poll();
+            long epoch = owner.verifiedHeldEpoch().orElseThrow();
+            assertThat(standby.verifiedHeldEpoch()).isEmpty();
+            assertThat(observations.poll(5, TimeUnit.SECONDS)).isEqualTo(epoch);
+            assertThat(primary.getLineageEmitter()).isNull();
+            assertThat(secondary.getLineageEmitter()).isNull();
+
+            first.close();
+            second.poll();
+            long next = standby.verifiedHeldEpoch().orElseThrow();
+            assertThat(next).isGreaterThan(epoch);
+            assertThat(observations.poll(5, TimeUnit.SECONDS)).isEqualTo(next);
+            assertThat(observations).isEmpty();
+        }
+    }
+
+    @Test
+    void electionPinsExactlyOneRegisteredProcessAfterAdmission() {
+        var observations = new AtomicInteger();
+        var lease = new InMemoryDistributedLease();
+        var election = MaintenanceLeaderElection.afterRegistration(lease, () -> {
+            int n = observations.incrementAndGet();
+            if (n == 1) throw new IllegalStateException("not yet registered");
+            return "registered-" + n;
+        });
+        assertThat(observations).hasValue(0);
+        assertThatThrownBy(election::tryAcquireOrRenew).isInstanceOf(IllegalStateException.class);
+        assertThat(lease.currentHolder("maintenance-control")).isEmpty();
+        long epoch = election.acquireOrRenewEpoch().orElseThrow();
+        assertThat(election.holderId()).isEqualTo("registered-2");
+        assertThat(election.renewHeldEpoch(epoch)).isTrue();
+        assertThat(election.verifiedHeldEpoch()).hasValue(epoch);
+        assertThat(election.release()).isTrue();
+        assertThat(observations).hasValue(2);
+    }
+
+    @Test
+    void independentTableTermsSelectConcurrentlyWithoutSharingAProcessLock() throws Exception {
+        var entered = new java.util.concurrent.CountDownLatch(2);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var lease = MetaLeadershipLease.tables(budget -> {
+            entered.countDown();
+            try {
+                assertThat(release.await(budget.remainingNanos(), TimeUnit.NANOSECONDS)).isTrue();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(interrupted);
+            }
+            throw new IllegalStateException("Selection stopped");
+        });
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            Runnable check = () -> assertThatThrownBy(() -> lease.currentHolder(
+                    "table-maintenance:" + java.util.UUID.randomUUID()))
+                    .isInstanceOf(IllegalStateException.class).hasMessage("Selection stopped");
+            var first = pool.submit(check);
+            var second = pool.submit(check);
+            assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+            release.countDown();
+            first.get(2, TimeUnit.SECONDS);
+            second.get(2, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void maintenanceAuthorityCannotServeTableOrFileLeases() {
+        var lease = MetaLeadershipLease.maintenance(workflow -> {
+            throw new AssertionError("Unexpected execution group lookup");
+        });
+        for (String key : java.util.List.of("table-maintenance:42", "coordinator_leader")) {
+            assertThatThrownBy(() -> lease.currentHolder(key)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> lease.tryAcquire(key, "foreign", Duration.ofSeconds(1)))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> lease.tryRenew(key, "foreign", 1, Duration.ofSeconds(1)))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> lease.release(key, "foreign", 1)).isInstanceOf(IllegalArgumentException.class);
+        }
+    }
 
     @Test
     void maintenanceLeadershipIsIndependentAndTransfersAfterRelease() {

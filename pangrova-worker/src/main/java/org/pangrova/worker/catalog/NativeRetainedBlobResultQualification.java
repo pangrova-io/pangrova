@@ -145,6 +145,7 @@ public final class NativeRetainedBlobResultQualification {
 
     private final CurrentOwner current;
     private final HeldReadOwner held;
+    private final Optional<Enrollment> resultEnrollment;
     private final Optional<Enrollment> ossEnrollment;
     private final boolean s3ResultQualified;
     private final Optional<ExtentEnrollment> extentEnrollment;
@@ -164,9 +165,23 @@ public final class NativeRetainedBlobResultQualification {
             Optional<Enrollment> enrollment) {
         this.current = Objects.requireNonNull(current);
         this.held = Objects.requireNonNull(held);
+        this.resultEnrollment = enrollment;
         this.ossEnrollment = enrollment.filter(Enrollment::ossResultQualified);
         this.s3ResultQualified = enrollment.map(Enrollment::s3ResultQualified).orElse(true);
         this.extentEnrollment = enrollment.flatMap(Enrollment::extent);
+    }
+
+    /** Only the real enrolled provider and loaded inventory may consume the signed Dataset flight task. */
+    public TaskRequest prepareFlight(TaskRequest task, ByteString approval, WorkerCatalogRuntime catalogs) {
+        var signed=org.pangrova.protocol.catalog.DatasetBlobFlightTask.require(task,approval);
+        var original=resultEnrollment.orElseThrow(()->new SecurityException("No independent Flight enrollment"));
+        var detail=RetainedBlobReadContract.directLeaf(task).orElseThrow();
+        boolean oss=detail.getSelection().getAcceptedSnapshot().getDatasetUri().startsWith("oss://");
+        var acceptance=(oss?original.ossAcceptanceSha256():original.s3AcceptanceSha256()).orElseThrow();
+        if(!signed.release().equals(ByteString.copyFrom(java.util.HexFormat.of().parseHex(acceptance)))
+                || !signed.inventory().equals(ByteString.copyFrom(java.util.HexFormat.of().parseHex(original.inventorySha256()))))
+            throw new SecurityException("Original signed Flight release or loaded Worker inventory changed");
+        return prepare(task,catalogs);
     }
 
     /** Resolve only the original local catalog after confirming the current physical task and held publication. */

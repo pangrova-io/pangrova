@@ -7,7 +7,7 @@ description: "Strict YAML configuration for the durable REMOTE shuffle service"
 
 The durable shuffle service is a separate Java process started by
 `bin/pangrova-shuffle.sh`. It stores shuffle partitions as immutable objects in
-S3-compatible storage, records publication evidence in PostgreSQL, serves partition reads
+S3-compatible storage, records publication evidence in MetaServer, serves partition reads
 over mutual TLS, and advertises half-open partition ranges to Coordinators and Workers.
 
 The service reads one strict YAML file (default `$PANGROVA_CONF_DIR/shuffle.yml`, overridable
@@ -27,7 +27,9 @@ Use REMOTE mode only when every participant agrees:
   `coordinator.shuffle.provider.pangrova.endpoints`
 - `coordinator.transport.tls.*` and `coordinator.shuffle.tls.server-identity` configured
 - `worker.shuffle.mode=REMOTE` and matching Worker TLS configuration on every Worker
-- A deployed shuffle service with PostgreSQL, an S3-compatible bucket, and the capability
+- A nonzero `worker.copy.task-tls-port` on each participating Worker and the shared
+  internal task-control secret on the Coordinator and Workers
+- A deployed shuffle service with MetaServer, an S3-compatible bucket, and the capability
   secret file
 
 `BROADCAST` exchange is not supported in REMOTE mode.
@@ -40,10 +42,23 @@ server:
   advertised-host: "shuffle-0.shuffle.internal"
   tls-identity: "shuffle-0.shuffle.internal"
 
-database:
-  jdbc-url: "jdbc:postgresql://postgres:5432/pangrova_meta"
-  username: pangrova
-  password-file: /etc/pangrova-shuffle/secrets/db/password
+meta:
+  # Supply the exact active routes and this process's enrolled mTLS identity.
+  host: meta.internal
+  port: 8443
+  tls-identity: meta.internal
+  cluster-incarnation: cluster-incarnation
+  group-id: root
+  custody-epoch: 1
+  custody-revision: 96
+  custody-authority-epoch: 1
+  execution-epoch: 1
+  execution-revision: 74
+  execution-authority-epoch: 1
+  actor-id: shuffle-1
+  process-incarnation: shuffle-process-1
+  enrollment-revision: 119
+  request-timeout-ms: 5000
 
 object-storage:
   bucket: pangrova-shuffle
@@ -81,34 +96,17 @@ in the Shuffle configuration. If ambient AWS SDK settings select a different
 endpoint from the declared namespace, the service rejects that route before
 storage I/O.
 
-### Reservation-addressed publication (internal, not a backend switch)
+### Publication and object ownership
 
-The private V16 schema separates a logical shuffle key from an unshared physical
-PUT. Each PUT is issued once under its allocation incarnation, reservation and
-submission IDs outside legacy shuffle prefixes. The submission retains the
-issuing query and writer fence even after the reservation or allocation is gone. Only the version returned by that PUT can be
-acknowledged. Verification reads that historical version in bounded ranges
-and checks the admitted size and SHA-256 before a PostgreSQL compare-and-set
-publishes one backend pointer. This pointer is not a batch commit, manifest,
-read capability, or cleanup authorization.
+The service binds the declared object namespace to its Shuffle scope. It reserves
+a write window before sending data to object storage and publishes the inventory
+only after recording the successful writes. An unanswered PUT leaves the
+reservation protected for recovery. The current object alone cannot prove the
+outcome of a previous write.
 
-An unanswered PUT is not retried at the same key, attributed using current HEAD,
-or reclaimed based on the absence of a logical pointer. Submissions remain in
-the ledger after allocation expiry; unresolved entries need positive
-provider-specific disposition. V17 hands tracked, acknowledged revisions to exact
-reclamation only on a durably sealed, drained terminal cleanup. The submitting
-writer must have settled and every registered verifier must have exited. A
-verifier left behind by a dead process blocks deletion; elapsed time, an
-unanswered PUT, or a pre-V17 untracked receipt is not a substitute. The storage
-adapter must confirm historical version absence before reclamation is recorded.
-The public cleanup receipt reports logical scope convergence. Its
-`uncertain_write_handoff` flag applies to legacy prefix compensation only:
-a false value is not evidence of reclaimed reservation-addressed bytes. That
-evidence belongs to the private exact-revision ledger.
-
-Existing S3 configurations still use their qualified conditional-create protocol. Native OSS Shuffle is not selectable:
-terminal orphan reconciliation, read-pin integration and real-cloud qualification
-are required first.
+Use the S3-compatible conditional-create protocol for Shuffle. Native OSS
+Shuffle remains unavailable pending terminal reconciliation, read-pin
+integration and real-cloud qualification.
 
 ## server
 
@@ -147,45 +145,79 @@ server:
 A non-empty explicit endpoint list must cover the partitions used by the deployment.
 Overlapping ranges are a deployment error even though each entry is individually valid.
 
-## database
+## meta
 
-| Key | Type | Default | Description |
-|---|---|---|---|
-| `database.jdbc-url` | string | required | Must start with `jdbc:postgresql:` |
-| `database.username` | string | required | PostgreSQL user |
-| `database.password-file` | path | required | File containing the database password; mount it as a secret |
-| `database.maximum-pool-size` | int | `32` | Connection-pool size; must be positive |
+Root must first provision and activate `system/execution-owner/v1`. Provision
+`system/shuffle-custody/v1` with positive record and byte limits in that same
+group and complete its recovery. Budget for the live inventory, immutable pages,
+allocation indexes and retained operation receipts. Enroll the Shuffle process
+with the SHA-256 fingerprint of its mTLS leaf certificate, the Shuffle role,
+the custody authority epoch and only the custody scope. Copy the actual active
+routes and enrollment revision into the YAML. The example numbers are illustrative.
 
-The service shares the Coordinator's authority database. Apply the metadata
-migrations, including `V120__execution_read_windows.sql`, before starting it.
-The metadata chain must land in the `public` schema: the independently owned
-Shuffle migrations and the service's own statements reference the fixed
-identities `public.execution_anchor` and `public.execution_read_window`. The
-service checks both identities before it applies any of its own migrations and
-refuses to start, naming what is missing, when either is absent.
-This release initializes the Shuffle schema through `V12__uncertain_write_acknowledgements.sql`.
-Use an empty Shuffle schema and object prefix for the new deployment.
-Use the permissions required by the Shuffle schema and grant the service
-`SELECT` and the column-level `UPDATE` privilege needed for row locking on
-`public.execution_anchor`. Grant `SELECT`, `INSERT`, `UPDATE`, and `DELETE`
-on `public.execution_read_window`. [PostgreSQL 16 locking privileges](https://www.postgresql.org/docs/16/sql-select.html)
+| Key | Required value |
+|---|---|
+| `meta.host`, `meta.port`, `meta.tls-identity` | MetaServer user endpoint and certificate identity |
+| `meta.cluster-incarnation`, `meta.group-id` | Exact UTF-8 identifiers of the selected cluster and group |
+| `meta.custody-epoch`, `meta.custody-revision`, `meta.custody-authority-epoch` | Owner epoch, directory revision and authority epoch of the custody route |
+| `meta.execution-epoch`, `meta.execution-revision`, `meta.execution-authority-epoch` | Corresponding values of the execution route |
+| `meta.actor-id`, `meta.process-incarnation`, `meta.enrollment-revision` | Enrolled identity and original enrollment revision for the service leaf |
+| `meta.request-timeout-ms` | Positive request timeout in milliseconds, at most 2147483647 |
 
-Each active read obtains up to one second of authority from PostgreSQL. The
-read admission transaction loads the requested partition's publication receipt
-and installs the object pin. Other published partitions are left out of that
-read. The service measures elapsed monotonic and wall-clock time from before
-the grant request and stops using it 50 ms early. Over a window the database
-clock must advance by less than that margin beyond the reader's elapsed time.
-Keep host clocks disciplined with time synchronization that slews adjustments.
+The service uses `security.certificate-chain-path` and `security.private-key-path`
+for MetaServer client authentication. The trust bundle at `security.root-ca-path`
+must cover the MetaServer endpoint and incoming peers. A stale route, a revoked
+actor or a different object namespace prevents the service from starting.
+Refresh the configuration from Root after any change to the selected epochs or
+process credentials. Missing or stale execution ownership blocks publication.
+
+The service submits each custody change once. After a lost response it asks
+MetaServer for the receipt matching the original operation ID and intent digest.
+A missing receipt leaves the change unresolved because the original commit may
+still finish. Do not resubmit it. Capacity exhaustion also stops the operation.
+Check both the signed Root log retention budget and the custody state budget.
+Staged pages consume log space even when a later revision check rejects publication.
+
+Start the service and bind its object namespace before admitting remote
+Shuffle queries. For each remote task cohort the Coordinator reserves every
+Worker window, then publishes the sealed attempts under the original SQL
+admission. A Worker needs a matching entry in this publication and an active
+window with the same seal. A partial set of reservations cannot authorize a
+send. The service can read recovery evidence but cannot issue Worker tasks.
+
+Include the Coordinator's evidence pages in the custody budget. A query can
+retain up to 128 task issuances and 128 allocation records. A resumable read
+also needs its original checkpoint of at most 64 KiB. A replacement
+Coordinator must present the same tenant, principal, explicit request key
+and request fingerprint to resume that read. Observing a finalized partition
+does not authorize dispatch. The replacement cannot resend a predecessor's
+task or change an issued partition range or deadline.
+
+An ordinary read with an explicit key and no selected SQL session freezes
+its recovery deadline at the earlier of the query timeout and the retention
+deadline, measured from the original query creation. Each RPC still obeys
+its own transport limit and the current owner's lease. A retry never renews
+the original admission. Recovery requires a fresh authenticated request,
+a positive MetaServer recovery observation and a successful conditional
+claim on the expired execution. The Coordinator rechecks the original
+snapshot, deployment, plan and access policy before dispatch. The signed
+Worker selection distinguishes source scans from exchange consumers.
+A successor can issue only an unissued exchange consumer with no file splits.
+After all task exits and window releases, the successor seals the execution
+and publishes its terminal event against the original acceptance. History
+retains both the initial owner and the terminal successor.
+
+Read admission pins the selected publication in MetaServer. Keep clocks synchronized
+so the service can stop using an authorization before its expiry.
 
 A finalized partition with at most 256 batches carries its index in the
 publication receipt. For larger partitions the receipt contains a directory of
 immutable object pages with up to 4,096 entries each. Reads seek by output
 sequence, verify the fetched page and decode at most 256 entries at a time.
-PostgreSQL is used for stream admission, timed authority renewal and pin release.
+MetaServer is used for stream admission, timed authority renewal and pin release.
 
 Each producer stream reuses its locally verified task capability until it changes
-or expires. One PostgreSQL transaction checks the live execution owner, scope,
+or expires. One MetaServer transaction checks the live execution owner, scope,
 allocation and attempt, then reserves the producer's object prefix. A reservation
 admits up to 128 distinct batches over at most one second. The writer stops
 using the window 50 ms early for clock uncertainty. Object PUTs run outside
@@ -195,12 +227,6 @@ flushes its last group before acknowledging the producer's half-close.
 For unexpected stream failures, Worker logs record
 `remote_shuffle_producer_failed` with the shuffle ID, task ID and gRPC status
 before the error crosses the JNI boundary.
-
-The PostgreSQL/MinIO regression verifies the same eight authorization and
-inventory statements for one batch, 32 batches and 128 chunks within a single
-write window. The read regression observes zero Shuffle SQL statements while
-checking admitted frames and reading the finalized manifest page and payload.
-Window opening, renewal, close and recovery have separate database accounting.
 
 An unconfirmed object PUT surfaces immediately to the write stream when the SDK
 reports failure. The SDK performs a single attempt for each PUT. Its reservation
@@ -222,25 +248,36 @@ write reservation UUID in S3 user metadata. The cleanup service reads that
 metadata on the listed object version before deleting it and settles only the matching reservation
 for that object key. An older object without this metadata leaves the reservation
 pending until the writer acknowledges its own PUT. The service retires the periodic
-sweep after a complete sweep claimed with all reservations settled. Any PUT
+sweep for each prefix after a complete sweep claimed with all its reservations
+settled. The original cleanup receipt retains its handoff flag even after the
+last prefix converges. Any PUT
 with an unknown outcome keeps the prefix scheduled for compensation. Writers
 for different stages of the same query share the scope lock. Each allocation
 serializes its batch sequence and producer-winner updates.
 
-When terminal cleanup closes the scope, the current execution owner can renew
-cleanup access while in-flight I/O drains. A successor can recover cleanup
-access after acquiring the durable anchor. The scope and its allocations stay
-closed to new data access during recovery.
+MetaServer seals Shuffle admission on the execution anchor before terminal
+cleanup starts. A live owner observation must include the seal state.
+Once sealed, the service rejects new data reads and writes and stops renewing
+data access. Existing read pins and write reservations can still settle.
+The current owner can obtain cleanup access while in-flight I/O drains,
+without extending any data grant. When the seal reports an existing scope,
+the owner must finish cleanup before retiring the execution anchor.
+A successor can recover cleanup
+access after acquiring the durable anchor. If cleanup already finished, the
+service returns the original revocation token, convergence time and handoff
+flag to the live owner without deleting anything again. The token identifies
+the execution that first closed admission. A delayed reply cannot retire a
+successor's state. The scope and its allocations stay closed to new data
+access during recovery. After a first registration loses its reply, only the
+terminal MetaServer seal can confirm that no scope exists. A service lookup
+that fails or finds no row cannot confirm cleanup.
 The gRPC cleanup endpoint runs on a separate bounded executor with at most
 two workers, capped by `limits.io-threads`. Its admission queue uses
 `limits.max-queued-operations`. Object listing and deletion can occupy those
 workers while task registration, exchange reads and writes use the I/O pool.
-Fetching a page of sealed shuffle IDs renews its cleanup lease in the same
-PostgreSQL statement.
-
-The cleanup claim checks read pins and write reservations in one PostgreSQL
-statement using one database timestamp. Cleanup pages that contain fewer
-entries than the page limit complete without another inventory query.
+Cleanup checks read pins and outstanding write reservations against the
+authoritative scope revision before claiming a lease. A concurrent inventory
+change invalidates the claim.
 The Coordinator holds allocation and publication state per query and drops that state after the service acknowledges cleanup.
 
 ## object-storage
@@ -257,7 +294,7 @@ The Coordinator holds allocation and publication state per query and drops that 
 | `object-storage.api-call-attempt-timeout-seconds` | int | `45` | Per-attempt timeout; must be positive and no greater than the total timeout |
 
 The Shuffle Service requires a general purpose S3 bucket or compatible storage
-with strongly consistent version listing. PostgreSQL authorizes the exact sealed
+with strongly consistent version listing. MetaServer authorizes the exact sealed
 shuffle prefix and the cleanup lease. Within that prefix, cleanup lists object
 versions and delete markers, including hidden versions of unpublished uploads
 and manifest nodes. It deletes each entry by its key and version ID, including
@@ -291,6 +328,14 @@ All peers use mutual TLS. The advertised host and TLS identity must match the ce
 an identity mismatch fails the read or registration path rather than falling back to an
 unverified connection.
 
+For managed Iceberg reads, the Coordinator reserves a separate execution window
+for each original stage and physical partition. The Worker checks the signed
+task against the actual client certificate and asks MetaServer to confirm the
+current execution owner, Worker registration, issued partition and read grant.
+Every partition in the cohort must be recorded before dispatch. A missing
+approval, an expired lease or a changed certificate prevents admission.
+An issuance record alone does not grant restart or replay rights.
+
 Set the capability lifetime at least as long as the longest task timeout for queries that use remote Shuffle. A Worker verifies that its read capability covers the task deadline before admitting the task. The default task timeout is five minutes.
 Task-scoped issuance and renewal verify the exact allocation and live owner in the same transaction that extends the durable expiry. Worker renewal also checks the previous signed capability before opening that transaction.
 
@@ -315,9 +360,9 @@ releases its object pin before responding with `RESOURCE_EXHAUSTED`.
 
 ## Validation summary
 
-- The root document accepts only `server`, `database`, `object-storage`, `security`, and
+- The root document accepts only `server`, `meta`, `object-storage`, `security`, and
   `limits`.
-- `server`, `database`, `object-storage`, and `security` are required.
+- `server`, `meta`, `object-storage`, and `security` are required.
 - Unknown keys, wrong scalar types, empty credential lists, and invalid ranges fail startup
   with the offending key.
 - The password is read from the configured file; do not place passwords in YAML.

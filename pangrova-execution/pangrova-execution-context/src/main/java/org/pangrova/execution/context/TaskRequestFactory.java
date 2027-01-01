@@ -58,13 +58,19 @@ public final class TaskRequestFactory {
 
     /** Builds the single fenced WRITE request used by distributed DML. */
     public static SubmitTaskRequest buildDmlWriteRequest(DmlWriteTask task) {
+        return buildDmlWriteRequest(task,0);
+    }
+
+    /** Explicit logical partition only for an already determined closed original output plan. */
+    public static SubmitTaskRequest buildDmlWriteRequest(DmlWriteTask task,int partition) {
+        if(partition<0 || partition>15)throw new IllegalArgumentException("Unbounded original DML partition");
         QuerySession session = task.session();
         String taskId = UUID.randomUUID().toString();
         long deadline = deadlineEpochMs(task.taskTimeoutSeconds());
         List<OperatorBinding> bindings = bindOperatorBindings(
-                task.operatorBindings(), deadline, session.queryId() + ":0:0");
+                task.operatorBindings(), deadline, session.queryId() + ":0:" + partition);
         TaskRequest request = canonicalRequest(new CanonicalTaskSpec(
-                taskId, new StageExecutionContext.Live(session), 0, 0, TaskKind.TASK_KIND_WRITE,
+                taskId, new StageExecutionContext.Live(session), 0, partition, TaskKind.TASK_KIND_WRITE,
                 task.plan(), task.splits(), bindings,
                 bindResourceGrant(taskId, task.resourceGrant(), bindings),
                 deadline, task.attempt(), task.exchangeInputs(),

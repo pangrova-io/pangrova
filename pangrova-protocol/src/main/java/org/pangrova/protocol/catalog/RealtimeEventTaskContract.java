@@ -119,6 +119,9 @@ public final class RealtimeEventTaskContract {
         public byte[] seal() { return seal.clone(); }
         public String fingerprint() { return Sha256Digests.sha256Hex(seal); }
         public String targetTableId() { return request.getCdcIngest().getTargetTableUuid(); }
+        public String eventStoreIncarnation() {
+            return request.getCdcIngest().getRealtimeOutput().getEventStoreIncarnation();
+        }
         public String executionId() { return request.getAttempt().getQueryOrJobId(); }
         public String taskId() { return request.getAttempt().getTaskId(); }
         public String principal() { return request.getSecurity().getPrincipal(); }

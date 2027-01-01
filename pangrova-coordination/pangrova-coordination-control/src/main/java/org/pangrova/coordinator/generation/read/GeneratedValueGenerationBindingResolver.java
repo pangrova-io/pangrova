@@ -38,7 +38,7 @@ import java.util.function.Supplier;
 import static org.pangrova.common.validation.Preconditions.requireText;
 
 /** Resolves an exact generated-value sidecar into the common operator binding contract. */
-public final class GeneratedValueGenerationBindingResolver {
+public final class GeneratedValueGenerationBindingResolver implements DurableGeneratedReads {
 
     private static final int DURABLE_OUTPUT_WINDOW = 128;
 
@@ -139,12 +139,25 @@ public final class GeneratedValueGenerationBindingResolver {
         var manifest = buildStore.findPublishedGeneration(tenantId, artifact.getArtifactId(),
                 artifact.getGeneration(), artifact.getSourceSnapshot()).orElseThrow(() ->
                         new IllegalStateException("Generated export publication is absent"));
+        var job = buildStore.findJob(tenantId, manifest.jobId()).orElseThrow();
+        requireOriginalOutput(tenantId,read,splits,observedBytes,manifest,job,
+                sourceIds->List.copyOf(buildStore.loadPublishedOutputs(tenantId, manifest.jobId(), sourceIds)),durableReader,icebergOssGeneratedSource);
+    }
+
+    /** Same original provider, role, row and size qualification for independently retained Dataset receipts. */
+    public static void requireOriginalOutput(String tenantId,ResolvedRead read,List<DataSplit> splits,
+            java.util.function.BiConsumer<String,Long> observedBytes,GenerationManifest manifest,GenerationJob job,
+            java.util.function.Function<java.util.Set<String>,List<GenerationOutput>> outputsFor,
+            Optional<Enrollment> durableReader,Optional<IcebergOssGeneratedSourceQualification> icebergOssGeneratedSource) {
+        var artifact=read.artifact();
+        if(!job.tenantId().equals(tenantId) || !manifest.tenantId().equals(tenantId) || !job.jobId().equals(manifest.jobId())
+                || !manifest.artifactId().equals(artifact.getArtifactId()) || !manifest.generation().equals(artifact.getGeneration())
+                || !manifest.sourceSnapshot().equals(artifact.getSourceSnapshot()))throw new IllegalStateException("Foreign retained generated receipt");
         if (!org.pangrova.common.crypto.Sha256Digests.equalSha256(manifest.manifestSha256(), artifact.getReadEpoch())
                 || !manifest.sourceId().equals(artifact.getSourceId())
                 || !artifact.getFormat().equals(BuiltInCapabilityCatalog.generatedValuesArtifactFormat())) {
             throw new IllegalStateException("Generated export requires the original qualified v3 publication");
         }
-        var job = buildStore.findJob(tenantId, manifest.jobId()).orElseThrow();
         var byObject = splits.stream().map(DataSplit::getDataObjectId).distinct().toList();
         if (byObject.size() != splits.size() || byObject.isEmpty() || splits.stream().anyMatch(split ->
                 !artifact.getSourceId().equals(split.getSourceId())
@@ -169,7 +182,7 @@ public final class GeneratedValueGenerationBindingResolver {
                 : Optional.<Enrollment>empty();
         if (remote.isPresent()) {
             requireVersionedDurableOutput(tenantId, read, splits, manifest, job, byObject,
-                    remote.orElseThrow(), observedBytes);
+                    remote.orElseThrow(), observedBytes,outputsFor);
             return;
         }
         var root = exactLocalPath(job.stagingUri());
@@ -178,7 +191,7 @@ public final class GeneratedValueGenerationBindingResolver {
         for (int offset = 0; offset < byObject.size(); offset += DURABLE_OUTPUT_WINDOW) {
             var requested = java.util.Set.copyOf(byObject.subList(offset,
                     Math.min(offset + DURABLE_OUTPUT_WINDOW, byObject.size())));
-            var outputs = buildStore.loadPublishedOutputs(tenantId, manifest.jobId(), requested);
+            var outputs = outputsFor.apply(requested);
             var roles = new java.util.HashMap<String, java.util.Set<String>>();
             for (var output : outputs) {
                 var path = exactLocalPath(output.opaqueUri());
@@ -210,10 +223,11 @@ public final class GeneratedValueGenerationBindingResolver {
         requireTotalExtent(read, manifest, bytes, rows);
     }
 
-    private void requireVersionedDurableOutput(String tenantId, ResolvedRead read, List<DataSplit> splits,
+    private static void requireVersionedDurableOutput(String tenantId, ResolvedRead read, List<DataSplit> splits,
             GenerationManifest manifest,
             GenerationJob job, List<String> byObject,
-            Enrollment reader, java.util.function.BiConsumer<String, Long> observedBytes) {
+            Enrollment reader, java.util.function.BiConsumer<String, Long> observedBytes,
+            java.util.function.Function<java.util.Set<String>,List<GenerationOutput>> outputsFor) {
         var artifact = read.artifact();
         reader.requireDurableTemplate(tenantId, artifact);
         var authority = artifact.getOriginalGeneratedValuesStorage();
@@ -227,7 +241,7 @@ public final class GeneratedValueGenerationBindingResolver {
         for (int offset = 0; offset < byObject.size(); offset += DURABLE_OUTPUT_WINDOW) {
             var requested = java.util.Set.copyOf(byObject.subList(offset,
                     Math.min(offset + DURABLE_OUTPUT_WINDOW, byObject.size())));
-            var outputs = buildStore.loadPublishedOutputs(tenantId, manifest.jobId(), requested);
+            var outputs = outputsFor.apply(requested);
             var pairs = outputs.stream().collect(java.util.stream.Collectors.groupingBy(
                     GenerationOutput::sourceObjectId));
             if (!pairs.keySet().equals(requested)) {
@@ -279,6 +293,11 @@ public final class GeneratedValueGenerationBindingResolver {
     /** Exact maximum of the verified existing task allocation, not the whole generation or a dispatch grant. */
     public boolean supportsDurableWorker(String tenantId, List<OperatorBinding> bindings, WorkerInfo worker,
             long maximumRemoteTaskBytes) {
+        return supportsDurableWorker(durableReader,tenantId,bindings,worker,maximumRemoteTaskBytes);
+    }
+
+    public static boolean supportsDurableWorker(Optional<Enrollment> durableReader,String tenantId,List<OperatorBinding> bindings,
+            WorkerInfo worker,long maximumRemoteTaskBytes) {
         boolean remote = false;
         for (var binding : bindings) {
             for (var artifact : binding.getArtifactsList()) {
@@ -336,7 +355,7 @@ public final class GeneratedValueGenerationBindingResolver {
         }, executionId, declaration, coverage);
     }
 
-    record SourceProof(NativeSourceIdentity identity, String deploymentSha256) {}
+    public record SourceProof(NativeSourceIdentity identity, String deploymentSha256) {}
 
     /** A format's extra proof is observed only for an existing immutable generated publication. */
     Optional<ResolvedRead> resolveRetainedTemplate(String tenantId, String sourceId, String targetColumn,

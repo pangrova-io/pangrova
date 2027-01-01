@@ -1,6 +1,5 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.coordinator.metadata.MetadataBootstrap;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.common.lifecycle.HealthCheckEndpoint;
 import org.pangrova.protocol.transport.TransportServerLifecycle;
@@ -35,13 +34,16 @@ final class CoordinatorHealthConditions implements HealthCheckEndpoint.HealthCon
 
     @Override
     public int activeWorkerCount() {
+        CoordinatorMetaRuntime meta = bootstrap.metaRuntime();
+        if (meta != null && !meta.readyLeaseLive()) {
+            return 0;
+        }
         WorkerManager wm = bootstrap.getWorkerManager();
         return wm != null ? wm.getActiveWorkers().size() : 0;
     }
 
     @Override
     public int activeCatalogCount() {
-        MetadataBootstrap mb = bootstrap.getMetadataBootstrap();
-        return mb != null ? mb.catalogRegistry().listCatalogNames().size() : 0;
+        return bootstrap.activeCatalogCount();
     }
 }

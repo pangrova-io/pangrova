@@ -142,6 +142,9 @@ proto::RuntimeCommandResponse NativeDatasetControl::schemaFingerprint(
     proto::DatasetSchemaFingerprintResult result;
     result.mutable_physical_schema_sha256()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
     result.mutable_physical_schema_sha256()->set_digest(fingerprint.data(), fingerprint.size());
+    if (eventProfile && request.has_event_genesis()) {
+      lance::LanceDatasetPublication::prepareRealtimeEventGenesis(request, realtime.schema, result);
+    }
     if (request.include_input_arrow_schema()) {
       SchemaGuard logical;
       ArrowSchema* selected = eventProfile ? &realtime.schema : vectorProfile ? &vectorSchema.schema : &schema.schema;
@@ -233,6 +236,12 @@ proto::RuntimeCommandResponse NativeDatasetControl::planPartitionRead(const prot
 proto::RuntimeCommandResponse NativeDatasetControl::scanPartitions(const proto::RuntimeCommand& command) {
   try {
     const auto request = unpack<proto::DatasetScanPartitionsRequest>(command);
+    if (request.has_protected_manifest_input() || request.has_ordinary_scalar_manifest() || request.has_quality_manifest()) {
+      if (!command.worker_local_storage_bindings().empty() || command.has_attempt()) {
+        throw std::invalid_argument("Protected manifest metadata cannot carry a storage binding or row task");
+      }
+      return success(lance::LanceDatasetPublication::scanProtectedManifest(request));
+    }
     const auto storage = pangrova::resource::workerLocalStorage(command.worker_local_storage_bindings(), request.catalog(),
         request.security().tenant_id(), request.dataset_uri());
     return success(lance::LanceDatasetPublication::scanPartitions(request, storage));

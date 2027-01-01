@@ -164,7 +164,7 @@ final class MaterializationAttemptExecutor {
             if (retention == SourceRetentionMode.ATTEMPT_SOURCE_PINS) {
                 attempt = markBuilding(attempt);
             }
-            request = new ExecutionRequest(attempt, definition, capability, sessionProperties,
+            request = new ExecutionRequest(attempt, generation, definition, capability, sessionProperties,
                     Optional.of(plan), held, retained);
         } catch (RuntimeException failure) {
             failBeforeExecution(attempt, generation, failure);

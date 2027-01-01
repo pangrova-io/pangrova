@@ -512,6 +512,61 @@ public final class PlannedQuery {
         return isolated == plan ? this : withPlan(isolated);
     }
 
+    public FragmentedPlan fragmentCurrentPaimonDelete(QualifiedTableName target, String tableUuid, long snapshot) {
+        if (!(plan instanceof TableModify modify) || modify.getOperation() != TableModify.Operation.DELETE
+                || PlanTable.deleteMutationMode(modify) != DeleteMutationMode.MATCHED_ROWS
+                || !QualifiedTableName.resolve(PlanTable.require(modify).getQualifiedName()).equals(target)
+                || snapshot <= 0 || usesStableRowUpdate()) throw invalidPaimonDelete();
+        var input=modify.getInput();
+        // This deliberately has no join, exchange, subquery or second scan.
+        while (input instanceof org.apache.calcite.rel.core.Filter || input instanceof org.apache.calcite.rel.core.Project) {
+            input = input.getInput(0);
+        }
+        if (!(input instanceof TableScan scan) || !PlanTable.requireReadAuthority(scan).base().equals(target)) {
+            throw invalidPaimonDelete();
+        }
+        var sources=splitSources();
+        if (sources.size()!=1 || sources.get(0).stableRowId() || !sources.get(0).relationAuthority().base().equals(target)) {
+            throw invalidPaimonDelete();
+        }
+        var read=sources.get(0).readBinding().orElseThrow(PlannedQuery::invalidPaimonDelete);
+        var identity=read.schemaIdentity().orElseThrow(PlannedQuery::invalidPaimonDelete).tableIdentity();
+        if (!"PAIMON".equals(identity.format()) || !tableUuid.equals(identity.formatTableUuid())
+                || read.snapshotId().orElse(-1)!=snapshot || read.physicalOwner().isEmpty()
+                || read.handle().plannedDeleteMode()!=DeleteMutationMode.MATCHED_ROWS
+                || read.handle().mutationKeyColumns().isEmpty()) throw invalidPaimonDelete();
+        // Preserve the complete admitted writer input. No already-fragmented exchange is removed or replayed.
+        var fragment=new PlanFragment(plan,PlanFragment.estimateBytes(plan),PlanFragment.estimateRows(plan));
+        return new FragmentedPlan(List.of(new PlanStage(0,fragment,1,"OUTPUT")),List.of(),java.util.Map.of(),List.of());
+    }
+
+    /** The original ordered writer stays indivisible: each real named scan receives the same complete native bucket roster. */
+    public FragmentedPlan fragmentCurrentPaimonMerge(QualifiedTableName target,String uuid,long snapshot,
+            org.pangrova.protocol.catalog.PaimonMutationActions actions,com.google.protobuf.ByteString compiled) {
+        if (!(plan instanceof org.apache.calcite.rel.logical.LogicalTableModify modify)
+                || modify.getOperation()!=TableModify.Operation.MERGE || PlanTable.mergeMutationMode(modify)!=MergeMutationMode.ORDERED_ACTIONS
+                || !QualifiedTableName.resolve(PlanTable.require(modify).getQualifiedName()).equals(target)
+                || snapshot<=0 || usesStableRowUpdate() || actions.modeTag()!=2) throw invalidPaimonDelete();
+        var original=OriginalMergeAction.selected(modify);
+        int mask=(original.inserts()?1:0)|(original.updates()?2:0)|(original.deletes()?4:0);
+        var sources=splitSources();
+        if(mask!=actions.mask() || sources.size()!=1 || sources.get(0).stableRowId()
+                || !sources.get(0).relationAuthority().base().equals(target)) throw invalidPaimonDelete();
+        var read=sources.get(0).readBinding().orElseThrow(PlannedQuery::invalidPaimonDelete);
+        var identity=read.schemaIdentity().orElseThrow(PlannedQuery::invalidPaimonDelete).tableIdentity();
+        if (!"PAIMON".equals(identity.format()) || !uuid.equals(identity.formatTableUuid())
+                || read.snapshotId().orElse(-1)!=snapshot || read.physicalOwner().isEmpty()
+                || read.handle().mergeMutationMode()!=MergeMutationMode.ORDERED_ACTIONS) throw invalidPaimonDelete();
+        org.pangrova.protocol.catalog.PaimonOrderedMergePlan.requireKeys(compiled,
+                String.join(".",target.catalog(),target.schema(),target.table()),read.handle().mutationKeyColumns());
+        var fragment=new PlanFragment(plan,PlanFragment.estimateBytes(plan),PlanFragment.estimateRows(plan));
+        return new FragmentedPlan(List.of(new PlanStage(0,fragment,1,"OUTPUT")),List.of(),java.util.Map.of(),List.of());
+    }
+
+    private static IllegalArgumentException invalidPaimonDelete() {
+        return new IllegalArgumentException("Expected one current fixed-PK DELETE with its original exact native input");
+    }
+
     public FragmentedPlan fragment(int parallelismOverride) {
         return PlanFragmenter.fragment(plan, parallelismOverride);
     }

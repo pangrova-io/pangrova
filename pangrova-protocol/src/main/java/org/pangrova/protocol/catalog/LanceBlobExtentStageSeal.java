@@ -106,6 +106,11 @@ public final class LanceBlobExtentStageSeal {
         }
 
         public LanceBlobStageInventory inventory() { return inventory; }
+        public int memberCount() { return inventory.getMembersCount(); }
+
+        public boolean matches(Initial other) {
+            return rawSha256.equals(other.rawSha256) && inventory.equals(other.inventory);
+        }
         public ByteString rawSha256() { return rawSha256; }
         public long dataObjects() { return dataObjects; }
         public long dataBytes() { return dataBytes; }

@@ -31,22 +31,15 @@ import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
-import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
-import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof.FieldEvidence;
 import org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof;
-import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.Connection;
-import java.time.Duration;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
@@ -54,45 +47,23 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
-import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicReference;
-import javax.sql.DataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Actual independent SDK historical source data and PostgreSQL metadata setup; no test class coupling. */
+/** Actual independent SDK historical source data. */
 final class LanceHistoricalReadTestData {
     static final String CATALOG = "lance_schema";
     static final String TENANT = "tenant-a";
     static final SchemaTableName TABLE = new SchemaTableName("db", "records");
     static final String EXECUTION = "rename-column";
-    static final Duration LEASE = Duration.ofMinutes(2);
 
     private final Path warehouse;
 
     LanceHistoricalReadTestData(Path warehouse) {
         this.warehouse = Objects.requireNonNull(warehouse);
     }
-
-    /** Reuses the genuine historical SDK fixture without duplicating the retention test suite. */
-    static RetainedSourceFixture openRetentionFixture(DataSource source, Path warehouse) throws Exception {
-        Files.createDirectories(warehouse);
-        var data = new LanceHistoricalReadTestData(warehouse);
-        var pair = data.sdkPair();
-        var deployment = data.installHistoricalFixture(source, List.of(pair.before(), pair.after()));
-        var catalog = authority(source, deployment).catalog();
-        return new RetainedSourceFixture(deployment, catalog, catalog.snapshot(pair.before().state()),
-                catalog.snapshot(pair.after().state()));
-    }
-
-    static void installPendingRetentionFixture(DataSource source, RetainedSourceFixture fixture) throws Exception {
-        installLegacyPendingFixture(source, fixture.deployment(), fixture.later().table());
-    }
-
-    record RetainedSourceFixture(SourceCatalogDeployment deployment, JdbcManagedSourceCatalog catalog,
-            SourceSnapshot first, SourceSnapshot later) { }
 
     static List<Observed> fileHistory(Path uri) throws Exception {
         String tableId = UUID.randomUUID().toString();
@@ -356,138 +327,6 @@ final class LanceHistoricalReadTestData {
         return Map.copyOf(result);
     }
 
-    SourceCatalogDeployment installHistoricalFixture(DataSource source, List<Observed> history) throws Exception {
-        var deployment = new SourceCatalogDeployment(CATALOG, UUID.randomUUID().toString(), 1);
-        var head = history.get(history.size() - 1).state();
-        try (var connection = source.getConnection()) {
-            try (var statement = connection.prepareStatement("""
-                    INSERT INTO catalog_definitions(name,type,provider,state,properties,incarnation_id,revision)
-                    VALUES (?,'CONNECTOR','lance','ACTIVE',?::jsonb,?,1)
-                    """)) {
-                statement.setString(1, CATALOG);
-                statement.setString(2, LanceOutputHandleCodec.MAPPER.writeValueAsString(
-                        Map.of("warehouse", warehouse.toString())));
-                statement.setString(3, deployment.incarnation());
-                statement.executeUpdate();
-            }
-            try (var statement = connection.prepareStatement("INSERT INTO managed_source_schemas VALUES (?,?,?,?)")) {
-                statement.setString(1, CATALOG);
-                statement.setString(2, deployment.incarnation());
-                statement.setString(3, TENANT);
-                statement.setString(4, TABLE.schema());
-                statement.executeUpdate();
-            }
-            try (var statement = connection.prepareStatement("""
-                    INSERT INTO managed_source_heads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
-                    """)) {
-                statement.setString(1, CATALOG);
-                statement.setString(2, deployment.incarnation());
-                statement.setString(3, TENANT);
-                statement.setString(4, TABLE.schema());
-                statement.setString(5, TABLE.table());
-                statement.setString(6, head.tableId());
-                statement.setString(7, head.datasetUri());
-                statement.setLong(8, head.generation());
-                statement.setLong(9, head.revision());
-                statement.setLong(10, head.version());
-                statement.setLong(11, head.rows());
-                statement.setBytes(12, head.schemaSha256());
-                statement.setBytes(13, head.payload());
-                statement.executeUpdate();
-            }
-            for (var observation : history) {
-                insertHistoricalSnapshot(connection, deployment, observation);
-            }
-        }
-        return deployment;
-    }
-
-    private static void insertHistoricalSnapshot(Connection connection,
-            SourceCatalogDeployment deployment, Observed observation) throws Exception {
-        var state = observation.state();
-        String fingerprint = hex(digest((state.tableId() + ":" + state.version()).getBytes(StandardCharsets.UTF_8)));
-        String relative = "_pangrova/prepared/" + fingerprint + ".manifest";
-        var path = Path.of(state.datasetUri()).resolve(relative);
-        Files.createDirectories(path.getParent());
-        Files.write(path, observation.manifest(), java.nio.file.StandardOpenOption.CREATE_NEW);
-        // Real historical SDK manifest bytes, imported solely into the migration/read test fixture.
-        // Do not create a new accepted target via the V189 intent or simulate a Native response.
-        try (var statement = connection.prepareStatement("""
-                INSERT INTO managed_source_publications(fingerprint,execution_id,catalog_name,catalog_incarnation,
-                    catalog_revision,tenant_id,schema_name,table_name,table_id,dataset_uri,generation,base_revision,
-                    base_version,state,manifest_relative_path,published_version,schema_sha256,manifest_sha256,
-                    manifest_size,naming_scheme,row_count,payload,intent_owner_id,intent_owner_incarnation,intent_owner_token)
-                VALUES (?,?,?, ?,1,?,?,?,?,?, ?,?,?,'ACCEPTED',?,?,?,?,?,'V2',?,?,'historical','fixture',1)
-                """)) {
-            int parameter = 1;
-            statement.setString(parameter++, fingerprint);
-            statement.setString(parameter++, "historical-" + state.version());
-            statement.setString(parameter++, CATALOG);
-            statement.setString(parameter++, deployment.incarnation());
-            statement.setString(parameter++, TENANT);
-            statement.setString(parameter++, TABLE.schema());
-            statement.setString(parameter++, TABLE.table());
-            statement.setString(parameter++, state.tableId());
-            statement.setString(parameter++, state.datasetUri());
-            statement.setLong(parameter++, state.generation());
-            statement.setLong(parameter++, state.revision() - 1);
-            statement.setLong(parameter++, state.version() - 1);
-            statement.setString(parameter++, relative);
-            statement.setLong(parameter++, state.version());
-            statement.setBytes(parameter++, state.schemaSha256());
-            statement.setBytes(parameter++, digest(observation.manifest()));
-            statement.setLong(parameter++, observation.manifest().length);
-            statement.setLong(parameter++, state.rows());
-            statement.setBytes(parameter, state.payload());
-            statement.executeUpdate();
-        }
-    }
-
-    static void installLegacyPendingFixture(DataSource source, SourceCatalogDeployment deployment,
-            SourceTableState base) throws Exception {
-        // A pre-upgrade unknown candidate row only: no producer call, manifest, acceptance or object deletion.
-        String fingerprint = hex(digest("legacy-pending".getBytes(StandardCharsets.UTF_8)));
-        try (var connection = source.getConnection(); var statement = connection.prepareStatement("""
-                INSERT INTO managed_source_publications(fingerprint,execution_id,catalog_name,catalog_incarnation,
-                    catalog_revision,tenant_id,schema_name,table_name,table_id,dataset_uri,generation,base_revision,
-                    base_version,state,manifest_relative_path,published_version,schema_sha256,
-                    intent_owner_id,intent_owner_incarnation,intent_owner_token)
-                VALUES (?,'legacy-pending',?,?,1,?,?,?,?,?,?,?,?,'PREPARING',?,?,?,'historical','fixture',1)
-                """)) {
-            int parameter = 1;
-            statement.setString(parameter++, fingerprint);
-            statement.setString(parameter++, CATALOG);
-            statement.setString(parameter++, deployment.incarnation());
-            statement.setString(parameter++, TENANT);
-            statement.setString(parameter++, TABLE.schema());
-            statement.setString(parameter++, TABLE.table());
-            statement.setString(parameter++, base.tableId());
-            statement.setString(parameter++, base.datasetUri());
-            statement.setLong(parameter++, base.generation());
-            statement.setLong(parameter++, base.revision());
-            statement.setLong(parameter++, base.version());
-            statement.setString(parameter++, "_pangrova/prepared/" + fingerprint + ".manifest");
-            statement.setLong(parameter++, base.version() + 1);
-            statement.setBytes(parameter, base.schemaSha256());
-            statement.executeUpdate();
-        }
-    }
-
-    static Authority authority(DataSource source, SourceCatalogDeployment deployment) {
-        var anchors = new JdbcExecutionAnchorStore(source);
-        var owner = new AtomicReference<>(anchors.tryAcquire(EXECUTION, "coordinator", "process-1", LEASE).orElseThrow());
-        var catalog = new JdbcManagedSourceCatalog(source, deployment, ignored -> owner.get(),
-                new JdbcExecutionTransactionFence(), new CurrentModelAuthority() {
-                    @Override public List<ModelSnapshot> observe(Connection c, String principal, Set<String> names) {
-                        throw new AssertionError();
-                    }
-                    @Override public void requireCurrent(Connection c, String principal, List<ModelSnapshot> expected) {
-                        throw new AssertionError();
-                    }
-                }, (connection, principal, scope) -> { throw new AssertionError(); });
-        return new Authority(catalog, anchors, owner);
-    }
-
     static ConnectorSession session() {
         return new ConnectorSession() {
             @Override public String getUser() { return "fixture"; }
@@ -503,6 +342,18 @@ final class LanceHistoricalReadTestData {
 
     record Observed(SourceTableState state, byte[] manifest) {
         Observed { manifest = manifest.clone(); }
+
+        SourceSnapshot snapshot(SourceCatalogDeployment deployment) throws IOException {
+            String membership = hex(digest((state.tableId() + ":" + state.version()).getBytes(StandardCharsets.UTF_8)));
+            String relative = "_pangrova/prepared/" + membership + ".manifest";
+            var path = Path.of(state.datasetUri()).resolve(relative);
+            Files.createDirectories(path.getParent());
+            Files.write(path, manifest, java.nio.file.StandardOpenOption.CREATE_NEW);
+            var reference = new AcceptedSourceSnapshot(deployment, state.key().tenant(), state.tableId(),
+                    state.generation(), state.datasetUri(), state.version(), relative, digest(manifest),
+                    state.schemaSha256(), manifest.length, "V2", membership, deployment.revision());
+            return new SourceSnapshot(state, reference);
+        }
         @Override public byte[] manifest() { return manifest.clone(); }
     }
 
@@ -511,6 +362,4 @@ final class LanceHistoricalReadTestData {
     record NullablePair(Observed before, Observed after, int fieldId,
             NativeDatasetInputSchema base, NativeDatasetInputSchema target) { }
 
-    record Authority(JdbcManagedSourceCatalog catalog, JdbcExecutionAnchorStore anchors,
-            AtomicReference<ExecutionAnchor> owner) { }
 }

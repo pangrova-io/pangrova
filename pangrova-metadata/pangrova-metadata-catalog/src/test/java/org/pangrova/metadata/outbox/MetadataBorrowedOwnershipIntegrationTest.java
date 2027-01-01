@@ -2,7 +2,10 @@ package org.pangrova.metadata.outbox;
 
 import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
 
-import org.pangrova.testing.testkit.metadata.CurrentCatalogProjectionFixture;
+import org.pangrova.metadata.testinfra.CatalogRevisions;
+import org.pangrova.metadata.api.catalog.FederatedCatalog;
+import org.pangrova.metadata.api.catalog.MetadataChangeBatch;
+import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -21,11 +24,6 @@ import org.pangrova.metadata.api.object.TableMetadata;
 import org.pangrova.metadata.schema.SchemaEvolutionValidator;
 import org.pangrova.metadata.catalog.CatalogMetadata;
 import org.pangrova.metadata.api.session.MetadataSessionContext;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.persistence.jdbc.datasource.PooledDataSourceFactory;
-import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
-import org.postgresql.ds.PGSimpleDataSource;
-import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -33,44 +31,34 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
-import org.pangrova.persistence.catalog.postgresql.projection.PostgresTableProjectionRepository;
-import org.pangrova.persistence.workflow.postgresql.projection.PostgresMetadataProjectionTransactions;
-import org.pangrova.persistence.catalog.postgresql.synchronization.PostgresMetadataSyncRepository;
 
-/** Live collaborator identity only. The real PG sourceDeployments is a component fixture, not a production provider. */
+/** The installed registry, cache and event dispatcher must share the original collaborators. */
 class MetadataBorrowedOwnershipIntegrationTest {
-    private PostgresCatalogDeploymentRepository deployments;
-    private PostgresTableProjectionRepository tables;
-    private PostgresMetadataProjectionTransactions projections;
-    private CurrentCatalogProjectionFixture projectionFixture;
-    private PostgresFederationInventory source;
+    private final CatalogRevisions deployments = new CatalogRevisions();
+    private final SchemaInventory source = new SchemaInventory();
     private TieredMetadataCache cache;
     private MetadataEventDispatcher dispatcher;
     private CatalogRegistry registry;
     private CatalogMetadata service;
-    private MetadataSyncService sync;
-    private PostgresCatalogDeploymentRepository sourceDeployments;
-    private PostgresMetadataProjectionTransactions sourceProjections;
-    private CurrentCatalogProjectionFixture sourceFixture;
+
+    private static final class SchemaInventory implements FederatedCatalog {
+        private volatile boolean closed;
+
+        @Override public List<String> listSchemas() {
+            if (closed) throw new IllegalStateException("Retired catalog");
+            return List.of("sch");
+        }
+        @Override public List<String> listTables(String schema) { return List.of(); }
+        @Override public TableMetadata getTable(String schema, String table) { throw new AssertionError(); }
+        @Override public TableStatistics getTableStatistics(String schema, String table) { throw new AssertionError(); }
+        @Override public MetadataChangeBatch readChangesSince(Instant since) { throw new AssertionError(); }
+        @Override public void close() { closed = true; }
+    }
 
     @BeforeEach
-    void setUp() throws SQLException {
-        var inventorySource = SharedPostgresContainer.migratedDataSource("borrow_inventory");
-        sourceDeployments = new PostgresCatalogDeploymentRepository(inventorySource);
-        sourceProjections = new PostgresMetadataProjectionTransactions(inventorySource);
-        sourceFixture = new CurrentCatalogProjectionFixture(sourceDeployments, sourceProjections);
-        sourceDeployments.saveCatalogDescriptor(descriptor("cat", CatalogType.FEDERATION));
-        sourceFixture.saveSchemas("cat", List.of("sch"));
-        source = new PostgresFederationInventory(inventorySource, "cat");
-        var directory = SharedPostgresContainer.migratedDataSource("borrow_directory");
-        deployments = new PostgresCatalogDeploymentRepository(directory);
-        tables = new PostgresTableProjectionRepository(directory);
-        projections = new PostgresMetadataProjectionTransactions(directory);
-        projectionFixture = new CurrentCatalogProjectionFixture(deployments, projections);
+    void setUp() {
         deployments.saveCatalogDescriptor(descriptor("cat", CatalogType.FEDERATION));
-        projectionFixture.saveSchemas("cat", List.of("sch"));
         cache = new TieredMetadataCache();
         dispatcher = new MetadataEventDispatcher();
         dispatcher.addListener(cache);
@@ -78,37 +66,26 @@ class MetadataBorrowedOwnershipIntegrationTest {
                 descriptor -> new FederationCatalogHandle(descriptor, source), dispatcher);
         registry.initialize();
         service = new CatalogMetadata(registry, cache, dispatcher, new SchemaEvolutionValidator());
-        sync = new MetadataSyncService(tables, projections, new PostgresMetadataSyncRepository(directory), cache, dispatcher);
     }
 
     @AfterEach
     void tearDown() {
-        if (registry != null) registry.shutdown();
-        if (dispatcher != null) dispatcher.shutdown();
-        if (source != null) source.close();
+        registry.shutdown();
+        dispatcher.shutdown();
+        cache.close();
     }
 
     @Test
-    void jdbcStoreBorrowsTheExternallyOwnedProductionPool() throws SQLException {
-        var pg = (PGSimpleDataSource) SharedPostgresContainer.migratedDataSource("borrow_pool");
-        var pool = PooledDataSourceFactory.create(pg.getURL(), pg.getUser(), pg.getPassword());
-        try {
-            var borrowed = new PostgresCatalogDeploymentRepository(pool);
-            var descriptor = descriptor("pooled", CatalogType.INTERNAL);
-            borrowed.saveCatalogDescriptor(descriptor);
-            assertThat(borrowed.getCatalogDescriptor("pooled")).contains(descriptor);
-            assertThat(pool.isClosed()).isFalse();
-            pool.close();
-            assertThatThrownBy(() -> borrowed.getCatalogDescriptor("pooled"))
-                    .hasRootCauseInstanceOf(SQLException.class)
-                    .hasRootCauseMessage("HikariDataSource HikariDataSource (pangrova-metadata-pool) has been closed.");
-        } finally {
-            pool.close();
-        }
+    void registryShutdownReleasesHandlesButLeavesTheDeploymentOwnerAvailable() {
+        registry.shutdown();
+        assertThat(source.closed).isTrue();
+        var other = descriptor("second", CatalogType.INTERNAL);
+        deployments.saveCatalogDescriptor(other);
+        assertThat(deployments.getCatalogDescriptor("second")).contains(other);
     }
 
     @Test
-    void registryAndDefaultServiceReadTheSameDurableDirectoryAndCache() {
+    void registryAndDefaultServiceReadTheSameDirectoryAndCache() {
         var session = session();
         assertThat(service.listSchemas(session, "cat")).containsExactly("sch");
         var peer = descriptor("peer", CatalogType.INTERNAL);
@@ -131,9 +108,7 @@ class MetadataBorrowedOwnershipIntegrationTest {
     void registryDispatchesToTheOriginalLiveCacheNotADetachedBus() {
         var peer = descriptor("peer", CatalogType.INTERNAL);
         registry.register(peer);
-        projectionFixture.saveSchemas("peer", List.of("sch"));
         var metadata = table("peer", "cached", "original");
-        projectionFixture.saveTable(metadata);
         cache.putTable("peer", "sch", "cached", metadata);
 
         registry.unregister("peer");
@@ -141,23 +116,6 @@ class MetadataBorrowedOwnershipIntegrationTest {
         assertThat(deployments.getCatalogDescriptor("peer")).isEmpty();
         await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
                 assertThat(cache.getTable("peer", "sch", "cached")).isEmpty());
-    }
-
-    @Test
-    void syncUsesTheOriginalStoreCacheAndDispatcher() {
-        var untouched = table("cat", "untouched", "local");
-        projectionFixture.saveTable(untouched);
-        cache.putTable("cat", "sch", "untouched", untouched);
-        sourceFixture.saveTable(table("cat", "changed", "remote"));
-        var actual = source.getTable("sch", "changed");
-
-        var result = sync.incrementalSync(deployments.getCatalogDescriptor("cat").orElseThrow(), source);
-
-        assertThat(result.errors()).isZero();
-        assertThat(tables.loadTable("cat", "sch", "changed")).contains(actual);
-        // The sync directly invalidates only 'changed'; the actual bus clears the untouched sibling.
-        await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
-                assertThat(cache.getTable("cat", "sch", "untouched")).isEmpty());
     }
 
     @Test

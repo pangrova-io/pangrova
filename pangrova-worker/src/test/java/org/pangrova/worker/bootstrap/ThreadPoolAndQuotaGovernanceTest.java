@@ -1,5 +1,6 @@
 package org.pangrova.worker.bootstrap;
 
+import org.pangrova.testing.nativefixture.NativeWorkerMembership;
 import org.pangrova.config.file.FileStorageConfig;
 
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
@@ -11,9 +12,7 @@ import org.pangrova.worker.resource.spill.DiskSpillableBuffer;
 import org.pangrova.worker.resource.spill.SpillManager.SpillCandidate;
 import org.pangrova.worker.resource.thread.ThreadBudgetTracker;
 import org.pangrova.worker.bootstrap.lifecycle.WorkerShutdownSequence;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -55,21 +54,7 @@ class ThreadPoolAndQuotaGovernanceTest {
         }
     }
 
-
-    private static StubCoordinatorServer stubCoordinator;
     private WorkerBootstrap workerBootstrap;
-
-    @BeforeAll
-    static void startStub() throws Exception {
-        stubCoordinator = StubCoordinatorServer.start();
-    }
-
-    @AfterAll
-    static void stopStub() {
-        if (stubCoordinator != null) {
-            stubCoordinator.close();
-        }
-    }
 
     @AfterEach
     void tearDown() {
@@ -141,7 +126,7 @@ class ThreadPoolAndQuotaGovernanceTest {
     @Test
     void workerBootstrapCreatesResourceManagerWithThreadPool() {
         WorkerBootstrapConfig config = new WorkerBootstrapConfig(
-                "tp-test", 0, 0, stubCoordinator.baseUrl(),
+                "tp-test", 0, 0, NativeWorkerMembership.UNUSED_REPORTER_URL,
                 WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS,
                 false, null, WorkerBootstrapConfig.ResourceConfig.defaults(),
                 WorkerBootstrapConfig.DEFAULT_RESULT_RETENTION_SECONDS,
@@ -157,11 +142,10 @@ class ThreadPoolAndQuotaGovernanceTest {
         assertThat(workerBootstrap.getTaskManager()).isNotNull();
     }
 
-
     @Test
     void workerBootstrapShutdownReleasesThreadPoolAndMemory() {
         WorkerBootstrapConfig config = new WorkerBootstrapConfig(
-                "tp-shutdown", 0, 0, stubCoordinator.baseUrl(),
+                "tp-shutdown", 0, 0, NativeWorkerMembership.UNUSED_REPORTER_URL,
                 WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS,
                 false, null, WorkerBootstrapConfig.ResourceConfig.defaults(),
                 WorkerBootstrapConfig.DEFAULT_RESULT_RETENTION_SECONDS,
@@ -185,7 +169,7 @@ class ThreadPoolAndQuotaGovernanceTest {
         // Verify the pattern: all ScheduledExecutorService in worker use named ThreadFactory
         // WorkerResourceBootstrap: "worker-native-metrics"
         // WorkerTaskBootstrap: "result-expiration"
-        // WorkerHeartbeatBootstrap: "worker-heartbeat"
+        // WorkerHeartbeatBootstrap: "worker-soft-telemetry"
         // PangrovaWorkerMain: "worker-shutdown"
         // These are verified by code inspection — the test below validates the factory pattern
 

@@ -650,7 +650,7 @@ def helm_topology() -> None:
     node(lines, 450, 600, 300, 120, "Shuffle / TLS", ["Mutual TLS transport", "Object storage credentials"], "#0D9488")
     node(lines, 780, 600, 300, 120, "Secrets / KMS", ["Mounted files", "No plaintext credentials"], "#7C3AED")
     arrow(lines, 600, 756, 600, 796, "", "#0D9488")
-    node(lines, 190, 796, 820, 84, "External state", ["PostgreSQL · object storage · optional ZooKeeper · OTel backend"], "#0D9488")
+    node(lines, 190, 796, 820, 84, "External state", ["MetaServer · PostgreSQL · object storage · OTel backend"], "#0D9488")
     legend(lines, 930)
     lines.extend(svg_close())
     OUT.joinpath("helm-topology.svg").write_text("\n".join(lines), encoding="utf-8")
@@ -825,16 +825,16 @@ PANORAMA_LAYERS = [
     ("L1", "Language and planning", "SQL text to canonical v2 plan",
      ["parser", "planner"]),
     ("L2", "Coordination", "session, admission, placement, leases, operations",
-     ["query", "scheduler-api", "scheduler-policy", "scheduler-strategies-builtin",
-      "coordination-api", "coordination-control", "coordination-zookeeper",
-      "execution-context", "operations"]),
+     ["query", "scheduler-api", "scheduler-policy",
+      "coordination-api", "coordination-control",
+      "execution-context"]),
     ("L3", "Data domain and lifecycles", "identity, versions, retrieval, generation, CDC",
      ["metadata-api", "metadata-codec", "metadata-catalog", "table", "file", "semantic",
       "materialization-api", "materialization-lifecycle", "materialization-strategies-builtin",
       "indexing-api", "indexing-codec", "indexing-lifecycle", "indexing-strategies-builtin",
       "generation-api", "generation-codec", "generation-workflow",
       "streaming-api", "streaming-pipeline", "streaming-source-kafka",
-      "streaming-worker", "streaming-formats-builtin"]),
+      "streaming-formats-builtin"]),
     ("L4", "Storage-facing SPI", "provider contracts and plugin implementations",
      ["connector-api", "connector-runtime", "connector-iceberg", "connector-paimon",
       "connector-lance", "filesystem-api", "filesystem-local", "filesystem-s3", "filesystem-oss"]),
@@ -847,12 +847,12 @@ PANORAMA_LAYERS = [
       "security-auth-oauth2", "security-secret-env", "security-secret-file", "security-kms-aws",
       "ai-api", "ai-config", "ai-control", "ai-http", "ai-openai", "ai-qwen", "ai-worker",
       "governance-api", "governance-runtime", "governance-lineage-log",
-      "governance-lineage-openlineage", "governance-quality-sql",
-      "observability-api", "observability-instrumentation", "observability-noop", "observability-sdk",
+      "governance-lineage-openlineage",
+      "observability-api", "observability-instrumentation", "observability-sdk",
       "cache-api", "cache-memory", "cache-redis"]),
     ("L7", "Persistence ports and backends", "domain storage seams + canonical schema", None),
     ("L8", "Process assembly", "role composition and packaged artifacts",
-     ["server-bootstrap", "server-coordinator", "server-worker", "standalone"]),
+     ["server-bootstrap", "server-coordinator", "server-worker", "server-meta-backup-provider", "standalone"]),
     ("L9", "Client SDKs", "external access paths", ["client-http", "client-cli", "client-jdbc"]),
     ("L10", "Validation", "test infrastructure, suites, benchmarks",
      ["testing-kit", "testing-integration-tests", "testing-benchmark", "testing-fuzzer"]),
@@ -895,14 +895,14 @@ def system_panorama() -> None:
     if not manifest:
         raise SystemExit("modules.yaml yielded no artifacts; run from the repository root")
 
-    persistence = [n for n in manifest if n.startswith("persistence-")] + ["schema-migrations"]
+    persistence = [n for n in manifest if n.startswith("metastore-")]
     sub = lambda pred: [n for n in persistence if pred(n)]
     pg = len(sub(lambda n: n.endswith("-postgresql")))
     mem = len(sub(lambda n: n.endswith("-memory")))
     api = len(sub(lambda n: n.endswith("-api")))
     # jdbc-api is the cooperation seam, not a domain store; workflow-* is already counted.
     l7_chips = [f"<domain>-api ×{api - 1}", "jdbc-api", f"<domain>-postgresql ×{pg}",
-                f"<domain>-memory ×{mem}", "jdbc-support", "schema-migrations (resource-only)"]
+                f"<domain>-memory ×{mem}", "jdbc-support", "migrations", "client"]
 
     assigned = []
     for _, _, _, names in PANORAMA_LAYERS:
@@ -981,7 +981,7 @@ def system_panorama() -> None:
             "JVM · pangrova-worker",
             "TaskResource /v1/task · TaskManager",
             "NativeRuntime JNI · secrets · provider callbacks",
-            "registration + heartbeat → Coordinator",
+            "membership + telemetry → MetaServer",
             "──────────────────────────────",
             "Native · libpangrova_native (one library)",
             "Velox scan · join · agg · shuffle · write",
@@ -1013,8 +1013,8 @@ def system_panorama() -> None:
     gy = sy + DH + 48
     pband(body, MX, gy, CWD, 224, "EXTERNAL DEPENDENCIES AND DURABLE STATE", ROSE, "#FFF9FA")
     externals = [
-        ("PostgreSQL", ["MANDATORY control state", "14 domain postgresql backends", f"278 canonical Flyway migrations", "journal · leases · catalog · quotas"], TEAL, "required"),
-        ("ZooKeeper", ["optional HA quorum", "coordination-zookeeper", "lease backend default = jdbc"], TEAL, "optional"),
+        ("PostgreSQL", ["remaining SQL stores", f"{pg} domain PostgreSQL modules", "Flyway migrations", "catalog · quotas · workflows"], TEAL, "required"),
+        ("MetaServer", ["OpenRaft · RocksDB", "membership · execution authority", "mTLS · enrolled process identity"], TEAL, "required"),
         ("Redis", ["metadata L2 cache tier", "cache-redis provider", "default l2-provider = disabled"], TEAL, "optional"),
         ("Kafka", ["CDC source", "unconfigured → no CDC backend", "offsets journaled in Postgres"], BLUE, "optional"),
         ("Object storage", ["local · s3 · oss providers", "Iceberg / Paimon tables", "Lance datasets · governed FILE"], AMBER, "data plane"),
@@ -1068,7 +1068,7 @@ def system_panorama() -> None:
               "and execution epoch must match on both sides.")
     steps = [
         ("1 · Submit", ["client-http · PangrovaRestClient", "POST /v1/sql-sessions → /v1/query/submit"], BLUE, "HTTP :8080"),
-        ("2 · Session and state", ["QueryManager · QueryStateMachine", "durable journal via QueryStateJournalFactory"], VIOLET, None),
+        ("2 · Session and state", ["QueryManager · QueryStateMachine", "MetaServer query journal"], VIOLET, None),
         ("3 · Authorize", ["security-access · DynamicRbacAccessControl", "row policy + mask compiled into the plan"], VIOLET, None),
         ("4 · Plan", ["SqlCompiler · PangrovaPlanner (Calcite)", "statistics · cost · rules · dynamic filters"], VIOLET, None),
         ("5 · Canonical task", ["protocol v2 TaskRequest + Substrait", "SubmitTaskRequest · application/x-protobuf"], "#1E1B4B", None),

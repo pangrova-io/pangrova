@@ -111,50 +111,86 @@ public final class LanceCompactionPlanningArtifact {
                     : catalog.snapshot(catalog.load(request.key()).orElseThrow());
             var admission = new LanceCompactionAuthority.PlanningAdmission(request, original, indexed);
             var retained = authority.openPlanningSource(admission);
-            var locator = LanceRecordedPlanningCommand.from(request, retained, profile);
-            LanceOrdinaryPlanResult.Prepared actual;
-            try (var ignored = originalRuns.hold(locator,
-                    () -> new LanceRecordedPlanningSourceEndpoint.Assignment(authority, admission, profile), current)) {
-                actual = prepare(request, retained, profile, current);
-            }
-            actual.requireOriginal(request, authority.openPlanningSource(admission));
-            boolean empty = actual.pages().size() == 1 && actual.pages().get(0).groups().isEmpty();
-            var publishing = empty ? Optional.<WorkerCompactionPlanningLease.PublicationInvoker>empty()
-                    : Optional.of(finalization.originalPublisher(authority,
-                            () -> inventory.acquireService(declaration.provider(), LanceCompactionCatalogFormat.class)
-                                    .orElseThrow(() -> new IllegalStateException("Original Lance publisher missing")),
-                            request, original, profile, retained.btreeContributor(), grants.original(request),
-                            current));
-            WorkerCompactionPlanningLease.NoRewriteInvoker complete = (plan, page, fence) -> {
-                fence.run();
-                actual.requireNoRewrite(plan, page);
-                authority.completeNoRewrite(new LanceCompactionAuthority.NoRewrite(
-                        new LanceCompactionAuthority.Admission(request.principal(), plan, original),
-                        request, actual, page));
-            };
-            var host = ConnectorServiceLease.captureHostContext();
-            var planning = new LanceRecordedCompactionPlanningFormat.OriginalAccess() {
-                @Override
-                public LanceOrdinaryPlanResult.Prepared prepare(CompactionPlanningRequest next, Runnable fence) {
-                    return host.call(() -> {
-                        requireSame(request, next, fence);
-                        return actual;
-                    });
-                }
-
-                @Override
-                public LanceCompactionAuthority.StageSource reopen(CompactionPlanningRequest next, Runnable fence) {
-                    return host.call(() -> {
-                        requireSame(request, next, fence);
-                        return authority.openPlanningSource(admission);
-                    });
-                }
-            };
-            var service = inventory.acquireService(declaration.provider(), LanceRecordedCompactionPlanningFormat.class)
-                    .orElseThrow(() -> new IllegalStateException("Original Lance recorded planner is not installed"));
-            return WorkerCompactionPlanningLease.open(service, request, planning, resolved,
-                    publishing, Optional.of(complete), Optional.empty(), current);
+            var assignment = new LanceRecordedPlanningSourceEndpoint.Assignment(authority, admission, profile);
+            return open(declaration, assignment, retained, () -> authority.openPlanningSource(admission),
+                    authority::completeNoRewrite, ignored -> authority, current);
         };
+    }
+
+    WorkerCompactionRunHost.RecordedPlanner recordedPlanner(SourceCatalogDeclaration declaration,
+            MetaLanceMaintenanceSource source, LanceOrdinaryRewriteGroup.Profile profile) {
+        return (request, current) -> {
+            current.run();
+            if (indexed || !request.matchesDeployment(declaration) || (!declaration.allowedTenants().isEmpty()
+                    && !declaration.allowedTenants().contains(request.tenant()))) {
+                throw new IllegalArgumentException("Expected ordinary Lance planning on the admitted deployment");
+            }
+            var selected = source.select(request);
+            var assignment = new LanceRecordedPlanningSourceEndpoint.Assignment(
+                    source::assigned, selected.admission(), profile);
+            var original = LanceRecordedPlanningCommand.from(request, selected.members(), profile);
+            return open(declaration, assignment, selected.members(), () -> {
+                var reopened = source.select(request).members();
+                original.requireOriginal(request, reopened, profile);
+                return reopened;
+            }, source::completeNoRewrite, plan -> new MetaLanceCompactionPublication(source, selected, selected.slots(plan),
+                    profile, current), current);
+        };
+    }
+
+    private WorkerCompactionPlanningLease open(SourceCatalogDeclaration declaration,
+            LanceRecordedPlanningSourceEndpoint.Assignment assignment, LanceCompactionAuthority.StageSource retained,
+            java.util.function.Supplier<LanceCompactionAuthority.StageSource> reopen,
+            java.util.function.Consumer<LanceCompactionAuthority.NoRewrite> completeEmpty,
+            java.util.function.Function<org.pangrova.connector.api.compaction.CompactionPlan,
+                    LanceCompactionAuthority> writer, Runnable current) {
+        var admission = assignment.original();
+        var request = admission.request();
+        var original = admission.source();
+        var profile = assignment.profile();
+        var locator = LanceRecordedPlanningCommand.from(request, retained, profile);
+        LanceOrdinaryPlanResult.Prepared actual;
+        try (var ignored = originalRuns.hold(locator,
+                () -> assignment, current)) {
+            actual = prepare(request, retained, profile, current);
+        }
+        actual.requireOriginal(request, reopen.get());
+        boolean empty = actual.pages().size() == 1 && actual.pages().get(0).groups().isEmpty();
+        var publishing = empty ? Optional.<WorkerCompactionPlanningLease.PublicationInvoker>empty()
+                : Optional.of(finalization.originalPublisher(writer.apply(actual.plan()),
+                        () -> inventory.acquireService(declaration.provider(), LanceCompactionCatalogFormat.class)
+                                .orElseThrow(() -> new IllegalStateException("Original Lance publisher missing")),
+                        request, original, profile, retained.btreeContributor(), grants.original(request),
+                        current));
+        WorkerCompactionPlanningLease.NoRewriteInvoker complete = (plan, page, fence) -> {
+            fence.run();
+            actual.requireNoRewrite(plan, page);
+            completeEmpty.accept(new LanceCompactionAuthority.NoRewrite(
+                    new LanceCompactionAuthority.Admission(request.principal(), plan, original),
+                    request, actual, page));
+        };
+        var host = ConnectorServiceLease.captureHostContext();
+        var planning = new LanceRecordedCompactionPlanningFormat.OriginalAccess() {
+            @Override
+            public LanceOrdinaryPlanResult.Prepared prepare(CompactionPlanningRequest next, Runnable fence) {
+                return host.call(() -> {
+                    requireSame(request, next, fence);
+                    return actual;
+                });
+            }
+
+            @Override
+            public LanceCompactionAuthority.StageSource reopen(CompactionPlanningRequest next, Runnable fence) {
+                return host.call(() -> {
+                    requireSame(request, next, fence);
+                    return reopen.get();
+                });
+            }
+        };
+        var service = inventory.acquireService(declaration.provider(), LanceRecordedCompactionPlanningFormat.class)
+                .orElseThrow(() -> new IllegalStateException("Original Lance recorded planner is not installed"));
+        return WorkerCompactionPlanningLease.open(service, request, planning, resolved,
+                publishing, Optional.of(complete), Optional.empty(), current);
     }
 
     private LanceOrdinaryPlanResult.Prepared prepare(CompactionPlanningRequest request,

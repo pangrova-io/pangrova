@@ -9,7 +9,7 @@
 #include "lance/LanceBlobInputLimits.h"
 #include "lance/LanceBlobInputSchema.h"
 #include "lance/LanceBlobInputRetention.h"
-#include "engine/resource/ImmutableArtifactCache.h"
+#include "engine/resource/artifact/cache/ImmutableArtifactCache.h"
 #include "engine/memory/ArrowMemoryResource.h"
 #include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/WorkerStorageAuthority.h"

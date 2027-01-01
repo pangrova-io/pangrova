@@ -8,6 +8,7 @@ import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableMetadataParser.Codec;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.exceptions.RuntimeIOException;
+import org.apache.iceberg.inmemory.InMemoryOutputFile;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.util.JsonUtil;
@@ -64,6 +65,26 @@ final class IcebergPublicationMetadata {
             throw failure;
         }
     }
+
+    static void requireInitial(TableMetadata metadata) {
+        if (metadata.currentSnapshot() != null || metadata.lastSequenceNumber() != 0
+                || !metadata.snapshots().isEmpty() || !metadata.refs().isEmpty()
+                || !metadata.snapshotLog().isEmpty() || !metadata.previousFiles().isEmpty()) {
+            throw new IllegalArgumentException("Expected original empty Iceberg metadata");
+        }
+    }
+
+    /** Encode the first official metadata file without publishing a catalog entry or writing an object. */
+    static Initial initial(TableMetadata empty) {
+        requireInitial(empty);
+        String uri = empty.location() + "/metadata/00000-" + empty.uuid() + extension(empty);
+        requireWritable(empty, uri);
+        var output = new InMemoryOutputFile(uri);
+        TableMetadataParser.write(empty, output);
+        return new Initial(uri, output.toByteArray());
+    }
+
+    record Initial(String uri, byte[] bytes) {}
 
     static String extension(TableMetadata metadata) {
         return TableMetadataParser.getFileExtension(declaredCodec(metadata));

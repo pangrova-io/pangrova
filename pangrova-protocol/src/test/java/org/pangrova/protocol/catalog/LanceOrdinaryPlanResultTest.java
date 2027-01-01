@@ -226,7 +226,8 @@ class LanceOrdinaryPlanResultTest {
     void stageWireKeepsTheOriginalLocatorAndCorroboratesTheFullManifestInventory() throws Exception {
         var original = sourceFixture();
         var request = original.request();
-        var locator = new CompactionStageLocator(request.run().runId(), 0, 0, UUID.randomUUID(), "1".repeat(64));
+        var locator = new CompactionStageLocator(request.run().tableId(), request.run().runId(),
+                request.run().epoch(), 0, 0, UUID.randomUUID(), "1".repeat(64));
         var source = LanceCompactionStageExchange.Source.from(locator, original.source());
         var serialized = CompactionStageFrames.write(source, CompactionStageFrames.MAX_REPLY_BYTES);
         var restored = CompactionStageFrames.read(new java.io.ByteArrayInputStream(serialized),
@@ -238,9 +239,16 @@ class LanceOrdinaryPlanResultTest {
         assertThat(rebuilt.orderedReceipts()).isEqualTo(original.source().orderedReceipts());
         assertThat(decoded.closure().dataMembershipSha256()).isEqualTo(original.source().completeMembershipSha256());
 
-        var other = new CompactionStageLocator(locator.run(), 0, 0, UUID.randomUUID(), locator.requestSha256());
-        assertThatThrownBy(() -> restored.decode(other, request.catalog(), request.key(), request.table()))
-                .hasMessageContaining("issued attempt");
+        for (var other : List.of(
+                new CompactionStageLocator(locator.tableId(), locator.run(), locator.epoch(), 0, 0,
+                        UUID.randomUUID(), locator.requestSha256()),
+                new CompactionStageLocator(UUID.randomUUID(), locator.run(), locator.epoch(), 0, 0,
+                        locator.attempt(), locator.requestSha256()),
+                new CompactionStageLocator(locator.tableId(), locator.run(), locator.epoch() + 1, 0, 0,
+                        locator.attempt(), locator.requestSha256()))) {
+            assertThatThrownBy(() -> restored.decode(other, request.catalog(), request.key(), request.table()))
+                    .hasMessageContaining("issued attempt");
+        }
         var differentSeal = new LanceCompactionStageExchange.Source(locator, restored.accepted(), restored.receipts(),
                 "e".repeat(64)).decode(locator, request.catalog(), request.key(), request.table());
         assertThatThrownBy(() -> LanceCompactionAuthority.StageSource.complete(differentSeal.reference(), request,
@@ -530,17 +538,16 @@ class LanceOrdinaryPlanResultTest {
                 new LanceCompactionFinalJoin.PhysicalReads(32, 32, 1, 0, 0), frozen);
         var frame = LanceCompactionFinalReply.encode(joined);
         var actual = LanceCompactionFinalReply.decode(frame, LanceFinalizationRole.PRODUCER);
-        assertThatThrownBy(() -> actual.verifyOriginal(invocation, lease, identity, producer.workerId(),
-                producer.identity())).hasMessageContaining("Ordinary finalization cannot accept");
+        assertThatThrownBy(() -> actual.verifyOriginal(invocation, lease, identity, producer)).hasMessageContaining("Ordinary finalization cannot accept");
         var proof = LanceIndexedCompactionProof.verifyProducer(
-                actual, context, source, producer.workerId(), producer.identity());
+                actual, context, source, producer);
         var oversized = new LanceCompactionFinalJoin(invocation.invocationId(), fingerprint, producer,
                 joined.reads(), new LanceCompactionFinalJoin.Frozen(frozen.manifest(), frozen.transaction(),
                         new LanceCompactionFinalJoin.RemappedIndex(successor, 17, List.of(
                                 new MaintenanceStageObjectAuthority.Output(
                                         ROOT + "/_indices/" + successor + "/pages.lance", 2 * MIB, MANIFEST)))));
         assertThatThrownBy(() -> LanceIndexedCompactionProof.verifyProducer(
-                oversized, context, source, producer.workerId(), producer.identity()))
+                oversized, context, source, producer))
                 .hasMessageContaining("original producer spill grant");
 
         assertThat(proof.inventory().index().successor()).isEqualTo(successor);
@@ -609,7 +616,7 @@ class LanceOrdinaryPlanResultTest {
         assertThatThrownBy(() -> catalogPublication.reopenVerifiedMetadata())
                 .hasMessageContaining("two original verified objects");
         assertThatThrownBy(() -> LanceIndexedCompactionProof.verifyProducer(
-                actual, context, source, lease.observer().workerId(), lease.observer().identity()))
+                actual, context, source, lease.observer()))
                 .hasMessageContaining("incarnation");
     }
 
@@ -689,15 +696,15 @@ class LanceOrdinaryPlanResultTest {
         var wire = LanceCompactionFinalReply.encode(joined);
         var reopened = LanceCompactionFinalReply.decode(wire, LanceFinalizationRole.OBSERVER);
         assertThat(LanceIndexedCompactionProof.verifyObserver(
-                reopened, expected, source, publication, observer.workerId(), observer.identity()).inventorySha256())
+                reopened, expected, source, publication, observer).inventorySha256())
                 .isEqualTo(recovered.inventorySha256());
         assertThatThrownBy(() -> reopened.verifyOriginal(invocation, lease, producer.identity(),
-                observer.workerId(), observer.identity())).hasMessageContaining("Ordinary finalization");
+                observer)).hasMessageContaining("Ordinary finalization");
         var originalMembers = List.of(new CatalogObjectMembership.Required(ROOT + "/data/previous.lance", 11));
         var facts = new LanceCompactionObservationProof.ObservationFacts(
                 5, 21, 1, MANIFEST, SCHEMA, MANIFEST, SCHEMA, observed.generated());
         var witness = LanceCompactionObservationProof.freezeIndexed(
-                reopened, expected, source, publication, observer.workerId(), observer.identity(), originalMembers);
+                reopened, expected, source, publication, observer, originalMembers);
         var witnessBytes = new ByteArrayOutputStream();
         witness.encode().writeTo(witnessBytes);
         var saved = LanceCompactionObservationProof.decode(new ByteArrayInputStream(witnessBytes.toByteArray()));
@@ -711,7 +718,7 @@ class LanceOrdinaryPlanResultTest {
         var wrong = new LanceCompactionFinalJoin(invocation.invocationId(), requestHash, observer, reads,
                 new LanceCompactionFinalJoin.Observation(observed, wrongIndex));
         assertThatThrownBy(() -> LanceIndexedCompactionProof.verifyObserver(
-                wrong, expected, source, publication, observer.workerId(), observer.identity()))
+                wrong, expected, source, publication, observer))
                 .hasMessageContaining("independently reopened successor");
     }
 
@@ -752,10 +759,10 @@ class LanceOrdinaryPlanResultTest {
         var command = LanceRecordedPlanningCommand.from(original.request(), original.source(), profile());
         var owner = org.pangrova.protocol.v2.ExecutionOwnerIdentity.newBuilder().setOwnerId("coordinator")
                 .setOwnerIncarnation("original-incarnation").setFencingToken(9).build();
-        var worker = finalWorker("original").identity();
+        var worker = finalWorker("original");
         var attempt = org.pangrova.protocol.v2.TaskAttemptId.newBuilder().setQueryOrJobId(command.run().toString())
                 .setTaskId(command.taskId()).setPlanEpoch(1).setFencingToken(1).setControlEpoch(1)
-                .setExecutionOwner(owner).setWorkerExecutionIdentity(worker.toProto())
+                .setExecutionOwner(owner).setWorkerExecutionIdentity(worker.identity().toProto())
                 .build();
         long deadline = original.request().deadlineEpochMs();
         var seal = command.seal(attempt, deadline);

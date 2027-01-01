@@ -1,7 +1,7 @@
 package org.pangrova.server.bootstrap;
 
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.protocol.catalog.GeneratedInputWitnessReadRole;
+import org.pangrova.protocol.task.admission.GeneratedInputWitnessReadRole;
 
 import java.io.IOException;
 import java.nio.file.Files;

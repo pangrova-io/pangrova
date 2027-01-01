@@ -9,7 +9,7 @@ import java.util.Objects;
 /** Exact bounded original Worker cohort, retained after staging and before connector publication. */
 public record CdcPreparedExecution(WriteCommitEntry intent, List<JoinedTask> joinedTasks) {
     public static final int MAX_TASKS = 8;
-    private static final int MAX_RECEIPT_BYTES = 65_536;
+    public static final int MAX_RECEIPT_BYTES = 65_536;
 
     public CdcPreparedExecution {
         Objects.requireNonNull(intent, "intent");

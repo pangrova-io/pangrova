@@ -33,7 +33,7 @@ import java.util.Map;
  *
  * <p>The {@link AuthenticationFilter} is configured with an internal secret and an
  * {@code AlwaysRejectAuthenticator} (so the only way to pass auth is the internal token). The
- * test asserts that the internal token is honored on an internal route ({@code /v1/worker}) but
+ * test asserts that the internal token is honored on an internal route ({@code /v1/task}) but
  * is rejected with HTTP 403 on the user query endpoint ({@code /v1/query}).</p>
  */
 class AuthenticationFilterInternalTokenIsolationTest {
@@ -54,7 +54,7 @@ class AuthenticationFilterInternalTokenIsolationTest {
         ResourceConfig config = new ResourceConfig();
         config.register(authFilter);
         config.register(QueryResourceStub.class);
-        config.register(WorkerResourceStub.class);
+        config.register(TaskResourceStub.class);
 
         ServletContextHandler handler = new ServletContextHandler(ServletContextHandler.NO_SESSIONS);
         handler.setContextPath("/");
@@ -84,12 +84,12 @@ class AuthenticationFilterInternalTokenIsolationTest {
 
     @Test
     void internalTokenAllowedOnInternalRoute() throws Exception {
-        HttpResponse<String> response = sendGet("/v1/worker/heartbeat", "Bearer " + SECRET);
+        HttpResponse<String> response = sendGet("/v1/task/status", "Bearer " + SECRET);
 
         assertThat(response.statusCode())
                 .as("internal service token is honored on dedicated internal RPC routes")
                 .isEqualTo(200);
-        assertThat(response.body()).isEqualTo("worker-ok");
+        assertThat(response.body()).isEqualTo("task-ok");
     }
 
     @Test
@@ -123,12 +123,12 @@ class AuthenticationFilterInternalTokenIsolationTest {
         }
     }
 
-    @Path("/v1/worker")
-    public static class WorkerResourceStub {
+    @Path("/v1/task")
+    public static class TaskResourceStub {
         @GET
-        @Path("/heartbeat")
-        public Response heartbeat() {
-            return Response.ok("worker-ok").build();
+        @Path("/status")
+        public Response status() {
+            return Response.ok("task-ok").build();
         }
     }
 

@@ -6,7 +6,8 @@ import org.pangrova.coordinator.query.execution.dispatch.dag.DAGDispatchEngine;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableStageRuntime;
 import org.pangrova.generation.api.exception.GenerationExecutionOwnerLostException;
 import org.pangrova.generation.api.identity.GenerationJobKey;
-import org.pangrova.persistence.generation.api.job.GenerationJobStore;
+import org.pangrova.persistence.generation.api.job.GenerationPageControl;
+import org.pangrova.persistence.generation.api.job.GenerationScheduling;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
@@ -28,9 +29,16 @@ public final class DurableGenerationGraphs {
     private final ConcurrentHashMap<GenerationJobKey, Instant> retryAfter = new ConcurrentHashMap<>();
 
     /** Shares the same Worker scheduler, trusted partition gate and ordinary dispatch engine. */
-    public record Dependencies(GenerationJobStore jobs, DurableStageRuntime.Dependencies runtime,
+    public record Dependencies(GenerationScheduling scheduling, GenerationPageControl jobs,
+            DurableStageRuntime.Dependencies runtime,
             DAGDispatchEngine engine, Duration retryBackoff) {
+        public Dependencies(GenerationPageControl jobs, DurableStageRuntime.Dependencies runtime,
+                DAGDispatchEngine engine, Duration retryBackoff) {
+            this(jobs, jobs, runtime, engine, retryBackoff);
+        }
+
         public Dependencies {
+            java.util.Objects.requireNonNull(scheduling, "scheduling");
             java.util.Objects.requireNonNull(jobs, "jobs");
             java.util.Objects.requireNonNull(runtime, "runtime");
             java.util.Objects.requireNonNull(engine, "engine");
@@ -45,9 +53,9 @@ public final class DurableGenerationGraphs {
         this.clock = java.util.Objects.requireNonNull(clock, "clock");
     }
 
-    /** Routing metadata is not execution authority; the same-PG preparation below supplies that capability. */
+    /** Routing metadata is not execution authority; the conditional stage claim establishes that capability. */
     public boolean resume(GenerationJobKey key, ExecutionAnchor anchor) {
-        var spec = dependencies.jobs().findDispatchSpec(key.tenantId(), key.jobId()).orElseThrow();
+        var spec = dependencies.scheduling().findDispatchSpec(key.tenantId(), key.jobId()).orElseThrow();
         if (spec.stageGraph().purpose() != GenerationGraphPurpose.RELATIONAL_EXPORT
                 || spec.stageGraph().exchanges().isEmpty()) {
             return false;
