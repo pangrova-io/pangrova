@@ -50,7 +50,7 @@ final class MetaNativeIndexEvidence {
                 || !work.publication().filter(p.publication()::equals).isPresent())
             throw new IllegalStateException("Native original is no longer published");
         return Optional.of(
-                replay(scope, p, work.original(), rank -> jobs.completion(work, rank, end, wf)));
+                replay(scope, p, work.original(), jobs.completions(work, end, wf)::at));
     }
 
     static Verified replay(

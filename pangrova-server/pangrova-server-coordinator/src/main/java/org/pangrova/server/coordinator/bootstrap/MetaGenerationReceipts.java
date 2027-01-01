@@ -121,19 +121,32 @@ final class MetaGenerationReceipts {
                 || page.dependencyPageIds().isEmpty() || page.dependencyPageIds().size()>64 || !page.splits().isEmpty()) {
             throw new IllegalStateException("No original text dependency grant");
         }
-        var ranks=work.initial();var result=new ArrayList<GenerationOutput>();
-        var keys=new java.util.HashSet<String>();
-        for(var id:page.dependencyPageIds()) {
-            int n=MetaGenerationJobs.position(work,id);var parent=ranks.get(n);
-            if(parent.stage()>=page.stageId())throw new IllegalStateException("Not an earlier text stage");
-            var done=client.completion(work,n,deadline,workflow);
-            if(done.isEmpty())return Optional.empty();
-            var one=replay(List.of(parent),original,false,ignored->done);
-            if(one.size()!=1)throw new IllegalStateException("Expected an original Native predecessor completion");
-            var shards=one.get(0).receipt().outputs().stream().filter(v->"BM25_STATS_SHARD".equals(v.objectRole())
-                    &&v.scope()==org.pangrova.generation.api.enums.GenerationOutputScope.WORK_UNIT).toList();
-            if(shards.size()!=1||!shards.get(0).sourceObjectId().equals(id)||shards.get(0).exactRevision().isEmpty()
-                    ||!keys.add(shards.get(0).opaqueUri()))throw new IllegalStateException("Mismatch in original BM25 predecessor roster");
+        var reader = client.completions(work, deadline, workflow);
+        var ranks = new java.util.HashMap<String, Integer>();
+        for (int rank = 0; rank < reader.pages().size(); rank++) {
+            ranks.put(reader.pages().get(rank).id(), rank);
+        }
+        var parents = new ArrayList<GenerationClient.Page>();
+        for (String id : page.dependencyPageIds()) {
+            Integer rank = ranks.get(id);
+            if (rank == null || reader.pages().get(rank).stage() >= page.stageId()) {
+                throw new IllegalStateException("Not an earlier text stage");
+            }
+            parents.add(reader.pages().get(rank));
+        }
+        var completed = replay(parents, original, false, index -> reader.at(ranks.get(parents.get(index).id())));
+        if (completed.isEmpty()) return Optional.empty();
+        var result = new ArrayList<GenerationOutput>();
+        var keys = new java.util.HashSet<String>();
+        for (int index = 0; index < parents.size(); index++) {
+            var shards = completed.get(index).receipt().outputs().stream()
+                    .filter(v -> "BM25_STATS_SHARD".equals(v.objectRole())
+                            && v.scope() == org.pangrova.generation.api.enums.GenerationOutputScope.WORK_UNIT)
+                    .toList();
+            if (shards.size() != 1 || !shards.get(0).sourceObjectId().equals(parents.get(index).id())
+                    || shards.get(0).exactRevision().isEmpty() || !keys.add(shards.get(0).opaqueUri())) {
+                throw new IllegalStateException("Mismatch in original BM25 predecessor roster");
+            }
             result.add(shards.get(0));
         }
         return Optional.of(List.copyOf(result));
@@ -141,7 +154,8 @@ final class MetaGenerationReceipts {
 
     private static List<MetaTabularManifest.Completed> replay(GenerationClient client, GenerationClient.Work work,
             MetaGenerationJobs.Original original, Instant deadline, MetaCallDeadline workflow) {
-        return replay(work.initial(),original,work.cancelled().isPresent() || work.failed().isPresent(),rank->client.completion(work,rank,deadline,workflow));
+        var reader = client.completions(work, deadline, workflow);
+        return replay(reader.pages(), original, work.cancelled().isPresent() || work.failed().isPresent(), reader::at);
     }
 
     private static List<MetaTabularManifest.Completed> replay(List<GenerationClient.Page> ordered, MetaGenerationJobs.Original original,

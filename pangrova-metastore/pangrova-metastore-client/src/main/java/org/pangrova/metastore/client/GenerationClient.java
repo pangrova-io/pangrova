@@ -314,17 +314,44 @@ public final class GenerationClient {
     }
 
     public Optional<Completion> completion(Work work, int rank, Instant deadline, MetaCallDeadline workflow) {
-        if (rank < 0 || rank >= work.initial().size()) throw invalid("Invalid receipt position");
-        var original = work.original();
-        var selection = org.pangrova.protocol.meta.v1.GenerationCompletionSelector.newBuilder()
-                .setIdentity(identity(original.tenant(), original.job()))
-                .setOriginalSha256(ByteString.copyFrom(hash(new byte[0], original.canonical())))
-                .setPosition(rank);
-        var page = read(ReadGenerationRequest.newBuilder().setCompletion(selection), deadline, workflow);
-        if (page.hasNext() || page.getCandidatesCount() != 0 || page.hasNextPage() || page.hasOriginal()) {
-            throw invalid("Expected one generation receipt");
+        return completions(work, deadline, workflow).at(rank);
+    }
+
+    /** One immutable selection per replay. Each receipt still requires its own authorized read. */
+    public CompletionReader completions(Work work, Instant deadline, MetaCallDeadline workflow) {
+        return new CompletionReader(work, deadline, workflow);
+    }
+
+    public final class CompletionReader {
+        private final List<Page> pages;
+        private final org.pangrova.protocol.meta.v1.GenerationCompletionSelector selection;
+        private final Instant deadline;
+        private final MetaCallDeadline workflow;
+
+        private CompletionReader(Work work, Instant deadline, MetaCallDeadline workflow) {
+            var original = work.original();
+            this.pages = work.initial();
+            this.selection = org.pangrova.protocol.meta.v1.GenerationCompletionSelector.newBuilder()
+                    .setIdentity(identity(original.tenant(), original.job()))
+                    .setOriginalSha256(ByteString.copyFrom(hash(new byte[0], original.canonical())))
+                    .build();
+            this.deadline = deadline;
+            this.workflow = workflow;
         }
-        return completion(page);
+
+        public List<Page> pages() {
+            return pages;
+        }
+
+        public Optional<Completion> at(int rank) {
+            if (rank < 0 || rank >= pages.size()) throw invalid("Invalid receipt position");
+            var request = ReadGenerationRequest.newBuilder().setCompletion(selection.toBuilder().setPosition(rank));
+            var page = read(request, deadline, workflow);
+            if (page.hasNext() || page.getCandidatesCount() != 0 || page.hasNextPage() || page.hasOriginal()) {
+                throw invalid("Expected one generation receipt");
+            }
+            return completion(page);
+        }
     }
 
     private static Optional<Completion> completion(GenerationObservation page) {
