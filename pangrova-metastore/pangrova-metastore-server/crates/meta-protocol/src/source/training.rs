@@ -796,12 +796,15 @@ fn object_key(generation: u64, tag: u8, id: &Hash) -> Result<Vec<u8>, CodecError
     Ok(p)
 }
 impl Row {
-    pub fn revision_indexes(&self) -> Vec<Cell> {
-        let mut indexes = Vec::new();
+    /// Reopening a source must not materialize unrelated lease, artifact and job indexes.
+    pub fn lance_owners(&self) -> impl Iterator<Item = Cell> + '_ {
         // Closing admission (stage 5) is not a release. Only final retirement drops the index.
-        if self.control.stage != 6 {
-            indexes.extend(self.holds.iter().filter_map(|hold| lance_owner(&self.id, hold)));
-        }
+        self.holds.iter().filter(move |_| self.control.stage != 6)
+            .filter_map(move |hold| lance_owner(&self.id, hold))
+    }
+
+    pub fn revision_indexes(&self) -> Vec<Cell> {
+        let mut indexes: Vec<_> = self.lance_owners().collect();
         indexes.extend(self.holds.iter().filter_map(|h| {
             let version = h.paimon.as_ref()?;
             Some(Cell::PaimonOwner(self.id.clone(), version.owner.clone()))

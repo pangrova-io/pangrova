@@ -2646,7 +2646,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                             .ok_or_else(|| err("orphan Lance Dataset owner"))?;
                         if primary.revision != record.revision
                             || !matches!(primary.value, SourceRelativeValue::Source(SourceCell::TrainingDataset(ref v))
-                                if matches!(v.as_ref(), Cell::Version(row) if row.revision_indexes().contains(cell.as_ref())))
+                                if matches!(v.as_ref(), Cell::Version(row) if row.lance_owners().any(|owner| &owner == cell.as_ref())))
                         {
                             return Err(err("stale Lance Dataset owner"));
                         }

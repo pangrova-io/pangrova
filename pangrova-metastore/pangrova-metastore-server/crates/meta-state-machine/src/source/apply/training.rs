@@ -39,7 +39,7 @@ pub(super) fn lookup(selected: &mut Selected<'_, '_>, key: &Key) -> io::Result<O
         None => Ok(None),
         Some((revision, SourceCell::TrainingDataset(row))) => match *row {
             Cell::Version(v) => {
-                for index in v.revision_indexes().into_iter().filter(|v| matches!(v, Cell::LanceOwner(..))) {
+                for index in v.lance_owners() {
                     let k = index.key(selected.generation).map_err(err)?;
                     let observed = selected.table_cell::<SourceCell>(k)?;
                     if selected.exhausted {

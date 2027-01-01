@@ -192,11 +192,12 @@ impl SelectedHead {
                 g, &t.tenant, &source, &head.source.table_id,
             ).map_err(err)?;
             let mut held = false;
-            selected.table_range_after::<SourceCell>(&prefix, None, 1, |_, page| {
+            let complete = selected.table_range_after::<SourceCell>(&prefix, None, 1, |_, page| {
                 held = !page.rows.is_empty();
                 Ok(())
             })?;
-            if selected.exhausted {
+            // An incomplete empty page is not proof that no holder exists.
+            if selected.exhausted || (!held && !complete) {
                 return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
             }
             if held {
