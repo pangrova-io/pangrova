@@ -1,11 +1,15 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
+import org.pangrova.generation.api.enums.GenerationExecutionKind;
 import org.pangrova.metastore.client.GeneratedAppendManifest;
 import org.pangrova.metastore.client.GeneratedPublicationClient;
 import org.pangrova.metastore.client.GeneratedWorkReader;
 import org.pangrova.metastore.client.GenerationClient;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.SourceObjectTransfer;
+import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
+import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.protocol.v2.GeneratedColumnSet;
 
 import java.io.IOException;
@@ -27,7 +31,7 @@ final class MetaGeneratedOutputs {
         this.objects = Objects.requireNonNull(objects);
     }
 
-    GeneratedWorkReader.Publication publish(GeneratedWorkReader.Scope scope, String query,
+    GeneratedWorkReader.Publication publish(GeneratedWorkReader.Scope scope, WriteCommitEntry write,
             GeneratedColumnSet definitions, Instant deadline, MetaCallDeadline workflow) throws IOException {
         var active = runtime.get();
         Runnable live = () -> {
@@ -36,13 +40,27 @@ final class MetaGeneratedOutputs {
         };
         live.run();
         var client = active.generatedPublication();
+        var query = write.queryId();
         var work = client.work().original(scope, query, deadline, workflow);
+        if (write.state() != WriteCommitState.COMMITTED || !work.fingerprint().equals(write.commitFingerprint())
+                || !work.tenant().equals(write.tenantId()) || !work.principal().equals(write.principal())
+                || !work.declaration().equals(write.authorizationReceipt().declaration().generatedColumnsSha256())) {
+            throw mismatch();
+        }
         var builds = new ArrayList<GenerationClient.Work>();
         if (definitions.getDefinitionsCount() == 0 || definitions.getDefinitionsCount() > 256) throw mismatch();
         for (var column : definitions.getDefinitionsList()) {
             live.run();
-            builds.add(active.generationJobs().generatedTarget(work, column.getTargetColumn(), deadline, workflow)
-                    .orElseThrow(() -> new IOException("The original generated target has not been admitted")));
+            var target = active.generationJobs().generatedTarget(work, column.getTargetColumn(), deadline, workflow)
+                    .orElseThrow(() -> new IOException("The original generated target has not been admitted"));
+            // A successor can reach publication without compiling or submitting any of these targets.
+            var original = MetaGenerationJobs.restore(target.original());
+            if (original.job().executionKind() != GenerationExecutionKind.BUILD
+                    || !GenerationOutputTypeIds.GENERATED_COLUMN_VALUES.equals(original.job().artifactType())
+                    || !original.job().sourceSnapshot().equals(Long.toString(work.source().snapshot()))
+                    || !MetaGeneratedBuilds.matchesReceipt(write.authorizationReceipt(),
+                            original.dispatch().authorizationScope())) throw mismatch();
+            builds.add(target);
         }
         var manifest = GeneratedAppendManifest.of(work, definitions, builds);
         var key = GeneratedPublicationClient.key(work.proposal(), manifest.build(), manifest.digest());

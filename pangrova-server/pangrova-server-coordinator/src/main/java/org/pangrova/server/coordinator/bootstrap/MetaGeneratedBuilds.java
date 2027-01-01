@@ -1,6 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.coordinator.generation.source.GeneratedValueSourceEvidence;
@@ -20,6 +21,7 @@ import org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueBuil
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.protocol.v2.GeneratedColumnSet;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
 
 import java.io.IOException;
@@ -77,8 +79,7 @@ final class MetaGeneratedBuilds implements org.pangrova.coordinator.ai.embedding
                     || !pin.sourceSnapshot().equals(Long.toString(head.snapshot())) || !pin.generation().equals(descriptor.targetGeneration())
                     || !pin.artifactId().equals(descriptor.artifactId()) || !head.catalog().equals(descriptor.catalogName())
                     || !head.schema().equals(descriptor.schemaName()) || !head.table().equals(descriptor.tableName())
-                    || !java.util.Arrays.equals(write.authorizationReceipt().authorizationScope(),
-                          DeferredAuthorizationScopeCodec.encode(pin.authority().authorizationScope()))
+                    || !matchesReceipt(write.authorizationReceipt(), pin.authority().authorizationScope())
                     || !work.declaration().equals(Sha256Digests.sha256Hex(definitions.toByteArray()))
                     || definitions.getDefinitionsList().stream().noneMatch(d -> d.getTargetColumn().equals(descriptor.targetColumn())
                             && Sha256Digests.sha256Hex(d.toByteArray()).equals(descriptor.definitionSha256()))) throw invalid();
@@ -112,6 +113,11 @@ final class MetaGeneratedBuilds implements org.pangrova.coordinator.ai.embedding
         }
     }
 
+    static boolean matchesReceipt(WriteAuthorizationReceipt original, DeferredAuthorizationScope selected) {
+        return selected.definitionSnapshot().isPresent()
+                && original.equals(DeferredAuthorizationScopeCodec.encodeWriteReceipt(selected));
+    }
+
     /** The retained provider validates the same pin on replay; dispatch never sees a mere INTENDED grant. */
     String submit(GeneratedWorkReader.Scope scope, WriteCommitEntry write, GeneratedColumnSet definitions,
             GeneratedValueBuildSubmission build, ConnectorSession session, Instant deadline, MetaCallDeadline workflow)
@@ -131,8 +137,7 @@ final class MetaGeneratedBuilds implements org.pangrova.coordinator.ai.embedding
                 || !work.principal().equals(session.getUser()) || !work.tenant().equals(session.getProperties().get("tenant_id"))
                 || !table.equals(write.authorizationReceipt().declaration().table())
                 || !work.declaration().equals(write.authorizationReceipt().declaration().generatedColumnsSha256())
-                || !Arrays.equals(write.authorizationReceipt().authorizationScope(),
-                        DeferredAuthorizationScopeCodec.encode(build.dispatchSpec().authorizationScope()))
+                || !matchesReceipt(write.authorizationReceipt(), build.dispatchSpec().authorizationScope())
                 || !source.queryId().equals(work.query()) || !source.commitFingerprint().equals(work.fingerprint())
                 || !"iceberg".equalsIgnoreCase(source.format()) || !source.tableUuid().equals(head.uuid().toString())
                 || !pin.sourceSnapshot().equals(Long.toString(head.snapshot()))

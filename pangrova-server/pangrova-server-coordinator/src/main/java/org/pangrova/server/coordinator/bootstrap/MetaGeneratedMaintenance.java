@@ -124,7 +124,7 @@ final class MetaGeneratedMaintenance {
             return Progress.ADMITTED;
         }
         if (pending) return Progress.AWAITING_NATIVE;
-        outputs.publish(scope, query, definitions, end, wf);
+        outputs.publish(scope, write, definitions, end, wf);
         return Progress.PUBLISHED;
     }
 

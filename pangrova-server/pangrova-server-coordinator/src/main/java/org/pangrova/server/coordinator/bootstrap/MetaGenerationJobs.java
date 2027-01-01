@@ -2,6 +2,7 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.common.json.CanonicalJsonMapper;
+import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.enums.GenerationExecutionKind;
 import org.pangrova.generation.api.enums.GenerationGraphPurpose;
 import org.pangrova.generation.api.enums.GenerationJobState;
@@ -20,6 +21,8 @@ import org.pangrova.metastore.client.GenerationClient;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.persistence.generation.api.job.GenerationPublicationRecovery;
 import org.pangrova.persistence.generation.api.execution.GenerationPartitionPreparation;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
 
 import java.time.Duration;
@@ -460,10 +463,25 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
         }
     }
 
+    /** A generated graph carries the entire original INSERT model set, even for a single target. */
+    static void requireGeneratedModels(String source, DeferredAuthorizationScope authority,
+            List<ModelSnapshot> selected) {
+        var definition = authority.definitionSnapshot().orElseThrow(
+                () -> new SecurityException("Missing generated INSERT authority"));
+        if (!definition.declaration().hasGeneratedColumns() || definition.synchronousWrite().isPresent()
+                || !source.equals(definition.declaration().table().toString())
+                || !definition.models().equals(selected)) {
+            throw new SecurityException("Generated dispatch differs from the original source or model revisions");
+        }
+    }
+
     static GenerationClient.Submission submission(GenerationJob job, GenerationDispatchSpec dispatch,
             List<GenerationPage> pages) {
         pages = List.copyOf(pages);
         var expected = pages.isEmpty() ? GenerationJobState.READY_TO_PUBLISH : GenerationJobState.QUEUED;
+        if (GenerationOutputTypeIds.GENERATED_COLUMN_VALUES.equals(job.artifactType())) {
+            requireGeneratedModels(job.sourceId(), dispatch.authorizationScope(), dispatch.stageGraph().modelSnapshots());
+        }
         boolean export = job.executionKind() == GenerationExecutionKind.EXPORT;
         if (export != (dispatch.stageGraph().purpose() == GenerationGraphPurpose.RELATIONAL_EXPORT)
                 || !job.jobId().equals(dispatch.jobId()) || !job.tenantId().equals(dispatch.tenantId())

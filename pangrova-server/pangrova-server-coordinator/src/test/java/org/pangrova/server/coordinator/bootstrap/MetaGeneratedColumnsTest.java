@@ -2,13 +2,24 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.ai.api.embedding.EmbeddingModelDescriptor;
+import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec;
 import org.pangrova.parser.api.ast.statement.CreateTableStatement;
 import org.pangrova.parser.syntax.AntlrSqlParser;
 import org.pangrova.planner.metadata.TableDeclarationCompiler;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
+import org.pangrova.security.api.enums.AuthorizedReadMode;
+import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
 
 import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -61,5 +72,40 @@ class MetaGeneratedColumnsTest {
         })).isInstanceOf(SecurityException.class).hasMessage("revoked");
         assertThatThrownBy(() -> TableDeclarationCompiler.compile(NAME, parse(CREATE.replace("ASYNC", "SYNC"))))
                 .hasMessageContaining("SYNC");
+    }
+
+    @Test
+    void replayCannotSubstituteModelRevisionsInTheGraphOrTheOriginalWriteReceipt() {
+        var selected = new ModelSnapshot("vec", "id", 3, "one", "ab".repeat(32));
+        var scope = authority(selected);
+        var receipt = DeferredAuthorizationScopeCodec.encodeWriteReceipt(scope);
+        String source = receipt.declaration().table().toString();
+        MetaGenerationJobs.requireGeneratedModels(source, scope, List.of(selected));
+        assertThat(MetaGeneratedBuilds.matchesReceipt(receipt, scope)).isTrue();
+        assertThatThrownBy(() -> MetaGenerationJobs.requireGeneratedModels(source, scope, List.of()))
+                .isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> MetaGenerationJobs.requireGeneratedModels("other.sales.orders", scope, List.of(selected)))
+                .isInstanceOf(SecurityException.class);
+        for (var other : List.of(new ModelSnapshot("vec", "recreated", 3, "one", selected.signature()),
+                new ModelSnapshot("vec", "id", 4, "one", selected.signature()),
+                new ModelSnapshot("vec", "id", 3, "two", selected.signature()),
+                new ModelSnapshot("vec", "id", 3, "one", "cd".repeat(32)))) {
+            assertThatThrownBy(() -> MetaGenerationJobs.requireGeneratedModels(source, scope, List.of(other)))
+                    .isInstanceOf(SecurityException.class);
+            // An internally consistent replacement graph still cannot redeem the first INSERT.
+            assertThat(MetaGeneratedBuilds.matchesReceipt(receipt, authority(other))).isFalse();
+        }
+    }
+
+    private static DeferredAuthorizationScope authority(ModelSnapshot model) {
+        var table = new QualifiedTableName("lake", "sales", "orders");
+        var declaration = new WriteDeclarationSnapshot(table, "1".repeat(64), "2".repeat(64), true);
+        var write = new DeferredAuthorizationScope.TablePermission(table, Set.of(), Privilege.INSERT,
+                AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty());
+        var read = new DeferredAuthorizationScope.TablePermission(table, Set.of("content"), Privilege.SELECT,
+                AuthorizedReadMode.SECURITY_TRANSFORMED, new DeferredAuthorizationScope.PolicySnapshot(
+                        Optional.empty(), Map.of("content", Optional.empty())));
+        return new DeferredAuthorizationScope(List.of(write, read),
+                Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, List.of(model))));
     }
 }
