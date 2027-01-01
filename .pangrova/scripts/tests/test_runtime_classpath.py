@@ -719,6 +719,36 @@ class RuntimeClasspathTest(unittest.TestCase):
             jar.writestr("org/pangrova/shuffle/deployment/PangrovaShuffleServer.class", b"")
         stage.inspect_executables(project)
 
+    def test_optional_iceberg_jdbc_stays_in_the_private_plugin_inventory(self):
+        spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")
+        stage = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stage)
+        driver = self.home / "postgresql-fixture.jar"
+        with ZipFile(driver, "w") as jar:
+            jar.writestr("fixture.txt", b"placeholder dependency, no executable driver")
+        application = self.package(stage.ICEBERG_MODULE, "pangrova-connector-iceberg", [driver])
+        application.write_bytes(b"placeholder Iceberg provider")
+        closure = stage.connector_runtime_closure(self.home, stage.ICEBERG_MODULE, "iceberg")
+        self.assertEqual([application, driver], closure)
+        applications = [(application, "Iceberg")]
+        for role in stage.CONNECTOR_ROLES:
+            with self.subTest(role=role):
+                directory = self.home / "lib" / role
+                directory.mkdir(parents=True)
+                host = directory / "host.jar"
+                host.touch()
+                (directory / application.name).write_bytes(application.read_bytes())
+                (directory / "classpath.list").write_text(f"{host.name}\n{application.name}\n")
+                names = stage.connector_role_host(role, directory, applications)
+                plugin = stage.stage_connector_plugin(directory / "plugins", closure, "iceberg").parent
+                stage.install_connector_role_inventory(directory, names, applications)
+                stage.verify_installed_connector_runtime(role, "iceberg", plugin, closure)
+                self.assertEqual(driver.read_bytes(), (plugin / driver.name).read_bytes())
+                self.assertFalse((directory / driver.name).exists())
+                result = self.resolve(role)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(str(host), result.stdout.strip())
+
     def test_unbuilt_role_fails_with_actionable_build_command(self):
         result = self.resolve('coordinator')
         self.assertNotEqual(result.returncode, 0)
