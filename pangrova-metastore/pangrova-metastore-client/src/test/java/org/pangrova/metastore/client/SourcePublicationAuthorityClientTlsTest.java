@@ -513,6 +513,47 @@ final class SourcePublicationAuthorityClientTlsTest {
     }
 
     @Test
+    void originalOssBtreeRequiresFreshEntryAndResolvesOnlyTheExactReceipt() throws Exception {
+        try (var f = new Fixture()) {
+            var api = f.client.sourcePublicationAuthority(ROUTE).lanceDeclarations();
+            var until = Instant.ofEpochMilli(System.currentTimeMillis() + 30_000);
+            var deadline = workflow(until);
+            var source = new SourcePublicationIntentCodec.SourceIdentity("tenant", "lake", "sales", "files",
+                    "files", "oss://bucket/files.lance", "ci", 1, 2, "03".repeat(32));
+            var name = new LanceDeclarationClient.Name("tenant", "actor", 9, "lake", "ci", 2, "sales", "files");
+            var anchor = new ExecutionAnchor("query", "coord", "process", 5, Instant.ofEpochSecond(1), until);
+            var original = new LanceOfficialBtreeSource(new SourceCatalogIntentCodec.DdlOwner(anchor, f.certificate, 1),
+                    "02".repeat(32), name, source, "by_id", 1, "04".repeat(32));
+            var signer = ByteString.copyFromUtf8("a".repeat(32));
+            var signature = ByteString.copyFromUtf8("s".repeat(64));
+            var producer = new LanceOfficialBtreeClaim.Named("builder", signer, ByteString.copyFromUtf8("b"), signature);
+            var observer = new LanceOfficialBtreeClaim.Named("observer", signer, ByteString.copyFromUtf8("o"), signature);
+            var qualified = new LanceOfficialBtreeClaim.Receipt(
+                    new LanceOfficialBtreeClaim.Request(original, producer, observer), 5, signer);
+            var scan = org.pangrova.protocol.v2.DatasetScanPartitionsRequest.newBuilder()
+                    .setOriginalOssSelectedOwner(org.pangrova.protocol.v2.LanceOssSelectedPartitionPlanOwner
+                            .newBuilder().setWorkerId("observer")).setIncludeOriginalFields(true)
+                    .setDeadlineEpochMs(until.toEpochMilli()).build();
+            var wrong = scan.toBuilder().setOriginalOssSelectedOwner(scan.getOriginalOssSelectedOwner().toBuilder()
+                    .setWorkerId("builder")).build();
+            assertThrows(SecurityException.class, () -> api.issueOriginalOssBtreeSchema(qualified, wrong, until, deadline));
+            assertEquals(0, f.service.mutations.get());
+            var issued = api.issueOriginalOssBtreeSchema(qualified, scan, until, deadline);
+            issued.requireOriginal(deadline);
+            assertEquals(1, f.service.mutations.get());
+            f.service.mode = 1;
+            assertThrows(SecurityException.class, () -> issued.requireOriginal(deadline));
+            assertEquals(1, f.service.mutations.get());
+            f.service.mode = 0;
+            assertThrows(IllegalStateException.class, () -> api.issueOriginalOssBtreeSchema(qualified, scan, until, deadline));
+            f.service.mode = 2;
+            assertThrows(IllegalStateException.class, () -> api.issueOriginalOssBtreeSchema(qualified, scan, until, deadline));
+            assertEquals(3, f.service.mutations.get());
+            assertEquals(3, f.service.resolutions.get());
+        }
+    }
+
+    @Test
     void originalLanceCreateRecoversOnlyItsOwnReceiptAndRequiresExactReadSelection() throws Exception {
         try (var f = new Fixture()) {
             var api = f.client.sourcePublicationAuthority(ROUTE).lanceDeclarations();
@@ -662,7 +703,15 @@ final class SourcePublicationAuthorityClientTlsTest {
             if (mode == 4) {
                 receipt = receipt.toBuilder().setAppliedRevision(request.getRoute().getDirectoryRevision()).build();
             }
-            if (request.hasLanceOrdinarySlot()) {
+            if (request.hasLanceOfficialBtree()) {
+                var exact = receipt.toBuilder().setLanceOfficialBtreeSha256(ByteString.copyFromUtf8("r".repeat(32)));
+                if (count == 1) {
+                    response.setEntered(SourceAuthorityEntered.newBuilder()
+                            .setKind(SourceAuthorityEntered.Kind.NATIVE_PROVIDER).setReceipt(exact));
+                } else {
+                    response.setReceipt(exact);
+                }
+            } else if (request.hasLanceOrdinarySlot()) {
                 var exact = receipt.toBuilder().setLanceOrdinarySlotSha256(request.getOperationId());
                 if (count == 1) {
                     response.setEntered(SourceAuthorityEntered.newBuilder()
@@ -764,6 +813,10 @@ final class SourcePublicationAuthorityClientTlsTest {
             resolutions.incrementAndGet();
             var exact = request.getOriginal().hasManagedFormat() ? nativeReceipt(request.getOriginal(), 11)
                     : receipt(request.getOriginal(), 2, 2);
+            if (request.getOriginal().hasLanceOfficialBtree()) {
+                var digest = ByteString.copyFromUtf8((mode == 1 ? "x" : "r").repeat(32));
+                exact = exact.toBuilder().setLanceOfficialBtreeSha256(digest).build();
+            }
             if (request.getOriginal().hasLanceDeclaration()) {
                 exact = exact.toBuilder().setLanceDeclarationSha256(request.getOriginal().getOperationId()).build();
             }

@@ -53,7 +53,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 () -> requireStarted(requireStarted(queries.get()).workerManager()).getActiveWorkers(),
                 () -> requireStarted(requireStarted(queries.get()).writeCommitJournal()),
                 () -> WriteCommitComponentFactory.createFencer(requireStarted(coordination.get())),
-                () -> requireStarted(coordination.get()).getCurrentEpoch(), this::currentGeneratedSourceQualification,
+                owners::executionAuthorityEpoch, this::currentGeneratedSourceQualification,
                 this::currentScalarIndexQualification, this::currentBlobExtentQualification, readyForPrivateControl);
     }
 

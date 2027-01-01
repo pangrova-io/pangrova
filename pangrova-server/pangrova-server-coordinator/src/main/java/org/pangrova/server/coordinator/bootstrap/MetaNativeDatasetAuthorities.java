@@ -57,6 +57,10 @@ final class MetaNativeDatasetAuthorities {
         this.authority = Optional.ofNullable(authority);
     }
 
+    long executionAuthorityEpoch() {
+        return runtime.executionAuthorityEpoch();
+    }
+
     /** Native read placement installed by the independently trusted release owners. */
     record EligibleReads(Predicate<PaimonOssLogicalReadSource> logicalRoot,
                          Predicate<PaimonAcceptedSnapshotPlacementSource> history,
