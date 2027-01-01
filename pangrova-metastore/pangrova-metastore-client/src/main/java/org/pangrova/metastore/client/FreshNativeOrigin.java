@@ -17,6 +17,7 @@ public final class FreshNativeOrigin {
 
     private static final String ROSTER = "PANGROVA-NATIVE-FRESH-SOURCE-OWNERS-V17\0";
     private static final String STORAGE = "PANGROVA-NATIVE-FRESH-AWS-PROVIDER-CONTROL-V17\0";
+    private static final String MINIO = "PANGROVA-NATIVE-FRESH-MINIO-PROVIDER-CONTROL-V17\0";
     private static final String SIGNED = "PANGROVA-META-ORIGINAL-SIGNED-NATIVE-PROOF-POLICY-V17\0";
 
     public record Provider(
@@ -49,7 +50,10 @@ public final class FreshNativeOrigin {
                 || !Sha256Digests.matchesSha256(
                         provider, plan.exactObjects().get(3).contentSha256())) throw invalid();
         var r = in(roster, ROSTER);
-        var v = in(provider, STORAGE);
+        var localDomain = MINIO.getBytes(StandardCharsets.US_ASCII);
+        boolean local = provider.length >= localDomain.length
+                && Arrays.equals(provider, 0, localDomain.length, localDomain, 0, localDomain.length);
+        var v = in(provider, local ? MINIO : STORAGE);
         var policy = in(original.originalPolicy().canonicalOriginalWire().toByteArray(), SIGNED);
         // Exact origin/source routes and signed current policy digest in both original documents.
         for (int i = 0; i < 2; i++) {
@@ -72,12 +76,12 @@ public final class FreshNativeOrigin {
                 || !observer.equals(sha(v))
                 || !iceberg.equals(sha(v))
                 || !paimon.equals(sha(v))) throw invalid();
-        var proof = readProvider(v);
+        var proof = readProvider(v, local);
         if (!proof.root.equals(plan.proofRoot()) || !proof.scope.equals(plan.scopeSha256()))
             throw invalid();
         var bytes = new ByteArrayOutputStream();
         var o = new DataOutputStream(bytes);
-        o.writeByte(1);
+        o.writeByte(local ? 2 : 1);
         put(o, proof);
         int n = r.readUnsignedByte();
         if (n == 0 || n > 8) throw invalid();
@@ -98,7 +102,7 @@ public final class FreshNativeOrigin {
             o.writeShort(namespace.length);
             o.write(namespace);
             o.write(HexFormat.of().parseHex(receipt));
-            var s = readProvider(v);
+            var s = readProvider(v, local);
             if (!s.root.equals(text(r, 2048))
                     || !s.scope.equals(sha(r))
                     || !buckets.add(bucket(s.root))
@@ -129,12 +133,19 @@ public final class FreshNativeOrigin {
         }
     }
 
-    private static Provider readProvider(DataInputStream d) throws IOException {
+    private static Provider readProvider(DataInputStream d, boolean local) throws IOException {
         var p =
                 new Provider(
                         text(d, 2048), sha(d), text(d, 12), text(d, 192), text(d, 192), sha(d));
-        if (!p.account.matches("[0-9]{12}") || p.writer.equals(p.observer)) throw invalid();
+        if (p.writer.equals(p.observer)) throw invalid();
         bucket(p.root);
+        if (local) {
+            if (!p.account.equals("minio")
+                    || !p.writer.matches("minio:user:[A-Za-z0-9_-]{1,64}")
+                    || !p.observer.matches("minio:user:[A-Za-z0-9_-]{1,64}")) throw invalid();
+            return p;
+        }
+        if (!p.account.matches("[0-9]{12}")) throw invalid();
         for (String role : List.of(p.writer, p.observer)) {
             String prefix = "arn:aws:iam::" + p.account + ":role/";
             if (!role.startsWith(prefix)

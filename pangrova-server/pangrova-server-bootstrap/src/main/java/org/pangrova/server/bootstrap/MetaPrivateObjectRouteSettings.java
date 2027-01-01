@@ -70,6 +70,25 @@ public final class MetaPrivateObjectRouteSettings {
             throw new IllegalArgumentException("Invalid storage route");
         }
         options.put("path-style-access", route);
+        String mode = optional(config, prefix + "route-mode");
+        if ("minio-qualification".equals(mode)) {
+            // A local data scope has no AWS owner or SSE claim. Identity is checked by
+            // the independent observer and only the isolated MetaServer accepts its domain.
+            var local = URI.create(required(config, prefix + "endpoint"));
+            if (!nativeRoute || type != StorageType.S3 || !"true".equals(route)
+                    || !"https".equals(local.getScheme())
+                    || !("localhost".equals(local.getHost()) || "127.0.0.1".equals(local.getHost()))
+                    || local.getPort() < 1 || local.getPort() > 65535
+                    || !local.toString().equals("https://" + local.getHost() + ":" + local.getPort())
+                    || optional(config, prefix + "expected-owner") != null
+                    || optional(config, prefix + "sse-type") != null
+                    || optional(config, prefix + "sse-kms-key-id") != null) {
+                throw new IllegalArgumentException("MinIO qualification requires an isolated loopback TLS route");
+            }
+            return ObjectLocation.forRoot(required(config, prefix + "scope-name"), type,
+                    required(config, prefix + "root-uri"), local.toString(), required(config, prefix + "region"),
+                    credentials, options);
+        }
         options.put("sse-type", required(config, prefix + "sse-type"));
         var kms = optional(config, prefix + "sse-kms-key-id");
         if (kms != null) {
@@ -78,7 +97,6 @@ public final class MetaPrivateObjectRouteSettings {
         if (type == StorageType.S3) {
             options.put("expected-bucket-owner", required(config, prefix + "expected-owner"));
         }
-        String mode = optional(config, prefix + "route-mode");
         String endpoint;
         if (mode == null) {
             endpoint = required(config, prefix + "endpoint");

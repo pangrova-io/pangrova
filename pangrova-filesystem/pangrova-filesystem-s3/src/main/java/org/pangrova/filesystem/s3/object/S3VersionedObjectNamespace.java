@@ -82,6 +82,10 @@ public final class S3VersionedObjectNamespace implements VersionedObjectNamespac
 
     @Override
     public void observeFreshAllocation(FreshAllocation expected, List<org.pangrova.common.file.ExactObjectRevision> originals, Runnable requireCurrent) {
+        if ("minio".equals(expected.account())) {
+            MinioFreshAllocation.observe(client, location, expected, originals, requireCurrent);
+            return;
+        }
         S3FreshAllocation.observe(client, location, expected, originals, requireCurrent);
     }
 

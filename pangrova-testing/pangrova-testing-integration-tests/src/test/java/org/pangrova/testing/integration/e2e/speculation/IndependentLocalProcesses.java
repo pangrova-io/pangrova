@@ -59,7 +59,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(IndependentLocalProcesses.class);
     private static final Duration STARTUP_TIMEOUT = Duration.ofSeconds(120);
     private final Path workspace;
-    private final String internalSecret = UUID.randomUUID().toString();
+    private final String internalSecret;
     private final Path warehouse;
     private final Path javaExecutable;
     private final LocalRuntimeArtifacts artifacts;
@@ -81,6 +81,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private final java.util.Set<String> launchedShuffleRoles = new java.util.HashSet<>();
     private NativeProofReaderFixture nativeProofReader;
     private NativeProofReaderFixture.Writer nativeProofWriter;
+    private NativeProofReaderFixture.Observer nativeObserverRole;
+    private NativeProofRoles nativeAllocation;
+    private IndependentLocalProcesses nativeObserver;
+    private TestTlsAuthority.Identity publicationIdentity;
+    private boolean enrollingNativeWorkers;
     private final TestTlsAuthority.Identity clientIdentity;
     private final Map<String, TestTlsAuthority.Identity> workerIdentities = new LinkedHashMap<>();
     private final Map<String, OwnedProcess> workers = new LinkedHashMap<>();
@@ -226,6 +231,15 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private IndependentLocalProcesses(org.pangrova.worker.function.NativeFunctionConfig functions,
             boolean speculation, ShuffleMode shuffleMode, String cdcKafkaBootstrap, boolean indexing,
             ProcessSecurityAuthority sharedSecurity, TestTlsAuthority sharedTls, String nodeName) throws Exception {
+        this(functions, speculation, shuffleMode, cdcKafkaBootstrap, indexing, sharedSecurity, sharedTls, nodeName,
+                UUID.randomUUID().toString());
+    }
+
+    private IndependentLocalProcesses(org.pangrova.worker.function.NativeFunctionConfig functions,
+            boolean speculation, ShuffleMode shuffleMode, String cdcKafkaBootstrap, boolean indexing,
+            ProcessSecurityAuthority sharedSecurity, TestTlsAuthority sharedTls, String nodeName,
+            String internalSecret) throws Exception {
+        this.internalSecret = internalSecret;
         ownsSecurity = sharedSecurity == null;
         this.nodeName = nodeName;
         securityClosed = !ownsSecurity;
@@ -339,7 +353,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
                     materializationDefinitions || scheduledMaterializations,
                     !functions.configForPlugin("ai-inference").isEmpty(),
                     shuffleIdentity.map(service -> new ProcessMetaAuthority.ShuffleIdentity(
-                            service.certificateChain(), tls.root()))));
+                            service.certificateChain(), tls.root())),
+                    nativeAllocation != null ? Optional.of(tls.root()) : Optional.empty()));
         }
         if (shuffleMode == ShuffleMode.REMOTE) {
             remoteShuffle = ProcessRemoteShuffle.start(workspace, shuffleIdentity.orElseThrow(), security.meta().shuffle(),
@@ -376,6 +391,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
             catalogPublisher = writer;
             writer.stageStorage = stageStorage;
             writer.nativeProofReader = nativeProofReader;
+            writer.nativeAllocation = nativeAllocation;
             writer.externalRegistrationEnvironment = externalRegistrationEnvironment;
             writer.externalRegistrationTrustStore = externalRegistrationTrustStore;
             writer.ordinaryWriteTrustStore = ordinaryWriteTrustStore;
@@ -640,6 +656,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
             configure.run();
             JsonMapperFactory.shared().writeValue(ordinaryRoster().toFile(),
                     Map.of("version", 1, "port", ordinaryReceiptPort, "peers", peers));
+            if (nativeObserver != null && nativeObserver.coordinator == null && originalSdkWrites) {
+                JsonMapperFactory.shared().writeValue(nativeObserver.ordinaryRoster().toFile(),
+                        Map.of("version", 1, "port", nativeObserver.ordinaryReceiptPort, "peers", peers));
+            }
             launchQueryCoordinator();
         } finally {
             reports.setMembershipUnavailable(false);
@@ -970,7 +990,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
             throw new IllegalStateException("Expected one running, unenrolled managed source with owned storage");
         }
         var directory = Files.createDirectory(workspace.resolve("dataset-source-original-write"));
-        var report = ManagedDatasetCatalogFixture.emptySource(this, storage, catalog, directory);
+        var report = ManagedDatasetCatalogFixture.emptySource(this, storage, catalog, directory, nativeAllocation);
         var cohort = org.pangrova.protocol.catalog.OriginalSdkWriteQualification.cohort(
                 catalogBinding(catalog), ProcessSecurityAuthority.TENANT);
         var inventory = CapabilityInventoryCodec.decode(acceptedWorkers.get(workerId(1)).request().capabilityInventory());
@@ -979,20 +999,39 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 Map.of(TrustedReleaseRole.ICEBERG_ORIGINAL_SDK_WRITE, report), inventory.toByteArray());
         var coordinatorArgs = new ArrayList<>(args);
         coordinatorArgs.addAll(List.of("--iceberg-write-drafts", Files.createDirectory(directory.resolve("coordinator-drafts")).toString()));
-        datasetSourceCoordinatorArguments = List.copyOf(coordinatorArgs);
         var workerArgs = new ArrayList<>(args);
         workerArgs.addAll(List.of("--iceberg-write-coordinator-artifact", artifacts.roleArtifact("coordinator").toString()));
+        if (nativeAllocation != null) {
+            var paimon = IndependentPaimonQualification.qualify(storage, nativeAllocation, artifacts,
+                    Files.createDirectory(workspace.resolve("paimon-original-write")), inventory.toByteArray());
+            coordinatorArgs.addAll(paimon.coordinatorArguments());
+            workerArgs.addAll(paimon.workerArguments());
+        }
+        datasetSourceCoordinatorArguments = List.copyOf(coordinatorArgs);
         datasetSourceWorkerArguments = List.copyOf(workerArgs);
         var ids = List.copyOf(workers.keySet());
         stopWorkers();
         originalSdkWrites = true;
-        for (String id : ids) {
-            startWorker(id);
-            if (!inventory.equals(CapabilityInventoryCodec.decode(acceptedWorkers.get(id).request().capabilityInventory()))) {
-                throw new IllegalStateException("Original Dataset source Worker inventory changed: " + id);
+        enrollingNativeWorkers = nativeAllocation != null;
+        try {
+            for (String id : ids) {
+                startWorker(id);
+                if (!inventory.equals(CapabilityInventoryCodec.decode(acceptedWorkers.get(id).request().capabilityInventory()))) {
+                    throw new IllegalStateException("Original Dataset source Worker inventory changed: " + id);
+                }
             }
+        } finally {
+            enrollingNativeWorkers = false;
         }
         enrollOrdinaryWorkers();
+        if (nativeObserver != null) {
+            nativeObserver.reports.connect(URI.create("http://127.0.0.1:" + nativeObserver.coordinatorPort));
+            nativeObserver.launchQueryCoordinator();
+            nativeObserver.awaitHealth("Native observer", nativeObserver.coordinator,
+                    COORDINATOR_HOST, nativeObserver.coordinatorPort);
+            IndependentNativeQualification.install(this, nativeAllocation, catalog, coordinatorId(),
+                    nativeObserver.coordinatorId());
+        }
     }
 
     void enrollIcebergWrites(String catalog, Path report) throws Exception {
@@ -1647,7 +1686,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     // The Root enrollment key is the transport leaf. Never enroll a successor under the previous leaf.
     private void prepareCoordinatorIdentity() throws Exception {
-        if (security.meta().hasShuffle() && !launchedShuffleRoles.add(coordinatorId())) {
+        if (security.meta().requiresApplicationIdentity() && !launchedShuffleRoles.add(coordinatorId())) {
             var dns = shuffleMode == ShuffleMode.REMOTE ? ProcessRemoteShuffle.COORDINATOR_IDENTITY : "localhost";
             coordinatorIdentity = tls.issueForMappedEndpoint(nodeName + "-coordinator-" + UUID.randomUUID(),
                     dns, InetAddress.getByName(COORDINATOR_HOST));
@@ -1656,6 +1695,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     private void launchQueryCoordinator() throws Exception {
         prepareCoordinatorIdentity();
+        if (nativeProofWriter != null && originalSdkWrites && !datasetSourceCoordinatorArguments.isEmpty()
+                && publicationIdentity == null) {
+            publicationIdentity = coordinatorIdentity;
+        }
         String classpath = artifacts.coordinatorClasspath();
         String main = "org.pangrova.server.coordinator.bootstrap.PangrovaCoordinatorMain";
         if (coordinatorQualification != null) {
@@ -2550,26 +2593,102 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     void provisionOrdinaryIceberg(IndependentStageStorage storage, String catalog, Map<String, List<String>> tables)
-            throws IOException {
-        if (!ownsSecurity || coordinator != null || nativeProofReader != null) {
+            throws Exception {
+        if (!ownsSecurity || coordinator != null || nativeProofReader != null || nativeObserver != null) {
             throw new IllegalStateException("Ordinary Iceberg grants require an independent first catalog");
         }
         boolean nativePublication = materializationDefinitions || shuffleMode == ShuffleMode.REMOTE && tables.size() == 1;
-        nativeProofReader = nativePublication ? NativeProofReaderFixture.forPublication() : NativeProofReaderFixture.configured();
-        if (nativePublication) nativeProofWriter = nativeProofReader.publicationWriter();
-        security.provisionIceberg(IcebergFirstReadProvisioning.of(storage, catalog, tables));
+        if (nativePublication && !NativeProofReaderFixture.externalDeployment()) {
+            nativeAllocation = storage.nativeProofRoles();
+            nativeObserver = new IndependentLocalProcesses(functions, false, ShuffleMode.NATIVE, null, false,
+                    security, tls, "native-observer", internalSecret);
+            nativeObserver.enableOrdinaryWriteReceipts();
+            if (nativeObserver.ordinaryReceiptPort == ordinaryReceiptPort) {
+                throw new IOException("Observer and writer must have distinct private listeners");
+            }
+            var roles = NativeProofReaderFixture.local(nativeAllocation, storage.directEndpoint(), nativeObserverEndpoint());
+            nativeProofReader = roles.reader();
+            nativeProofWriter = roles.writer();
+            nativeObserver.nativeAllocation = nativeAllocation;
+            nativeObserver.nativeObserverRole = roles.observer();
+        } else {
+            nativeProofReader = nativePublication ? NativeProofReaderFixture.forPublication() : NativeProofReaderFixture.configured();
+            if (nativePublication) nativeProofWriter = nativeProofReader.publicationWriter();
+        }
+        security.provisionIceberg(IcebergFirstReadProvisioning.of(storage, catalog, tables, nativeAllocation));
     }
 
     void startManagedShuffleSource(IndependentStageStorage storage, Map<String, List<String>> tables) throws Exception {
         if (shuffleMode != ShuffleMode.REMOTE || !ownsSecurity || coordinator != null || nativeProofReader != null) {
             throw new IllegalStateException("Expected a fresh managed Remote Shuffle host");
         }
-        provisionOrdinaryIceberg(storage, "spec_catalog", tables);
-        configureStageStorage(storage);
         enableOrdinaryWriteReceipts();
+        configureStageStorage(storage);
+        provisionOrdinaryIceberg(storage, "spec_catalog", tables);
         startCoordinatorAndFirstWorker();
         ManagedDatasetCatalogFixture.requireEmptyNamespace(this, "spec_catalog", "default");
         enrollManagedDatasetSource(storage, "spec_catalog");
+    }
+
+    org.pangrova.filesystem.api.object.ObjectLocation materializationArchive() {
+        if (!materializationDefinitions || nativeProofReader == null) {
+            throw new IllegalStateException("No materialization archive was provisioned");
+        }
+        return nativeProofReader.location();
+    }
+
+    AutoCloseable trustMaterializationArchive() {
+        materializationArchive();
+        return nativeAllocation == null ? () -> {} : stageStorage.trustSdkInIsolatedJvm();
+    }
+
+    URI nativeObserverEndpoint() {
+        if (nativeObserver == null || nativeObserver.ordinaryReceiptPort <= 0) {
+            throw new IllegalStateException("No independent native observer listener");
+        }
+        return URI.create("https://" + COORDINATOR_HOST + ":" + nativeObserver.ordinaryReceiptPort
+                + org.pangrova.metastore.client.ManagedNativeSlotLocator.PATH);
+    }
+
+    private void requireNativePair() {
+        if (nativeObserver == null || nativeObserver.coordinator == null || coordinator == null
+                || publicationIdentity == null || publicationIdentity != coordinatorIdentity) {
+            throw new IllegalStateException("Native qualification requires the original running Coordinator pair");
+        }
+        requireAlive(coordinator);
+        requireAlive(nativeObserver.coordinator);
+    }
+
+    TestTlsAuthority.Identity nativeCoordinatorIdentity(String id) {
+        requireNativePair();
+        if (coordinatorId().equals(id)) return coordinatorIdentity;
+        if (nativeObserver.coordinatorId().equals(id)) return nativeObserver.coordinatorIdentity;
+        throw new IllegalArgumentException("Coordinator is outside this allocation");
+    }
+
+    Path nativeObserverConfig() {
+        requireNativePair();
+        return nativeObserver.coordinator.config().toAbsolutePath();
+    }
+
+    List<String> nativeObserverJvmOptions() {
+        requireNativePair();
+        return stageStorage.jvmOptions();
+    }
+
+    List<String> nativeSdkArguments() {
+        requireNativePair();
+        return datasetSourceCoordinatorArguments;
+    }
+
+    String nativeCoordinatorClasspath() {
+        requireNativePair();
+        return artifacts.coordinatorClasspath();
+    }
+
+    Path nativeCoordinatorArtifact() throws Exception {
+        requireNativePair();
+        return artifacts.roleArtifact("coordinator");
     }
 
     void createSourceCatalog() throws Exception {
@@ -2593,7 +2712,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     private void startWorker(String id, AfterWorkerLaunch afterLaunch) throws Exception {
-        if (security.meta().hasShuffle() && !launchedShuffleRoles.add(id)) {
+        if (security.meta().requiresApplicationIdentity() && !launchedShuffleRoles.add(id)) {
             workerIdentities.put(id, tls.issue(id + "-" + UUID.randomUUID(), advertisedAddress, false));
         }
         long after = System.nanoTime();
@@ -3539,11 +3658,18 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 "--add-opens=java.base/java.util.concurrent=ALL-UNNAMED",
                 "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
                 "-cp", classpath, mainClass, "--config", config.toString()));
-        if ("coordinator".equals(name)) command.addAll(datasetSourceCoordinatorArguments);
-        if (name.startsWith(nodeName + "-worker-") && !datasetSourceWorkerArguments.isEmpty()) {
+        if ("coordinator".equals(name) && (nativeProofWriter == null || publicationIdentity == coordinatorIdentity)) {
+            command.addAll(datasetSourceCoordinatorArguments);
+        }
+        if (name.startsWith(nodeName + "-worker-") && !datasetSourceWorkerArguments.isEmpty()
+                && (nativeAllocation == null || enrollingNativeWorkers)) {
             command.addAll(datasetSourceWorkerArguments);
             command.addAll(List.of("--iceberg-write-drafts", Files.createDirectories(
                     workspace.resolve("dataset-source-original-write").resolve(name + "-drafts")).toString()));
+            if (nativeAllocation != null) {
+                command.addAll(List.of("--paimon-write-drafts", Files.createDirectories(
+                        workspace.resolve("paimon-original-write").resolve(name + "-drafts")).toString()));
+            }
         }
         if ("coordinator".equals(name)) command.addAll(coordinatorReleaseArguments);
         if (name.startsWith(nodeName + "-worker-")) command.addAll(workerReleaseArguments);
@@ -3569,6 +3695,14 @@ final class IndependentLocalProcesses implements AutoCloseable {
                     builder.environment().put(NativeIndexFixture.READER, indexReadCredential);
                 }
                 builder.environment().put("PANGROVA_NATIVE_S3_CA_BUNDLE", stageStorage.certificate().toString());
+            }
+        }
+        if (nativeAllocation != null) {
+            // Replace the Stage fixture's bootstrap credentials before starting any child process.
+            if (ownsSecurity && originalSdkWrites && (worker ? enrollingNativeWorkers : publicationIdentity == coordinatorIdentity)) {
+                nativeAllocation.configureDataWriter(builder.environment());
+            } else {
+                nativeAllocation.configureDataReader(builder.environment());
             }
         }
         if (paimonMinio && ("coordinator".equals(name) || name.startsWith(nodeName + "-worker-"))) {
@@ -3606,11 +3740,13 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 || host.role() == Role.COMBINED && materializationDefinitions)
                 ? nativeProofReader.deployment() : "";
         // Neither Workers nor the optional catalog-only publisher owns the native publication.
-        var writer = nativeProofWriter != null && ownsSecurity && originalSdkWrites
+        var observer = nativeObserverRole != null && !ownsSecurity && host.role() == Role.QUERY && "coordinator".equals(name)
+                ? nativeObserverRole.deployment() : "";
+        var writer = nativeProofWriter != null && ownsSecurity && originalSdkWrites && publicationIdentity == coordinatorIdentity
                 && !datasetSourceCoordinatorArguments.isEmpty() && host.role() == queryRole() && "coordinator".equals(name)
                 ? nativeProofWriter.deployment() : "";
         Process process = security.meta().start(host.role(), worker ? name : coordinatorId(), ledger, application, settings -> {
-            Files.writeString(config, roleConfiguration(host.yaml() + settings + reader + writer, plugins), StandardCharsets.UTF_8);
+            Files.writeString(config, roleConfiguration(host.yaml() + settings + reader + writer + observer, plugins), StandardCharsets.UTF_8);
             return builder.start();
         });
         OwnedProcess owner = new OwnedProcess(name, process, config, log);
@@ -3943,6 +4079,17 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     private void closeOwnersAndAuthorities(boolean[] interrupted) throws Exception {
         Exception failure = stopAllOwned(interrupted);
+        if (nativeObserver != null) {
+            try {
+                if (preserveDiagnostics) nativeObserver.retainDiagnostics();
+                nativeObserver.close();
+                nativeObserver = null;
+            } catch (Exception cleanup) {
+                preserveDiagnostics = true;
+                if (failure != null) cleanup.addSuppressed(failure);
+                throw cleanup;
+            }
+        }
         if (catalogPublisher != null) {
             try {
                 if (preserveDiagnostics) catalogPublisher.retainDiagnostics();

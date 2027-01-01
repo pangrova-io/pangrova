@@ -42,6 +42,14 @@ final class ProcessSecurityAuthority implements AutoCloseable {
     private PaimonFirstReadProvisioning paimonFirst;
     private IcebergFirstReadProvisioning icebergFirst;
     private ProcessMetaAuthority authority;
+
+    IndependentNativeQualification nativeRelease(ProcessMetaAuthority.Features features) throws Exception {
+        if (features.applicationRoot().isEmpty()) return null;
+        if (!storageCreated || authority != null || icebergFirst == null || indexProvision != null || paimonFirst != null) {
+            throw new IllegalStateException("Native qualification requires the original managed Iceberg roster");
+        }
+        return new IndependentNativeQualification();
+    }
     private String externalCatalog;
     private final String queryPeerKey = newQueryPeerKey();
     private final LinkedHashSet<String> models = new LinkedHashSet<>();

@@ -55,19 +55,24 @@ final class ProcessMetaAuthority implements AutoCloseable {
     record ShuffleDeployment(MetaShuffleAuthority.Deployment deployment, Path trust) {}
 
     private final Optional<ShuffleDeployment> shuffle;
-    boolean hasShuffle() { return shuffle.isPresent(); }
+    private static final String NATIVE_OBSERVER = "native-observer-process-coordinator";
+    private final IndependentNativeQualification nativeRelease;
+    private final boolean applicationIdentity;
+    boolean requiresApplicationIdentity() { return applicationIdentity; }
 
     ShuffleDeployment shuffle() {
         return shuffle.orElseThrow(() -> new IllegalStateException("No enrolled Shuffle service"));
     }
 
     record Features(boolean combined, boolean streams, boolean materializations, boolean generated,
-            Optional<ShuffleIdentity> shuffle) {
+            Optional<ShuffleIdentity> shuffle, Optional<Path> applicationRoot) {
         void write(DataOutputStream out, Path shuffleTrust) throws IOException {
             out.writeBoolean(combined);
             out.writeBoolean(streams);
             out.writeBoolean(materializations);
             out.writeBoolean(generated);
+            out.writeBoolean(applicationRoot.isPresent());
+            if (applicationRoot.isPresent()) out.writeUTF(applicationRoot.orElseThrow().toRealPath().toString());
             if (shuffle.isPresent()) {
                 var service = shuffle.orElseThrow();
                 out.writeUTF(service.certificate().toAbsolutePath().toString());
@@ -84,6 +89,8 @@ final class ProcessMetaAuthority implements AutoCloseable {
     ProcessMetaAuthority(Path directory, IndependentStageStorage storage, ProcessSecurityAuthority principals,
             Features features) throws Exception {
         work = Files.createTempDirectory(directory, "meta-").toRealPath();
+        nativeRelease = principals.nativeRelease(features);
+        applicationIdentity = features.applicationRoot().isPresent() || features.shuffle().isPresent();
         ownsObjects = storage == null;
         objects = ownsObjects ? new IndependentStageStorage() : storage;
         Process started = null;
@@ -115,6 +122,11 @@ final class ProcessMetaAuthority implements AutoCloseable {
             commands = new DataOutputStream(process.getOutputStream());
             var shuffleTrust = work.resolve("shuffle-trust.pem");
             features.write(commands, shuffleTrust);
+            if (nativeRelease != null) {
+                byte[] release = nativeRelease.releaseSha256();
+                if (release.length != 32) throw new IOException("Invalid Native qualification release digest");
+                commands.write(release);
+            }
             principals.writeRoster(commands);
             commands.flush();
             if (principals.paimonFirstRead().isPresent()) {
@@ -181,6 +193,24 @@ final class ProcessMetaAuthority implements AutoCloseable {
 
     List<String> trust() {
         return objects.jvmOptions();
+    }
+
+    IndependentNativeQualification nativeRelease() {
+        return java.util.Objects.requireNonNull(nativeRelease, "No original Native release");
+    }
+
+    synchronized IndependentNativeQualification.Result nativeQualification(String writer, String observer,
+            IndependentNativeQualification.Request body) throws IOException {
+        if (nativeRelease == null || !NATIVE_OBSERVER.equals(observer) || !"local-process-coordinator".equals(writer)) {
+            throw new IOException("Different original Native participants");
+        }
+        commands.write(95);
+        commands.writeUTF(writer);
+        commands.writeUTF(observer);
+        body.write(commands);
+        commands.flush();
+        response();
+        return IndependentNativeQualification.Result.read(replies);
     }
 
     private void response() throws IOException {
@@ -1249,7 +1279,7 @@ final class ProcessMetaAuthority implements AutoCloseable {
         commands.write(1);
         commands.writeUTF(name);
         commands.writeUTF(role.name());
-        if (shuffle.isPresent()) {
+        if (requiresApplicationIdentity()) {
             // Private local fixture pipe only. The child uses the files of this exact application launch.
             commands.writeUTF(application.certificateChain().toRealPath().toString());
             commands.writeUTF(application.privateKey().toRealPath().toString());
@@ -1282,9 +1312,13 @@ final class ProcessMetaAuthority implements AutoCloseable {
             leaf = selected.leafSha256();
             bound = selected.deployment();
             config.putAll(routes);
-            config.putAll(role == Role.QUERY ? catalogWrites : catalogReads);
+            boolean observer = name.equals(NATIVE_OBSERVER);
+            if (observer && (nativeRelease == null || role != Role.QUERY)) {
+                throw new IOException("Unqualified Native observer role");
+            }
+            config.putAll(role == Role.QUERY && !observer ? catalogWrites : catalogReads);
         }
-        if (shuffle.isPresent() && (!Files.isSameFile(bound.certificateChain(), application.certificateChain())
+        if (requiresApplicationIdentity() && (!Files.isSameFile(bound.certificateChain(), application.certificateChain())
                 || !Files.isSameFile(bound.privateKey(), application.privateKey()))) {
             throw new IOException("Fleet enrollment replaced this process's application identity");
         }

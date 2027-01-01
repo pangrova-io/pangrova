@@ -91,6 +91,32 @@ class MetaPrivateObjectRouteSettingsTest {
                 MetaPrivateObjectRouteSettings.Purpose.BACKUP_PROVIDER));
     }
 
+    @Test
+    void localNativeEvidenceCannotMixWithAwsOrNonNativeRoles() {
+        String prefix = "meta.native-proof-reader.storage.";
+        var values = new HashMap<>(route(prefix, "S3", "s3://bucket/native"));
+        var purpose = MetaPrivateObjectRouteSettings.Purpose.NATIVE_PROOF_READER;
+        values.put(prefix + "route-mode", "minio-qualification");
+        values.put(prefix + "endpoint", "https://localhost:9443");
+        assertThrows(IllegalArgumentException.class,
+                () -> MetaPrivateObjectRouteSettings.read(PangrovaConfiguration.fromYaml(values), purpose));
+        values.remove(prefix + "expected-owner");
+        values.remove(prefix + "sse-type");
+        var location = MetaPrivateObjectRouteSettings.read(PangrovaConfiguration.fromYaml(values), purpose);
+        assertEquals("https://localhost:9443", location.profile().endpoint());
+        for (String bad : java.util.List.of("https://example.test:9443", "http://localhost:9443",
+                "https://localhost", "https://localhost:9443/path", "https://x@localhost:9443")) {
+            values.put(prefix + "endpoint", bad);
+            assertThrows(IllegalArgumentException.class,
+                    () -> MetaPrivateObjectRouteSettings.read(PangrovaConfiguration.fromYaml(values), purpose));
+        }
+        values.put(prefix + "endpoint", "https://localhost:9443");
+        var backup = new HashMap<String, String>();
+        values.forEach((k, v) -> backup.put(k.replace(prefix, BACKUP), v));
+        assertThrows(IllegalArgumentException.class, () -> MetaPrivateObjectRouteSettings.read(
+                PangrovaConfiguration.fromYaml(backup), MetaPrivateObjectRouteSettings.Purpose.BACKUP_PROVIDER));
+    }
+
     private static Map<String, String> route(String prefix, String provider, String root) {
         return Map.ofEntries(Map.entry(prefix + "provider", provider),
                 Map.entry(prefix + "scope-name", "fixture-private-route"),

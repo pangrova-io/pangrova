@@ -62,6 +62,19 @@ final class S3FreshAllocation {
         }
         current.run();
         requireControls(sdk, bucket, prefix, account, expected, current);
+        requireHistory(sdk, bucket, prefix, account, expected, originals, current);
+        requireControls(sdk, bucket, prefix, account, expected, current);
+        current.run();
+    }
+
+    static void requireHistory(
+            S3Client sdk,
+            String bucket,
+            String prefix,
+            String account,
+            FreshAllocation expected,
+            List<org.pangrova.common.file.ExactObjectRevision> originals,
+            Runnable current) {
         current.run();
         // Only the proof root can already hold the finite operator/release-signed control
         // originals. All other versions, including an older version of an allowed name, fail.
@@ -88,7 +101,7 @@ final class S3FreshAllocation {
                 || !versions.deleteMarkers().isEmpty()
                 || !versions.commonPrefixes().isEmpty()
                 || versions.nextKeyMarker() != null
-                || versions.nextVersionIdMarker() != null
+                || hasContinuation(versions.nextVersionIdMarker(), account)
                 || !bucket.equals(versions.name())
                 || !(prefix + "/").equals(versions.prefix())) throw denied();
         for (var actual : versions.versions()) {
@@ -111,13 +124,17 @@ final class S3FreshAllocation {
         if (!Boolean.FALSE.equals(pending.isTruncated())
                 || !pending.uploads().isEmpty()
                 || !pending.commonPrefixes().isEmpty()
-                || pending.nextKeyMarker() != null
-                || pending.nextUploadIdMarker() != null
+                || hasContinuation(pending.nextKeyMarker(), account)
+                || hasContinuation(pending.nextUploadIdMarker(), account)
                 || !bucket.equals(pending.bucket())
                 || !(prefix + "/").equals(pending.prefix())) throw denied();
         current.run();
-        requireControls(sdk, bucket, prefix, account, expected, current);
-        current.run();
+    }
+
+    // MinIO always emits these XML fields, even on the last page. Only its empty XML
+    // element means absent. AWS must omit each marker, even if IsTruncated is false.
+    static boolean hasContinuation(String marker, String awsAccount) {
+        return marker != null && (awsAccount != null || !marker.isEmpty());
     }
 
     private static void requireControls(
@@ -170,7 +187,7 @@ final class S3FreshAllocation {
                 expected.providerPolicySha256());
     }
 
-    private static void requireAbsent(String code, Runnable read) {
+    static void requireAbsent(String code, Runnable read) {
         try {
             read.run();
         } catch (S3Exception e) {

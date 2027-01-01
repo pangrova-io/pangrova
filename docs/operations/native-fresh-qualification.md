@@ -2,8 +2,9 @@
 
 This command is for a **new, independently provisioned** allocation. It does not
 sign a release, enroll a process, initialize a bucket, change IAM, repair an
-existing allocation, or grant a SQL write. It does not qualify MinIO, OSS, or a
-previously used data namespace.
+existing allocation, or grant a SQL write. Formal qualification applies only
+to fresh AWS allocations. The isolated MinIO procedure below supplies local
+development evidence.
 
 Use the packaged coordinator classpath and its own release artifact. Invoke one
 stage at a time, explicitly, using the configuration for the indicated actor:
@@ -37,7 +38,58 @@ bucket policy is not evidence of a qualified AWS allocation. The current policy,
 original versions and independent role checks still apply. Other private Meta
 roles retain their existing explicit HTTPS endpoint requirement.
 
-## Independent process fixtures
+## Isolated MinIO development runs
+
+Build a separate local MetaServer from `pangrova-metastore/pangrova-metastore-server`
+using `cargo build --locked -p meta-server --features minio-qualification`.
+Keep its binary separate from the default server. Only this opt-in debug
+build accepts a MinIO owner roster, including during snapshot restore.
+Default builds and release builds reject it. Use a fresh test root and
+independently enrolled roles for each run. Never transfer test state into
+an AWS deployment.
+
+MinIO uses owner roster tag 2, a separate provider commitment, and
+`minio:user:` identities. The ordinary AWS encoding remains tag 1.
+Both the proof and data routes in a roster must belong to the same domain.
+The test storage route uses `route-mode: minio-qualification`, a loopback
+HTTPS endpoint with an explicit port, and path-style addressing. Omit
+AWS owner and encryption assertions. The observer still has to reconcile
+actual role policies, immutable versions, exact content and incomplete uploads.
+The original catalog deployment, independent signatures, receipt lookup
+and commit conditions remain mandatory. This run provides development
+evidence only. Use the AWS process below for formal qualification.
+
+Use a dedicated MinIO instance in `us-east-1` with a trusted TLS certificate
+for `127.0.0.1` or `localhost`. Keep administrator credentials in the fixture
+provisioner. Provision two distinct versioned buckets with no other user or
+group entitled to either namespace. Use `MinioQualificationGrants.policies`
+to install the following individual IAM users, each bound only to the policy
+of the same name. The roster carries public names prefixed by `minio:user:`.
+
+| IAM user | Access |
+|---|---|
+| `pvnativeproofwrite` | Read and upload in the proof bucket under `native-proof/` |
+| `pvnativeproofread` | Read proof objects and their versions |
+| `pvnativeadminread` | Read proof objects and their versions for the enrolled administrator |
+| `pvnativedatawrite` | Read and upload in the data bucket under `warehouse/` |
+| `pvnativedataread` | Read data objects and their versions |
+| `pvnativeobserve` | Read both roots, list versions and pending uploads, inspect bucket controls and read IAM bindings and policies |
+
+The provisioner computes `MinioQualificationGrants.guard(proofBucket,
+dataBucket, proof)` separately for each root before signing. The observer
+uses its own long-term credentials. It reads all six user bindings and
+their installed policies using signed MinIO `user-info` and
+`info-canned-policy` requests before and after checking each root.
+Only the observer may use `admin:GetUser` and `admin:GetPolicy` in this
+roster. None of these six users may change IAM or bucket configuration.
+Anonymous bucket policies, lifecycle configurations, replication, group
+grants and session credentials invalidate this check. The proof prefix must
+contain exactly the five signed versions. The data prefix must be empty.
+Both prefixes must be free of delete markers and incomplete uploads.
+The observer checks these named policies and objects. The provisioner
+remains responsible for excluding any other identities from the buckets.
+
+## Independent process fixtures on AWS
 
 The single-table remote Shuffle and materialization fixtures accept separate
 role configuration files via `-Dpangrova.e2e.iceberg.native-proof-reader-config`

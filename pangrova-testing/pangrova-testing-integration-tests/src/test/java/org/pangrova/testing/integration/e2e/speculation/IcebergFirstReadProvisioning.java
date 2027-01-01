@@ -16,7 +16,7 @@ import java.util.TreeMap;
 import java.util.UUID;
 
 /** An explicit first-write and first-read roster for the exact ordinary tables in this isolated suite. */
-record IcebergFirstReadProvisioning(CatalogDescriptor catalog, Map<String, List<String>> tables) {
+record IcebergFirstReadProvisioning(CatalogDescriptor catalog, Map<String, List<String>> tables, boolean localProof) {
     IcebergFirstReadProvisioning {
         if (tables.isEmpty() || tables.size() > 16) throw new IllegalArgumentException("Expected an exact table roster");
         var accepted = new TreeMap<String, List<String>>();
@@ -32,18 +32,22 @@ record IcebergFirstReadProvisioning(CatalogDescriptor catalog, Map<String, List<
     }
 
     static IcebergFirstReadProvisioning of(IndependentStageStorage storage, String catalog,
-            Map<String, List<String>> tables) {
-        var properties = ManagedDatasetCatalogFixture.properties(storage, catalog, storage.sourceBucket(), "warehouse");
+            Map<String, List<String>> tables, NativeProofRoles local) {
+        var properties = local == null
+                ? ManagedDatasetCatalogFixture.properties(storage, catalog, storage.sourceBucket(), "warehouse")
+                : ManagedDatasetCatalogFixture.nativeProperties(local, catalog);
         var descriptor = new CatalogDescriptor(catalog, CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
                 properties, "", Set.of(ProcessSecurityAuthority.TENANT), UUID.randomUUID().toString(), 1,
                 CatalogDeploymentUse.SERVING, new IcebergConnectorFactory().storageContract());
-        return new IcebergFirstReadProvisioning(descriptor, tables);
+        return new IcebergFirstReadProvisioning(descriptor, tables, local != null);
     }
 
     void install(ObjectLocation config, IndependentStageStorage storage, DataInputStream in, DataOutputStream out,
             Process child) throws Exception {
-        if (!catalog.properties().equals(ManagedDatasetCatalogFixture.properties(
-                storage, catalog.name(), storage.sourceBucket(), "warehouse"))) {
+        var expected = localProof
+                ? ManagedDatasetCatalogFixture.nativeProperties(storage.nativeProofRoles(), catalog.name())
+                : ManagedDatasetCatalogFixture.properties(storage, catalog.name(), storage.sourceBucket(), "warehouse");
+        if (!catalog.properties().equals(expected)) {
             throw new IllegalStateException("Managed catalog storage changed before enrollment");
         }
         FirstCatalogProvisioning.install(catalog, config, storage, in, out, child, descriptor -> {

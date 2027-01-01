@@ -8,6 +8,8 @@ publish.workspace = true
 
 
 [features]
+# Explicit local integration builds only. Release builds still reject this evidence.
+minio-qualification = []
 bootstrap-signature = ["dep:rustls"]
 rpc = ["dep:tonic", "dep:tonic-prost-build"]
 

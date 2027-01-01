@@ -1,6 +1,7 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.pangrova.common.client.enums.ResultProtocol;
@@ -21,6 +22,7 @@ import static org.awaitility.Awaitility.await;
 
 /** Public SQL, original Meta source retention, Native execution and scheduled publication. */
 @E2ETest
+@Isolated
 class IndependentContinuousQueryRetainedFullE2ETest extends ContainerTestBase {
     private static final ResultProtocol FLIGHT = ResultProtocol.GRPC_TLS;
     private static final String SOURCE = "spec_catalog.default.cq_original_source";

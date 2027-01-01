@@ -2,6 +2,7 @@ package org.pangrova.testing.integration.e2e.speculation;
 
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
 import org.pangrova.testing.integration.e2e.speculation.ProcessMaterializationOracle.AggregateRow;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
@@ -24,11 +25,57 @@ import static org.pangrova.testing.integration.e2e.speculation.ProcessMaterializ
 
 /** Uses the packaged SQL roles without installing any materialization handlers in the fixture. */
 @E2ETest
+@Isolated
 class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
     private static final Logger LOG = LoggerFactory.getLogger(IndependentMaterializationProcessesE2ETest.class);
     private static final String SOURCE = "spec_catalog.default.source_rows";
     private static final String DYNAMIC = "spec_catalog.default.retained_rows";
     private static final String VIEW = "spec_catalog.default.dependent_rows";
+
+    @Test
+    void originalAppendOnlyRefreshBindsBothSnapshotsAndThePublishedBase() throws Exception {
+        try (var storage = new IndependentStageStorage(); var processes = new IndependentLocalProcesses()) {
+            try {
+                IndependentMaterializationFixture.start(processes, storage, SOURCE, "id");
+                processes.command("CREATE TABLE " + SOURCE + " (id BIGINT)", GRPC_TLS);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (2), (2), (7)", GRPC_TLS);
+                processes.query("CREATE DYNAMIC TABLE " + DYNAMIC
+                        + " REFRESH_MODE = INCREMENTAL INCREMENTAL_STRATEGY = APPEND_ONLY AS SELECT id FROM "
+                        + SOURCE, GRPC_TLS);
+                var first = assertPublished(processes, DYNAMIC, "FULL", null, 2L, 2L, 7L);
+                var physical = processes.materializationPhysical(DYNAMIC, first).generation();
+                var prior = processes.materializationRetained(DYNAMIC, first).selection(1);
+                assertThat(prior.snapshot()).isPresent();
+                processes.command("INSERT INTO " + SOURCE + " VALUES (7), (11)", GRPC_TLS);
+                assertThat(processes.publication(DYNAMIC).orElseThrow().active().orElseThrow().id()).isEqualTo(first);
+                processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " REFRESH", GRPC_TLS);
+                var next = assertPublished(processes, DYNAMIC, "INCREMENTAL_APPEND_ONLY", first, 2L, 2L, 7L, 7L, 11L);
+                assertThat(next).isNotEqualTo(first);
+                var retained = processes.materializationRetained(DYNAMIC, next);
+                var before = retained.selection(2);
+                var target = retained.selection(1);
+                assertThat(before.tableUuid()).isEqualTo(prior.tableUuid()).isEqualTo(target.tableUuid());
+                assertThat(before.snapshot()).isEqualTo(prior.snapshot()).isNotEqualTo(target.snapshot());
+                assertThat(before.headSha256()).isEqualTo(prior.headSha256());
+                assertThat(before.proofSha256()).isEqualTo(prior.proofSha256());
+                assertThat(before.metadata()).isEqualTo(prior.metadata());
+                assertThat(target.headRevision()).isEqualTo(Math.incrementExact(prior.headRevision()));
+                assertThat(retained.selection(3).tableUuid()).isEqualTo(physical.tableUuid());
+                assertThat(retained.selection(3).snapshot()).contains(physical.nativeSnapshot());
+
+                var unchanged = processes.executeSql("ALTER DYNAMIC TABLE " + DYNAMIC + " REFRESH", GRPC_TLS);
+                assertThat(unchanged.exitCode()).isNotZero();
+                assertThat(unchanged.errors() + unchanged.output()).contains(
+                        org.pangrova.common.enums.PangrovaErrorCode.MATERIALIZATION_CAPABILITY_UNAVAILABLE.getCode());
+                assertThat(processes.publication(DYNAMIC).orElseThrow().active().orElseThrow().id()).isEqualTo(next);
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Append-only materialization diagnostics at " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
 
     @Test
     void incrementalRefreshAfterRestartPreservesTheDependentHeadUntilPublication() throws Exception {

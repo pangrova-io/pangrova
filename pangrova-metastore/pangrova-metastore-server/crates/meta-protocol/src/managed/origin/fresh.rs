@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Canonical originals for a newly and exclusively allocated AWS namespace. This *shape*
-//! is not a grant: an independently enrolled observer must reconcile actual AWS custody,
-//! and the source admission must rebind all declared owners before the admin can install.
+//! Canonical originals for an exclusive namespace. MinIO qualification is limited to
+//! explicitly enabled debug builds. Both domains require independent custody observation
+//! and rebinding every declared source owner before administrator installation.
 use super::*;
 use crate::{
     managed::format::ManagedNativeAuthority,
@@ -12,7 +12,7 @@ use crate::{
 const MAX_OWNERS: usize = 8;
 const MAX_WIRE: usize = 32 * 1024;
 const ROSTER: &[u8] = b"PANGROVA-NATIVE-FRESH-SOURCE-OWNERS-V17\0";
-const PROVIDER: &[u8] = b"PANGROVA-NATIVE-FRESH-AWS-PROVIDER-CONTROL-V17\0";
+const MINIO_QUALIFICATION: bool = cfg!(all(feature = "minio-qualification", debug_assertions));
 const NAMES: &[u8] = b"PANGROVA-NATIVE-FRESH-COMPLETE-NAME-ORIGIN-V17\0";
 
 /// Cheap structural pre-gate only. Opaque old signed reports did not commit the
@@ -70,13 +70,36 @@ fn text(b: &mut Vec<u8>, v: &str, max: usize) -> Result<(), CodecError> {
 fn read_text(r: &mut Cursor<'_>, max: usize) -> Result<String, CodecError> {
     String::from_utf8(read_frame(r, max)?).map_err(|_| CodecError::Utf8)
 }
+/// One discriminator binds both the roster wire and the independent provider evidence.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ProviderDomain {
+    Aws = 1,
+    Minio = 2,
+}
+impl ProviderDomain {
+    fn control_prefix(self) -> &'static [u8] {
+        match self {
+            Self::Aws => b"PANGROVA-NATIVE-FRESH-AWS-PROVIDER-CONTROL-V17\0",
+            Self::Minio => b"PANGROVA-NATIVE-FRESH-MINIO-PROVIDER-CONTROL-V17\0",
+        }
+    }
+}
+
 impl FreshProvider {
+    fn domain(&self) -> Result<ProviderDomain, CodecError> {
+        if self.account.len() == 12 && self.account.bytes().all(|x| x.is_ascii_digit()) {
+            Ok(ProviderDomain::Aws)
+        } else if MINIO_QUALIFICATION && self.account == "minio" {
+            Ok(ProviderDomain::Minio)
+        } else {
+            Err(CodecError::Inconsistent)
+        }
+    }
+
     fn validate(&self) -> Result<(), CodecError> {
         let (p, _, prefix) = format::canonical_root(&self.root)?;
         if p != ObjectProvider::S3
             || self.root.len() > 2048
-            || self.account.len() != 12
-            || !self.account.bytes().all(|x| x.is_ascii_digit())
             || prefix.is_empty()
             || !prefix
                 .bytes()
@@ -85,18 +108,29 @@ impl FreshProvider {
         {
             return Err(CodecError::Inconsistent);
         }
-        let start = format!("arn:aws:iam::{}:role/", self.account);
+        let domain = self.domain()?;
+        let start = match domain {
+            ProviderDomain::Aws => format!("arn:aws:iam::{}:role/", self.account),
+            ProviderDomain::Minio => "minio:user:".to_owned(),
+        };
         for role in [&self.writer_role, &self.observer_role] {
             let n = role.strip_prefix(&start).ok_or(CodecError::Inconsistent)?;
-            if n.is_empty()
-                || n.len() > 128
-                || n.starts_with('/')
-                || n.ends_with('/')
-                || n.contains("//")
-                || !n
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"+=,.@_/-".contains(&c))
-            {
+            let valid = match domain {
+                ProviderDomain::Aws => {
+                    n.len() <= 128
+                        && !n.starts_with('/')
+                        && !n.ends_with('/')
+                        && !n.contains("//")
+                        && n.bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"+=,.@_/-".contains(&c))
+                }
+                ProviderDomain::Minio => {
+                    n.len() <= 64
+                        && n.bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+                }
+            };
+            if n.is_empty() || !valid {
                 return Err(CodecError::NonCanonical);
             }
         }
@@ -186,14 +220,16 @@ impl FreshOwners {
         if self.owners.is_empty() || self.owners.len() > MAX_OWNERS {
             return Err(CodecError::Bounds);
         }
-        let mut b = vec![1];
+        let domain = self.proof.domain()?;
+        let mut b = vec![domain as u8];
         self.proof.append(&mut b)?;
         b.push(self.owners.len() as u8);
         let mut buckets = std::collections::BTreeSet::new();
         buckets.insert(format::canonical_root(&self.proof.root)?.1);
         let mut prev = None;
         for x in &self.owners {
-            if prev.is_some_and(|q| q >= x.catalog.as_str())
+            if x.storage.domain()? != domain
+                || prev.is_some_and(|q| q >= x.catalog.as_str())
                 || !buckets.insert(format::canonical_root(&x.storage.root)?.1)
                 || x.storage.scope == self.proof.scope
             {
@@ -213,10 +249,16 @@ impl FreshOwners {
             return Err(CodecError::Bounds);
         }
         let mut r = Cursor::new(bytes);
-        if r.u8()? != 1 {
+        let tag = r.u8()?;
+        if tag != ProviderDomain::Aws as u8
+            && !(MINIO_QUALIFICATION && tag == ProviderDomain::Minio as u8)
+        {
             return Err(CodecError::Kind);
         }
         let proof = FreshProvider::read(&mut r)?;
+        if proof.domain()? as u8 != tag {
+            return Err(CodecError::Inconsistent);
+        }
         let n = r.u8()? as usize;
         if n == 0 || n > MAX_OWNERS {
             return Err(CodecError::Bounds);
@@ -273,7 +315,7 @@ impl FreshOwners {
         if !matches(&a.owner_roster, &roster) {
             return Err(CodecError::Inconsistent);
         }
-        let mut p = PROVIDER.to_vec();
+        let mut p = self.proof.domain()?.control_prefix().to_vec();
         p.extend(sha(&roster));
         p.extend(q.writer.certificate_sha256);
         p.extend(q.observer.certificate_sha256);
@@ -432,6 +474,133 @@ mod tests {
             }],
         }
     }
+    fn minio_sources() -> FreshOwners {
+        let mut s = sources();
+        for provider in [&mut s.proof, &mut s.owners[0].storage] {
+            provider.account = "minio".into();
+            provider.writer_role = "minio:user:writer".into();
+            provider.observer_role = "minio:user:observer".into();
+        }
+        s
+    }
+
+    // Construct an independent qualification wire, including in builds that must never emit it.
+    fn minio_wire() -> Vec<u8> {
+        fn storage(b: &mut Vec<u8>, bucket: &str, scope: u8) {
+            framed(b, format!("s3://{bucket}/allocation").as_bytes()).unwrap();
+            b.extend([scope; 32]);
+            for value in ["minio", "minio:user:writer", "minio:user:observer"] {
+                framed(b, value.as_bytes()).unwrap();
+            }
+            b.extend([13; 32]);
+        }
+        let mut b = vec![2];
+        storage(&mut b, "proof-native", 1);
+        b.push(1);
+        sources().owners[0].append_owner(&mut b).unwrap();
+        storage(&mut b, "native-data", 2);
+        b
+    }
+
+    #[test]
+    fn aws_wire_is_stable_and_provider_tags_cannot_be_exchanged() {
+        let aws = sources();
+        let mut wire = aws.canonical().unwrap();
+        assert_eq!(wire[0], 1);
+        assert_eq!(
+            crate::source::publication::hex(&sha(&wire)),
+            "c8e93eb8eb5fb3ba12970368ac119ee159c1847eb679bb78b849c5ae52e127c1"
+        );
+        assert_eq!(
+            aws.proof.domain().unwrap().control_prefix(),
+            b"PANGROVA-NATIVE-FRESH-AWS-PROVIDER-CONTROL-V17\0"
+        );
+        wire[0] = 2;
+        assert!(FreshOwners::decode(&wire).is_err());
+        let mut other = minio_wire();
+        other[0] = 1;
+        assert!(FreshOwners::decode(&other).is_err());
+        let mut mixed = minio_sources();
+        mixed.proof = aws.proof.clone();
+        assert!(mixed.canonical().is_err());
+        let mut mixed = minio_sources();
+        mixed.owners = aws.owners;
+        assert!(mixed.canonical().is_err());
+    }
+
+    #[cfg(not(all(feature = "minio-qualification", debug_assertions)))]
+    #[test]
+    fn standard_build_rejects_minio_even_during_restore() {
+        assert!(minio_sources().canonical().is_err());
+        let wire = minio_wire();
+        assert!(FreshOwners::decode(&wire).is_err());
+        let mut bytes = vec![7; 32];
+        bytes.extend(1_u64.to_be_bytes());
+        framed(&mut bytes, &wire).unwrap();
+        PersistedLogId {
+            term: 1,
+            node_id: 1,
+            index: 2,
+        }
+        .append_payload(&mut bytes);
+        assert!(FreshRecord::read(&mut Cursor::new(&bytes)).is_err());
+    }
+
+    #[cfg(all(feature = "minio-qualification", debug_assertions))]
+    #[test]
+    fn qualification_binds_minio_roles_and_persists_the_exact_domain() {
+        let s = minio_sources();
+        let wire = minio_wire();
+        assert_eq!(s.canonical().unwrap(), wire);
+        assert_eq!(FreshOwners::decode(&wire).unwrap(), s);
+        assert_eq!(
+            s.proof.domain().unwrap().control_prefix(),
+            b"PANGROVA-NATIVE-FRESH-MINIO-PROVIDER-CONTROL-V17\0"
+        );
+        let original = FreshRecord {
+            witness: FreshWitness {
+                original: [7; 32],
+                physical_revision: 1,
+                sources: s.clone(),
+            },
+            at: PersistedLogId {
+                term: 1,
+                node_id: 1,
+                index: 2,
+            },
+        };
+        let mut raw = Vec::new();
+        original.append(&mut raw, 2).unwrap();
+        let mut reader = Cursor::new(&raw);
+        assert_eq!(FreshRecord::read(&mut reader).unwrap(), original);
+        reader.finish().unwrap();
+
+        let mut changed = s.clone();
+        changed.proof.writer_role = format!("minio:user:{}", "A9_-".repeat(16));
+        changed.proof.observer_role = "minio:user:b".into();
+        assert!(changed.canonical().is_ok());
+        changed.proof.writer_role.push('X');
+        assert!(changed.canonical().is_err());
+        for role in [
+            "minio:user:",
+            "minio:user:observer",
+            "minio:user:a/b",
+            "minio:user:a.b",
+            "minio:user:é",
+            "arn:aws:iam::123456789012:role/writer",
+        ] {
+            let mut changed = s.clone();
+            changed.owners[0].storage.writer_role = role.into();
+            assert!(changed.canonical().is_err());
+        }
+        let mut changed = s.clone();
+        changed.owners[0].storage.scope = changed.proof.scope;
+        assert!(changed.canonical().is_err());
+        let mut changed = s.clone();
+        changed.owners[0].storage.root = changed.proof.root.clone();
+        assert!(changed.canonical().is_err());
+    }
+
     #[test]
     fn finite_registered_scopes_reject_ambiguous_providers_and_trailing_bytes() {
         let a = sources();

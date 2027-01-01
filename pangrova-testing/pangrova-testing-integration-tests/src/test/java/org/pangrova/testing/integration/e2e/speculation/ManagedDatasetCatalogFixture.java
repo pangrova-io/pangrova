@@ -34,6 +34,19 @@ final class ManagedDatasetCatalogFixture {
         return java.util.Collections.unmodifiableMap(properties);
     }
 
+    static Map<String, String> nativeProperties(NativeProofRoles roles, String catalog) {
+        if (!catalog.matches("[a-z][a-z0-9_]*")
+                || !roles.warehouse().equals("s3://" + roles.dataBucket() + "/warehouse")
+                || roles.dataProperties().keySet().stream().anyMatch(k -> !k.startsWith("native.storage.s3."))) {
+            throw new IllegalArgumentException("Unexpected native catalog or local warehouse");
+        }
+        var properties = new java.util.LinkedHashMap<String, String>();
+        properties.put("type", "meta");
+        properties.put("warehouse", roles.warehouse());
+        properties.putAll(new java.util.TreeMap<>(roles.dataProperties()));
+        return java.util.Collections.unmodifiableMap(properties);
+    }
+
     static String createStatement(String catalog, Map<String, String> properties) {
         return "CREATE CATALOG " + catalog + " WITH ('connector'='iceberg'," + properties.entrySet().stream()
                 .map(e -> "'" + e.getKey() + "'='" + e.getValue().replace("'", "''") + "'")
@@ -55,9 +68,19 @@ final class ManagedDatasetCatalogFixture {
 
     static Path emptySource(IndependentLocalProcesses processes, IndependentStageStorage storage, String catalog,
             Path reportDirectory) throws Exception {
-        var deployment = processes.sourceDeclaration(catalog).deployment();
-        var warehouse = "s3://" + storage.sourceBucket() + "/warehouse";
-        var roster = storage.objects().listObjectVersions(r -> r.bucket(storage.sourceBucket()).prefix("warehouse/"));
+        return emptySource(processes, storage, catalog, reportDirectory, null);
+    }
+
+    static Path emptySource(IndependentLocalProcesses processes, IndependentStageStorage storage, String catalog,
+            Path reportDirectory, NativeProofRoles local) throws Exception {
+        var declaration = processes.sourceDeclaration(catalog);
+        var deployment = declaration.deployment();
+        String bucket = local == null ? storage.sourceBucket() : local.dataBucket();
+        var warehouse = "s3://" + bucket + "/warehouse";
+        if (local != null && !nativeProperties(local, catalog).equals(declaration.properties())) {
+            throw new IllegalStateException("Enrolled native catalog differs from the authorized local warehouse");
+        }
+        var roster = storage.objects().listObjectVersions(r -> r.bucket(bucket).prefix("warehouse/"));
         if (!Boolean.FALSE.equals(roster.isTruncated()) || !roster.versions().isEmpty() || !roster.deleteMarkers().isEmpty()) {
             throw new IllegalStateException("Original source prefix is not independently proved empty");
         }

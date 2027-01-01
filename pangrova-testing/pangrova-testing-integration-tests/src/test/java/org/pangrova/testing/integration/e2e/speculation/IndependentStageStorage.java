@@ -54,6 +54,9 @@ final class IndependentStageStorage implements AutoCloseable {
     private final Path truststore;
     private GenericContainer<?> minio;
     private S3Client objects;
+    private TrustManagerFactory minioTrust;
+    private NativeProofRoles nativeRoles;
+    private boolean nativeProvisioningStarted;
     private URI endpoint;
     private String backend;
     private FrozenStageS3Route exact;
@@ -130,6 +133,7 @@ final class IndependentStageStorage implements AutoCloseable {
         }
         var managers = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
         managers.init(store);
+        minioTrust = managers;
         minio = MinioContainer.create().withExposedPorts(9000)
                 .withEnv("MINIO_ROOT_USER", ACCESS).withEnv("MINIO_ROOT_PASSWORD", secret)
                 .withEnv("MINIO_KMS_SECRET_KEY", "stage-pilot:" + randomKey())
@@ -199,6 +203,7 @@ final class IndependentStageStorage implements AutoCloseable {
         }
         var managers = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
         managers.init(store);
+        minioTrust = managers;
         var proxy = ProxyConfiguration.builder().endpoint(exact.proxy()).nonProxyHosts(Set.of())
                 .useEnvironmentVariableValues(false).useSystemPropertyValues(false).build();
         try (var client = S3Client.builder().region(Region.US_EAST_1).endpointOverride(FrozenStageS3Route.ENDPOINT)
@@ -320,6 +325,15 @@ final class IndependentStageStorage implements AutoCloseable {
     URI directEndpoint() { return endpoint; }
 
     S3Client objects() { return objects; }
+
+    /** No new allocation after a failed or indeterminate installation on this store. */
+    synchronized NativeProofRoles nativeProofRoles() throws java.io.IOException {
+        if (nativeRoles != null) return nativeRoles;
+        if (nativeProvisioningStarted) throw new java.io.IOException("Original native provisioning did not finish");
+        nativeProvisioningStarted = true;
+        nativeRoles = NativeProofRoles.create(minio, endpoint, minioTrust, objects, certificate);
+        return nativeRoles;
+    }
     String sourceBucket() { return source; }
     String managedBucket() { return managed; }
 
@@ -349,7 +363,7 @@ final class IndependentStageStorage implements AutoCloseable {
     public void close() throws Exception {
         try (AutoCloseable container = () -> { if (minio != null) minio.stop(); };
                 AutoCloseable sdk = () -> { if (objects != null) objects.close(); };
-                var route = exact; var mediaRoute = retainedMedia) {
+                var roles = nativeRoles; var route = exact; var mediaRoute = retainedMedia) {
             // The entire disposable MinIO volume is owned by this fixture; never delete external keys.
         } finally {
             try (var paths = Files.walk(directory)) {

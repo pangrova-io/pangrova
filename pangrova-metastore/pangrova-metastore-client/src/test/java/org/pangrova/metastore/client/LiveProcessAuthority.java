@@ -6,6 +6,7 @@ import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.LiveFileAuthority.Grant;
 import org.pangrova.metastore.client.SourceBootstrapCodec.Row;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
+import org.pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment;
 import org.pangrova.protocol.meta.v1.WorkerProcessIdentity;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
@@ -32,7 +33,12 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
     private final Map<String, WorkerProcessIdentity> workers = new HashMap<>();
     private final Map<String, CoordinatorProcessIdentity> coordinatorIds = new HashMap<>();
     private Optional<LiveFirstCatalogInstallation> firstCatalog = Optional.empty();
-    private MetaRoute registry;
+    private MetaRoute workerRegistry;
+    private MetaRoute coordinatorRegistry;
+    private final Optional<Path> applicationRoot;
+    private final Optional<byte[]> nativeRelease;
+    private NativeIssuer nativeIssuer;
+    private final java.util.Set<java.security.PublicKey> processKeys = new java.util.HashSet<>();
     private MetaRoute source;
     private MetaRoute execution;
     private final Map<String, LiveQueryHostScenario.Deployment> deployments = new HashMap<>();
@@ -54,14 +60,99 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
         boolean streams = requests.readBoolean();
         boolean materializations = requests.readBoolean();
         boolean generated = requests.readBoolean();
+        applicationRoot = requests.readBoolean() ? Optional.of(Path.of(requests.readUTF()).toRealPath()) : Optional.empty();
         shuffleService = withShuffle ? Optional.of(new LiveShuffleAuthority(Path.of(requests.readUTF()),
                 Path.of(requests.readUTF()), Path.of(requests.readUTF()), replies)) : Optional.empty();
+        if (applicationRoot.isPresent() && shuffleService.isPresent()
+                && !Files.isSameFile(applicationRoot.orElseThrow(), shuffleService.orElseThrow().clientRoot())) {
+            throw new IOException("Fleet services have different ephemeral issuers");
+        }
+        if (applicationRoot.isPresent()) {
+            if (!provisionIceberg || provision.isPresent() || provisionPaimon) {
+                throw new IOException("Native publication requires an ordinary Iceberg bootstrap");
+            }
+            var pin = new byte[32];
+            requests.readFully(pin);
+            if (java.util.Arrays.equals(pin, new byte[32])) throw new IOException("Missing Native release signer");
+            nativeRelease = Optional.of(pin);
+        } else {
+            nativeRelease = Optional.empty();
+        }
         definitionPurposes = (streams ? 128 : 0) | (materializations ? 256 : 0) | (generated ? 512 : 0);
     }
 
     Optional<LiveShuffleAuthority> shuffleService() { return shuffleService; }
     int definitionPurposes() { return definitionPurposes; }
+
+    Path userTrust(Path root, Path work) throws IOException {
+        if (applicationRoot.isEmpty()) return root;
+        // Only the application listener accepts this issuer. Internal Meta transport keeps its own CA.
+        return Files.writeString(work.resolve("fleet-user-trust.pem"),
+                Files.readString(root) + "\n" + Files.readString(applicationRoot.orElseThrow()),
+                java.nio.file.StandardOpenOption.CREATE_NEW);
+    }
+
+    void coordinatorRegistry(MetaRoute route) {
+        if (coordinatorRegistry != null) throw new IllegalStateException("Coordinator registry was already selected");
+        coordinatorRegistry = java.util.Objects.requireNonNull(route);
+    }
     Optional<LiveRetirementProvision> indexRetirement(){return indexProvision;}
+    Optional<byte[]> nativeRelease() { return nativeRelease.map(byte[]::clone); }
+
+    @FunctionalInterface
+    interface NativeIssuer {
+        void issue(MetaClient writerClient, CurrentCoordinatorEnrollment writer, CurrentCoordinatorEnrollment observer,
+                DataInputStream request, DataOutputStream reply) throws Exception;
+    }
+
+    void nativeIssuer(NativeIssuer issuer) {
+        if (nativeIssuer != null || nativeRelease.isEmpty()) throw new IllegalStateException("No original Native release");
+        nativeIssuer = java.util.Objects.requireNonNull(issuer);
+    }
+
+    private void qualifyNative() throws Exception {
+        String writer = requests.readUTF(), observer = requests.readUTF();
+        if (nativeIssuer == null || !"local-process-coordinator".equals(writer)
+                || !"native-observer-process-coordinator".equals(observer)
+                || !coordinators.containsKey(writer) || !coordinators.containsKey(observer)) {
+            throw new IOException("Missing original Native process deployment");
+        }
+        var writerId = coordinatorIds.get(writer);
+        var observerId = coordinatorIds.get(observer);
+        if (writerId.getIncarnation().equals(observerId.getIncarnation())) throw new IOException("Shared Native incarnation");
+        try (var first = new MetaClient(coordinators.get(writer));
+             var second = new MetaClient(coordinators.get(observer))) {
+            var limit = Duration.ofSeconds(10);
+            var end = MetaCallDeadline.absoluteAfter(limit);
+            var budget = MetaCallDeadline.start(end, limit);
+            var writerRegistry = first.coordinatorMembershipClient(coordinatorRegistry, writerId);
+            var observerRegistry = second.coordinatorMembershipClient(coordinatorRegistry, observerId);
+            var producer = writerRegistry.readEnrollment(end, budget).getEnrollment();
+            var witness = observerRegistry.readEnrollment(end, budget).getEnrollment();
+            if (!producer.hasMemberFence() || !producer.getMemberFence().getIdentity().equals(writerId)
+                    || !witness.hasMemberFence() || !witness.getMemberFence().getIdentity().equals(observerId)
+                    || producer.getCertificateSha256().equals(witness.getCertificateSha256())) {
+                throw new IOException("Changed original Native participants");
+            }
+            // Enrollment alone may name a drained or expired member. Require a current
+            // Ready actor at each end under the other process's original fence.
+            requirePeer(writerRegistry, producer, witness, end, budget);
+            requirePeer(observerRegistry, witness, producer, end, budget);
+            nativeIssuer.issue(first, producer, witness, requests, replies);
+        }
+    }
+
+    private static void requirePeer(CoordinatorMembershipClient client, CurrentCoordinatorEnrollment self,
+            CurrentCoordinatorEnrollment peer, java.time.Instant end, MetaCallDeadline budget) throws IOException {
+        var target = peer.getIdentity();
+        var actual = client.readEndpoint(self.getMemberFence(),
+                new org.pangrova.execution.api.ownership.ExecutionProcess(target.getCoordinatorId(), target.getIncarnation()),
+                end, budget);
+        if (actual.enrollmentRevision() != peer.getEnrollmentRevision()
+                || !actual.certificateSha256().equals(java.util.HexFormat.of().formatHex(peer.getCertificateSha256().toByteArray()))) {
+            throw new IOException("Changed Native peer enrollment");
+        }
+    }
 
     public static void main(String[] args) throws Exception {
         boolean withShuffle = args.length > 5 && "shuffle-fleet".equals(args[args.length - 1]);
@@ -166,9 +257,9 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
 
     // The service, Coordinator and Workers share a fixture CA, never an application leaf.
     private Optional<TestTlsAuthority.Identity> application(String name, Role role) throws Exception {
-        if (shuffleService.isEmpty()) return Optional.empty();
-        var fixture = shuffleService.orElseThrow();
-        var issuer = fixture.clientRoot().toRealPath();
+        var activeRoot = applicationRoot.or(() -> shuffleService.map(LiveShuffleAuthority::clientRoot));
+        if (activeRoot.isEmpty()) return Optional.empty();
+        var issuer = activeRoot.orElseThrow().toRealPath();
         var chain = Path.of(requests.readUTF()).toRealPath();
         var key = Path.of(requests.readUTF()).toRealPath();
         if (!issuer.getParent().equals(chain.getParent()) || !issuer.getParent().equals(key.getParent())) {
@@ -177,6 +268,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
         var root = certificate(issuer);
         var leaf = certificate(chain);
         root.checkValidity();
+        if (root.getBasicConstraints() < 0) throw new IOException("Expected the application suite CA");
         leaf.checkValidity();
         leaf.verify(root.getPublicKey());
         String alias = chain.getFileName().toString();
@@ -191,7 +283,10 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 || !leaf.getSubjectX500Principal().equals(new javax.security.auth.x500.X500Principal("CN=" + alias))
                 || leaf.getBasicConstraints() != -1 || leaf.getExtendedKeyUsage() == null
                 || !leaf.getExtendedKeyUsage().contains("1.3.6.1.5.5.7.3.2")
-                || leaf.getPublicKey().equals(certificate(fixture.certificate()).getPublicKey())) {
+                || !leaf.getExtendedKeyUsage().contains("1.3.6.1.5.5.7.3.1")
+                || (shuffleService.isPresent() && leaf.getPublicKey().equals(
+                        certificate(shuffleService.orElseThrow().certificate()).getPublicKey()))
+                || !processKeys.add(leaf.getPublicKey())) {
             throw new IOException("Fleet identity differs from the original application process");
         }
         return Optional.of(new TestTlsAuthority.Identity(chain, key));
@@ -251,7 +346,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                     if(!name.equals(p.coordinator)||id==null||config==null)throw new IOException("Wrong original retirement deployment");
                     try(var client=new MetaClient(config)){
                         var limit=Duration.ofSeconds(10);var end=MetaCallDeadline.absoluteAfter(limit);
-                        var member=client.coordinatorMembershipClient(registry,id).readEnrollment(end,MetaCallDeadline.start(end,limit));
+                        var member=client.coordinatorMembershipClient(coordinatorRegistry,id).readEnrollment(end,MetaCallDeadline.start(end,limit));
                         if(!member.hasEnrollment()||!member.getEnrollment().hasMemberFence()
                                 ||!member.getEnrollment().getMemberFence().getIdentity().equals(id))throw new IOException("No original authenticated retirement enrollment");
                         p.issueOriginal(source,member.getEnrollment(),requests,replies);
@@ -263,7 +358,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                     try(var client=new MetaClient(config)){
                         var limit=java.time.Duration.ofSeconds(10);var end=MetaCallDeadline.absoluteAfter(limit);
                         var budget=MetaCallDeadline.start(end,limit);
-                        var member=client.coordinatorMembershipClient(registry,id).readEnrollment(end,budget);
+                        var member=client.coordinatorMembershipClient(coordinatorRegistry,id).readEnrollment(end,budget);
                         if(!member.hasEnrollment()||!member.getEnrollment().hasMemberFence()
                                 ||!member.getEnrollment().getMemberFence().getIdentity().equals(id))
                             throw new IOException("Unconfirmed original index auditor");
@@ -290,6 +385,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                     }
                 }
                 case 93, 94 -> paimonIndex(command == 94);
+                case 95 -> qualifyNative();
                 case 60 -> paimon();
                 case 61 -> {
                     var name = requests.readUTF();
@@ -310,7 +406,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 case 79 -> materializationPinState();
                 case 42 -> eventHead();
                 case 43 -> generationReports();
-                case 64 -> new LiveGeneratedAppend(registry, source, execution, coordinators, coordinatorIds)
+                case 64 -> new LiveGeneratedAppend(coordinatorRegistry, source, execution, coordinators, coordinatorIds)
                         .observe(requests, replies);
                 case 44 -> datasetEvidence();
                 case 84, 90 -> {
@@ -427,7 +523,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
         var id = requests.readUTF();
         if (coordinator == null || !workers.containsKey(id)) throw new IOException("Missing enrolled process");
         try (var client = new MetaClient(coordinator);
-                var discovery = client.registryDiscovery(registry, 1, 512 * 1024, 16,
+                var discovery = client.registryDiscovery(workerRegistry, 1, 512 * 1024, 16,
                         4 * 1024 * 1024, Duration.ofSeconds(30))) {
             var end = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(5));
             var roster = discovery.resync(end);
@@ -458,7 +554,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
             var limit = Duration.ofSeconds(5);
             var end = MetaCallDeadline.absoluteAfter(limit);
             var workflow = MetaCallDeadline.start(end, limit);
-            var enrollment = client.coordinatorMembershipClient(registry, id).readEnrollment(end, workflow);
+            var enrollment = client.coordinatorMembershipClient(coordinatorRegistry, id).readEnrollment(end, workflow);
             if (!enrollment.hasEnrollment()) throw new IOException("File authority enrollment missing");
             var member = enrollment.getEnrollment();
             var actor = new SourceCoordinatorActor(member.getCertificateSha256().toByteArray(),
@@ -983,7 +1079,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
             var limit = Duration.ofSeconds(5);
             var end = MetaCallDeadline.absoluteAfter(limit);
             var budget = MetaCallDeadline.start(end, limit);
-            var enrollment = client.coordinatorMembershipClient(registry, id).readEnrollment(end, budget);
+            var enrollment = client.coordinatorMembershipClient(coordinatorRegistry, id).readEnrollment(end, budget);
             if (!enrollment.hasEnrollment()) throw new IOException("Missing event enrollment");
             var member = enrollment.getEnrollment();
             var actor = new SourceCoordinatorActor(member.getCertificateSha256().toByteArray(),
@@ -1178,7 +1274,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
             var budget = Duration.ofSeconds(10);
             var end = MetaCallDeadline.absoluteAfter(budget);
             var workflow = MetaCallDeadline.start(end, budget);
-            var observed = reader.coordinatorMembershipClient(registry, identity).readEnrollment(end);
+            var observed = reader.coordinatorMembershipClient(coordinatorRegistry, identity).readEnrollment(end);
             var enrolled = observed.getEnrollment();
             var grant = reader.readCurrentExecutionAnchor(execution, id, end, OptionalLong.empty());
             if (!enrolled.hasMemberFence() || !enrolled.getMemberFence().getIdentity().equals(identity)
@@ -1384,7 +1480,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
         if (id == null || !id.getWorkerId().equals(name)) throw new IOException("Worker identity changed");
         deployment.enroll().accept(id);
         workers.put(name, id);
-        registry = deployment.registry();
+        workerRegistry = deployment.registry();
         replies.writeBoolean(true);
     }
 
@@ -1435,7 +1531,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
             if (lance) {
                 var identity = coordinatorIds.get(coordinatorId);
                 if (identity == null) throw new IOException("Missing original Dataset Coordinator");
-                var enrollment = client.coordinatorMembershipClient(registry, identity).readEnrollment(end, budget);
+                var enrollment = client.coordinatorMembershipClient(coordinatorRegistry, identity).readEnrollment(end, budget);
                 if (!enrollment.hasEnrollment() || !enrollment.getEnrollment().hasMemberFence()
                         || !enrollment.getEnrollment().getMemberFence().getIdentity().equals(identity))
                     throw new IOException("Dataset Coordinator has no live original fence");

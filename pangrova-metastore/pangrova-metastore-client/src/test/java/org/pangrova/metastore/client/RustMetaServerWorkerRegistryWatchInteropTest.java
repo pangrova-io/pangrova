@@ -323,7 +323,12 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     && host.orElseThrow().participants() instanceof LiveQueryHostScenario.Fleet<?>;
             int groupRecords = fleet ? 65536 : shuffle.isPresent() ? 8192 : 4096;
             int groupBytes = fleet ? 268435456 : shuffle.isPresent() ? 134217728 : 67108864;
-            Path userTrust = shuffle.isPresent() ? shuffle.orElseThrow().trust(authority.root()) : authority.root();
+            Path userTrust = authority.root();
+            if (shuffle.isPresent()) {
+                userTrust = shuffle.orElseThrow().trust(authority.root());
+            } else if (host.isPresent() && host.orElseThrow().participants() instanceof LiveQueryHostScenario.Fleet<?> selectedFleet) {
+                userTrust = selectedFleet.authority().userTrust(authority.root(), work);
+            }
             String genesisSpec = "{"
                     + "\"cluster_incarnation_hex\":\"" + hex(CLUSTER) + "\","
                     + "\"group_id_hex\":\"" + hex(GROUP) + "\","
@@ -524,6 +529,9 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             if (fleet) sourceRowsLimit += 128 * 16;
             var fleetAuthority = catalogSeed.filter(LiveProcessAuthority.class::isInstance).map(LiveProcessAuthority.class::cast);
             var scopedRetirement = fleetAuthority.flatMap(LiveProcessAuthority::indexRetirement);
+            var releasePin = fleetAuthority.flatMap(LiveProcessAuthority::nativeRelease)
+                    .or(() -> scopedRetirement.map(LiveRetirementProvision::signerPin))
+                    .orElseGet(() -> Sha256Digests.sha256().digest(sourcePub));
             var sourcePolicy = new SourceBootstrapCodec.SourcePolicy(sourceRowsLimit, 1_048_576, 128, 64, 262_144,
                     new SourceBootstrapCodec.FramePolicy(1, frameScope, "private/source-frame",
                             15 | (materialization ? 256 : stream ? 128 : host.filter(LiveQueryHostScenario::semantic).isPresent() ? 16 : 0)
@@ -532,7 +540,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                                     | (host.filter(LiveQueryHostScenario::qualityResults).isPresent() ? 64 : 0)
                                     | fleetAuthority.map(LiveProcessAuthority::definitionPurposes).orElse(0)),
                     new SourceBootstrapCodec.CatalogConfigPolicy(1, configScope, "private/catalog-config"),
-                    scopedRetirement.map(LiveRetirementProvision::signerPin).orElseGet(()->Sha256Digests.sha256().digest(sourcePub)), Sha256Digests.sha256().digest(sourcePub),
+                    releasePin, Sha256Digests.sha256().digest(sourcePub),
                     Sha256Digests.sha256().digest(sourcePub), Sha256Digests.sha256().digest(catalogPub),
                     new SourceBootstrapCodec.InitialAuthority(
                             new SourceBootstrapCodec.ManifestRef(1, fill(17),
@@ -913,6 +921,27 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                         });
                 if (participants instanceof LiveQueryHostScenario.Fleet<T> enrolledFleet) {
                     var config = catalogProvider.orElseThrow();
+                    enrolledFleet.authority().coordinatorRegistry(coordRoute);
+                    if (enrolledFleet.authority().nativeRelease().isPresent()) {
+                        // adminFinal may have closed during Shuffle scope bootstrap.
+                        var issuer = client(clients, authority, adminId, userPort, userLeafHex);
+                        var reader = client(clients, authority, coordBId, userPort, userLeafHex);
+                        var registry = reader.coordinatorMembership(coordRoute,
+                                coordinatorRegistration("coordinator-b", "inc-two"), Duration.ofSeconds(180));
+                        enrolledFleet.authority().nativeIssuer((writerClient, writer, observer, in, out) -> {
+                            registry.register(deadline(10));
+                            VerifiedCoordinatorCatalogBaseline baseline;
+                            try {
+                                baseline = registry.readCatalogBaseline(
+                                        new CoordinatorCatalogBaselineClient.Limits(128, 65_536, 128, 262_144), deadline(10));
+                            } finally {
+                                registry.beginDrainForShutdown(deadline(10));
+                                registry.retireForShutdown(deadline(10));
+                            }
+                            LiveNativeQualification.issue(operatorKeys, sourcePolicy, issuer, adminLeaf, adminRev,
+                                    rootRoute, sourceRoute, writerClient, writer, observer, baseline, in, out);
+                        });
+                    }
                     enrolledFleet.authority().lanceRules((name,original,mask,fields)->{
                         if(!"lance_physical".equals(name.catalog()) || !"default".equals(name.schema()) || !"records".equals(name.table())
                                 || original.version()<=0 || (mask ? original.parent().isEmpty() : original.blobParent().isEmpty())) {

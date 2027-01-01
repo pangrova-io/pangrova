@@ -12,15 +12,18 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.filesystem.api.object.ObjectStoreProviders;
 import org.pangrova.metastore.client.MaterializationAuthorityClient.Physical;
+import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Receipt;
+import org.pangrova.server.bootstrap.IcebergMembershipArchiveReader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -172,13 +175,18 @@ final class ProcessMaterializationOracle {
         assertThat(physical.kind()).isEqualTo(kind);
         assertThat(physical.baseGeneration().orElse(null)).isEqualTo(base);
 
-        try(var io=new OriginalFiles(processes,physical)){
+        var route = processes.materializationArchive();
+        try (var trust = processes.trustMaterializationArchive();
+                var reader = ObjectStoreProviders.openExplicit(route.profile());
+                var io = new OriginalFiles(processes, physical,
+                        new IcebergMembershipArchiveReader(route, reader, 64L << 20))) {
             var metadata=TableMetadataParser.read(io.newInputFile(physical.metadataUri()));
             assertThat(metadata.uuid()).isEqualTo(capture.tableUuid().toString());
             assertThat(metadata.location()).isEqualTo(physical.root());
             var snapshot=metadata.currentSnapshot();
             assertThat(snapshot).isNotNull();
             assertThat(snapshot.snapshotId()).isEqualTo(capture.nativeSnapshot());
+            io.requireOriginal(snapshot.sequenceNumber());
             var manifestList=snapshot.manifestListLocation();
             var manifestHash=io.receipt(manifestList).sha256();
             assertThat(Sha256Digests.sha256Hex(io.read(manifestList))).isEqualTo(manifestHash);
@@ -213,33 +221,49 @@ final class ProcessMaterializationOracle {
     private static final class OriginalFiles implements FileIO {
         private final transient IndependentLocalProcesses processes;
         private final transient Physical physical;
-        private final transient byte[] archive;
+        private final transient IcebergMembershipArchiveReader archive;
+        private final transient MetaCallDeadline deadline;
+        private transient Map<String, Receipt> original;
         private final transient Map<String,Receipt> receipts=new HashMap<>();
         private final transient Map<String,byte[]> bytes=new HashMap<>();
 
-        OriginalFiles(IndependentLocalProcesses processes,Physical physical)throws IOException {
-            this.processes=processes;
-            this.physical=physical;
-            var member=physical.membership();
-            var ref=member.exactRevision();
-            var namespace=StorageObjectScope.canonical("s3",member.namespace().rootUri());
-            String uri=StorageObjectScope.object("s3",member.namespace().rootUri(),
-                    "s3://"+namespace.getRawAuthority()+"/"+ref.objectKey());
-            this.archive=processes.readMaterializationObject(uri,ref,member.originalObjectSha256());
+        OriginalFiles(IndependentLocalProcesses processes, Physical physical, IcebergMembershipArchiveReader archive) {
+            this.processes = processes;
+            this.physical = physical;
+            this.archive = archive;
+            var end = physical.wire().getObservationExpiresAt();
+            deadline = MetaCallDeadline.start(Instant.ofEpochSecond(end.getEpochSecond(), end.getNano()), Duration.ofSeconds(5));
         }
-        private void current(){
-            var end=physical.wire().getObservationExpiresAt();
-            if(!Instant.ofEpochSecond(end.getEpochSecond(),end.getNano()).isAfter(Instant.now())){
-                throw new SecurityException("Expired physical publication proof");
+
+        private void current() {
+            deadline.requireLive();
+        }
+
+        /** Use the SDK sequence from the original metadata. Proof and data credentials are independent. */
+        private void requireOriginal(long sequence) throws IOException {
+            if (original != null || receipts.size() != 1 || !receipts.containsKey(physical.metadataUri())) {
+                throw new IOException("The original SDK metadata must be selected before the row files");
             }
+            var roster = archive.original(physical.membership(), sequence, this::current, deadline);
+            if (!receipts.get(physical.metadataUri()).equals(roster.get(physical.metadataUri()))) {
+                throw new IOException("Changed exact primary in the original publication");
+            }
+            original = roster;
         }
+
+        private Receipt member(String uri) throws IOException {
+            if (original != null) return Optional.ofNullable(original.get(uri))
+                    .orElseThrow(() -> new IOException("SDK requested an object outside its exact original publication"));
+            if (!physical.metadataUri().equals(uri)) throw new IOException("Expected the primary metadata first");
+            return archive.find(physical.membership(), uri, this::current, deadline)
+                    .orElseThrow(() -> new IOException("Missing original publication metadata"));
+        }
+
         Receipt receipt(String uri){
             return receipts.computeIfAbsent(uri,key->{
                 try {
                     current();
-                    var member=physical.membership();
-                    var original=member.find(key,member.exactRevision(),new ByteArrayInputStream(archive),this::current).orElseThrow(
-                            ()->new IOException("SDK requested an object outside its exact original publication"));
+                    var original = member(key);
                     if(!original.uri().equals(key))throw new IOException("Changed original SDK member");
                     if(key.equals(physical.metadataUri())){
                         var metadata=physical.generation().metadata();
@@ -274,6 +298,6 @@ final class ProcessMaterializationOracle {
         }
         @Override public OutputFile newOutputFile(String path){throw new UnsupportedOperationException("Read-only original SDK oracle");}
         @Override public void deleteFile(String path){throw new UnsupportedOperationException("Read-only original SDK oracle");}
-        @Override public void close(){bytes.clear();receipts.clear();}
+        @Override public void close(){bytes.clear();receipts.clear();original=null;}
     }
 }
