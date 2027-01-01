@@ -3,8 +3,13 @@ package org.pangrova.server.coordinator.bootstrap;
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.metastore.client.MetadataGrants;
 import org.pangrova.metastore.client.PaimonCatalogClient;
 import org.pangrova.metastore.client.PaimonPublicationReader;
+import org.pangrova.metastore.client.SourceCatalogAclView;
+import org.pangrova.protocol.catalog.PaimonMutationActions;
+import org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -29,7 +34,51 @@ class CoordinatorMetaAccessControlTest {
         for (String name : new String[] {null, "", " ", "*", "bad\0name"}) {
             assertThatThrownBy(() -> access.checkCanAlterCatalog(user, name))
                     .isInstanceOf(AuthorizationDeniedException.class);
+            assertThatThrownBy(() -> access.checkCanUpdateTable(user, "lake", "sales", name))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            assertThatThrownBy(() -> access.checkCanDeleteFromTable(user, "lake", "sales", name))
+                    .isInstanceOf(AuthorizationDeniedException.class);
         }
+    }
+
+    @Test
+    void planningChecksTheFullPaimonRosterButCannotSubstituteForCurrentWriteAuthorization() {
+        var table = new QualifiedTableName("lake", "sales", "orders");
+        var deletion = new MetaPaimonMutationPolicy(new PaimonMutationActions(
+                PaimonFixedWriteMode.PRIMARY_KEY_DELETE, PaimonMutationActions.DELETE), table);
+        var update = new MetaPaimonMutationPolicy(new PaimonMutationActions(
+                PaimonFixedWriteMode.PRIMARY_KEY_MERGE, PaimonMutationActions.UPDATE), table);
+        var upsert = new MetaPaimonMutationPolicy(new PaimonMutationActions(
+                PaimonFixedWriteMode.PRIMARY_KEY_MERGE, PaimonMutationActions.UPDATE | PaimonMutationActions.INSERT), table);
+        var planner = roster("paimon", false, false, "SELECT", "ALTER", "DELETE", "UPDATE");
+        assertThat(deletion.canPlan(planner)).isTrue();
+        assertThat(update.canPlan(planner)).isTrue();
+        assertThat(upsert.canPlan(planner)).isFalse();
+        assertThatThrownBy(() -> deletion.requirePrivileges(planner)).isInstanceOf(SecurityException.class);
+        deletion.requirePrivileges(roster("paimon", true, true, "SELECT", "ALTER", "DELETE"));
+        upsert.requirePrivileges(roster("paimon", true, true, "SELECT", "ALTER", "INSERT", "UPDATE"));
+        for (var denied : List.of(roster("paimon", true, false, "ALL"),
+                roster("iceberg", true, true, "ALL"), roster("paimon", true, true, "SELECT", "ALTER"),
+                roster("paimon", false, false, "ALTER", "DELETE"),
+                roster("paimon", false, false, "SELECT", "DELETE"))) {
+            assertThat(deletion.canPlan(denied)).isFalse();
+            assertThatThrownBy(() -> deletion.requirePrivileges(denied)).isInstanceOf(SecurityException.class);
+        }
+    }
+
+    private static SourceCatalogAclView.Observation roster(String provider, boolean checked, boolean authorized,
+            String... privileges) {
+        var grants = new java.util.ArrayList<SourceCatalogAclView.Grant>();
+        for (var privilege : privileges) {
+            grants.add(new SourceCatalogAclView.Grant(grants.size() + 1L, privilege, "SCHEMA",
+                    "lake", "sales", null, null, false, false, "admin", Instant.EPOCH, null));
+        }
+        var catalog = new SourceCatalogAclView.Catalog("lake", "inc", 1, "aa".repeat(32), provider,
+                "CONNECTOR", "ACTIVE", "SERVING", List.of("tenant"));
+        return new SourceCatalogAclView.Observation("tenant", "alice", 2, 9,
+                Instant.EPOCH, Instant.EPOCH.plusSeconds(4), true, List.of(), List.of(), "member",
+                List.of("writer"), new MetadataGrants(List.of(new SourceCatalogAclView.RoleGrants("writer", grants))),
+                List.of(catalog), checked, authorized);
     }
 
     @Test

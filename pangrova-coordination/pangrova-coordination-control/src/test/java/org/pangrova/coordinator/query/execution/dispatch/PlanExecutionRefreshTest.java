@@ -10,7 +10,9 @@ import org.pangrova.materialization.api.domain.InternalNamespace;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.InsertStatement;
 import org.pangrova.parser.api.ast.statement.RefreshMaterializedViewStatement;
+import org.pangrova.parser.api.ast.statement.dml.DeleteStatement;
 import org.pangrova.parser.api.ast.statement.dml.InsertSelectStatement;
+import org.pangrova.parser.api.ast.statement.dml.MergeStatement;
 import org.pangrova.parser.syntax.AntlrSqlParser;
 import org.pangrova.protocol.catalog.MaterializationTaskContract;
 import org.pangrova.protocol.v2.GeneratedColumnSet;
@@ -63,7 +65,14 @@ class PlanExecutionRefreshTest {
         var factory = PlanExecutionFactory.managedInsert(compile, authority, (statement, ctx) -> {
             throw new AssertionError();
         });
-        assertEquals(Set.of(InsertStatement.class), factory.supportedTypes());
+        assertEquals(Set.of(InsertStatement.class, DeleteStatement.class, MergeStatement.class), factory.supportedTypes());
+        var parser = new AntlrSqlParser();
+        assertThrows(SecurityException.class, () -> factory.start(
+                parser.parse("DELETE FROM lake.sales.events WHERE id = 1"), context));
+        assertThrows(SecurityException.class, () -> factory.start(
+                parser.parse("UPDATE lake.sales.events SET id = 1"), context));
+        assertThrows(SecurityException.class, () -> authority.requirePaimonMutationPreflight(
+                null, null, new QualifiedTableName("lake", "sales", "events")));
         assertThrows(SecurityException.class, () -> factory.start(SELECT, context));
         assertThrows(SecurityException.class, () -> factory.start(refresh, context));
         assertThrows(SecurityException.class, () -> factory.executeRefresh(refresh, context));

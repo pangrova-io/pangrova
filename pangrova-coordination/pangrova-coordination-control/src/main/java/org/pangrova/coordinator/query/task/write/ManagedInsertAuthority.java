@@ -16,7 +16,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 
-/** Borrow a query-owned serving connector only after selecting the exact managed INSERT authority. */
+/** Borrow a query-owned serving connector only after selecting the exact managed write authority. */
 public interface ManagedInsertAuthority {
     ConnectorMetadata metadata(QuerySession session, ConnectorSession connector, QualifiedTableName target);
 
@@ -41,6 +41,12 @@ public interface ManagedInsertAuthority {
 
     Approval select(QuerySession session, ConnectorSession connector,
             QualifiedTableName target, WritePolicyObservation observation);
+
+    /** Check the admitted SQL before planning. Allocation must still consume its own positive read pin. */
+    default void requirePaimonMutationPreflight(QuerySession session,
+            org.pangrova.query.lifecycle.QueryStateMachine state, QualifiedTableName target) {
+        throw new SecurityException("No qualified foreground Paimon mutation owner");
+    }
 
     /** No ordinary INSERT, other format or maintenance role may be used for a fixed-PK source mutation. */
     default Approval selectPaimonMutation(QuerySession session, ConnectorSession connector, QualifiedTableName target,

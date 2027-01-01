@@ -9,6 +9,8 @@ import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metastore.client.SourceCatalogAclView.Check;
 import org.pangrova.metastore.client.SourceCatalogAclView.ManagedDdl;
 import org.pangrova.metastore.client.SourceCatalogAclView.Privilege;
+import org.pangrova.protocol.catalog.PaimonMutationActions;
+import org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode;
 import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.api.authorization.TableReadPolicySource;
 import org.pangrova.security.api.authorization.TableReadPolicySource.MetadataScope;
@@ -372,12 +374,22 @@ final class CoordinatorMetaAccessControl implements AccessControl, CatalogMetada
 
     @Override
     public void checkCanUpdateTable(UserIdentity user, String catalog, String schema, String table) {
-        throw unsupported("UPDATE");
+        // Only the matching clause of a foreground MERGE can reach managed write allocation.
+        requireMutationAction(user, catalog, schema, table, new PaimonMutationActions(
+                PaimonFixedWriteMode.PRIMARY_KEY_MERGE, PaimonMutationActions.UPDATE));
     }
 
     @Override
     public void checkCanDeleteFromTable(UserIdentity user, String catalog, String schema, String table) {
-        throw unsupported("DELETE");
+        requireMutationAction(user, catalog, schema, table, new PaimonMutationActions(
+                PaimonFixedWriteMode.PRIMARY_KEY_DELETE, PaimonMutationActions.DELETE));
+    }
+
+    private void requireMutationAction(UserIdentity user, String catalog, String schema, String table,
+            PaimonMutationActions actions) {
+        requireTarget(catalog, schema, table);
+        catalogs.requirePaimonAction(user, new MetaPaimonMutationPolicy(actions,
+                new QualifiedTableName(catalog, schema, table)));
     }
 
     @Override

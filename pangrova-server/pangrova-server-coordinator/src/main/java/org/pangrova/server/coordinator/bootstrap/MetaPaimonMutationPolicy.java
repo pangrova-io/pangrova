@@ -47,7 +47,8 @@ record MetaPaimonMutationPolicy(PaimonMutationActions actions, QualifiedTableNam
             org.pangrova.connector.api.session.ConnectorSession session) {
         if (sql == null) return false;
         var text = sql.stripLeading();
-        if (!(text.regionMatches(true,0,"DELETE",0,6) || text.regionMatches(true,0,"MERGE",0,5))) return false;
+        if (!(text.regionMatches(true,0,"DELETE",0,6) || text.regionMatches(true,0,"MERGE",0,5)
+                || text.startsWith("--") || text.startsWith("/*"))) return false;
         var statement = new AntlrSqlParser().parse(sql);
         Identifier name;
         if (statement instanceof DeleteStatement deletion) name=deletion.tableName();
@@ -57,7 +58,7 @@ record MetaPaimonMutationPolicy(PaimonMutationActions actions, QualifiedTableNam
                 t.parts(), session.getCatalog().orElse("default"),session.getSchema().orElse("default")));
         if (!target.equals(resolve.apply(name))) return false;
         var original = original(statement,target,resolve);
-        access.requirePaimonMutation(original);
+        access.requirePaimonMutationPlanning(original);
         return true;
     }
 
@@ -88,10 +89,18 @@ record MetaPaimonMutationPolicy(PaimonMutationActions actions, QualifiedTableNam
         return new MetaPaimonMutationPolicy(actions, target);
     }
 
-    /** The live Meta grant roster is checked separately from the SQL compiler's observed read columns. */
+    /** The planner uses the full tenant roster. Only a targeted ACL request has a decision bit. */
+    boolean canPlan(SourceCatalogAclView.Observation acl) {
+        return (!acl.checked() || acl.authorized())
+                && acl.findCatalog(target.catalog()).filter(c -> "paimon".equals(c.provider())
+                        && "CONNECTOR".equals(c.catalogType()) && "ACTIVE".equals(c.catalogState())).isPresent()
+                && acl.canAlterAllTables(target.catalog(), target.schema())
+                && acl.canPaimonMutationActions(target.catalog(), target.schema(), actions);
+    }
+
+    /** Preflight, allocation and current-parent checks require a positive targeted decision as well. */
     void requirePrivileges(SourceCatalogAclView.Observation acl) {
-        if (!acl.authorized() || !acl.canAlterAllTables(target.catalog(), target.schema())
-                || !acl.canPaimonMutationActions(target.catalog(), target.schema(), actions)) throw denied();
+        if (!acl.authorized() || !canPlan(acl)) throw denied();
     }
 
     WriteAuthorizationReceipt receipt(String mode, WritePolicyObservation observation) {

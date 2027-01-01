@@ -188,6 +188,13 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
         }
     }
 
+    void requirePaimonAction(UserIdentity user, MetaPaimonMutationPolicy policy) {
+        var target = policy.target();
+        var check = new SourceCatalogAclView.Check(SourceCatalogAclView.Privilege.SELECT,
+                target.catalog(), target.schema(), null);
+        read(user, Optional.of(check)).requirePaimonMutationPlanning(policy);
+    }
+
     Access insertAccess(UserIdentity user, String tenant, String catalog, String schema) {
         var access = managedTableAccess(user, tenant, catalog, schema, true);
         if (!access.evaluate(acl -> acl.canInsertAllTables(catalog, schema))) {
@@ -381,6 +388,12 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
         MetaCallDeadline workflow() { return workflow; }
         String tenant() { return evaluate(SourceCatalogAclView.Observation::tenant); }
         String principal() { return evaluate(SourceCatalogAclView.Observation::principal); }
+
+        void requirePaimonMutationPlanning(MetaPaimonMutationPolicy policy) {
+            if (!evaluate(policy::canPlan)) {
+                throw new AuthorizationDeniedException("Missing managed Paimon mutation privilege");
+            }
+        }
 
         void requirePaimonMutation(MetaPaimonMutationPolicy policy) {
             evaluate(acl -> { policy.requirePrivileges(acl); return true; });

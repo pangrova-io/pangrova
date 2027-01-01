@@ -398,7 +398,17 @@ final class MetaPaimonRead {
                 }
             }
             if (!state.hasJournalOwnership()) throw denied();
-            return bind(catalogs,target(access,key),mutation.current(access),new Issued(owner,expected,true));
+            // The planning roster carries no single-target authorization decision. Recheck the
+            // original writer on its own tenant without switching to a later policy revision.
+            access.requirePaimonMutationPlanning(mutation.policy());
+            var admission = mutation.admission();
+            var current = catalogs.managedTableAccess(admission.foregroundProof().orElseThrow().identity(),
+                    admission.tenantId(), key.catalog(), key.schema(), true);
+            if (current.runtime() != access.runtime() || !current.tenant().equals(access.tenant())
+                    || !current.principal().equals(access.principal()) || current.revision() != access.revision()) {
+                throw denied();
+            }
+            return bind(catalogs, target(current, key), mutation.current(current), new Issued(owner, expected, true));
         }
     }
 

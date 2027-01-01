@@ -190,14 +190,37 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
     }
 
     @Override
-    public Approval selectPaimonMutation(QuerySession session, ConnectorSession connector, QualifiedTableName target,
-            String sqlMode, WritePolicyObservation observation) {
+    public void requirePaimonMutationPreflight(QuerySession session,
+            org.pangrova.query.lifecycle.QueryStateMachine state, QualifiedTableName target) {
+        requireMutationAdmission(session, target);
+        var policy = MetaPaimonMutationPolicy.parse(state, session, target);
+        var access = catalogs.managedTableAccess(session.userIdentity(), session.tenantId(),
+                target.catalog(), target.schema(), true);
+        access.requirePaimonMutation(policy);
+        // Resolve the exact active Meta deployment without installing an INSERT lease.
+        catalogs.paimon().orElseThrow().target(access, target);
+    }
+
+    private static SqlSessionAdmission requireMutationAdmission(QuerySession session, QualifiedTableName target) {
         if (session.internalMaterializationExecution() || session.stageImportWrite().isPresent()
                 || session.maintenanceStatementAuthority().isPresent() || InternalNamespace.isReservedSchema(target.schema())
                 || InternalNamespace.isReservedTable(target.table())) throw new SecurityException("Invalid foreground Paimon mutation");
         var admission = session.sqlSessionAdmission().orElseThrow();
+        var owner = session.queryAuthority().orElseThrow();
+        if (owner.isClosed() || !owner.queryId().equals(admission.queryId())
+                || !session.queryId().equals(admission.queryId()) || !session.tenantId().equals(admission.tenantId())
+                || !admission.foregroundProof().orElseThrow().identity().equals(session.userIdentity())) {
+            throw new SecurityException("Paimon mutation session changed");
+        }
+        return admission;
+    }
+
+    @Override
+    public Approval selectPaimonMutation(QuerySession session, ConnectorSession connector, QualifiedTableName target,
+            String sqlMode, WritePolicyObservation observation) {
+        var admission = requireMutationAdmission(session, target);
         var owner = ConnectorMetadataScope.require(connector.getQueryAuthority().orElseThrow());
-        if (owner != session.queryAuthority().orElseThrow() || owner.isClosed() || !owner.queryId().equals(admission.queryId())
+        if (owner != session.queryAuthority().orElseThrow()
                 || !connector.getUser().equals(admission.foregroundProof().orElseThrow().identity().principal())
                 || !session.tenantId().equals(connector.getProperties().get("tenant_id"))) {
             throw new SecurityException("Paimon mutation SQL identity changed");

@@ -133,7 +133,7 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
 
     @Override
     public Set<Class<? extends Statement>> supportedTypes() {
-        if (managed != null) return Set.of(InsertStatement.class);
+        if (managed != null) return Set.of(InsertStatement.class, DeleteStatement.class, MergeStatement.class);
         return Set.of(DeleteStatement.class, UpdateStatement.class,
                 MergeStatement.class, InsertStatement.class,
                 InsertOverwriteStatement.class, InsertSelectStatement.class,
@@ -154,7 +154,16 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
     @Override
     public CompletionStage<StatementResult> start(Statement statement, StatementExecutionContext ctx) {
         if (managed != null && !(statement instanceof InsertStatement)) {
-            throw new SecurityException("Only literal managed INSERT is admitted");
+            if (!(statement instanceof DeleteStatement || statement instanceof MergeStatement)
+                    || ctx.session() == null || ctx.stateMachine() == null
+                    || !ctx.queryId().equals(ctx.session().queryId())
+                    || ctx.stateMachine().getSql() == null
+                    || !statement.equals(new AntlrSqlParser().parse(ctx.stateMachine().getSql()))) {
+                throw new SecurityException("Missing original managed mutation statement");
+            }
+            var target = StatementTableTargets.resolve(statement, ctx.session());
+            if (target == null) throw new SecurityException("Missing managed mutation target");
+            managed.requirePaimonMutationPreflight(ctx.session(), ctx.stateMachine(), target);
         }
         if (statement instanceof ExplainStatement s) {
             return CompletableFuture.completedFuture(executeExplain(s, ctx));
@@ -355,7 +364,9 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
 
     private void validateDmlAdmission(Statement statement, QuerySession querySession, String originalSql) {
         requireStageAuthority(statement, querySession);
-        if (statement instanceof DeleteStatement) return;
+        // MERGE borrows the pin acquired during protected compilation. Opening the ordinary
+        // INSERT metadata lease here would require INSERT even for an UPDATE-only MERGE.
+        if (statement instanceof DeleteStatement || managed != null && statement instanceof MergeStatement) return;
         List<List<Expression>> rows = null;
         Optional<List<String>> explicitColumns = Optional.empty();
         if (statement instanceof InsertStatement insert) {
