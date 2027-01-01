@@ -80,6 +80,40 @@ class MaterializationReadPinsTest {
     }
 
     @Test
+    void releasedPinCannotBeRenewedReboundOrReopenedByLateRequests() {
+        var fixture = new Owner();
+        var authority = new Meta(ignored -> PIN);
+        var reads = new MaterializationReadPins(fixture, OWNER, authority, CLOCK);
+        assertEquals(PHYSICAL, reads.resolve(LOGICAL).orElseThrow());
+        assertTrue(reads.ownsPhysical(PHYSICAL));
+        fixture.closed = true;
+        fixture.operations = 0;
+        var receipt = reads.releaseAfterTerminal();
+        assertEquals(OWNER, receipt.owner());
+        int checked = authority.checked;
+        int acquired = authority.acquired;
+        int released = authority.released;
+
+        // A released pin is not renewed or recreated by any late read, task binding, release or reopen.
+        assertThrows(AccessDeniedException.class, () -> reads.resolve(LOGICAL));
+        assertThrows(AccessDeniedException.class, () -> reads.resolve(PHYSICAL));
+        assertThrows(AccessDeniedException.class, () -> reads.selectPhysical(PHYSICAL, OptionalLong.empty()));
+        assertThrows(AccessDeniedException.class, () -> reads.pinForTask(evidence(22, CONTENT)));
+        assertThrows(AccessDeniedException.class, () -> reads.pinForTask(evidence(23, CONTENT)));
+        assertThrows(AccessDeniedException.class, () -> reads.ownsPhysical(PHYSICAL));
+        assertThrows(AccessDeniedException.class, () -> reads.physicalNames("lake", "__pangrova_materializations"));
+        assertEquals(checked, authority.checked);
+        assertEquals(acquired, authority.acquired);
+        assertEquals(released, authority.released);
+        assertEquals(receipt, reads.releaseAfterTerminal());
+        assertEquals(released, authority.released);
+        assertThrows(AccessDeniedException.class, () -> new MaterializationReadPins(fixture, OWNER, authority, CLOCK));
+        assertEquals(checked, authority.checked);
+        assertEquals(acquired, authority.acquired);
+        assertEquals(released, authority.released);
+    }
+
+    @Test
     void staleOrChangedNativeReadCannotAuthorizeAnotherSnapshotOrMetadataVersion() {
         for (var evidence : List.of(evidence(23, CONTENT), evidence(22, "ad".repeat(32)))) {
             var fixture = new Owner();

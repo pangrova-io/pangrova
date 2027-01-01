@@ -127,6 +127,20 @@ class ReaderPinLeasesTest {
     }
 
     @Test
+    void releasedPinIsNeverRecreatedByLateRenewalOrRelease() {
+        QueryId query = new QueryId(UUID.randomUUID().toString());
+        leases.acquire(first, query, "alice");
+        leases.release(query);
+        assertThat(repository.findReaderPins(first)).isEmpty();
+
+        // A late renewal and a repeated release must not recreate the released pin.
+        leases.renew(List.of(query));
+        leases.release(query);
+        assertThat(repository.findReaderPins(first)).isEmpty();
+        assertThat(repository.findReaderPins(second)).isEmpty();
+    }
+
+    @Test
     void renewalPeriodStaysWellInsideTheLease() {
         assertThat(leases.renewInterval()).isEqualTo(LEASE.dividedBy(3));
     }

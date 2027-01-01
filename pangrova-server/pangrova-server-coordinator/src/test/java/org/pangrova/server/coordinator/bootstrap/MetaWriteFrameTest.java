@@ -95,6 +95,33 @@ class MetaWriteFrameTest {
     }
 
     @Test
+    void acceptedInsertRedoSurvivesMetaRecoveryAndRejectsCrossModeOrFenceChanges() throws IOException {
+        var entry = original("INSERT");
+        var event = event(entry, 3);
+        byte[] bytes = MetaWriteFrame.redo(event, entry);
+        var recovered = MetaWriteFrame.readRedo(event, bytes);
+        assertThat(recovered).usingRecursiveComparison().isEqualTo(entry);
+        assertThat(recovered.writeMode()).isEqualTo("INSERT");
+        assertThat(MetaWriteFrame.redo(event, recovered)).containsExactly(bytes);
+        var revision = new org.pangrova.common.file.ExactObjectRevision(org.pangrova.common.enums.StorageType.S3,
+                "33".repeat(32), "journal/original-insert-redo", "original-version", bytes.length);
+        var ref = new org.pangrova.metastore.client.TransferObject(revision,
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(bytes));
+        MetaWriteFrame.requireRecordedRedo(event, recovered, ref);
+        assertThatThrownBy(() -> MetaWriteFrame.readRedo(event(original("APPEND"), 3), bytes))
+                .isInstanceOf(IOException.class);
+        assertThatThrownBy(() -> MetaWriteFrame.readRedo(event(entry, 4), bytes))
+                .isInstanceOf(IOException.class);
+        assertThatThrownBy(() -> MetaWriteFrame.requireRecordedRedo(event(entry, 4), recovered, ref))
+                .isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> MetaWriteFrame.requireRecordedRedo(event, recovered,
+                new org.pangrova.metastore.client.TransferObject(revision, "44".repeat(32))))
+                .isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> MetaWriteFrame.redo(event, entry.withState(WriteCommitState.COMMITTED, 2)))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void cdcRedoRetainsPhysicalIntervalsAndTheExactOriginalTerm() throws IOException {
         var interval = new CdcSourceCommitIdentity.OffsetRange("orders", 0, 0, 5);
         var row = new CdcCommitEventTimeEvidence.RangeEvidence(interval, 3, 1, 2, 0,
@@ -120,18 +147,26 @@ class MetaWriteFrameTest {
     }
 
     private static WriteCommitEntry original() {
-        return original(null);
+        return original(null, "APPEND");
     }
 
     private static WriteCommitEntry original(CdcSourceCommitIdentity source) {
+        return original(source, "APPEND");
+    }
+
+    private static WriteCommitEntry original(String writeMode) {
+        return original(null, writeMode);
+    }
+
+    private static WriteCommitEntry original(CdcSourceCommitIdentity source, String writeMode) {
         byte[] binding = {2};
         var receipt = new WriteAuthorizationReceipt(new byte[]{1}, new WriteDeclarationSnapshot(
                 new QualifiedTableName("lake", "sales", "orders"), "01".repeat(32), "02".repeat(32), false));
         var fragments = List.of(new byte[]{3}, new byte[]{4, 5});
         var key = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent("run", "tenant-a", "lake",
-                "sales.orders", "APPEND", 10L, binding, "alice", receipt, null, source), fragments);
+                "sales.orders", writeMode, 10L, binding, "alice", receipt, null, source), fragments);
         return new WriteCommitEntry("run", "lake", "sales.orders", WriteCommitState.PENDING, 1L,
-                fragments, "APPEND", key, "tenant-a", "alice", receipt, 10L, binding, key,
+                fragments, writeMode, key, "tenant-a", "alice", receipt, 10L, binding, key,
                 "coordinator", "process", 3L, null, null, source);
     }
 }

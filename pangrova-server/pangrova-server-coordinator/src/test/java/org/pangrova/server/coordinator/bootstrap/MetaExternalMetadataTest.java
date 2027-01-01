@@ -50,6 +50,64 @@ class MetaExternalMetadataTest {
     }
 
     @Test
+    void externalIcebergReadClosureRefusesForeignOwnerBadDigestAndNonCanonicalInventory() throws Exception {
+        var descriptor = catalog("iceberg", "original");
+        var metadata = receipt("metadata/v7.metadata.json");
+        var data = receipt("data/original.parquet");
+        var id = new ExternalIcebergReadClosure.Identity(MetaExternalMetadata.deployment(descriptor),
+                KEY.tenant(), KEY.table().schema(), KEY.table().table(), ID, ROOT, UUID.randomUUID(), 7, 3,
+                metadata.uri(), SHA, SHA);
+        var encoded = ExternalIcebergReadClosure.encode(id, List.of(data, metadata));
+        assertThat(encoded).isEqualTo(ExternalIcebergReadClosure.encode(id, List.of(metadata, data)));
+        var body = ExternalIcebergReadClosure.decode(row(encoded), MetaExternalMetadata.deployment(descriptor));
+        assertThat(body.identity()).isEqualTo(id);
+        assertThat(body.members()).containsExactly(data, metadata);
+        assertThatThrownBy(() -> ExternalIcebergReadClosure.decode(row("different", encoded),
+                MetaExternalMetadata.deployment(descriptor)))
+                .hasMessage("External Iceberg read closure differs from its durable owner");
+        assertThatThrownBy(() -> MetaExternalMetadata.encode(descriptor, row("different", encoded)))
+                .hasMessage("External Iceberg read closure differs from its durable owner");
+
+        var mapper = JsonMapperFactory.shared();
+        var tree = (com.fasterxml.jackson.databind.node.ObjectNode) mapper.readTree(encoded);
+        tree.put("digest", SHA);
+        var corrupt = mapper.writeValueAsBytes(tree);
+        assertThatThrownBy(() -> ExternalIcebergReadClosure.decode(row(corrupt),
+                MetaExternalMetadata.deployment(descriptor)))
+                .hasMessage("External Iceberg read closure digest differs");
+        assertThatThrownBy(() -> MetaExternalMetadata.encode(descriptor, row(corrupt)))
+                .hasMessage("External Iceberg read closure digest differs");
+
+        var canonical = new String(encoded, java.nio.charset.StandardCharsets.UTF_8);
+        var digest = mapper.readTree(encoded).get("digest").asText();
+        var duplicate = "{\"digest\":\"" + digest + "\"," + canonical.substring(1);
+        for (var ambiguous : List.of(duplicate, canonical + canonical)) {
+            assertThatThrownBy(() -> ExternalIcebergReadClosure.decode(
+                    row(ambiguous.getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                    MetaExternalMetadata.deployment(descriptor)))
+                    .isInstanceOfAny(IllegalArgumentException.class, java.io.IOException.class);
+        }
+        var legacy = "{\"profile\":\"external-iceberg-read-closure-v0\"}".getBytes(
+                java.nio.charset.StandardCharsets.UTF_8);
+        assertThatThrownBy(() -> ExternalIcebergReadClosure.decode(row(legacy),
+                MetaExternalMetadata.deployment(descriptor)))
+                .isInstanceOfAny(IllegalArgumentException.class, java.io.IOException.class);
+        var excessive = java.util.Collections.nCopies(1025, metadata);
+        assertThatThrownBy(() -> ExternalIcebergReadClosure.encode(id, excessive))
+                .hasMessage("Invalid bounded external Iceberg read closure");
+
+        var digestHex = Sha256Digests.sha256Hex(encoded);
+        var verified = ExternalIcebergReadClosure.authenticate(encoded, digestHex);
+        assertThat(verified.body().identity()).isEqualTo(id);
+        encoded[0] = 0;
+        assertThat(verified.encoded()[0]).isEqualTo((byte) '{');
+        assertThatThrownBy(() -> ExternalIcebergReadClosure.authenticate(encoded, digestHex))
+                .hasMessage("External Iceberg inventory differs from its signed document");
+        assertThatThrownBy(() -> ExternalIcebergReadClosure.authenticate(verified.encoded(), null))
+                .hasMessage("External Iceberg inventory differs from its signed document");
+    }
+
+    @Test
     void paimonBindsActorScopeAndOriginalIdAndRejectsProviderSubstitution() throws Exception {
         var descriptor = catalog("paimon", "original");
         var payload = new ExternalMetadataObservation.MetadataPayload(ExternalTableMetadataFormat.OBSERVATION_PROFILE,
@@ -79,7 +137,11 @@ class MetaExternalMetadataTest {
     }
 
     private static ExternalSourceRegistration row(byte[] payload) {
+        return row(ID, payload);
+    }
+
+    private static ExternalSourceRegistration row(String registrationId, byte[] payload) {
         var sha = HexFormat.of().parseHex(SHA);
-        return new ExternalSourceRegistration(KEY, ID, ROOT, 7, sha, sha, payload, 1L);
+        return new ExternalSourceRegistration(KEY, registrationId, ROOT, 7, sha, sha, payload, 1L);
     }
 }

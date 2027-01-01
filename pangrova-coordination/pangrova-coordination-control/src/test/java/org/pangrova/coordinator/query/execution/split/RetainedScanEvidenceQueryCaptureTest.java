@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.query.execution.split;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.execution.api.stage.MaterializationReadScope;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.connector.api.enums.FieldIdStability;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
@@ -53,7 +54,33 @@ class RetainedScanEvidenceQueryCaptureTest {
                 .hasMessageContaining("Duplicate scan");
     }
 
+    @Test
+    void acceptedInsertRetainedScopeBindsTheExactRowDeltaSnapshotAndRefusesOtherReads() {
+        var scan = source("records", "records", true);
+        var member = new MaterializationReadScope.SnapshotMember(
+                "lake.raw.records", 13L, "original-publication", CATALOG);
+        var scope = new MaterializationReadScope("e".repeat(64), List.of(member));
+        assertThat(RetainedScanEvidence.require(scope, scan)).isEqualTo(member);
+        assertThatThrownBy(() -> RetainedScanEvidence.require(
+                new MaterializationReadScope("e".repeat(64), List.of(new MaterializationReadScope.SnapshotMember(
+                        "lake.raw.records", 14L, "original-publication", CATALOG))), scan))
+                .hasMessageContaining("lost exact source binding");
+        assertThatThrownBy(() -> RetainedScanEvidence.require(
+                new MaterializationReadScope("e".repeat(64), List.of(new MaterializationReadScope.SnapshotMember(
+                        "lake.raw.records", 13L, "replacement-publication", CATALOG))), scan))
+                .hasMessageContaining("lost exact source binding");
+        var range = new MaterializationReadScope.AppendMember(member, 12L, "before-publication");
+        var append = new MaterializationReadScope("e".repeat(64), List.of(range,
+                new MaterializationReadScope.SnapshotMember("lake.raw.other", 13L, "original-publication", CATALOG)));
+        assertThatThrownBy(() -> RetainedScanEvidence.require(append, scan))
+                .hasMessageContaining("lost exact source binding");
+    }
+
     private static SplitSourceDescriptor source(String expected, String actual, boolean hasOwner) {
+        return source(expected, actual, hasOwner, 13L);
+    }
+
+    private static SplitSourceDescriptor source(String expected, String actual, boolean hasOwner, long snapshot) {
         var columns = List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT, OptionalInt.of(1), null));
         var declaration = new ConnectorTableReadMetadata(new ConnectorTableMetadata(
                 new SchemaTableName("raw", actual), List.of("id"), columns, Map.of()), TableDeclarationEvidence.EXACT);
@@ -61,7 +88,7 @@ class RetainedScanEvidenceQueryCaptureTest {
                 "test-namespace", columns, FieldIdStability.SELECTED_SOURCE);
         var owner = hasOwner ? Optional.of(new PhysicalSourceOwner("a".repeat(64))) : Optional.<PhysicalSourceOwner>empty();
         var selected = new ConnectorReadSelection(new ConnectorTableHandle() {}, declaration,
-                TableStatistics.UNKNOWN, ReadSnapshotState.SNAPSHOT, OptionalLong.of(13), "original-publication",
+                TableStatistics.UNKNOWN, ReadSnapshotState.SNAPSHOT, OptionalLong.of(snapshot), "original-publication",
                 Optional.of(schema), Optional.empty(), owner);
         return new SplitSourceDescriptor(PlanningRelationAuthority.physical(new QualifiedTableName("lake", "raw", expected)),
                 Constraint.EMPTY, List.of("id"), Optional.of(selected));
