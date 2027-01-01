@@ -6,11 +6,19 @@ test certificates, not the SDK source; discover the two Ray methods here.
 import importlib.util
 import os
 from pathlib import Path
+import sys
 from threading import Thread
 from unittest.mock import patch
 import unittest
 
 from pangrova.dataset_client import get_materialized_dataset_manifest
+
+for _oracle_path in (Path(__file__).resolve().parent,
+                     Path(__file__).resolve().parents[2] / "pangrova-client-python" / "tests"):
+    if (_oracle_path / "ecosystem_arrow_oracle.py").is_file():
+        sys.path.insert(0, str(_oracle_path))
+        break
+from ecosystem_arrow_oracle import canonical_ipc_digest
 
 
 def _fixture_dir():
@@ -83,10 +91,21 @@ class RayTlsSourceTest(unittest.TestCase):
         with patch(__name__ + "._ray_fixture_connect", side_effect=lambda: self.rest.client("framework-token")):
             for part in (*reversed(parts), parts[0]):
                 rows = []
+                blocks = []
                 for block in _blocks(_task(plan, part)):
                     self.assertEqual(block.column_names, ["id", ORDINAL])
                     rows.extend(zip(block["id"].to_pylist(), block[ORDINAL].to_pylist()))
+                    blocks.append(block)
                 self.assertEqual(rows, [(self.flight.rows[i], i) for i in range(part.request.start, part.request.stop)])
+                observed_table = pa.concat_tables(blocks)
+                expected_table = pa.Table.from_arrays([
+                    pa.array([self.flight.rows[i] for i in range(part.request.start, part.request.stop)],
+                             type=pa.int64()),
+                    pa.array(range(part.request.start, part.request.stop), type=pa.int64()),
+                ], schema=plan.output_schema)
+                self.assertEqual(
+                    canonical_ipc_digest(observed_table, order_by=ORDINAL, unique_key=ORDINAL),
+                    canonical_ipc_digest(expected_table, order_by=ORDINAL, unique_key=ORDINAL))
         self.exact_reads_closed()
 
     def test_ray_blocks_enforce_task_and_buffer_limits_before_returning_rows(self):
@@ -153,6 +172,17 @@ class RayTlsSourceTest(unittest.TestCase):
             result = read_dataset(plan, concurrency=2).take_all()
             observed = sorted((item[ORDINAL], item["id"]) for item in result)
             self.assertEqual(observed, [(i, self.flight.rows[i]) for i in range(1, 7)])
+            expected_table = pa.Table.from_arrays([
+                pa.array([self.flight.rows[i] for i in range(1, 7)], type=pa.int64()),
+                pa.array(range(1, 7), type=pa.int64()),
+            ], schema=plan.output_schema)
+            observed_table = pa.Table.from_arrays([
+                pa.array([value for _, value in observed], type=pa.int64()),
+                pa.array([ordinal for ordinal, _ in observed], type=pa.int64()),
+            ], schema=plan.output_schema)
+            self.assertEqual(
+                canonical_ipc_digest(observed_table, order_by=ORDINAL, unique_key=ORDINAL),
+                canonical_ipc_digest(expected_table, order_by=ORDINAL, unique_key=ORDINAL))
         finally:
             ray.shutdown()
         self.exact_reads_closed()
@@ -181,6 +211,7 @@ class RayTlsSourceTest(unittest.TestCase):
                     actual = pa.concat_tables(batches)
                     self.assertTrue(actual.schema.equals(schema, check_metadata=True))
                     self.assertTrue(actual.equals(expected, check_metadata=True))
+                    self.assertEqual(canonical_ipc_digest(actual), canonical_ipc_digest(expected))
                     # Revalidate original logical metadata before opening any
                     # new read; transport-level byte equality is insufficient.
                     from pangrova.dataset import DatasetReadError

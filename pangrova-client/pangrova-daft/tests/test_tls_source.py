@@ -5,6 +5,7 @@ import importlib.util
 import os
 from pathlib import Path
 import struct
+import sys
 from threading import Thread
 import unittest
 from unittest.mock import patch
@@ -14,6 +15,13 @@ from daft.io.pushdowns import Pushdowns
 from pangrova.dataset_client import get_materialized_dataset_manifest
 from pangrova.integrations import InputSelection, ReadBudget, WorkerClientFactory
 from pangrova_daft.source import DatasetSource
+
+for _oracle_path in (Path(__file__).resolve().parent,
+                     Path(__file__).resolve().parents[2] / "pangrova-client-python" / "tests"):
+    if (_oracle_path / "ecosystem_arrow_oracle.py").is_file():
+        sys.path.insert(0, str(_oracle_path))
+        break
+from ecosystem_arrow_oracle import canonical_ipc_digest
 
 
 def _load_fixture():
@@ -68,6 +76,13 @@ class DaftTlsSourceTest(unittest.TestCase):
                     self.assertTrue(arrow.schema.equals(schema, check_metadata=True))
                     rows.extend(arrow.column(0).to_pylist())
                 self.assertEqual(rows, expected[request.start:request.stop])
+                observed_table = pa.Table.from_arrays(
+                    [pa.array(rows, type=pa.int64())], schema=schema)
+                expected_table = pa.Table.from_arrays(
+                    [pa.array(expected[request.start:request.stop], type=pa.int64())], schema=schema)
+                self.assertEqual(
+                    canonical_ipc_digest(observed_table, order_by="id", unique_key="id"),
+                    canonical_ipc_digest(expected_table, order_by="id", unique_key="id"))
                 result[request.start] = rows
             ordered = [item for start in sorted(result) for item in result[start]]
             self.assertEqual(ordered, expected[1:])
@@ -218,6 +233,7 @@ class DaftTlsSourceTest(unittest.TestCase):
                     actual = asyncio.run(read_tasks())
                     self.assertTrue(actual.schema.equals(schema, check_metadata=True))
                     self.assertTrue(actual.equals(expected, check_metadata=True))
+                    self.assertEqual(canonical_ipc_digest(actual), canonical_ipc_digest(expected))
                     self.assertEqual(source.read().to_pydict(), expected.to_pydict())
                     from pangrova.dataset import DatasetReadError
                     rest.manifest["variableTensorColumns"][0]["byteOrder"] = "little"

@@ -55,6 +55,7 @@ cp "$work/$sdk/tests/stage_output_fixture.py" "$work/contracts/"
 cp "$work/$sdk/tests/ecosystem_tls_worker.py" "$work/contracts/"
 cp "$work/$sdk/tests/ecosystem_typed_fixture.py" "$work/contracts/"
 cp "$work/$sdk/tests/ecosystem_file_driver_fixture.py" "$work/contracts/"
+cp "$work/$sdk/tests/ecosystem_arrow_oracle.py" "$work/contracts/"
 if [[ "$adapter" == ray ]]; then
     cp "$work/$sibling/acceptance/ray_train_inference.py" "$work/contracts/"
 else

@@ -8,21 +8,26 @@ driver-wide materialization or a multi-host performance claim.
 from __future__ import annotations
 
 import argparse
-from hashlib import sha256
 import importlib
 from importlib.metadata import version
+from pathlib import Path
+import sys
 
 import daft
 import pyarrow as pa
 from pangrova.integrations import InputSelection, WorkerClientFactory
 from pangrova_daft import read_dataset
 
+for _oracle_path in (Path(__file__).resolve().parent,
+                     Path(__file__).resolve().parents[2] / "pangrova-client-python" / "tests"):
+    if (_oracle_path / "ecosystem_arrow_oracle.py").is_file():
+        sys.path.insert(0, str(_oracle_path))
+        break
+from ecosystem_arrow_oracle import canonical_ipc_digest
+
 
 def digest(table):
-    stream = pa.BufferOutputStream()
-    with pa.ipc.new_stream(stream, table.schema) as writer:
-        writer.write_table(table.combine_chunks())
-    return sha256(stream.getvalue()).hexdigest()
+    return canonical_ipc_digest(table)
 
 
 def run(selection, factory, expected, key, *, partitions=2):

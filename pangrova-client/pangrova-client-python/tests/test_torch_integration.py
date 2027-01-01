@@ -21,6 +21,7 @@ from pangrova.dataset_tensor import DatasetTensorLayout, DatasetVariableTensorLa
 from pangrova.errors import ProtocolError
 from pangrova.integrations import ApplicationCheckpoint, InputSelection, ReadBudget, WorkerClientFactory
 from pangrova.integrations.torch import PangrovaIterableDataset, convert_arrow_batch, numeric_tensors
+from ecosystem_arrow_oracle import canonical_ipc_digest
 from test_dataset_client import FixtureFlight, FixtureRest
 
 
@@ -415,6 +416,38 @@ class TorchFlightTest(unittest.TestCase):
                              - selection.shard(1, 2).request.start)
 
 
+    def test_named_fault_client_mid_flight_failure_stops_without_retry_and_resumes(self):
+        from pangrova.errors import ConnectionError
+        selection = InputSelection(self.manifest, "MATERIALIZED", ("id",), self.budget, 0, 7)
+        fault_factory = WorkerClientFactory("ecosystem_fault_worker", "fault_client")
+        fault_env = {
+            "PANGROVA_FAULT_ENDPOINT": self.env["PANGROVA_TORCH_TEST_URL"],
+            "PANGROVA_FAULT_MODE": "mid_flight",
+            "PANGROVA_FAULT_INSECURE": "1",
+            "PANGROVA_FAULT_TOKEN": "fixture-token",
+        }
+        with patch.dict(os.environ, self.env | fault_env, clear=False):
+            reader = iter(PangrovaIterableDataset(selection, fault_factory, shard_count=1))
+            first = next(reader)
+            self.assertEqual((first["start"], first["stop"]), (0, 2))
+            self.assertEqual(first["columns"]["id"]["values"].tolist(), self.flight.rows[:2])
+            with self.assertRaises(ConnectionError):
+                next(reader)
+            reader.close()
+        self.assertEqual(self.flight.calls, 1)
+        self.assertEqual(self.rest.opened, 1)
+        self.assertEqual(sum(event[0] == "DELETE" for event in self.rest.events), 1)
+        shard = selection.shard(0, 1)
+        previous = ApplicationCheckpoint.begin(shard, "rank-0", epoch=7)
+        candidate = previous.next(first["candidate"])
+        with patch.dict(os.environ, self.env, clear=False):
+            resumed = list(PangrovaIterableDataset(
+                selection, self.factory, shard_count=1, application_checkpoints=(candidate,), epoch=7))
+        self.assertEqual([(draft["start"], draft["stop"]) for draft in resumed],
+                         [(2, 4), (4, 6), (6, 7)])
+        self.assertEqual([value for draft in resumed
+                          for value in draft["columns"]["id"]["values"].tolist()], self.flight.rows[2:])
+
     def test_original_committed_empty_rank_restores_real_cpu_state_without_source_progress(self):
         from hashlib import sha256
         from dataclasses import replace
@@ -597,6 +630,13 @@ class TorchCrossFrameworkParityTest(unittest.TestCase):
                         self.assertNotIn(ordinal, observed)
                         observed[ordinal] = value
         self.assertEqual(sorted(observed.items()), [(i, expected[i]) for i in range(1, 7)])
+        schema = pa.schema([pa.field("id", pa.int64(), nullable=True)])
+        observed_table = pa.Table.from_arrays(
+            [pa.array([observed[i] for i in range(1, 7)], type=pa.int64())], schema=schema)
+        expected_table = pa.Table.from_arrays(
+            [pa.array(list(expected[1:]), type=pa.int64())], schema=schema)
+        self.assertEqual(canonical_ipc_digest(observed_table, order_by="id", unique_key="id"),
+                         canonical_ipc_digest(expected_table, order_by="id", unique_key="id"))
         intervals = Counter((event[2]["start"], event[2]["stop"]) for event in rest.events
                             if event[0] == "POST" and event[1] == "/v1/training-datasets/open-range")
         self.assertEqual(intervals, Counter({(1, 4): 1, (4, 7): 1}))
@@ -661,6 +701,14 @@ class TorchCrossFrameworkParityTest(unittest.TestCase):
         self.assertEqual(counts, [1, 2])
         self.assertEqual(frame_ranges, [[(1, 4)], [(4, 5), (5, 7)]])
         self.assertEqual(sorted(observed.items()), [(i, expected[i]) for i in range(1, 7)])
+        schema = pa.schema([pa.field("id", pa.int64(), nullable=True)])
+        observed_table = pa.Table.from_arrays(
+            [pa.array([observed[i] for i in range(1, 7)], type=pa.int64())], schema=schema)
+        expected_table = pa.Table.from_arrays(
+            [pa.array(list(expected[1:]), type=pa.int64())], schema=schema)
+        # Unequal streaming batch boundaries must not change the canonical oracle digest.
+        self.assertEqual(canonical_ipc_digest(observed_table, order_by="id", unique_key="id"),
+                         canonical_ipc_digest(expected_table, order_by="id", unique_key="id"))
         intervals = Counter((event[2]["start"], event[2]["stop"]) for event in rest.events
                             if event[0] == "POST" and event[1] == "/v1/training-datasets/open-range")
         self.assertEqual(intervals, Counter({(1, 4): 1, (4, 7): 1}))

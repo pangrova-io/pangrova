@@ -295,13 +295,19 @@ latency is not evidence of physical cold/warm cache state. Run the existing
 `compare_multimodal_file_benchmarks.py` and
 `multimodal_file_campaign.py` on the separately authorized original endpoint
 for exact FILE receipt/reference measurements; these still traverse the
-original authorization and current-version Worker. They cannot establish
-a detached cache hit or replace the original server media-cache tests.
-Do not use the mount observation to add a production-readable storage
-route, even if the fixture matches. Genuine acceleration qualification
-requires actual provider-specific immutable source identity, same-authority
-exact readback and original server revocation/fault/restart tests described
-above, in addition to stable workload measurements.
+original authorization and current-version Worker. Receipts now carry
+provider/placement labels, fresh pre/post authorized source-version digest
+observations and cold-fill timing, and the comparator can require a matched
+provider `NONE` baseline against one configured provider receipt while failing
+closed on mismatch. The harness executes only `NONE` and the SDK's loopback
+`LOCAL` reference provider; `JUICEFS` and `ALLUXIO` fail closed until a
+qualified backend adapter is supplied, and no receipt can establish a detached
+remote cache hit or replace the original server media-cache tests. Do not use
+the mount observation to add a production-readable storage route, even if the
+fixture matches. Genuine acceleration qualification requires actual
+provider-specific immutable source identity, same-authority exact readback and
+original server revocation/fault/restart tests described above, in addition to
+stable workload measurements.
 
 ### Provider-level diagnostic protocol (not an activation gate)
 
