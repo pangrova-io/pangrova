@@ -867,6 +867,14 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
         return proof;
     }
 
+    void requireCompactionSeal(TaskAdmissionSealRequest seal) {
+        if (!(metaTaskAdmissionAuthority instanceof TaskAdmissionAuthority.CompactionExit exit)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "No compaction exit authority");
+        }
+        exit.requireCompactionSeal(seal);
+    }
+
     void verifyExistingCleanupControlEpoch(long epoch) {
         admissionFences.verifyExistingCleanup(epoch);
     }

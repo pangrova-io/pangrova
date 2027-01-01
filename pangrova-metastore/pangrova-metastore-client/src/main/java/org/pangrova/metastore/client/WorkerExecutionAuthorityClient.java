@@ -177,6 +177,17 @@ public final class WorkerExecutionAuthorityClient {
 
     SelectedTask read(TaskAdmissionSealRequest seal, WorkerLease localLease, SelectionBudget budget,
             ByteString approval) {
+        return select(seal, localLease, budget, approval, false).orElseThrow(WorkerExecutionAuthorityClient::denied);
+    }
+
+    /** Confirms only the original maintenance closure. No execution credential escapes this method. */
+    void requireCompactionSeal(TaskAdmissionSealRequest seal, WorkerLease localLease, SelectionBudget budget) {
+        if (select(seal, localLease, budget, ByteString.EMPTY, true).isPresent()) throw denied();
+    }
+
+    private java.util.Optional<SelectedTask> select(TaskAdmissionSealRequest seal, WorkerLease localLease,
+            SelectionBudget budget, ByteString approval, boolean sealOnly) {
+        if (sealOnly && !approval.isEmpty()) throw denied();
         if (approval.size() > Math.max(SubmitTaskRequest.MAX_READ_APPROVAL_BYTES,
                 SubmitTaskRequest.MAX_WRITE_APPROVAL_BYTES)) {
             throw denied();
@@ -246,8 +257,9 @@ public final class WorkerExecutionAuthorityClient {
         var statusDeadline = localExpiry.isBefore(budget.deadline()) ? localExpiry : budget.deadline();
         var workflow = budget.workflow();
         workflow.limit(statusDeadline);
-        var original =
-                ReadWorkerExecutionAuthorityRequest.newBuilder()
+        var selector = ReadWorkerExecutionAuthorityRequest.newBuilder();
+        if (sealOnly) selector.setCompactionSealOnly(true);
+        var original = selector
                         .setRootRoute(MetaWireCodec.encodeRoute(root))
                         .setWorkerRegistryRoute(MetaWireCodec.encodeRoute(registry))
                         .setExecutionId(attempt.getQueryOrJobId())
@@ -305,7 +317,8 @@ public final class WorkerExecutionAuthorityClient {
             throw Status.DATA_LOSS.withDescription("Missing original Worker task response").asRuntimeException();
         }
         var v = response.getObservation();
-        if (!v.hasRootRoute()
+        if (v.hasCompactionSealOnly() != sealOnly || v.getCompactionSealOnly() != sealOnly
+                || !v.hasRootRoute()
                 || !v.getRootRoute().equals(original.getRootRoute())
                 || !v.hasWorkerRegistryRoute()
                 || !v.getWorkerRegistryRoute().equals(original.getWorkerRegistryRoute())
@@ -402,8 +415,12 @@ public final class WorkerExecutionAuthorityClient {
         if (empty!=!emptyDeclaration.isEmpty() || emptyDeclaration.size()>64*1024) throw denied();
         var nativeEvidence=v.getMaterializationNativeInput();
         if(nativeInput!=!nativeEvidence.isEmpty()||nativeEvidence.size()>64*1024)throw denied();
-        return new SelectedTask(source, execution, attempt.getControlEpoch(), expiry, workflow, head,
-                materializationReader, policy,emptyDeclaration,nativeEvidence,protectedInput,scalarInput,qualityInput);
+        if (sealOnly) {
+            if (v.hasOriginalSourceFramePolicySha256()) throw denied();
+            return java.util.Optional.empty();
+        }
+        return java.util.Optional.of(new SelectedTask(source, execution, attempt.getControlEpoch(), expiry, workflow,
+                head, materializationReader, policy,emptyDeclaration,nativeEvidence,protectedInput,scalarInput,qualityInput));
     }
 
     private MetaRoute selected(ReadRoute actual, ByteString scope) {

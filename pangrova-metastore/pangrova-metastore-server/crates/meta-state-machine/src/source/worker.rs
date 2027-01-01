@@ -80,6 +80,7 @@ pub fn read_worker_execution_authority(
     source_route: &MetaScopeRoute,
     execution_route: &MetaScopeRoute,
     intent: &WorkerExecutionProofIntent,
+    compaction_seal_only: bool,
     transport: &SourceTransportActor,
     now: InstantValue,
     membership: PersistedStoredMembership,
@@ -116,7 +117,10 @@ pub fn read_worker_execution_authority(
         return Ok(None);
     }
     if let Some(run) = compaction::run_id(intent) {
-        return compaction::read(&mut s, run, source_route, execution_route, intent, transport, now);
+        return compaction::read(&mut s, run, source_route, execution_route, intent, transport, now, compaction_seal_only);
+    }
+    if compaction_seal_only {
+        return Ok(None);
     }
     let Some(SourceCell::TaskPlan(plan)) =
         s.source(published::original_task_plan_key(g, &intent.execution).map_err(err)?)?

@@ -102,6 +102,15 @@ public final class WorkerHardMembership implements AutoCloseable {
         return session.admissionReadyLease();
     }
 
+    void requireCompactionSeal(WorkerExecutionAuthorityClient authority, TaskAdmissionSealRequest seal) {
+        var end = MetaCallDeadline.absoluteAfter(callCap);
+        var budget = new WorkerExecutionAuthorityClient.SelectionBudget(end, MetaCallDeadline.start(end, callCap));
+        var lease = selectedReady(budget, null);
+        authority.requireCompactionSeal(seal, lease, budget);
+        selectedReady(budget, lease);
+        budget.workflow().requireLive();
+    }
+
     WorkerExecutionAuthorityClient.SelectedTask readSelection(WorkerExecutionAuthorityClient authority,
             TaskAdmissionSealRequest seal, ByteString approval) {
         var budget = WorkerExecutionAuthorityClient.SelectionBudget.start(seal, callCap);

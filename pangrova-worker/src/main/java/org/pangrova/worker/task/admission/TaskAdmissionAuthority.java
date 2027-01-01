@@ -19,6 +19,11 @@ public interface TaskAdmissionAuthority {
      */
     TaskAdmissionProof verify(TaskAdmissionSealRequest seal);
 
+    /** Checks only the original physical exit. Cannot produce a task or a control epoch. */
+    interface CompactionExit extends TaskAdmissionAuthority {
+        void requireCompactionSeal(TaskAdmissionSealRequest seal);
+    }
+
     /** Local Ready signal for pre-enrollment placement only. It cannot establish an epoch or admit work. */
     interface Placement extends TaskAdmissionAuthority {
         boolean admissionOpen();

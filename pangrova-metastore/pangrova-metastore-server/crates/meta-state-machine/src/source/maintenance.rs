@@ -27,6 +27,18 @@ impl Selected<'_, '_> {
             _ => Err(err("unavailable maintenance preimage")),
         }
     }
+    // Approved only for closing or retiring the earlier attempt, never for opening a task.
+    pub(super) fn table_term_ended(&mut self, term: LeadershipPurpose, epoch: i64,
+            now: InstantValue) -> io::Result<bool> {
+        let Some(raw) = self.get(term.key(self.generation).map_err(err)?)? else {
+            return Ok(!self.exhausted);
+        };
+        let (revision, current) = LeadershipTerm::decode_slot(&raw, term.clone()).map_err(err)?;
+        prior(revision, self.previous)?;
+        Ok(current.is_some_and(|current| current.epoch > epoch || current.epoch == epoch
+            && current.purpose == term && (current.released || current.expires_at <= now)))
+    }
+
     pub(super) fn maintenance_authority(
         &mut self,
         i: &Intent,
@@ -115,25 +127,7 @@ impl Selected<'_, '_> {
                 if a.recovery_drain_state != 1 || a.anchor.fencing_token != token || token <= run.fence() {
                     return Ok(None);
                 }
-                // Releasing a table lease removes its slot. The checked absence
-                // participates in the same compare batch as the original run.
-                let Some(raw) = self.get(term.key(self.generation).map_err(err)?)? else {
-                    return Ok((!self.exhausted).then_some(until));
-                };
-                let (revision, current) =
-                    LeadershipTerm::decode_slot(&raw, term.clone()).map_err(err)?;
-                prior(revision, self.previous)?;
-                let Some(current) = current else {
-                    return Ok(None);
-                };
-                if current.epoch < run.epoch
-                    || current.epoch == run.epoch
-                        && (current.purpose != term
-                            || !current.released && current.expires_at > now)
-                {
-                    return Ok(None);
-                }
-                return Ok(Some(until));
+                return Ok(self.table_term_ended(term, run.epoch, now)?.then_some(until));
             }
             if a.recovery_drain_state != 0
                 || a.anchor.fencing_token != run.fence()

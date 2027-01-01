@@ -233,6 +233,11 @@ public final class WorkerMetaMembershipDeployment implements AutoCloseable {
         return requireHard().readSelection(authority, seal, approval);
     }
 
+    /** Check an exit-only observation under this membership's original Ready fence. */
+    public void requireCompactionSeal(WorkerExecutionAuthorityClient authority, TaskAdmissionSealRequest seal) {
+        requireHard().requireCompactionSeal(authority, seal);
+    }
+
     /** Latest actual committed Ready lease after renewal. */
     public WorkerLease currentReadyLease() { return requireHard().currentReadyLease(); }
 

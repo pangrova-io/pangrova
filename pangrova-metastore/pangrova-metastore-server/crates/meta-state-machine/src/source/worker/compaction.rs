@@ -111,6 +111,7 @@ pub(super) fn read(
     intent: &WorkerExecutionProofIntent,
     transport: &SourceTransportActor,
     now: InstantValue,
+    seal_only: bool,
 ) -> io::Result<Option<SelectedWorkerExecutionProof>> {
     let g = s.generation;
     let Some(Cell::Run(run)) = s.maintenance_cell(run_key(g, &id).map_err(err)?)? else {
@@ -126,18 +127,16 @@ pub(super) fn read(
     {
         return Ok(None);
     }
-    let Some(anchor) = s.original_execution_anchor(
-        &intent.execution,
-        &intent.owner_id,
-        &intent.owner_incarnation,
-        intent.fencing_token,
-    )?
-    else {
+    let Some((_, anchor)) = s.execution_anchor(&intent.execution, |_| true)? else {
         return Ok(None);
     };
     if anchor.query_tenant.as_deref() != Some(run.tenant.as_str())
+        || anchor.quality_parent.is_some()
+        || anchor.retired
+        || anchor.coordinator_work_pending()
         || anchor.anchor.acquired_at > now
         || anchor.anchor.expires_at <= now
+        || !s.current_scope_clock(&execution.scope_id, now)?
     {
         return Ok(None);
     }
@@ -159,24 +158,43 @@ pub(super) fn read(
     let Some((page, _)) = PageId::from_window(&identity).map_err(err)? else {
         return Ok(None);
     };
-    let Some(term) = s.leadership(source, page.term(), run.epoch, now)? else {
-        return Ok(None);
+    let successor =
+        seal_only && anchor.recovery_drain_state == 1 && anchor.anchor.fencing_token > run.fence();
+    let until = if successor {
+        if !s.table_term_ended(page.term(), run.epoch, now)? {
+            return Ok(None);
+        }
+        anchor.anchor.expires_at
+    } else {
+        if anchor.recovery_drain_state != 0
+            || anchor.anchor.fencing_token != run.fence()
+            || anchor.anchor.owner_id != intent.owner_id
+            || anchor.anchor.owner_incarnation != intent.owner_incarnation
+        {
+            return Ok(None);
+        }
+        let Some(term) = s.leadership(source, page.term(), run.epoch, now)? else {
+            return Ok(None);
+        };
+        if term.holder.identity.coordinator_id != intent.owner_id
+            || term.holder.identity.incarnation != intent.owner_incarnation
+        {
+            return Ok(None);
+        }
+        term.valid_through
     };
-    if term.holder.identity.coordinator_id != intent.owner_id
-        || term.holder.identity.incarnation != intent.owner_incarnation
-    {
-        return Ok(None);
-    }
     let Some(raw) = s.get(task_window_root_key(g, &identity).map_err(err)?)? else {
         return Ok(None);
     };
     let (revision, root) = TaskWindowRoot::decode(&raw).map_err(err)?;
     prior(revision, s.previous)?;
     if root.identity != identity
-        || root.owner_fence.require_anchor(&anchor).is_err()
+        || root.owner_fence.owner_id != intent.owner_id
+        || root.owner_fence.owner_incarnation != intent.owner_incarnation
+        || root.owner_fence.fencing_token != intent.fencing_token
         || root.quota.scope_fence.require_route(execution).is_err()
         || root.state != TaskWindowState::Open
-        || root.expiry <= now
+        || !seal_only && root.expiry <= now
         || root.expiry > deadline
         || root.released
         || root.quota.slot_count != 1
@@ -229,6 +247,23 @@ pub(super) fn read(
     {
         return Ok(None);
     }
+    let expiry = if seal_only {
+        until
+    } else {
+        until.min(root.expiry)
+    };
+    if successor
+        && !crate::task::window::compaction_successor(
+            &meta_protocol::task::window::TaskWindowSnapshot {
+                root,
+                slots: vec![slot],
+                root_revision: revision,
+            },
+            &anchor,
+        )
+    {
+        return Ok(None);
+    }
     Ok(Some(SelectedWorkerExecutionProof {
         original_frame_policy: None,
         write_head: None,
@@ -238,11 +273,7 @@ pub(super) fn read(
         materialization_reader: None,
         materialization_empty_declaration: None,
         materialization_native_input: None,
-        expires_at: root
-            .expiry
-            .min(anchor.anchor.expires_at)
-            .min(term.valid_through)
-            .min(worker.expires_at),
+        expires_at: expiry.min(anchor.anchor.expires_at).min(worker.expires_at),
         task_revision: revision,
         worker_enrollment_revision: transport.enrollment_revision,
         worker_registration_revision: worker.registration_revision,

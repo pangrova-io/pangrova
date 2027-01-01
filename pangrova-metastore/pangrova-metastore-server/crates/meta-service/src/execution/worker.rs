@@ -107,6 +107,10 @@ impl ExecutionOwnerService {
         use wire::read_worker_execution_authority_response::Result as W;
         let certificate = crate::transport::certificate(&request)?;
         let w = request.into_inner();
+        let seal_only = w.compaction_seal_only;
+        if seal_only == Some(false) {
+            return Err(invalid("compaction seal purpose must be explicit"));
+        }
         let materialization_reader = !w.materialization_reader_approval.is_empty();
         let ordinary_scalar=!w.ordinary_lance_scalar_approval.is_empty();
         let protected_lance=!w.protected_lance_read_approval.is_empty();
@@ -156,6 +160,9 @@ impl ExecutionOwnerService {
                 w.external_lance_read_approval,
                 w.embedding_approval, w.paimon_write_approval,w.materialization_approval, w.realtime_event_approval, w.lance_ordinary_approval, w.remote_shuffle_approval,w.iceberg_cdc_approval, w.paimon_read_approval, w.materialization_reader_approval,w.protected_lance_read_approval,w.ordinary_lance_scalar_approval, w.dataset_blob_flight_approval,w.lance_quality_approval,w.dataset_snapshot_scan_approval,w.generation_approval],
             )?;
+            if seal_only.is_some() && approval.is_some() {
+                return Err(ReadFailure::PermissionDenied);
+            }
             let mut digests: [Vec<u8>; 20] = Default::default();
             let slot = match approval.as_ref() {
                 Some(a) if a.is_ordinary_scalar() => 15,
@@ -200,12 +207,14 @@ impl ExecutionOwnerService {
                     registry,
                     intent,
                     approval,
+                    seal_only.is_some(),
                     certificate,
                     deadline,
                     self.clock.clone(),
                 )
                 .await?;
             let observation = wire::WorkerExecutionAuthorityObservation {
+                compaction_seal_only: seal_only,
                 original_source_frame_policy_sha256: v.selected.original_frame_policy.map(|v| v.to_vec()),
                 root_route: Some(wire_route(v.root)),
                 worker_registry_route: Some(wire_route(v.worker_registry)),

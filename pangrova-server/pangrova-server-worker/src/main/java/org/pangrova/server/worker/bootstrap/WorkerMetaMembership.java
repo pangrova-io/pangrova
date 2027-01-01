@@ -34,7 +34,7 @@ import java.util.concurrent.ScheduledExecutorService;
 /** Production Worker hard-membership adapter over the sole typed Meta mTLS channel. */
 final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAuthority.TableFree,
         TaskAdmissionAuthority.Embedding, TaskAdmissionAuthority.IcebergCdc,
-        TaskAdmissionAuthority.Placement, TaskAdmissionAuthority.PaimonRead,
+        TaskAdmissionAuthority.Placement, TaskAdmissionAuthority.CompactionExit, TaskAdmissionAuthority.PaimonRead,
         TaskAdmissionAuthority.Generation, TaskAdmissionAuthority.DatasetSnapshotScan,TaskAdmissionAuthority.DatasetBlobFlight,TaskAdmissionAuthority.OrdinaryLance,TaskAdmissionAuthority.LanceQuality, TaskAdmissionAuthority.ProtectedLance, TaskAdmissionAuthority.ExternalLance, TaskAdmissionAuthority.Iceberg, TaskAdmissionAuthority.Quality,
         TaskAdmissionAuthority.IcebergWrite, TaskAdmissionAuthority.PaimonWrite,
         TaskAdmissionAuthority.Materialization, TaskAdmissionAuthority.MaterializationReader,
@@ -109,6 +109,18 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
     @Override
     public ReportWorkerSoftTelemetryRequest reportSoftTelemetry(WorkerLease expected, WorkerSoftTelemetry sample) {
         return membership.reportSoftTelemetry(expected, sample);
+    }
+
+    @Override
+    public void requireCompactionSeal(TaskAdmissionSealRequest seal) {
+        try {
+            membership.requireCompactionSeal(seal);
+        } catch (io.grpc.StatusRuntimeException failure) {
+            throw authorityFailure(failure);
+        } catch (IllegalArgumentException | IllegalStateException failure) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.UNAVAILABLE,
+                    "Original compaction exit is unresolved", failure);
+        }
     }
 
     @Override

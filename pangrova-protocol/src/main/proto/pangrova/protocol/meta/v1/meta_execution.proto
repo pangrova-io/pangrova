@@ -90,6 +90,9 @@ message ReadWorkerExecutionAuthorityRequest {
   // The page issuance binds the original attempt, request, seal and selected Worker.
   bytes generation_approval = 33;
   bytes dataset_snapshot_scan_approval = 32; // Same original DSR1 and independently retained ordinary SDK source.
+  // True only for closing a committed compaction assignment. Mutually exclusive
+  // with task approvals. An exit observation never authorizes execution.
+  optional bool compaction_seal_only = 34;
 }
 
 // Canonical reference to the selected metadata object. Only a Worker admitted
@@ -149,6 +152,9 @@ message WorkerExecutionAuthorityObservation {
   bytes dataset_snapshot_scan_approval_sha256 = 43;
   bytes generation_approval_sha256 = 44;
   bytes protected_lance_input = 37; // Exact original protected SQL policy and admitted native input.
+  // True only for closing a committed compaction assignment. Mutually exclusive
+  // with task approvals. An exit observation never authorizes execution.
+  optional bool compaction_seal_only = 45;
 }
 
 message ReadWorkerExecutionAuthorityResponse {

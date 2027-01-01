@@ -22,6 +22,7 @@ pub(crate) async fn read_worker_execution_authority(
     registry: MetaScopeRoute,
     intent: WorkerExecutionProofIntent,
     approval: Option<SignedReadTaskApproval>,
+    compaction_seal_only: bool,
     certificate: [u8; 32],
     deadline: ReadDeadline,
     clock: Arc<dyn TrustedReadClock>,
@@ -74,6 +75,9 @@ pub(crate) async fn read_worker_execution_authority(
                 };
             let membership = crate::codec::stored_from_library(&selected.applied.1);
             let provider = inner.crypto_provider()?;
+            if compaction_seal_only && approval.is_some() {
+                return Ok(Err(ReadFailure::PermissionDenied));
+            }
             let proof = match approval {
                 Some(signed) => {
                     // Entry into this domain is explicit. A failed signature or a
@@ -103,6 +107,7 @@ pub(crate) async fn read_worker_execution_authority(
                     &source,
                     &execution,
                     &intent,
+                    compaction_seal_only,
                     &actor,
                     observed,
                     membership,

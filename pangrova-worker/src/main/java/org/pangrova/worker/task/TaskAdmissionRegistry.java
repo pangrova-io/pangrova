@@ -345,6 +345,18 @@ final class TaskAdmissionRegistry {
         }
     }
 
+    boolean sealedWithoutOwner(TaskAdmissionSealRequest request) {
+        synchronized (entries) {
+            Entry entry = entries.get(request.getAttempt().getTaskId());
+            if (entry == null || entry.ownerKind != TaskAdmissionOwnerKind.SEALED_WITHOUT_OWNER
+                    || !entry.sealed || !entry.noOwnerExited) {
+                return false;
+            }
+            requireSealMatch(entry, request);
+            return true;
+        }
+    }
+
     SealStatus seal(TaskAdmissionSealRequest request, boolean requireKnownIfUnexpired) {
         String taskId = request.getAttempt().getTaskId();
         byte[] digest = request.getCanonicalRequestChecksum().getDigest().toByteArray();

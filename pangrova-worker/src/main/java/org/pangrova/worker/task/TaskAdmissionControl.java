@@ -23,10 +23,21 @@ final class TaskAdmissionControl {
             return Optional.of(CanonicalTaskAdmissionSeals.retiredIncarnation(request));
         }
         owner.verifyWorkerExecutionIdentity(attempt);
-        boolean existingCleanup = owner.taskAdmissions.deadlineExpired(request.getDeadlineEpochMs())
-                || owner.taskAdmissions.knownIdentity(request);
-        if (existingCleanup) owner.verifyExistingCleanupControlEpoch(attempt.getControlEpoch());
-        else {
+        boolean known = owner.taskAdmissions.knownIdentity(request);
+        boolean existingCleanup = known || owner.taskAdmissions.deadlineExpired(request.getDeadlineEpochMs());
+        String id = attempt.getTaskId();
+        boolean maintenance = owner.metaTaskAdmissionConfigured()
+                && (id.startsWith("compact-") || id.startsWith("lance-recorded-planning-"));
+        if (maintenance && known && owner.taskAdmissions.sealedWithoutOwner(request)) {
+            return Optional.of(CanonicalTaskAdmissionSeals.closedWithoutOwner(request));
+        }
+        if (maintenance && !known) {
+            // The original dispatch can outlive the owner. A successor may close only that
+            // dispatch. Never install its old execution owner or arm the local epoch.
+            owner.requireCompactionSeal(request);
+        } else if (existingCleanup) {
+            owner.verifyExistingCleanupControlEpoch(attempt.getControlEpoch());
+        } else {
             owner.verifyControlEpochForAdmission(attempt.getControlEpoch());
             owner.verifyExecutionOwnerForControl(attempt.getQueryOrJobId(), attempt.getExecutionOwner());
         }

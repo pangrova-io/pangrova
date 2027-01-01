@@ -139,6 +139,11 @@ public final class WorkerMetaSession implements AutoCloseable {
         return new TaskSelection(membership.readSelection(executionAuthority, seal, approval));
     }
 
+    /** Only the local exit registry may consume this observation. */
+    public void requireCompactionSeal(TaskAdmissionSealRequest seal) {
+        membership.requireCompactionSeal(executionAuthority, seal);
+    }
+
     public WorkerExecutionAuthorityClient.SelectedTask selectOriginalTerminal(TaskAdmissionSealRequest seal) {
         var selected = membership.readSelection(executionAuthority, seal, ByteString.EMPTY);
         if (selected.originalFramePolicy().size() != 32) throw new IllegalStateException("Not an issued original source task");

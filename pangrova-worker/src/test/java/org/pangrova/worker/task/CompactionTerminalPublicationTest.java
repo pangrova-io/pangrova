@@ -213,6 +213,44 @@ class CompactionTerminalPublicationTest {
     }
 
     @Test
+    void firstCompactionSealChecksItsOwnOriginalAndReplaysOnlyLocalClosure() throws Exception {
+        try (var manager = TaskManager.forHttpWiringOnly()) {
+            var source = Files.writeString(root.resolve("not-submitted"), "input");
+            var original = queueRequest(work(source), manager.workerExecutionIdentity().toProto());
+            var request = CanonicalTaskAdmissionSeals.create(original);
+            var calls = new java.util.concurrent.atomic.AtomicInteger();
+            manager.configureMetaTaskAdmission(new org.pangrova.worker.task.admission.TaskAdmissionAuthority.CompactionExit() {
+                @Override public org.pangrova.worker.task.admission.TaskAdmissionProof verify(
+                        org.pangrova.protocol.v2.TaskAdmissionSealRequest seal) {
+                    throw new AssertionError("Closure cannot issue a task credential");
+                }
+
+                @Override public void requireCompactionSeal(org.pangrova.protocol.v2.TaskAdmissionSealRequest seal) {
+                    calls.incrementAndGet();
+                    if (!request.equals(seal)) throw new SecurityException("Foreign compaction dispatch");
+                }
+            });
+            var changed = request.toBuilder().setDeadlineEpochMs(request.getDeadlineEpochMs() - 1).build();
+            assertThatThrownBy(() -> manager.sealAdmission(changed)).isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> manager.verifyControlEpochForAdmission(1L))
+                    .isInstanceOf(org.pangrova.worker.exception.ControlEpochFenceException.class);
+            assertThat(manager.taskAdmissions.knownIdentity(request)).isFalse();
+            var receipt = manager.sealAdmission(request);
+            assertThat(receipt).contains(CanonicalTaskAdmissionSeals.closedWithoutOwner(request));
+            assertThatThrownBy(() -> manager.verifyControlEpochForAdmission(1L))
+                    .isInstanceOf(org.pangrova.worker.exception.ControlEpochFenceException.class);
+            assertThat(manager.sealAdmission(request)).isEqualTo(receipt);
+            assertThat(calls.get()).isEqualTo(2);
+            manager.observeControlEpoch(1);
+            var different = request.toBuilder().setAttempt(request.getAttempt().toBuilder()
+                    .setTaskId("compact-" + UUID.randomUUID())).build();
+            assertThatThrownBy(() -> manager.sealAdmission(different)).isInstanceOf(SecurityException.class);
+            assertThat(manager.taskAdmissions.knownIdentity(different)).isFalse();
+            assertThat(calls.get()).isEqualTo(3);
+        }
+    }
+
+    @Test
     void metaPlacementBeforeFirstIssuanceCannotInstallAnEpochOrAdmitWork() throws Exception {
         var input = Files.writeString(root.resolve("preflight"), "first");
         var resources = new QueueStageResources(root, input);
